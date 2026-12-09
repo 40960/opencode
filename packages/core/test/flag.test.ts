@@ -30,12 +30,13 @@ const document = (experimental?: ConstructorParameters<typeof ConfigExperimental
     info: new Info(experimental === undefined ? {} : { experimental: new ConfigExperimental.Info(experimental) }),
   })
 
-// todo is opt-in only, so build defaults and both wildcards leave it off.
+// Opt-in flags stay off under build defaults and both wildcards.
 const every = (
   state: Flag.State,
   local: Flag.State = { enabled: false, source: "default" },
 ): Record<Flag.Key, Flag.State> => ({
   ...Record.map(ConfigFlag.registry, () => state),
+  acp_delegation: { enabled: false, source: "default" },
   todo: { enabled: false, source: "default" },
   opencode_api: local,
   google_ai_plan: local,
@@ -53,7 +54,8 @@ describe("Flag.resolve", () => {
     )
   })
 
-  test.each(["todo"] as const)("%s is opt-in only: on only when named in OPENCODE_FLAGS or experimental.%s", (key) => {
+  test.each(["acp_delegation", "todo"] as const)("%s is opt-in only: on only when explicitly enabled", (key) => {
+    const entries = [document({ [key]: true })]
     expect(Flag.resolve({ entries: [], channel: "dev", overrides: "all" })[key]).toEqual({
       enabled: false,
       source: "default",
@@ -62,9 +64,10 @@ describe("Flag.resolve", () => {
       enabled: true,
       source: "env",
     })
-    expect(Flag.resolve({ entries: [document({ [key]: true })], channel: "latest" })[key]).toEqual({
-      enabled: true,
-      source: "config",
+    expect(Flag.resolve({ entries, channel: "latest" })[key]).toEqual({ enabled: true, source: "config" })
+    expect(Flag.resolve({ entries, channel: "dev", overrides: `all,-${key}` })[key]).toEqual({
+      enabled: false,
+      source: "env",
     })
   })
 

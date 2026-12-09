@@ -34,6 +34,7 @@ import type { PermissionPolicy } from "../../permission/policy.js"
 import { ToolOutput } from "../../tool-output.js"
 import { AcpToolBridge } from "./bridge.js"
 import { McpInstructions } from "../../mcp/instructions.js"
+import { AcpDelegation } from "./delegation.js"
 import { generateTitle } from "./title.js"
 
 export { generateTitle } from "./title.js"
@@ -51,6 +52,7 @@ type Input = {
   readonly instructions?: string
   readonly agentSystem?: string
   readonly toolPolicy?: PermissionPolicy.Policy
+  readonly delegation?: { readonly tools: Tool.Snapshot; readonly execute: AcpDelegation.Executor }
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
 }
@@ -359,7 +361,7 @@ export const make = Effect.gen(function* () {
       input.account?.key,
     )
     const bridgeSelection = Option.isSome(toolRegistry)
-      ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy)
+      ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy, input.delegation ? AcpDelegation.tools : [])
       : undefined
     const mcpInstructions =
       bridgeSelection && Option.isSome(mcpInstructionsService)
@@ -524,11 +526,44 @@ export const make = Effect.gen(function* () {
                   return pending.finally(() => pendingPermissions.delete(pending))
                 }
                 const stopListening = cancelOnAbort(peer, signal)
+                const delegation = input.delegation
+                const delegationTasks = new Set<Promise<unknown>>()
+                const delegationLifetime = new AbortController()
+                const endDelegation = () => {
+                  delegationLifetime.abort()
+                  return Promise.allSettled(delegationTasks)
+                }
                 if (selectedOwner.bridge && bridgeSelection) {
                   selectedOwner.bridge.bind({
                     signal,
-                    execute: (name, args, callSignal) =>
-                      runEffect(
+                    execute: async (name, args, callSignal) => {
+                      if (delegation && bridgeSelection.delegation.has(name)) {
+                        if (!dispatched || delegationLifetime.signal.aborted)
+                          throw new Error("No active OpenCode prompt.")
+                        callSignal.throwIfAborted()
+                        produced = true
+                        const delegationSignal = AbortSignal.any([callSignal, delegationLifetime.signal])
+                        const pending = writes.drain().then(() => {
+                          delegationSignal.throwIfAborted()
+                          return runEffect(
+                            delegation.execute(
+                              {
+                                parentID: input.sessionID,
+                                agent: input.agent,
+                                assistantMessageID,
+                                tools: delegation.tools,
+                                publisher,
+                              },
+                              name,
+                              args,
+                            ),
+                            { signal: delegationSignal },
+                          )
+                        })
+                        delegationTasks.add(pending)
+                        return pending.finally(() => delegationTasks.delete(pending))
+                      }
+                      return runEffect(
                         bridgeSelection.snapshot
                           .execute({
                             sessionID: input.sessionID,
@@ -556,7 +591,8 @@ export const make = Effect.gen(function* () {
                             ),
                           ),
                         { signal: callSignal },
-                      ),
+                      )
+                    },
                   })
                 }
                 try {
@@ -602,6 +638,7 @@ export const make = Effect.gen(function* () {
                   })
                   signal.throwIfAborted()
                   if (response.stopReason === "cancelled") throw new Error("ACP agent cancelled the turn")
+                  await endDelegation()
                   turn.end()
                   await writes.drain()
                   return { peer, response, usageUpdate, mcpInstructions: recordedMcp }
@@ -612,7 +649,7 @@ export const make = Effect.gen(function* () {
                   selectedOwner.client.sessionUpdate = () => {}
                   turn.end()
                   permissionLifetime.abort()
-                  await Promise.allSettled(pendingPermissions)
+                  await Promise.all([Promise.allSettled(pendingPermissions), endDelegation()])
                   selectedOwner.idle = setTimeout(
                     () => void remove(input.sessionID, selectedOwner).catch(() => {}),
                     IDLE_MS,

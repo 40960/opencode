@@ -1,6 +1,7 @@
 export * as AcpToolBridge from "./bridge.js"
 
 import type { McpServer } from "@agentclientprotocol/sdk"
+import type { Tool as McpTool } from "@modelcontextprotocol/server"
 import { ToolDefinition } from "@opencode/ai/effect"
 import { isRecord } from "@opencode/util/record"
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
@@ -62,6 +63,8 @@ export interface Selection {
   readonly snapshot: Tool.Snapshot
   readonly definitions: ReadonlyArray<ToolDefinition>
   readonly byName: ReadonlyMap<string, ToolDefinition>
+  readonly delegation: ReadonlySet<string>
+  readonly mcpTools: readonly McpTool[]
   readonly fingerprint: string
 }
 
@@ -71,7 +74,9 @@ export interface ActiveTurn {
     name: string,
     args: Record<string, unknown>,
     signal: AbortSignal,
-  ) => Promise<Tool.NormalizedResult>
+  ) => Promise<
+    Pick<Tool.NormalizedResult, "content" | "metadata"> & { readonly structuredContent?: Record<string, unknown> }
+  >
 }
 
 export interface Instance {
@@ -99,15 +104,22 @@ export function isServerName(name: string) {
  * Resolves the OpenCode host tools (configured external MCP servers and plugin tools) eligible to be
  * bridged into an ACP session. Built-in harness tools are excluded.
  */
-export const select = Effect.fn("AcpToolBridge.select")(function* (
+export const select: (
+  tools: Tool.Interface,
+  policy?: PermissionPolicy.Policy,
+  delegationTools?: readonly McpTool[],
+) => Effect.Effect<Selection | undefined> = Effect.fn("AcpToolBridge.select")(function* (
   tools: Tool.Interface,
   policy: PermissionPolicy.Policy = PermissionPolicy.empty,
+  delegationTools: readonly McpTool[] = [],
 ): Effect.fn.Return<Selection | undefined> {
   const registered = yield* tools.list()
-  const hidden = new Set(registered.map((tool) => tool.id).filter(isExcludedTool))
+  const delegation = new Set(delegationTools.map((tool) => tool.name))
+  const excluded = (name: string) => isExcludedTool(name) || delegation.has(name.toLowerCase())
+  const hidden = new Set(registered.map((tool) => tool.id).filter(excluded))
   const snapshot = yield* tools.snapshot(policy, { tools: { hidden }, foreground: true })
   const definitions = snapshot.definitions
-    .filter((item) => !isExcludedTool(item.name))
+    .filter((item) => !excluded(item.name))
     .map((item) =>
       item.name === "execute" && snapshot.codeModeCatalog
         ? new ToolDefinition({
@@ -116,13 +128,18 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
           })
         : item,
     )
-  if (definitions.length === 0) return undefined
+  const mcpTools = [...definitions.map(toMcpTool), ...delegationTools]
+  if (mcpTools.length === 0) return undefined
   const byName = new Map(definitions.map((item) => [item.name, item]))
   return {
     snapshot,
     definitions,
     byName,
-    fingerprint: computeFingerprint(definitions),
+    delegation,
+    mcpTools,
+    fingerprint: createHash("sha256")
+      .update(JSON.stringify([mcpTools, [...delegation]]))
+      .digest("hex"),
   }
 })
 
@@ -135,11 +152,11 @@ export async function start(selection: Selection): Promise<Instance> {
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
   const expectedAuth = Buffer.from(`Bearer ${token}`)
   const name = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
-  const mcpTools = selection.definitions.map(toMcpTool)
+  const names = new Set(selection.mcpTools.map((tool) => tool.name))
   let active: ActiveTurn | undefined
 
   const server = createServer((request, response) => {
-    void handleRequest(request, response, expectedAuth, mcpTools, selection.byName, () => active)
+    void handleRequest(request, response, expectedAuth, name, selection.mcpTools, names, () => active)
   })
 
   const port = await new Promise<number>((resolve, reject) => {
@@ -155,7 +172,7 @@ export async function start(selection: Selection): Promise<Instance> {
   return {
     fingerprint: selection.fingerprint,
     name,
-    toolNames: new Set(selection.byName.keys()),
+    toolNames: names,
     mcpServer: {
       type: "http",
       name,
@@ -177,26 +194,12 @@ export async function start(selection: Selection): Promise<Instance> {
   }
 }
 
-function computeFingerprint(definitions: ReadonlyArray<ToolDefinition>) {
-  const hash = createHash("sha256")
-  for (const item of definitions) {
-    hash.update(item.name)
-    hash.update("\0")
-    hash.update(item.description)
-    hash.update("\0")
-    hash.update(JSON.stringify(item.inputSchema))
-    hash.update("\0")
-  }
-  return hash.digest("hex")
-}
-
-function toMcpTool(item: ToolDefinition) {
+function toMcpTool(item: ToolDefinition): McpTool {
   const schema = isRecord(item.inputSchema) ? item.inputSchema : { type: "object", properties: {} }
-  const inputSchema = schema.type === "object" ? schema : { type: "object", ...schema }
   return {
     name: item.name,
     description: item.description,
-    inputSchema,
+    inputSchema: { ...schema, type: "object" },
   }
 }
 
@@ -234,8 +237,9 @@ async function handleRequest(
   request: IncomingMessage,
   response: ServerResponse,
   expectedAuth: Buffer,
-  mcpTools: ReadonlyArray<ReturnType<typeof toMcpTool>>,
-  byName: ReadonlyMap<string, ToolDefinition>,
+  serverName: string,
+  mcpTools: readonly McpTool[],
+  names: ReadonlySet<string>,
   getActive: () => ActiveTurn | undefined,
 ) {
   const path = request.url?.split("?")[0]
@@ -300,7 +304,7 @@ async function handleRequest(
       result: {
         protocolVersion,
         capabilities: { tools: {} },
-        serverInfo: { name: SERVER_NAME, version: "1.0.0" },
+        serverInfo: { name: serverName, version: "1.0.0" },
       },
     })
     return
@@ -318,7 +322,7 @@ async function handleRequest(
 
   if (parsed.method === "tools/call") {
     const toolName = typeof params.name === "string" ? params.name : undefined
-    if (!toolName || !byName.has(toolName)) {
+    if (!toolName || !names.has(toolName)) {
       writeJson(response, 200, {
         jsonrpc: "2.0",
         id,
@@ -349,6 +353,7 @@ async function handleRequest(
         id,
         result: {
           content: toMcpContent(result.content),
+          structuredContent: result.structuredContent,
           ...(result.metadata?.error === true ? { isError: true } : {}),
         },
       })

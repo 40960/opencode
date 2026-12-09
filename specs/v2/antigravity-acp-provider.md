@@ -286,6 +286,24 @@ appear as `sha256:` followed by the SHA-256 of the ID text.
 These records do not include message bodies, filenames, images, tool arguments or
 results, remote ACP session IDs, raw peer errors, or credentials.
 
+## Native OpenCode Delegation
+
+Set `experimental.acp_delegation` to `true` to let an ACP agent start and
+continue native OpenCode workers. The tools use the existing `opencode` HTTP
+MCP bridge and require an ACP peer that advertises HTTP MCP support.
+
+- `delegation_profiles` lists worker profiles available to the parent agent.
+- `delegate` starts a worker and returns its OpenCode `sessionID` and `roundID`.
+  The requested model, worker profile model, or OpenCode's native default is
+  used, in that order. Workers must use native chat models.
+- `follow_up` sends new work to the same direct child and returns its work round.
+- `delegation_result` reads a specific round, including after server restart.
+  It can wait up to 20 seconds at a time without stopping the worker.
+
+Workers are ordinary OpenCode child sessions, visible in the Subagents picker.
+OpenCode applies its existing worker permissions and depth limit. Worker
+completion does not start a new ACP parent turn.
+
 ## Not Implemented
 
 - OpenCode's built-in file and shell tools are not forwarded to the agent; the

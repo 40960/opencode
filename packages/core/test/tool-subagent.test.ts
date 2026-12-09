@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Context, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope, Stream } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Option, Schema, Scope, Stream } from "effect"
 import { AIError, InvalidRequestError, LanguageModel, StreamEvent } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
@@ -264,8 +264,9 @@ describe("SubagentTool", () => {
               name: SubagentTool.name,
               input: { agent: "reviewer", description: "background review", prompt: "review" },
             },
-          })
+          }).pipe(Effect.provideService(SubagentTool.Delegation, true))
           const marker = yield* Deferred.await(admitted)
+          expect(result.metadata?.notificationID).toBe(marker.notificationID)
           yield* jobs.pendingBackground.pipe(Effect.repeat({ until: (pending) => pending.length === 0 }))
           yield* sessions.wait(parent.id)
           const messages = (yield* sessions.context(parent.id)).filter((message) => message.type === "synthetic")
@@ -976,6 +977,57 @@ describe("SubagentTool reporting", () => {
       expect(reports).toHaveLength(1)
       expect(reports[0]?.text).toContain(`<background-result kind="subagent" sessionID="${childID}" state="error"`)
       expect(reports[0]?.text).toContain("provider exploded")
+    }),
+  )
+})
+
+describe("SubagentTool delegation permissions", () => {
+  it.live("settles an interrupted permission prompt without starting a worker", () =>
+    Effect.gen(function* () {
+      const dir = yield* tmpdirScoped()
+      const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+      const sessions = yield* Session.Service
+      const parent = yield* sessions.create({
+        location,
+        permissions: [{ action: SubagentTool.name, resource: "reviewer", effect: "ask" }],
+      })
+      yield* withSubagent(parent.location)
+      const locations = yield* LocationServiceMap.Service
+      const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(location)))
+      const permission = yield* Permission.Service.pipe(Effect.provide(locations.get(location)))
+      const bus = yield* Bus.Service
+      const asked = yield* bus.subscribe(Permission.Event.Asked).pipe(
+        Stream.filter((event) => event.data.sessionID === parent.id),
+        Stream.runHead,
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const replied = yield* bus.subscribe(Permission.Event.Replied).pipe(
+        Stream.filter((event) => event.data.sessionID === parent.id),
+        Stream.runHead,
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const execution = yield* executeTool(registry, {
+        sessionID: parent.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call",
+          id: "call-delegation-permission",
+          name: SubagentTool.name,
+          input: { agent: "reviewer", description: "review", prompt: "review this" },
+        },
+      }).pipe(Effect.provideService(SubagentTool.Delegation, true), Effect.forkScoped({ startImmediately: true }))
+      const request = Option.getOrThrow(yield* Fiber.join(asked)).data
+      expect(request).toMatchObject({
+        action: SubagentTool.name,
+        resources: ["reviewer"],
+        source: { type: "tool", messageID: toolIdentity.messageID, id: "call-delegation-permission" },
+      })
+      yield* Fiber.interrupt(execution)
+      const reply = Option.getOrThrow(yield* Fiber.join(replied)).data
+      expect(reply).toEqual({ sessionID: parent.id, requestID: request.id, reply: "reject" })
+      expect(yield* permission.forSession(parent.id)).toEqual([])
+      const jobs = yield* Job.Service
+      expect(yield* jobs.pendingBackground).toEqual([])
     }),
   )
 })

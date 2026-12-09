@@ -54,6 +54,7 @@ import { Permission } from "../../permission.js"
 import { Instructions } from "../../instructions/index.js"
 import { Skill } from "../../skill.js"
 import { SessionAcpTurn } from "../acp/turn.js"
+import { AcpDelegation } from "../acp/delegation.js"
 import { splitInput, transcript } from "../acp/history.js"
 import { AcpBackend } from "../acp/backend.js"
 import { backendOf } from "../acp/mapping.js"
@@ -138,6 +139,7 @@ const layer = Layer.effect(
     const title = yield* SessionTitle.Service
     const steps = yield* SessionStep.make
     const acp = yield* SessionAcpTurn.make
+    const delegate = yield* AcpDelegation.make
     const models = yield* Model.Service
     const backends = yield* AcpBackend.Service
     const skills = yield* Skill.Service
@@ -412,6 +414,10 @@ const layer = Layer.effect(
                         onContextLimit: target.onContextLimit,
                         instructions: acpInstructions,
                         agentSystem: selected.agent.info.system,
+                        delegation:
+                          AcpDelegation.available(selected.tools) && (yield* flags.enabled("acp_delegation"))
+                            ? { tools: selected.tools, execute: delegate }
+                            : undefined,
                         toolPolicy: Permission.Policy.fromRules(
                           selected.agent.info.permissions,
                           selected.session.permissions ?? [],

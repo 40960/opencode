@@ -20930,6 +20930,9 @@
               "all_flags": {
                 "type": "boolean"
               },
+              "acp_delegation": {
+                "type": "boolean"
+              },
               "antigravity": {
                 "type": "boolean"
               },

@@ -149,6 +149,7 @@ export type StartInput = {
 
 export type WaitInput = {
   id: string
+  notificationID?: SessionMessage.ID
   timeout?: number
 }
 
@@ -181,6 +182,12 @@ export interface Interface {
   /** With `quiet`, like a quiet `cancel` for each job: none of them sends a notice. */
   readonly cancelSession: (sessionID: SessionSchema.ID, options?: { readonly quiet?: boolean }) => Effect.Effect<Info[]>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
+  /** Checks whether an exact subagent round is still in the durable job outbox. */
+  readonly hasSubagentRound: (
+    parentID: SessionSchema.ID,
+    childID: SessionSchema.ID,
+    notificationID: SessionMessage.ID,
+  ) => Effect.Effect<boolean>
   readonly runningBackground: Effect.Effect<readonly Recovery[]>
   readonly backgroundJobs: Effect.Effect<readonly JobList.Item[]>
   readonly completeBackground: (notificationID: SessionMessage.ID, wakeParent?: SessionSchema.ID) => Effect.Effect<void>
@@ -440,7 +447,8 @@ export const make = Effect.gen(function* () {
 
   const wait: Interface["wait"] = Effect.fn("Job.wait")(function* (input) {
     const job = (yield* SynchronizedRef.get(state.jobs)).get(input.id)
-    if (!job) return { timedOut: false }
+    if (!job || (input.notificationID !== undefined && job.info.notificationID !== input.notificationID))
+      return { timedOut: false }
     return yield* Effect.gen(function* (): Effect.fn.Return<WaitResult> {
       if (job.info.status !== "running") return { info: snapshot(job), timedOut: false }
       if (input.timeout === undefined) return { info: yield* Deferred.await(job.done), timedOut: false }
@@ -665,6 +673,25 @@ export const make = Effect.gen(function* () {
     )
   }).pipe(Effect.withSpan("Job.pendingBackground"))
 
+  const hasSubagentRound: Interface["hasSubagentRound"] = Effect.fn("Job.hasSubagentRound")(
+    function* (parentID, childID, notificationID) {
+      const row = yield* db
+        .select({ id: JobTable.notification_id })
+        .from(JobTable)
+        .where(
+          and(
+            eq(JobTable.notification_id, notificationID),
+            eq(JobTable.session_id, parentID),
+            eq(JobTable.child_session_id, childID),
+            eq(JobTable.kind, "subagent"),
+          ),
+        )
+        .get()
+        .pipe(Effect.orDie)
+      return row !== undefined
+    },
+  )
+
   const runningBackground: Interface["runningBackground"] = SynchronizedRef.get(state.jobs).pipe(
     Effect.map((jobs) =>
       [...jobs.values()].flatMap((job) =>
@@ -799,6 +826,7 @@ export const make = Effect.gen(function* () {
     cancel,
     cancelSession,
     pendingBackground,
+    hasSubagentRound,
     runningBackground,
     backgroundJobs: JobList.read(db, state.jobs),
     completeBackground,

@@ -1,9 +1,9 @@
 export * as SubagentTool from "./subagent.js"
 
 import { ToolFailure } from "@opencode/ai/effect"
-import type { Context } from "@opencode/plugin/effect/plugin"
+import type { Context as PluginContext } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
-import { Effect, Predicate, Schema } from "effect"
+import { Context, Effect, Predicate, Schema } from "effect"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { Job } from "../../job.js"
@@ -15,6 +15,22 @@ import { SubagentDepth } from "../../session/subagent-depth.js"
 import { SubagentJob } from "../../session/subagent-job.js"
 
 export const name = "subagent"
+
+/** Enabled by the ACP caller only after the delegation flag and turn eligibility checks. */
+export const Delegation = Context.Reference<boolean>("@opencode/SubagentTool/Delegation", {
+  defaultValue: () => false,
+})
+
+export function visibleProfiles(agents: readonly Agent.Info[], policy: Permission.Policy.Policy) {
+  return agents
+    .filter(
+      (agent) =>
+        agent.mode !== "primary" &&
+        !agent.hidden &&
+        Permission.Policy.evaluate(policy, name, agent.id).effect !== "deny",
+    )
+    .toSorted((a, b) => a.id.localeCompare(b.id))
+}
 
 const backgroundResult = (sessionID: SessionSchema.ID) => ({
   sessionID,
@@ -58,7 +74,7 @@ export const description = [
 
 export const Plugin = {
   id: "opencode.tool.subagent",
-  effect: Effect.fn("SubagentTool.Plugin")(function* (ctx: Context) {
+  effect: Effect.fn("SubagentTool.Plugin")(function* (ctx: PluginContext) {
     const sessions = yield* Session.Service
     const jobs = yield* Job.Service
     const agents = yield* Agent.Service
@@ -99,13 +115,17 @@ export const Plugin = {
               if (agent === undefined) return yield* new ToolFailure({ message: `Unknown agent: ${input.agent}` })
               if (agent.mode === "primary")
                 return yield* new ToolFailure({ message: `Agent ${input.agent} cannot run as a subagent` })
+              const delegation = yield* Delegation
               yield* permission
-                .assert({
-                  action: name,
-                  resources: [agent.id],
-                  save: [agent.id],
-                  ...Permission.invocation(context),
-                })
+                .assert(
+                  {
+                    action: name,
+                    resources: [agent.id],
+                    save: [agent.id],
+                    ...Permission.invocation(context),
+                  },
+                  { notifyOnInterrupt: delegation },
+                )
                 .pipe(Effect.mapError((error) => new ToolFailure({ message: `Subagent denied: ${agent.id}`, error })))
 
               const existing =
@@ -184,15 +204,18 @@ export const Plugin = {
                 agent: agent.name,
                 description: input.description,
               }
-              yield* subagents.start(recovery)
-              return backgroundResult(child.id)
-            }).pipe(
-              Effect.map((output) => ({
+              const job = yield* subagents.start(recovery)
+              const output = backgroundResult(child.id)
+              return {
                 output,
                 content: output.output,
-                metadata: { sessionID: output.sessionID, status: output.status },
-              })),
-            ),
+                metadata: {
+                  sessionID: output.sessionID,
+                  status: output.status,
+                  ...(delegation && job.notificationID !== undefined && { notificationID: job.notificationID }),
+                },
+              }
+            }),
         }),
       )
       .pipe(Effect.orDie)
@@ -214,14 +237,7 @@ export const Plugin = {
         if (!tool) return
         const selected = yield* agents.resolve(event.agent)
         if (!selected) return
-        const available = (yield* agents.list())
-          .filter(
-            (agent) =>
-              agent.mode !== "primary" &&
-              !agent.hidden &&
-              Permission.evaluate(name, agent.id, selected.permissions).effect !== "deny",
-          )
-          .toSorted((a, b) => a.id.localeCompare(b.id))
+        const available = visibleProfiles(yield* agents.list(), Permission.Policy.fromRules(selected.permissions))
         if (available.length === 0) return
         tool.description = [
           tool.description,

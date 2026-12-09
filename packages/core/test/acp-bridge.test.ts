@@ -4,6 +4,7 @@ import { Effect } from "effect"
 import { PermissionPolicy } from "../src/permission/policy.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { AcpToolBridge } from "../src/session/acp/bridge.js"
+import { AcpDelegation } from "../src/session/acp/delegation.js"
 import type { Tool } from "../src/tool.js"
 
 function makeToolRegistry(entries: Array<{ id: string; description?: string; schema?: Record<string, unknown> }>) {
@@ -249,6 +250,17 @@ describe("AcpToolBridge", () => {
     expect(changed?.fingerprint).not.toBe(selected?.fingerprint)
   })
 
+  test("reserves delegation names on the shared bridge only when enabled", async () => {
+    const registry = makeToolRegistry([{ id: "subagent" }, { id: "delegate", description: "A plugin tool" }])
+    const off = await Effect.runPromise(AcpToolBridge.select(registry))
+    expect(off?.byName.get("delegate")?.description).toBe("A plugin tool")
+
+    const on = await Effect.runPromise(AcpToolBridge.select(registry, undefined, AcpDelegation.tools))
+    expect(on?.byName.size).toBe(0)
+    expect(on?.mcpTools).toEqual(AcpDelegation.tools)
+    expect(on?.fingerprint).not.toBe(off?.fingerprint)
+  })
+
   test("serves Streamable HTTP MCP with bearer auth, tool calls, errors, and abort propagation", async () => {
     const selection = await Effect.runPromise(
       AcpToolBridge.select(
@@ -304,7 +316,7 @@ describe("AcpToolBridge", () => {
         params: { protocolVersion: "2025-11-25" },
       })
       expect(init.result?.protocolVersion).toBe("2025-11-25")
-      expect(init.result?.serverInfo?.name).toBe(AcpToolBridge.SERVER_NAME)
+      expect(init.result?.serverInfo?.name).toBe(bridge.mcpServer.name)
 
       const listed = await rpcJson(url, auth, { jsonrpc: "2.0", id: 3, method: "tools/list" })
       expect(listed.result?.tools?.map((tool) => tool.name)).toEqual(["openchamber_render", "slow_tool"])

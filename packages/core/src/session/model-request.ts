@@ -74,6 +74,17 @@ const OUTPUT_TOKEN_MIN = 1_024
 /** Tool errors, plus the user declining a permission or dismissing a question. */
 export type ExecuteError = Tool.Error | Permission.DeclinedError | QuestionTool.CancelledError
 
+export function interactionDecline(cause: Cause.Cause<Tool.Error>) {
+  return cause.reasons
+    .map((reason) =>
+      Cause.isDieReason(reason) ? reason.defect : Cause.isFailReason(reason) ? reason.error.error : undefined,
+    )
+    .find(
+      (value): value is Permission.DeclinedError | QuestionTool.CancelledError =>
+        value instanceof Permission.DeclinedError || value instanceof QuestionTool.CancelledError,
+    )
+}
+
 export interface Prepared<Event = SessionRequest> {
   readonly event: Event
   readonly request: LLMRequest
@@ -622,12 +633,7 @@ export const layer = Layer.effect(
           tools.execute({ ...call, definitions: hooked }).pipe(
             Effect.catchCauseFilter(
               (cause) => {
-                const decline = cause.reasons
-                  .map((r) => (Cause.isDieReason(r) ? r.defect : Cause.isFailReason(r) ? r.error.error : undefined))
-                  .find(
-                    (value): value is Permission.DeclinedError | QuestionTool.CancelledError =>
-                      value instanceof Permission.DeclinedError || value instanceof QuestionTool.CancelledError,
-                  )
+                const decline = interactionDecline(cause)
                 return decline ? Result.succeed(decline) : Result.fail(cause)
               },
               (decline) => Effect.fail(decline),

@@ -1450,6 +1450,7 @@ declare module "opencode:plugin" {
       portable_shell_scanner?: boolean
       codemode_vm?: boolean
       all_flags?: boolean
+      acp_delegation?: boolean
       antigravity?: boolean
       todo?: boolean
       media_blob?: boolean

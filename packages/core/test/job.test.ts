@@ -677,14 +677,16 @@ describe("Job", () => {
         run: Deferred.await(latch).pipe(Effect.as("old")),
       })
       const generation = (yield* jobs.currentGeneration(job.id))?.generation
-      if (generation === undefined) return yield* Effect.die("generation missing")
-      const oldWait = yield* jobs.wait({ id: job.id }).pipe(Effect.forkChild({ startImmediately: true }))
+      if (generation === undefined || job.notificationID === undefined) return yield* Effect.die("round missing")
+      const oldWait = yield* jobs
+        .wait({ id: job.id, notificationID: job.notificationID })
+        .pipe(Effect.forkChild({ startImmediately: true }))
 
       expect(yield* jobs.prepareSubagentReport(job.id)).toMatchObject({ mode: "background" })
       expect(yield* jobs.currentGeneration(job.id)).toEqual({ generation, running: false })
 
       const replacementLatch = yield* Deferred.make<string>()
-      yield* jobs.start({
+      const replacement = yield* jobs.start({
         id: job.id,
         type: "subagent",
         recovery,
@@ -694,12 +696,16 @@ describe("Job", () => {
       const current = yield* jobs.currentGeneration(job.id)
       expect(current?.generation).not.toBe(generation)
       expect(current?.running).toBe(true)
+      expect(replacement.notificationID).not.toBe(job.notificationID)
+      expect(yield* jobs.wait({ id: job.id, notificationID: job.notificationID, timeout: 0 })).toEqual({
+        timedOut: false,
+      })
 
       yield* Deferred.succeed(latch, undefined)
       // The superseded generation still resolves its waiters instead of dropping the settlement.
       expect(yield* Fiber.join(oldWait)).toMatchObject({
         timedOut: false,
-        info: { status: "completed", output: "old" },
+        info: { notificationID: job.notificationID, status: "completed", output: "old" },
       })
       expect(yield* jobs.get(job.id)).toMatchObject({ status: "running" })
 
@@ -758,6 +764,14 @@ describe("Job", () => {
         startedAt: 1234,
       })
       expect(yield* jobs.get(recovery.childSessionID)).toBeUndefined()
+      expect(yield* jobs.hasSubagentRound(recovery.parentSessionID, recovery.childSessionID, notificationID)).toBe(true)
+      expect(yield* jobs.hasSubagentRound(recovery.childSessionID, recovery.childSessionID, notificationID)).toBe(false)
+      expect(yield* jobs.hasSubagentRound(recovery.parentSessionID, recovery.parentSessionID, notificationID)).toBe(
+        false,
+      )
+      expect(
+        yield* jobs.hasSubagentRound(recovery.parentSessionID, recovery.childSessionID, SessionMessage.ID.create()),
+      ).toBe(false)
       expect(yield* jobs.pendingBackground).toMatchObject([
         { id: recovery.childSessionID, notificationID, status: "completed", output: "report body", recovery },
       ])
@@ -778,6 +792,9 @@ describe("Job", () => {
       })
 
       yield* jobs.deleteBackgroundRow(notificationID)
+      expect(yield* jobs.hasSubagentRound(recovery.parentSessionID, recovery.childSessionID, notificationID)).toBe(
+        false,
+      )
       expect(yield* jobs.pendingBackground).toEqual([])
     }),
   )
