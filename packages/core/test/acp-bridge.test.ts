@@ -266,7 +266,7 @@ describe("AcpToolBridge", () => {
       title: "MCP Tool openchamber_render",
       kind: "execute",
       rawInput: {
-        ServerName: AcpToolBridge.SERVER_NAME,
+        ServerName: "opencode-12345678",
         ToolName: "openchamber_render",
         Arguments: { title: "Preview", html: "<div>hi</div>" },
       },
@@ -274,6 +274,7 @@ describe("AcpToolBridge", () => {
     expect(bridged).toEqual({
       name: "openchamber_render",
       input: { title: "Preview", html: "<div>hi</div>" },
+      permission: { action: "bridge", server: "opencode-12345678", tool: "openchamber_render" },
     })
 
     const externalMcp = antigravityTools.normalize({
@@ -295,7 +296,7 @@ describe("AcpToolBridge", () => {
       title: "MCP Tool shell",
       kind: "execute",
       rawInput: {
-        ServerName: AcpToolBridge.SERVER_NAME,
+        ServerName: "opencode-12345678",
         ToolName: "shell",
         Arguments: { command: "ls" },
       },

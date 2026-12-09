@@ -7,6 +7,63 @@ import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 const permissionRequest = (tool: ToolCallUpdate, cwd?: string) => antigravityTools.normalize(tool, cwd).permission
 
 describe("ACP output translation", () => {
+  test("authorizes only eligible calls to the OpenCode MCP bridge", async () => {
+    const events: StreamEvent[] = []
+    const asked: unknown[] = []
+    const turn = output(
+      antigravityTools,
+      (event) => events.push(event),
+      async (permission) => {
+        asked.push(permission)
+        return true
+      },
+      () => {},
+      new AbortController().signal,
+    )
+    const options = [
+      { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+      { kind: "reject_once" as const, name: "Deny", optionId: "deny" },
+    ]
+    for (const [id, server, name, expected] of [
+      ["good", "opencode-12345678", "demo_marker", "allow"],
+      ["external", "other", "demo_marker", "deny"],
+      ["excluded", "opencode-12345678", "read", "deny"],
+    ]) {
+      const toolCall = {
+        sessionUpdate: "tool_call" as const,
+        toolCallId: id,
+        name: "call_mcp_tool",
+        kind: "execute" as const,
+        title: `MCP Tool ${name}`,
+        status: "pending" as const,
+        rawInput: { Arguments: {}, ServerName: server, ToolName: name },
+      }
+      turn.update(toolCall)
+      expect(await turn.permission({ sessionId: "s", toolCall, options })).toEqual({
+        outcome: { outcome: "selected", optionId: expected },
+      })
+    }
+    expect(asked).toEqual([{ action: "bridge", server: "opencode-12345678", tool: "demo_marker" }])
+    expect(events).toContainEqual(expect.objectContaining({ type: "tool-call", name: "demo_marker", input: {} }))
+  })
+
+  test("rejects conflicting bridge aliases", () => {
+    for (const rawInput of [
+      { ServerName: "opencode-12345678", serverName: "opencode-87654321", ToolName: "demo" },
+      { ServerName: "opencode-12345678", ToolName: "demo", toolName: "other" },
+      { ServerName: "opencode-12345678", ToolName: "demo", Arguments: { a: 1 }, arguments: { a: 2 } },
+      { ServerName: "opencode-xyz", ToolName: "demo" },
+    ]) {
+      const tool = antigravityTools.normalize({
+        toolCallId: "conflict",
+        name: "call_mcp_tool",
+        kind: "execute",
+        rawInput,
+      })
+      expect(tool.name).toBe("call_mcp_tool")
+      expect(tool.permission).toBeUndefined()
+    }
+  })
   test("translates update_steps tool calls into native todowrite events", () => {
     const events: StreamEvent[] = []
     const controller = new AbortController()

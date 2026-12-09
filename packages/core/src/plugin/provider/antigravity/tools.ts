@@ -1,6 +1,7 @@
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk"
 import type { FileDiff } from "@opencode/schema/file-diff"
 import path from "node:path"
+import { isDeepStrictEqual } from "node:util"
 import { fileDiff } from "../../../tool/plugin/file-diff.js"
 import { TodoTool } from "../../../tool/plugin/todo.js"
 import { AcpToolBridge } from "../../../session/acp/bridge.js"
@@ -166,21 +167,30 @@ const toolsByKind: Readonly<Record<string, string>> = {
   fetch: "webfetch",
 }
 
+function bridgeTarget(update: ToolCallUpdate) {
+  if (update.name?.toLowerCase() !== "call_mcp_tool" || !isRecord(update.rawInput)) return
+  const raw = update.rawInput
+  const alias = (...keys: string[]) => {
+    const values = keys.filter((key) => Object.hasOwn(raw, key)).map((key) => raw[key])
+    if (values.some((value) => !isDeepStrictEqual(value, values[0]))) return { conflict: true as const }
+    return { value: values[0] }
+  }
+  const server = alias("ServerName", "serverName", "server_name")
+  const tool = alias("ToolName", "toolName", "tool_name")
+  const args = alias("Arguments", "arguments")
+  if (server.conflict || tool.conflict || args.conflict) return
+  if (typeof server.value !== "string" || !AcpToolBridge.isServerName(server.value)) return
+  if (typeof tool.value !== "string" || !tool.value || AcpToolBridge.isExcludedTool(tool.value)) return
+  return { server: server.value, tool: tool.value, args: isRecord(args.value) ? args.value : {} }
+}
+
 // Mapped tools keep only the fields of OpenCode's own tool, so stored inputs and renderers match native calls.
 function translateTool(update: ToolCallUpdate): { name: string; input: Record<string, unknown> } {
   const raw = isRecord(update.rawInput) ? update.rawInput : undefined
   const nameLower = (update.name ?? "").toLowerCase()
   if (nameLower === "call_mcp_tool") {
-    if (firstString(raw, "ServerName", "serverName", "server_name") === AcpToolBridge.SERVER_NAME) {
-      const bridged = firstString(raw, "ToolName", "toolName", "tool_name")
-      if (bridged && !AcpToolBridge.isExcludedTool(bridged)) {
-        const args = raw?.Arguments ?? raw?.arguments
-        return {
-          name: bridged,
-          input: isRecord(args) ? args : {},
-        }
-      }
-    }
+    const target = bridgeTarget(update)
+    if (target) return { name: target.tool, input: target.args }
     return unmappedTool(update)
   }
   const name = Object.hasOwn(namedTools, nameLower) ? namedTools[nameLower] : undefined
@@ -300,6 +310,11 @@ function translateTool(update: ToolCallUpdate): { name: string; input: Record<st
 
 /** What OpenCode's own tool would ask permission for to do the same work; undefined when nothing maps. */
 function permissionRequest(tool: ToolCallUpdate, translated: NormalizedTool, cwd?: string): ToolPermission | undefined {
+  if (tool.name?.toLowerCase() === "call_mcp_tool") {
+    const target = bridgeTarget(tool)
+    if (target && translated.name === target.tool) return { action: "bridge", server: target.server, tool: target.tool }
+    return
+  }
   if (tool.kind === "execute") {
     // A title is display text, never a command to check rules against.
     const command = translated.input.command

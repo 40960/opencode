@@ -3,7 +3,7 @@ export * as AcpToolBridge from "./bridge.js"
 import type { McpServer } from "@agentclientprotocol/sdk"
 import type { ToolDefinition } from "@opencode/ai/effect"
 import { isRecord } from "@opencode/util/record"
-import { createHash, timingSafeEqual } from "node:crypto"
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
 import { Effect, Option, Schema } from "effect"
@@ -66,6 +66,8 @@ export interface ActiveTurn {
 
 export interface Instance {
   readonly mcpServer: McpServer
+  readonly name: string
+  readonly toolNames: ReadonlySet<string>
   readonly fingerprint: string
   readonly bind: (turn: ActiveTurn) => void
   readonly unbind: () => void
@@ -76,6 +78,10 @@ export function isExcludedTool(name: string) {
   const lower = name.toLowerCase()
   if (EXCLUDED_TOOL_NAMES.has(lower)) return true
   return EXCLUDED_TOOL_PREFIXES.some((prefix) => lower.startsWith(prefix))
+}
+
+export function isServerName(name: string) {
+  return /^opencode-[0-9a-f]{8}$/.test(name)
 }
 
 /**
@@ -110,6 +116,7 @@ export async function start(selection: Selection): Promise<Instance> {
   const { createServer } = await import("node:http")
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
   const expectedAuth = Buffer.from(`Bearer ${token}`)
+  const name = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
   const mcpTools = selection.definitions.map(toMcpTool)
   let active: ActiveTurn | undefined
 
@@ -129,9 +136,11 @@ export async function start(selection: Selection): Promise<Instance> {
   let closing: Promise<void> | undefined
   return {
     fingerprint: selection.fingerprint,
+    name,
+    toolNames: new Set(selection.byName.keys()),
     mcpServer: {
       type: "http",
-      name: SERVER_NAME,
+      name,
       url: `http://127.0.0.1:${port}/mcp`,
       headers: [{ name: "Authorization", value: `Bearer ${token}` }],
     },

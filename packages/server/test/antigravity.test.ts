@@ -100,6 +100,12 @@ test("switches providers through the session API and preserves ACP context", () 
           path.join(tmp.path, "opencode.json"),
           JSON.stringify({
             experimental: { antigravity: true, machines: true },
+            mcp: {
+              fixture: {
+                type: "local",
+                command: [process.execPath, path.join(import.meta.dir, "fixture", "acp-mcp-server.ts")],
+              },
+            },
             agents: { "acp-custom": { mode: "primary", system: "ACP_CUSTOM_AGENT_BODY" } },
             providers: {
               [fixedAgent.providerID]: {
@@ -460,6 +466,7 @@ test("switches providers through the session API and preserves ACP context", () 
         title: "ACP permission rules",
         // OpenCode allows everything by default, so ask first to show that the specific rules decide.
         permissions: [
+          { action: "execute", resource: "*", effect: "deny" },
           { action: "shell", resource: "*", effect: "ask" },
           { action: "shell", resource: "git status", effect: "allow" },
           { action: "shell", resource: "rm *", effect: "deny" },
@@ -492,8 +499,66 @@ test("switches providers through the session API and preserves ACP context", () 
           ? message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
           : ""
 
+      yield* call(`${guardedRoot}/prompt`, { text: `bridge case:${JSON.stringify({ tool: "fixture_echo" })}` })
+      const bridgeReply = reply(yield* settled())
+      expect(bridgeReply).toContain("bridge:true:")
+      expect(bridgeReply).toContain("fixture-result")
+      const invocations = () => Effect.promise(() => Bun.file(path.join(tmp.path, ".acp-mcp-calls")).text())
+      expect(yield* invocations()).toBe("called\n")
+      for (const test of [{ tool: "fixture_echo", wrong: true }, { tool: "not_advertised" }]) {
+        yield* call(`${guardedRoot}/prompt`, { text: `bridge case:${JSON.stringify(test)}` })
+        expect(reply(yield* settled())).toEndWith("bridge:false")
+        expect(yield* invocations()).toBe("called\n")
+      }
+
+      const bridgeGuarded = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP bridge permission rules",
+        permissions: [
+          { action: "execute", resource: "*", effect: "deny" },
+          { action: "fixture_echo", resource: "*", effect: "ask" },
+        ],
+      })
+      const bridgeRoot = `/api/session/${bridgeGuarded.id}`
+      yield* call(`${bridgeRoot}/model`, { model: { providerID: "antigravity", id: "gemini-one" } })
+      for (const decision of ["reject", "once"] as const) {
+        yield* call(`${bridgeRoot}/prompt`, { text: `bridge case:${JSON.stringify({ tool: "fixture_echo" })}` })
+        const pending = yield* call<{ id: string; action: string }[]>(`${bridgeRoot}/permission`).pipe(
+          Effect.flatMap((data) => (data[0] ? Effect.succeed(data[0]) : Effect.fail("waiting for bridge permission"))),
+          Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+        )
+        expect(pending.action).toBe("fixture_echo")
+        yield* call(`${bridgeRoot}/permission/${pending.id}/reply`, { decision })
+        yield* call(`/api/experimental/session/${bridgeGuarded.id}/wait`, {})
+        const messages = yield* call<SessionMessage.Info[]>(`${bridgeRoot}/message?order=asc&limit=200`)
+        const message = messages.findLast((item) => item.type === "assistant")
+        if (!message) throw new Error("No assistant message")
+        const outcome = reply(message)
+        expect(outcome).toContain("bridge:true:")
+        if (decision === "once") expect(outcome).toContain("fixture-result")
+        else {
+          expect(outcome).toContain('"isError":true')
+          expect(outcome).not.toContain("fixture-result")
+        }
+        expect(yield* invocations()).toBe(decision === "once" ? "called\ncalled\n" : "called\n")
+      }
+
       yield* ask({ toolCallId: "allowed", kind: "execute", rawInput: { CommandLine: "git status" } })
       expect(reply(yield* settled())).toEndWith("permission:true")
+      for (const [server, tool, allowed] of [
+        ["opencode-12345678", "execute", false],
+        ["opencode", "demo_marker", false],
+        ["other", "demo_marker", false],
+        ["opencode", "read", false],
+      ] as const) {
+        yield* ask({
+          toolCallId: `mcp-${server}-${tool}`,
+          name: "call_mcp_tool",
+          kind: "execute",
+          rawInput: { Arguments: {}, ServerName: server, ToolName: tool },
+        })
+        expect(reply(yield* settled())).toEndWith(`permission:${allowed}`)
+      }
       yield* ask({
         toolCallId: "denied",
         kind: "execute",

@@ -390,6 +390,11 @@ export const make = Effect.gen(function* () {
                   (event) => enqueue(publisher.publish(event)),
                   async (request, tool, id, signal) => {
                     await writes.drain()
+                    if (request.action === "bridge")
+                      return (
+                        selectedOwner.bridge?.name === request.server &&
+                        selectedOwner.bridge.toolNames.has(request.tool)
+                      )
                     return runEffect(
                       authorize(
                         request,

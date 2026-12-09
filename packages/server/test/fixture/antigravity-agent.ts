@@ -11,6 +11,8 @@ const writeState = () => Bun.write(statePath(state.sessionId), JSON.stringify(st
 let model = ""
 let reportedLimit: number | undefined
 let permission: string | number | undefined
+let bridge: { name: string; url: string; headers: { name: string; value: string }[] } | undefined
+let bridgeCall: { name: string; arguments: Record<string, unknown> } | undefined
 // Setup usage_update can be deferred so a test can prove the client does not attribute it to a turn.
 let pendingUsage: { size: number; when: "on-prompt" | "after-output" } | undefined
 const limitFor = (id: string) => (id.startsWith("new-model") ? 1_000_000 : 524_288)
@@ -48,6 +50,29 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (request.id === "permission" && permission !== undefined) {
     const accepted = request.result.outcome.optionId === "yes"
+    if (bridgeCall) {
+      const call = bridgeCall
+      bridgeCall = undefined
+      if (accepted && bridge) {
+        const response = await fetch(bridge.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...Object.fromEntries(bridge.headers.map((item) => [item.name, item.value])),
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: call }),
+        })
+        text(`bridge:${accepted}:${JSON.stringify(await response.json())}`)
+      } else text(`bridge:${accepted}`)
+      update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: permissionTool,
+        status: accepted ? "completed" : "failed",
+      })
+      reply(permission, { stopReason: "end_turn" })
+      permission = undefined
+      continue
+    }
     const result = {
       sessionUpdate: "tool_call_update",
       toolCallId: permissionTool,
@@ -67,12 +92,14 @@ for await (const line of createInterface({ input: process.stdin })) {
         protocolVersion: 1,
         agentCapabilities: {
           loadSession: true,
+          mcpCapabilities: { http: true },
           promptCapabilities: { image: true },
           sessionCapabilities: { resume: {} },
         },
       })
       break
     case "session/new":
+      bridge = request.params.mcpServers?.find((server: { name: string }) => /^opencode-[0-9a-f]{8}$/.test(server.name))
       state = fresh()
       await writeState()
       reply(request.id, {
@@ -118,6 +145,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break
     case "session/resume":
     case "session/load": {
+      bridge = request.params.mcpServers?.find((server: { name: string }) => /^opencode-[0-9a-f]{8}$/.test(server.name))
       const saved = await Bun.file(statePath(request.params.sessionId))
         .json()
         .catch(() => undefined)
@@ -201,6 +229,42 @@ for await (const line of createInterface({ input: process.stdin })) {
         )
       )
         text("fixture received PNG")
+      const current = request.params.prompt.at(-1)?.text ?? ""
+      if (current.startsWith("bridge case:")) {
+        const test = JSON.parse(current.slice("bridge case:".length))
+        const server = test.wrong
+          ? bridge?.name === "opencode-00000000"
+            ? "opencode-00000001"
+            : "opencode-00000000"
+          : bridge?.name
+        bridgeCall = { name: test.tool, arguments: test.arguments ?? {} }
+        permission = request.id
+        permissionTool = `bridge-${crypto.randomUUID()}`
+        const toolCall = {
+          sessionUpdate: "tool_call",
+          toolCallId: permissionTool,
+          name: "call_mcp_tool",
+          args: { ServerName: server, ToolName: test.tool, Arguments: bridgeCall.arguments },
+          rawInput: { ServerName: server, ToolName: test.tool, Arguments: bridgeCall.arguments },
+          status: "pending",
+          kind: "execute",
+          title: `MCP Tool ${test.tool}`,
+        }
+        update(toolCall)
+        send({
+          id: "permission",
+          method: "session/request_permission",
+          params: {
+            sessionId: state.sessionId,
+            toolCall,
+            options: [
+              { kind: "allow_once", name: "Allow", optionId: "yes" },
+              { kind: "reject_once", name: "Reject", optionId: "no" },
+            ],
+          },
+        })
+        break
+      }
       if (input.includes("permission case:")) {
         // The request's tool call is the JSON after the marker, so a test can probe any permission mapping.
         const toolCall = JSON.parse(input.slice(input.lastIndexOf("permission case:") + "permission case:".length))
