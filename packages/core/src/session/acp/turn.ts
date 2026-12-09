@@ -4,7 +4,7 @@ import type { Client } from "@agentclientprotocol/sdk"
 import type { Agent } from "@opencode/schema/agent"
 import { Money } from "@opencode/schema/money"
 import type { Model } from "@opencode/schema/model"
-import { Tool } from "@opencode/schema/tool"
+import { Tool } from "../../tool.js"
 import { Cause, Clock, Effect, Exit, Option, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
 import { TextBoundary } from "@opencode/util/text-boundary"
@@ -29,6 +29,9 @@ import { cancelled, output } from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
 import { Location } from "../../location.js"
 import { LocationServiceMap } from "../../location-service-map.js"
+import type { PermissionPolicy } from "../../permission/policy.js"
+import { ToolOutput } from "../../tool-output.js"
+import { AcpToolBridge } from "./bridge.js"
 import { generateTitle } from "./title.js"
 
 export { generateTitle } from "./title.js"
@@ -44,6 +47,7 @@ type Input = {
   readonly current: readonly SessionMessage.Info[]
   readonly instructions?: string
   readonly agentSystem?: string
+  readonly toolPolicy?: PermissionPolicy.Policy
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
 }
@@ -155,6 +159,8 @@ export const make = Effect.gen(function* () {
   const authorize = yield* SessionAcpPermission.make
   const store = yield* SessionStore.Service
   const kv = yield* KV.Service
+  const toolRegistry = yield* Effect.serviceOption(Tool.Service)
+  const toolOutput = yield* Effect.serviceOption(ToolOutput.Service)
   const location = yield* Location.Service
   const self = LocationServiceMap.canonical(
     Location.Ref.make({ directory: location.directory, workspaceID: location.workspaceID }),
@@ -166,6 +172,7 @@ export const make = Effect.gen(function* () {
       backendID: string
       peer: Peer
       client: Client
+      bridge?: AcpToolBridge.Instance
       closed: boolean
       idle?: ReturnType<typeof setTimeout>
     }
@@ -174,7 +181,7 @@ export const make = Effect.gen(function* () {
     if (!owner) return
     owner.closed = true
     clearTimeout(owner.idle)
-    await owner.peer.close()
+    await Promise.allSettled([owner.peer.close(), owner.bridge?.close()])
     if (sessions.get(id) === owner) sessions.delete(id)
   }
   const preparePeer = async (options: {
@@ -184,8 +191,10 @@ export const make = Effect.gen(function* () {
     modelID?: string
     saved: ReturnType<typeof checkpoint>
     signal: AbortSignal
+    bridgeSelection?: AcpToolBridge.Selection
+    matchBridge?: boolean
   }) => {
-    const { sessionID, backend, cwd, modelID, saved, signal } = options
+    const { sessionID, backend, cwd, modelID, saved, signal, bridgeSelection, matchBridge } = options
     let owner = sessions.get(sessionID)
     if (owner && (owner.closed || owner.backendID !== backend.id)) {
       await remove(sessionID, owner)
@@ -195,19 +204,32 @@ export const make = Effect.gen(function* () {
       await remove(sessionID, owner)
       owner = undefined
     }
+    if (owner && matchBridge && owner.bridge?.fingerprint !== bridgeSelection?.fingerprint) {
+      await remove(sessionID, owner)
+      owner = undefined
+    }
     const client: Client = { requestPermission: cancelled, sessionUpdate: () => {} }
     const open = async (resume?: { sessionId: string; legacy: boolean }) => {
-      const peer = await backend.connect(
-        backend.command,
-        cwd,
-        {
-          requestPermission: (request) => client.requestPermission(request),
-          sessionUpdate: (event) => client.sessionUpdate(event),
-        },
-        AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]),
-        resume,
-      )
-      const entry = { cwd, backendID: backend.id, peer, client, closed: false }
+      signal.throwIfAborted()
+      const bridge = bridgeSelection ? await AcpToolBridge.start(bridgeSelection) : undefined
+      let peer: Peer
+      try {
+        peer = await backend.connect(
+          backend.command,
+          cwd,
+          {
+            requestPermission: (request) => client.requestPermission(request),
+            sessionUpdate: (event) => client.sessionUpdate(event),
+          },
+          AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]),
+          resume,
+          bridge ? [bridge.mcpServer] : undefined,
+        )
+      } catch (error) {
+        await bridge?.close()
+        throw error
+      }
+      const entry = { cwd, backendID: backend.id, peer, client, bridge, closed: false }
       sessions.set(sessionID, entry)
       void peer.closed
         .then(() => {
@@ -302,6 +324,9 @@ export const make = Effect.gen(function* () {
     const key = mappingKey(input.sessionID, input.backend.id)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
     const saved = checkpoint(input.prior, input.backend.id, input.cwd, input.sessionID, Option.getOrUndefined(mapping))
+    const bridgeSelection = Option.isSome(toolRegistry)
+      ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy)
+      : undefined
     const context = yield* Effect.context<never>()
     const runEffect = Effect.runPromiseWith(context)
     const trace =
@@ -350,6 +375,8 @@ export const make = Effect.gen(function* () {
                   modelID: input.modelID,
                   saved,
                   signal,
+                  bridgeSelection,
+                  matchBridge: true,
                 })
                 const peer = selectedOwner.peer
                 const reported = new Set<string>()
@@ -440,6 +467,33 @@ export const make = Effect.gen(function* () {
                   return pending.finally(() => pendingPermissions.delete(pending))
                 }
                 const stopListening = cancelOnAbort(peer, signal)
+                if (selectedOwner.bridge && bridgeSelection) {
+                  selectedOwner.bridge.bind({
+                    signal,
+                    execute: (name, args, callSignal) =>
+                      runEffect(
+                        bridgeSelection.snapshot
+                          .execute({
+                            sessionID: input.sessionID,
+                            agent: input.agent,
+                            messageID: assistantMessageID,
+                            call: {
+                              type: "tool-call",
+                              id: Tool.CallID.make(`acp_bridge_${crypto.randomUUID()}`),
+                              name,
+                              input: args,
+                            },
+                            definitions: bridgeSelection.byName,
+                          })
+                          .pipe(
+                            Effect.flatMap((outcome) =>
+                              Option.isSome(toolOutput) ? toolOutput.value.truncate(outcome) : Effect.succeed(outcome),
+                            ),
+                          ),
+                        { signal: callSignal },
+                      ),
+                  })
+                }
                 try {
                   signal.throwIfAborted()
                   const prompt = content(input.prior.slice(offset), input.current, input.model, peer.image, {
@@ -471,6 +525,7 @@ export const make = Effect.gen(function* () {
                   return { peer, response, usageUpdate }
                 } finally {
                   stopListening()
+                  selectedOwner.bridge?.unbind()
                   selectedOwner.client.requestPermission = cancelled
                   selectedOwner.client.sessionUpdate = () => {}
                   turn.end()

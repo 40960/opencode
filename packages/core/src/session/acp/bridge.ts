@@ -1,0 +1,358 @@
+export * as AcpToolBridge from "./bridge.js"
+
+import type { McpServer } from "@agentclientprotocol/sdk"
+import type { ToolDefinition } from "@opencode/ai/effect"
+import { isRecord } from "@opencode/util/record"
+import { createHash, timingSafeEqual } from "node:crypto"
+import type { IncomingMessage, ServerResponse } from "node:http"
+import type { AddressInfo } from "node:net"
+import { Effect, Option, Schema } from "effect"
+import { PermissionPolicy } from "../../permission/policy.js"
+import { Tool } from "../../tool.js"
+
+export const SERVER_NAME = "opencode"
+
+const MAX_BODY_BYTES = 16 * 1024 * 1024
+const DEFAULT_PROTOCOL_VERSION = "2025-03-26"
+
+// OpenCode built-ins owned by the ACP agent's own harness or native-only execution loop.
+const EXCLUDED_TOOL_NAMES = new Set([
+  "read",
+  "edit",
+  "write",
+  "patch",
+  "apply_patch",
+  "shell",
+  "bash",
+  "cd",
+  "grep",
+  "glob",
+  "list",
+  "webfetch",
+  "websearch",
+  "skill",
+  "todo",
+  "todowrite",
+  "todoread",
+  "question",
+  "subagent",
+  "task",
+  "execute",
+  "cancel",
+  "classify",
+  "image_generate",
+  "video_generate",
+])
+
+const EXCLUDED_TOOL_PREFIXES = ["opencode_", "session_", "artifact_", "automation_", "machine_", "browser_"]
+
+const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
+
+export interface Selection {
+  readonly snapshot: Tool.Snapshot
+  readonly definitions: ReadonlyArray<ToolDefinition>
+  readonly byName: ReadonlyMap<string, ToolDefinition>
+  readonly fingerprint: string
+}
+
+export interface ActiveTurn {
+  readonly signal: AbortSignal
+  readonly execute: (
+    name: string,
+    args: Record<string, unknown>,
+    signal: AbortSignal,
+  ) => Promise<Tool.NormalizedResult>
+}
+
+export interface Instance {
+  readonly mcpServer: McpServer
+  readonly fingerprint: string
+  readonly bind: (turn: ActiveTurn) => void
+  readonly unbind: () => void
+  readonly close: () => Promise<void>
+}
+
+export function isExcludedTool(name: string) {
+  const lower = name.toLowerCase()
+  if (EXCLUDED_TOOL_NAMES.has(lower)) return true
+  return EXCLUDED_TOOL_PREFIXES.some((prefix) => lower.startsWith(prefix))
+}
+
+/**
+ * Resolves the OpenCode host tools (configured external MCP servers and plugin tools) eligible to be
+ * bridged into an ACP session. Built-in harness tools and Code Mode `execute` are excluded.
+ */
+export const select = Effect.fn("AcpToolBridge.select")(function* (
+  tools: Tool.Interface,
+  policy: PermissionPolicy.Policy = PermissionPolicy.empty,
+): Effect.fn.Return<Selection | undefined> {
+  const registered = yield* tools.list()
+  const hidden = new Set(registered.map((tool) => tool.id).filter(isExcludedTool))
+  // Denying `execute` disables Code Mode so every eligible MCP and plugin tool is exposed directly.
+  const bridgePolicy = PermissionPolicy.override(policy, [{ action: "execute", resource: "*", effect: "deny" }])
+  const snapshot = yield* tools.snapshot(bridgePolicy, { tools: { hidden } })
+  const definitions = snapshot.definitions.filter((item) => !isExcludedTool(item.name))
+  if (definitions.length === 0) return undefined
+  const byName = new Map(definitions.map((item) => [item.name, item]))
+  return {
+    snapshot,
+    definitions,
+    byName,
+    fingerprint: computeFingerprint(definitions),
+  }
+})
+
+/**
+ * Starts a loopback Streamable HTTP MCP server bound to 127.0.0.1 with an ephemeral bearer token.
+ * `node:http` is imported lazily so runtimes without a loopback listener (workerd) never evaluate it.
+ */
+export async function start(selection: Selection): Promise<Instance> {
+  const { createServer } = await import("node:http")
+  const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
+  const expectedAuth = Buffer.from(`Bearer ${token}`)
+  const mcpTools = selection.definitions.map(toMcpTool)
+  let active: ActiveTurn | undefined
+
+  const server = createServer((request, response) => {
+    void handleRequest(request, response, expectedAuth, mcpTools, selection.byName, () => active)
+  })
+
+  const port = await new Promise<number>((resolve, reject) => {
+    const onError = (error: Error) => reject(error)
+    server.once("error", onError)
+    server.listen(0, "127.0.0.1", () => {
+      server.off("error", onError)
+      resolve((server.address() as AddressInfo).port)
+    })
+  })
+
+  let closing: Promise<void> | undefined
+  return {
+    fingerprint: selection.fingerprint,
+    mcpServer: {
+      type: "http",
+      name: SERVER_NAME,
+      url: `http://127.0.0.1:${port}/mcp`,
+      headers: [{ name: "Authorization", value: `Bearer ${token}` }],
+    },
+    bind: (turn) => {
+      active = turn
+    },
+    unbind: () => {
+      active = undefined
+    },
+    close: () =>
+      (closing ??= new Promise<void>((resolve) => {
+        active = undefined
+        server.close(() => resolve())
+        server.closeAllConnections()
+      })),
+  }
+}
+
+function computeFingerprint(definitions: ReadonlyArray<ToolDefinition>) {
+  const hash = createHash("sha256")
+  for (const item of definitions) {
+    hash.update(item.name)
+    hash.update("\0")
+    hash.update(item.description)
+    hash.update("\0")
+    hash.update(JSON.stringify(item.inputSchema))
+    hash.update("\0")
+  }
+  return hash.digest("hex")
+}
+
+function toMcpTool(item: ToolDefinition) {
+  const schema = isRecord(item.inputSchema) ? item.inputSchema : { type: "object", properties: {} }
+  const inputSchema = schema.type === "object" ? schema : { type: "object", ...schema }
+  return {
+    name: item.name,
+    description: item.description,
+    inputSchema,
+  }
+}
+
+function authorized(header: string | undefined, expected: Buffer) {
+  if (!header) return false
+  const actual = Buffer.from(header)
+  if (actual.length !== expected.length) return false
+  return timingSafeEqual(actual, expected)
+}
+
+function writeJson(response: ServerResponse, status: number, payload: unknown) {
+  if (response.writableEnded) return
+  response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(payload))
+}
+
+function readBody(request: IncomingMessage) {
+  return new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let bytes = 0
+    request.on("data", (chunk: Buffer) => {
+      bytes += chunk.length
+      if (bytes > MAX_BODY_BYTES) {
+        reject(new Error("Request body too large"))
+        request.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    request.once("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
+    request.once("error", reject)
+  })
+}
+
+async function handleRequest(
+  request: IncomingMessage,
+  response: ServerResponse,
+  expectedAuth: Buffer,
+  mcpTools: ReadonlyArray<ReturnType<typeof toMcpTool>>,
+  byName: ReadonlyMap<string, ToolDefinition>,
+  getActive: () => ActiveTurn | undefined,
+) {
+  const path = request.url?.split("?")[0]
+  if (path !== "/mcp") {
+    response.writeHead(404).end()
+    return
+  }
+  if (!authorized(request.headers.authorization, expectedAuth)) {
+    response.writeHead(401).end()
+    return
+  }
+  if (request.method === "GET") {
+    response.writeHead(405).end()
+    return
+  }
+  if (request.method === "DELETE") {
+    response.writeHead(200).end()
+    return
+  }
+  if (request.method !== "POST") {
+    response.writeHead(405).end()
+    return
+  }
+
+  let raw: string
+  try {
+    raw = await readBody(request)
+  } catch (error) {
+    writeJson(response, 413, {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: error instanceof Error ? error.message : "Failed to read request body" },
+    })
+    return
+  }
+
+  const parsed = Option.getOrUndefined(decodeJson(raw))
+  if (!isRecord(parsed) || parsed.jsonrpc !== "2.0" || typeof parsed.method !== "string") {
+    writeJson(response, 400, {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32600, message: "Invalid JSON-RPC request" },
+    })
+    return
+  }
+
+  // Notifications carry no `id` and expect 202 Accepted with no body.
+  if (parsed.id === undefined) {
+    response.writeHead(202).end()
+    return
+  }
+
+  const id = parsed.id
+  const params = isRecord(parsed.params) ? parsed.params : {}
+
+  if (parsed.method === "initialize") {
+    const protocolVersion =
+      typeof params.protocolVersion === "string" ? params.protocolVersion : DEFAULT_PROTOCOL_VERSION
+    writeJson(response, 200, {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion,
+        capabilities: { tools: {} },
+        serverInfo: { name: SERVER_NAME, version: "1.0.0" },
+      },
+    })
+    return
+  }
+
+  if (parsed.method === "ping") {
+    writeJson(response, 200, { jsonrpc: "2.0", id, result: {} })
+    return
+  }
+
+  if (parsed.method === "tools/list") {
+    writeJson(response, 200, { jsonrpc: "2.0", id, result: { tools: mcpTools } })
+    return
+  }
+
+  if (parsed.method === "tools/call") {
+    const toolName = typeof params.name === "string" ? params.name : undefined
+    if (!toolName || !byName.has(toolName)) {
+      writeJson(response, 200, {
+        jsonrpc: "2.0",
+        id,
+        error: { code: -32602, message: `Unknown tool: ${toolName ?? ""}` },
+      })
+      return
+    }
+    const turn = getActive()
+    if (!turn || turn.signal.aborted) {
+      writeJson(response, 200, {
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: "ACP turn is no longer active." }], isError: true },
+      })
+      return
+    }
+    const args = isRecord(params.arguments) ? params.arguments : {}
+    const disconnect = new AbortController()
+    const onClose = () => {
+      if (!response.writableEnded) disconnect.abort(new Error("MCP client disconnected"))
+    }
+    response.once("close", onClose)
+    try {
+      const callSignal = AbortSignal.any([turn.signal, disconnect.signal])
+      const result = await turn.execute(toolName, args, callSignal)
+      writeJson(response, 200, {
+        jsonrpc: "2.0",
+        id,
+        result: { content: toMcpContent(result.content) },
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      writeJson(response, 200, {
+        jsonrpc: "2.0",
+        id,
+        result: { content: [{ type: "text", text: message || "Tool execution failed" }], isError: true },
+      })
+    } finally {
+      response.off("close", onClose)
+    }
+    return
+  }
+
+  writeJson(response, 200, {
+    jsonrpc: "2.0",
+    id,
+    error: { code: -32601, message: `Method not found: ${parsed.method}` },
+  })
+}
+
+function toMcpContent(items: ReadonlyArray<Tool.Content>) {
+  const blocks = items.map((item) => {
+    if (item.type === "text") return { type: "text" as const, text: item.text }
+    const base64 = /^data:[^,]*;base64,(.*)$/s.exec(item.uri)?.[1]
+    if (base64 !== undefined && item.mime.startsWith("image/")) {
+      return { type: "image" as const, data: base64, mimeType: item.mime }
+    }
+    return {
+      type: "text" as const,
+      text: item.name ? `[file: ${item.name} (${item.mime})] ${item.uri}` : `[file: ${item.mime}] ${item.uri}`,
+    }
+  })
+  return blocks.length > 0 ? blocks : [{ type: "text" as const, text: "" }]
+}

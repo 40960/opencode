@@ -1,4 +1,4 @@
-import type { Client } from "@agentclientprotocol/sdk"
+import type { Client, McpServer } from "@agentclientprotocol/sdk"
 import { execFile, spawn } from "node:child_process"
 import { Writable } from "node:stream"
 
@@ -12,6 +12,7 @@ export async function connect(
   client: Client,
   signal: AbortSignal,
   resume?: { sessionId: string; legacy?: boolean },
+  mcpServers?: readonly McpServer[],
 ) {
   const { ClientSideConnection, ndJsonStream } = await import("@agentclientprotocol/sdk")
   signal.throwIfAborted()
@@ -108,18 +109,24 @@ export async function connect(
   try {
     const initialized = await rpc(connection.initialize({ protocolVersion: 1, clientCapabilities: {} }))
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent does not support ACP protocol version 1")
+    const mcpCaps = initialized.agentCapabilities?.mcpCapabilities
+    const servers = (mcpServers ?? []).filter((server) => {
+      if ("type" in server && server.type === "http") return mcpCaps?.http === true
+      if ("type" in server && server.type === "sse") return mcpCaps?.sse === true
+      return true
+    })
     const session = resume
       ? {
           ...(await rpc(
             initialized.agentCapabilities?.sessionCapabilities?.resume
-              ? connection.resumeSession({ cwd, sessionId: resume.sessionId, mcpServers: [] })
+              ? connection.resumeSession({ cwd, sessionId: resume.sessionId, mcpServers: servers })
               : initialized.agentCapabilities?.loadSession
-                ? connection.loadSession({ cwd, sessionId: resume.sessionId, mcpServers: [] })
+                ? connection.loadSession({ cwd, sessionId: resume.sessionId, mcpServers: servers })
                 : Promise.reject(new Error("ACP session cannot be restored: agent does not support resume or load")),
           )),
           sessionId: resume.sessionId,
         }
-      : await rpc(connection.newSession({ cwd, mcpServers: [] }))
+      : await rpc(connection.newSession({ cwd, mcpServers: servers }))
     signal.throwIfAborted()
     const sessionId = session.sessionId
     return {

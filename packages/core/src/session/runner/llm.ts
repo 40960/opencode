@@ -407,6 +407,10 @@ const layer = Layer.effect(
                         onContextLimit: target.onContextLimit,
                         instructions: acpInstructions,
                         agentSystem: selected.agent.info.system,
+                        toolPolicy: Permission.Policy.fromRules(
+                          selected.agent.info.permissions,
+                          selected.session.permissions ?? [],
+                        ),
                         ...batch,
                         unavailable: target.unavailable,
                       },

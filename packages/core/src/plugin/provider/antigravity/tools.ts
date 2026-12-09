@@ -3,6 +3,7 @@ import type { FileDiff } from "@opencode/schema/file-diff"
 import path from "node:path"
 import { fileDiff } from "../../../tool/plugin/file-diff.js"
 import { TodoTool } from "../../../tool/plugin/todo.js"
+import { AcpToolBridge } from "../../../session/acp/bridge.js"
 import {
   extractText,
   firstDefinedString,
@@ -169,6 +170,19 @@ const toolsByKind: Readonly<Record<string, string>> = {
 function translateTool(update: ToolCallUpdate): { name: string; input: Record<string, unknown> } {
   const raw = isRecord(update.rawInput) ? update.rawInput : undefined
   const nameLower = (update.name ?? "").toLowerCase()
+  if (nameLower === "call_mcp_tool") {
+    if (firstString(raw, "ServerName", "serverName", "server_name") === AcpToolBridge.SERVER_NAME) {
+      const bridged = firstString(raw, "ToolName", "toolName", "tool_name")
+      if (bridged && !AcpToolBridge.isExcludedTool(bridged)) {
+        const args = raw?.Arguments ?? raw?.arguments
+        return {
+          name: bridged,
+          input: isRecord(args) ? args : {},
+        }
+      }
+    }
+    return unmappedTool(update)
+  }
   const name = Object.hasOwn(namedTools, nameLower) ? namedTools[nameLower] : undefined
   const kind = update.kind && Object.hasOwn(toolsByKind, update.kind) ? toolsByKind[update.kind] : undefined
   const mapped = name ?? (passthroughTools.has(nameLower) ? undefined : kind)

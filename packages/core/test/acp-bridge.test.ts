@@ -1,0 +1,305 @@
+import { describe, expect, test } from "bun:test"
+import { ToolDefinition } from "@opencode/ai/effect"
+import { Effect } from "effect"
+import { PermissionPolicy } from "../src/permission/policy.js"
+import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
+import { AcpToolBridge } from "../src/session/acp/bridge.js"
+import type { Tool } from "../src/tool.js"
+
+function makeToolRegistry(entries: Array<{ id: string; description?: string; schema?: Record<string, unknown> }>) {
+  const list = entries.map((entry) => ({
+    id: entry.id,
+    name: entry.id,
+    description: entry.description ?? `Tool ${entry.id}`,
+    input: (entry.schema ?? { type: "object", properties: {} }) as never,
+    execute: () => Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] }),
+  }))
+  const registry: Pick<Tool.Interface, "list" | "snapshot"> = {
+    list: () => Effect.succeed(list),
+    snapshot: (policy, options) => {
+      const hidden = options?.tools?.hidden
+      const definitions = list
+        .filter((item) => !hidden?.has(item.id))
+        .filter((item) => !policy || !PermissionPolicy.isActionDenied(policy, item.id))
+        .map(
+          (item) =>
+            new ToolDefinition({
+              name: item.id,
+              description: item.description,
+              inputSchema: item.input,
+            }),
+        )
+      return Effect.succeed({
+        definitions,
+        execute: () => Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] }),
+      })
+    },
+  }
+  return registry as Tool.Interface
+}
+
+interface RpcResponse {
+  readonly jsonrpc: string
+  readonly id: unknown
+  readonly result?: {
+    readonly protocolVersion?: string
+    readonly serverInfo?: { readonly name: string }
+    readonly tools?: ReadonlyArray<{ readonly name: string }>
+    readonly content?: ReadonlyArray<Record<string, unknown>>
+    readonly isError?: boolean
+  }
+  readonly error?: { readonly code: number; readonly message: string }
+}
+
+async function rpc(url: string, headers: Record<string, string>, body: unknown) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  })
+}
+
+async function rpcJson(url: string, headers: Record<string, string>, body: unknown) {
+  const response = await rpc(url, headers, body)
+  return (await response.json()) as RpcResponse
+}
+
+describe("AcpToolBridge", () => {
+  test("excludes OpenCode built-in harness tools and keeps MCP and plugin tools", () => {
+    expect(AcpToolBridge.isExcludedTool("read")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("shell")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("execute")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("subagent")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("opencode_rename")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("session_search")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("browser_click")).toBe(true)
+
+    expect(AcpToolBridge.isExcludedTool("openchamber_render")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("openchamber_workflow")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("github_list_issues")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("linear_create_issue")).toBe(false)
+  })
+
+  test("select returns undefined when only built-ins exist and respects permission denies", async () => {
+    const builtinsOnly = makeToolRegistry([{ id: "read" }, { id: "shell" }, { id: "opencode_models" }])
+    const none = await Effect.runPromise(AcpToolBridge.select(builtinsOnly))
+    expect(none).toBeUndefined()
+
+    const mixed = makeToolRegistry([
+      { id: "read" },
+      { id: "openchamber_render", description: "Render HTML" },
+      { id: "github_list_issues", description: "List issues" },
+      { id: "secret_admin_tool", description: "Denied tool" },
+    ])
+    const policy = PermissionPolicy.fromRules([{ action: "secret_admin_tool", resource: "*", effect: "deny" }])
+    const selected = await Effect.runPromise(AcpToolBridge.select(mixed, policy))
+    expect(selected).toBeDefined()
+    expect(selected?.definitions.map((item) => item.name)).toEqual(["openchamber_render", "github_list_issues"])
+
+    const changed = await Effect.runPromise(
+      AcpToolBridge.select(
+        makeToolRegistry([
+          { id: "openchamber_render", description: "Render HTML v2" },
+          { id: "github_list_issues", description: "List issues" },
+        ]),
+      ),
+    )
+    expect(changed?.fingerprint).not.toBe(selected?.fingerprint)
+  })
+
+  test("serves Streamable HTTP MCP with bearer auth, tool calls, errors, and abort propagation", async () => {
+    const selection = await Effect.runPromise(
+      AcpToolBridge.select(
+        makeToolRegistry([
+          {
+            id: "openchamber_render",
+            description: "Render a view",
+            schema: { type: "object", properties: { html: { type: "string" } }, required: ["html"] },
+          },
+          {
+            id: "slow_tool",
+            description: "Waits for abort",
+            schema: { type: "object", properties: {} },
+          },
+        ]),
+      ),
+    )
+    expect(selection).toBeDefined()
+    const bridge = await AcpToolBridge.start(selection!)
+    if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http") {
+      throw new Error("Expected HTTP MCP server")
+    }
+    const url = bridge.mcpServer.url
+    const authHeader = bridge.mcpServer.headers[0]
+    const auth = { [authHeader.name]: authHeader.value }
+
+    try {
+      // Auth & method checks
+      expect((await rpc(url, {}, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(401)
+      expect((await rpc(url, { Authorization: "Bearer wrong" }, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(
+        401,
+      )
+      expect((await fetch(url.replace("/mcp", "/other"), { method: "POST", headers: auth })).status).toBe(404)
+      expect((await fetch(url, { method: "GET", headers: auth })).status).toBe(405)
+      expect((await fetch(url, { method: "DELETE", headers: auth })).status).toBe(200)
+
+      // Notification returns 202
+      expect((await rpc(url, auth, { jsonrpc: "2.0", method: "notifications/initialized", params: {} })).status).toBe(202)
+
+      // Unknown method returns -32601 (matches agy's server/discover probe)
+      const discover = await rpcJson(url, auth, { jsonrpc: "2.0", id: 1, method: "server/discover" })
+      expect(discover).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        error: { code: -32601, message: "Method not found: server/discover" },
+      })
+
+      // Initialize & tools/list
+      const init = await rpcJson(url, auth, {
+        jsonrpc: "2.0",
+        id: 2,
+        method: "initialize",
+        params: { protocolVersion: "2025-11-25" },
+      })
+      expect(init.result?.protocolVersion).toBe("2025-11-25")
+      expect(init.result?.serverInfo?.name).toBe(AcpToolBridge.SERVER_NAME)
+
+      const listed = await rpcJson(url, auth, { jsonrpc: "2.0", id: 3, method: "tools/list" })
+      expect(listed.result?.tools?.map((tool) => tool.name)).toEqual(["openchamber_render", "slow_tool"])
+
+      // Calling while unbound returns isError
+      const unbound = await rpcJson(url, auth, {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "openchamber_render", arguments: { html: "<p>hi</p>" } },
+      })
+      expect(unbound.result?.isError).toBe(true)
+
+      // Bind active turn: text + image return
+      const controller = new AbortController()
+      const slowStarted = Promise.withResolvers<void>()
+      let observedAborted = false
+      bridge.bind({
+        signal: controller.signal,
+        execute: async (name, args, signal) => {
+          if (name === "slow_tool") {
+            slowStarted.resolve()
+            return new Promise((_, reject) => {
+              signal.addEventListener(
+                "abort",
+                () => {
+                  observedAborted = true
+                  reject(new Error("aborted"))
+                },
+                { once: true },
+              )
+            })
+          }
+          if (args.html === "deny") throw new Error("Permission declined")
+          return {
+            content: [
+              { type: "text", text: `rendered:${String(args.html)}` },
+              { type: "file", mime: "image/png", uri: "data:image/png;base64,AAAA" },
+            ],
+          }
+        },
+      })
+
+      const ok = await rpcJson(url, auth, {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "openchamber_render", arguments: { html: "<h1>ok</h1>" } },
+      })
+      expect(ok.result).toEqual({
+        content: [
+          { type: "text", text: "rendered:<h1>ok</h1>" },
+          { type: "image", data: "AAAA", mimeType: "image/png" },
+        ],
+      })
+
+      // Tool error / permission decline surfaces as isError
+      const denied = await rpcJson(url, auth, {
+        jsonrpc: "2.0",
+        id: 6,
+        method: "tools/call",
+        params: { name: "openchamber_render", arguments: { html: "deny" } },
+      })
+      expect(denied.result).toEqual({
+        content: [{ type: "text", text: "Permission declined" }],
+        isError: true,
+      })
+
+      // Unknown tool returns -32602
+      const unknown = await rpcJson(url, auth, {
+        jsonrpc: "2.0",
+        id: 7,
+        method: "tools/call",
+        params: { name: "does_not_exist", arguments: {} },
+      })
+      expect(unknown.error?.code).toBe(-32602)
+
+      // Abort signal propagates into in-flight tool execution
+      const inFlight = rpcJson(url, auth, {
+        jsonrpc: "2.0",
+        id: 8,
+        method: "tools/call",
+        params: { name: "slow_tool", arguments: {} },
+      })
+      await slowStarted.promise
+      controller.abort(new Error("user cancelled"))
+      const aborted = await inFlight
+      expect(observedAborted).toBe(true)
+      expect(aborted.result?.isError).toBe(true)
+
+      bridge.unbind()
+    } finally {
+      await bridge.close()
+    }
+  })
+
+  test("antigravityTools unwraps bridged opencode MCP calls without colliding with built-ins", () => {
+    const bridged = antigravityTools.normalize({
+      toolCallId: "call-1",
+      name: "call_mcp_tool",
+      title: "MCP Tool openchamber_render",
+      kind: "execute",
+      rawInput: {
+        ServerName: AcpToolBridge.SERVER_NAME,
+        ToolName: "openchamber_render",
+        Arguments: { title: "Preview", html: "<div>hi</div>" },
+      },
+    })
+    expect(bridged).toEqual({
+      name: "openchamber_render",
+      input: { title: "Preview", html: "<div>hi</div>" },
+    })
+
+    const externalMcp = antigravityTools.normalize({
+      toolCallId: "call-2",
+      name: "call_mcp_tool",
+      title: "MCP Tool agents_list",
+      kind: "execute",
+      rawInput: {
+        ServerName: "elevenlabs",
+        ToolName: "agents_list",
+        Arguments: {},
+      },
+    })
+    expect(externalMcp.name).toBe("call_mcp_tool")
+
+    const builtinCollision = antigravityTools.normalize({
+      toolCallId: "call-3",
+      name: "call_mcp_tool",
+      title: "MCP Tool shell",
+      kind: "execute",
+      rawInput: {
+        ServerName: AcpToolBridge.SERVER_NAME,
+        ToolName: "shell",
+        Arguments: { command: "ls" },
+      },
+    })
+    expect(builtinCollision.name).toBe("call_mcp_tool")
+  })
+})
