@@ -543,6 +543,23 @@ test("switches providers through the session API and preserves ACP context", () 
         expect(yield* invocations()).toBe(decision === "once" ? "called\ncalled\n" : "called\n")
       }
 
+      const bridgeCode = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP bridge Code Mode",
+      })
+      const codeRoot = `/api/session/${bridgeCode.id}`
+      yield* call(`${codeRoot}/model`, { model: { providerID: "antigravity", id: "gemini-one" } })
+      yield* call(`${codeRoot}/prompt`, {
+        text: `bridge case:${JSON.stringify({ tool: "execute", arguments: { code: "return await tools.fixture.echo({})" } })}`,
+      })
+      yield* call(`/api/experimental/session/${bridgeCode.id}/wait`, {})
+      const codeMessages = yield* call<SessionMessage.Info[]>(`${codeRoot}/message?order=asc&limit=200`)
+      const codeReply = codeMessages.findLast((item) => item.type === "assistant")
+      if (!codeReply) throw new Error("No assistant message")
+      expect(reply(codeReply)).toContain("bridge:true:")
+      expect(reply(codeReply)).toContain("fixture-result")
+      expect(yield* invocations()).toBe("called\ncalled\ncalled\n")
+
       yield* ask({ toolCallId: "allowed", kind: "execute", rawInput: { CommandLine: "git status" } })
       expect(reply(yield* settled())).toEndWith("permission:true")
       for (const [server, tool, allowed] of [

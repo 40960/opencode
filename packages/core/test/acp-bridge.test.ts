@@ -44,7 +44,7 @@ interface RpcResponse {
   readonly result?: {
     readonly protocolVersion?: string
     readonly serverInfo?: { readonly name: string }
-    readonly tools?: ReadonlyArray<{ readonly name: string }>
+    readonly tools?: ReadonlyArray<{ readonly name: string; readonly description?: string }>
     readonly content?: ReadonlyArray<Record<string, unknown>>
     readonly isError?: boolean
   }
@@ -68,7 +68,7 @@ describe("AcpToolBridge", () => {
   test("excludes OpenCode built-in harness tools and keeps MCP and plugin tools", () => {
     expect(AcpToolBridge.isExcludedTool("read")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("shell")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("execute")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("execute")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("subagent")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("opencode_rename")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("session_search")).toBe(true)
@@ -78,6 +78,109 @@ describe("AcpToolBridge", () => {
     expect(AcpToolBridge.isExcludedTool("openchamber_workflow")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("github_list_issues")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("linear_create_issue")).toBe(false)
+  })
+
+  test("offers Code Mode with its catalog when execute is allowed", async () => {
+    const codeModeCatalog = {
+      tools: [
+        {
+          type: "namespace" as const,
+          name: "demo",
+          tools: [
+            { type: "tool" as const, name: "marker", description: "Marker", signature: "demo.marker()", pinned: true },
+          ],
+        },
+      ],
+    }
+    const definitions = [
+      new ToolDefinition({ name: "direct_tool", description: "Direct", inputSchema: { type: "object" } }),
+      new ToolDefinition({ name: "execute", description: "Run code", inputSchema: { type: "object" } }),
+    ]
+    const registry: Pick<Tool.Interface, "list" | "snapshot"> = {
+      list: () => Effect.succeed([]),
+      snapshot: (policy) => {
+        const denied = policy && PermissionPolicy.isActionDenied(policy, "execute")
+        return Effect.succeed({
+          definitions: denied
+            ? [
+                definitions[0],
+                new ToolDefinition({ name: "demo_marker", description: "Marker", inputSchema: { type: "object" } }),
+              ]
+            : definitions,
+          ...(denied ? {} : { codeModeCatalog }),
+          execute: () => Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] }),
+        })
+      },
+    }
+    const selected = await Effect.runPromise(AcpToolBridge.select(registry as Tool.Interface))
+    expect(selected?.definitions.map((item) => item.name)).toEqual(["direct_tool", "execute"])
+    expect(selected?.definitions[1]?.description).toContain("demo.marker()")
+    codeModeCatalog.tools[0].tools[0].signature = "demo.marker(value)"
+    const changed = await Effect.runPromise(AcpToolBridge.select(registry as Tool.Interface))
+    expect(changed?.fingerprint).not.toBe(selected?.fingerprint)
+    const denied = await Effect.runPromise(
+      AcpToolBridge.select(
+        registry as Tool.Interface,
+        PermissionPolicy.fromRules([{ action: "execute", resource: "*", effect: "deny" }]),
+      ),
+    )
+    expect(denied?.definitions.map((item) => item.name)).toEqual(["direct_tool", "demo_marker"])
+
+    if (!selected) throw new Error("Expected selection")
+    const bridge = await AcpToolBridge.start(selected)
+    if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http") throw new Error("Expected HTTP MCP server")
+    const calls: unknown[] = []
+    bridge.bind({
+      signal: new AbortController().signal,
+      execute: async (name, args) => {
+        calls.push({ name, args })
+        return { content: [{ type: "text", text: "done" }] }
+      },
+    })
+    try {
+      const header = bridge.mcpServer.headers[0]
+      const listed = await rpcJson(
+        bridge.mcpServer.url,
+        { [header.name]: header.value },
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/list",
+        },
+      )
+      expect(listed.result?.tools?.find((tool) => tool.name === "execute")?.description).toContain("demo.marker()")
+      await rpcJson(
+        bridge.mcpServer.url,
+        { [header.name]: header.value },
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "execute", arguments: { code: "return 1" } },
+        },
+      )
+      expect(calls).toEqual([{ name: "execute", args: { code: "return 1" } }])
+    } finally {
+      await bridge.close()
+    }
+  })
+
+  test("maps a bridged execute call to a Code Mode row", () => {
+    const update = {
+      toolCallId: "execute",
+      name: "call_mcp_tool",
+      kind: "execute" as const,
+      rawInput: { ServerName: "opencode-12345678", ToolName: "execute", Arguments: { code: "return 1" } },
+      status: "completed" as const,
+      rawOutput: "done",
+    }
+    const tool = antigravityTools.normalize(update)
+    expect(tool).toEqual({
+      name: "execute",
+      input: { code: "return 1" },
+      permission: { action: "bridge", server: "opencode-12345678", tool: "execute" },
+    })
+    expect(antigravityTools.format(tool.name, update, tool.input)).toEqual({ text: "done" })
   })
 
   test("select returns undefined when only built-ins exist and respects permission denies", async () => {
