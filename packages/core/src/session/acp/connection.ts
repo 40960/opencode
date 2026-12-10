@@ -13,11 +13,13 @@ export async function connect(
   signal: AbortSignal,
   resume?: { sessionId: string; legacy?: boolean },
   mcpServers?: readonly McpServer[],
+  env?: NodeJS.ProcessEnv,
 ) {
   const { ClientSideConnection, ndJsonStream } = await import("@agentclientprotocol/sdk")
   signal.throwIfAborted()
   const child = spawn(command[0], command.slice(1), {
     cwd,
+    ...(env ? { env } : {}),
     stdio: ["pipe", "pipe", "ignore"],
     detached: process.platform !== "win32",
     windowsHide: true,

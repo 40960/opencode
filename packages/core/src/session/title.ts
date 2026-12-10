@@ -156,9 +156,11 @@ export const layer = Layer.effect(
         session.location.directory,
       )
       if (!target) return
+      const account = yield* backends.account(backend)
       return yield* generateTitle({
         backend,
         modelID: target.modelID,
+        account,
         cwd: active?.absolute ?? session.location.directory,
         prompt,
       })

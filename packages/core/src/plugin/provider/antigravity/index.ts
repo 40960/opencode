@@ -1,15 +1,28 @@
 import { define } from "@opencode/plugin/effect/plugin"
-import { Effect, Option, Schedule, Schema } from "effect"
+import { Effect, FiberHandle, Option, Schedule, Schema } from "effect"
 import { isDeepStrictEqual } from "node:util"
 import { Environment } from "../../../environment/index.js"
 import { Flag } from "../../../flag.js"
+import { IntegrationConnection } from "../../../integration/connection.js"
 import { Model } from "../../../model.js"
 import { Provider } from "../../../provider.js"
 import type { PluginInternal } from "../../internal.js"
+import { ProviderRefresh } from "../refresh.js"
 import { connectAntigravity } from "./connection.js"
 import { which } from "../../../util/which.js"
 import { antigravityCommand } from "./command.js"
 import { catalog, hydrateContextLimit, registerContextLimitReloader } from "./models.js"
+import {
+  antigravityCredentialLabel,
+  authorizeAntigravityLogin,
+  checkAuthStatus,
+  LOGIN_METHOD_ID,
+  loginCommand,
+  METHOD_ID,
+  profileEnv,
+  resolveCredentialHome,
+  revokeAntigravityLogin,
+} from "./profile.js"
 
 const ID = Provider.ID.antigravity
 const CONTEXT_LIMITS_KEY = "antigravity:context-limits"
@@ -100,7 +113,7 @@ export async function probeContextLimits(
   }
 }
 
-async function discover(directory: string, signal: AbortSignal) {
+async function discover(directory: string, signal: AbortSignal, env?: NodeJS.ProcessEnv) {
   let observedLimit: number | undefined
   let usageSeq = 0
   let notifyUsage: (() => void) | undefined
@@ -136,6 +149,9 @@ async function discover(directory: string, signal: AbortSignal) {
       },
     },
     AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+    undefined,
+    undefined,
+    env,
   )
   try {
     const models = catalog(agent.models, agent.legacy)
@@ -201,9 +217,43 @@ export const AntigravityPlugin = define({
       ),
       (unregister) => Effect.sync(unregister),
     )
+    yield* ctx.integration.transform((editor) => {
+      editor.update(ID, (integration) => {
+        integration.name = "Google Antigravity"
+      })
+      editor.method.update({
+        integrationID: ID,
+        method: {
+          id: LOGIN_METHOD_ID,
+          type: "oauth",
+          label: "Sign in with Google Antigravity (agy login)",
+        },
+        authorize: () => authorizeAntigravityLogin(),
+        label: antigravityCredentialLabel,
+        revoke: (value) => revokeAntigravityLogin(value),
+      })
+      editor.method.update({
+        integrationID: ID,
+        method: {
+          id: METHOD_ID,
+          type: "external",
+          label: "Existing Antigravity profile directory",
+          form: [
+            {
+              key: "home",
+              type: "string",
+              title: "Profile home directory",
+              description: "Isolated HOME directory for an existing agy login. Leave empty to use your default HOME.",
+              required: false,
+              placeholder: "~/.antigravity-profiles/work",
+            },
+          ],
+        },
+      })
+    })
     yield* ctx.provider.transform((editor) => {
       editor.add({
-        info: { id: ID, name: "Google Antigravity", activation: "auto", package: "" },
+        info: { id: ID, name: "Google Antigravity", activation: "enabled", package: "" },
         models: (discovered?.models ?? []).map((model) => ({
           ...Model.Info.default(ID, Model.ID.make(model.id)),
           modelID: Model.ID.make(model.modelID),
@@ -214,47 +264,92 @@ export const AntigravityPlugin = define({
         })),
       })
     })
-    yield* Effect.suspend(() => {
-      if (!which(antigravityCommand[0])) return Effect.fail(`${antigravityCommand[0]} not found on PATH`)
-      return Effect.tryPromise({
-        try: (signal) => discover(ctx.location.directory, signal),
-        catch: (error) => (error instanceof Error ? error.message : String(error)),
-      })
-    }).pipe(
-      // `agy` may be installed or signed in after OpenCode starts, so keep trying briefly on cold cache.
-      discovered
-        ? Effect.tapError(() => Effect.void)
-        : Effect.retry({ schedule: Schedule.spaced("15 seconds"), times: 7 }),
-      Effect.flatMap((result) =>
-        Effect.gen(function* () {
-          const nextCatalog = { models: result.models, image: result.image }
-          const catalogChanged = !isDeepStrictEqual(discovered, nextCatalog)
-          discovered = nextCatalog
-          const verifiedChanged = yield* hydrateVerifiedLimits(result.models.map((model) => model.id))
-          const nextProbed = new Map<string, number>(
-            result.models.flatMap(({ id }) => {
-              const observed = result.limits[id]
-              const size = Number.isFinite(observed) && observed > 0 ? observed : probedLimits.get(id)
-              return size === undefined ? [] : [[id, size]]
-            }),
+    const discovery = yield* FiberHandle.make<void, never>()
+    const runDiscovery = (retryCold: boolean) =>
+      Effect.gen(function* () {
+        const connection = yield* ctx.integration.connection.active(ID)
+        const value = connection
+          ? yield* ctx.integration.connection.resolve(connection).pipe(Effect.orElseSucceed(() => undefined))
+          : undefined
+        const home = resolveCredentialHome(value)
+        const env = profileEnv(home)
+        const stillActive = () =>
+          ctx.integration.connection
+            .active(ID)
+            .pipe(Effect.map((current) => IntegrationConnection.key(current) === IntegrationConnection.key(connection)))
+        const setStatus = (status: IntegrationConnection.Status | undefined) => {
+          if (!connection) return Effect.void
+          return stillActive().pipe(
+            Effect.flatMap((same) =>
+              same ? ctx.integration.connection.status({ integrationID: ID, connection, status }) : Effect.void,
+            ),
           )
-          const probedChanged =
-            nextProbed.size !== probedLimits.size ||
-            [...nextProbed.entries()].some(([modelID, size]) => probedLimits.get(modelID) !== size)
-          probedLimits = nextProbed
-          yield* Effect.all([
-            ctx.storage.set(CATALOG_KEY, nextCatalog).pipe(Effect.ignore),
-            probedChanged
-              ? ctx.storage.set(PROBED_LIMITS_KEY, Object.fromEntries(probedLimits)).pipe(Effect.ignore)
-              : Effect.void,
-          ])
-          if (catalogChanged || probedChanged || verifiedChanged) yield* ctx.provider.reload()
-        }),
-      ),
-      Effect.catch((error) =>
-        Effect.logWarning("Antigravity models unavailable; check agy and agy acp --login", { error }),
-      ),
-      Effect.forkScoped,
-    )
+        }
+        yield* Effect.suspend(() => {
+          if (!which(antigravityCommand[0])) return Effect.fail(`${antigravityCommand[0]} not found on PATH`)
+          return Effect.tryPromise({
+            try: (signal) => discover(ctx.location.directory, signal, env),
+            catch: (error) => (error instanceof Error ? error.message : String(error)),
+          })
+        }).pipe(
+          // `agy` may be installed or signed in after OpenCode starts, so keep trying briefly on cold cache.
+          retryCold && !discovered
+            ? Effect.retry({ schedule: Schedule.spaced("15 seconds"), times: 7 })
+            : Effect.tapError(() => Effect.void),
+          Effect.flatMap((result) =>
+            Effect.gen(function* () {
+              if (!(yield* stillActive())) return
+              const nextCatalog = { models: result.models, image: result.image }
+              const catalogChanged = !isDeepStrictEqual(discovered, nextCatalog)
+              discovered = nextCatalog
+              const verifiedChanged = yield* hydrateVerifiedLimits(result.models.map((model) => model.id))
+              const nextProbed = new Map<string, number>(
+                result.models.flatMap(({ id }) => {
+                  const observed = result.limits[id]
+                  const size = Number.isFinite(observed) && observed > 0 ? observed : probedLimits.get(id)
+                  return size === undefined ? [] : [[id, size]]
+                }),
+              )
+              const probedChanged =
+                nextProbed.size !== probedLimits.size ||
+                [...nextProbed.entries()].some(([modelID, size]) => probedLimits.get(modelID) !== size)
+              probedLimits = nextProbed
+              yield* Effect.all([
+                ctx.storage.set(CATALOG_KEY, nextCatalog).pipe(Effect.ignore),
+                probedChanged
+                  ? ctx.storage.set(PROBED_LIMITS_KEY, Object.fromEntries(probedLimits)).pipe(Effect.ignore)
+                  : Effect.void,
+                setStatus(undefined),
+              ])
+              if (catalogChanged || probedChanged || verifiedChanged) yield* ctx.provider.reload()
+            }),
+          ),
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              if (connection) {
+                const status = !which(antigravityCommand[0])
+                  ? {
+                      status: "needs_auth" as const,
+                      message: `Antigravity CLI (${antigravityCommand[0]}) is not installed on PATH.`,
+                    }
+                  : yield* Effect.promise((signal) => checkAuthStatus(antigravityCommand, env, signal)).pipe(
+                      Effect.map((auth) =>
+                        auth.signedIn
+                          ? { status: "needs_auth" as const, message: error }
+                          : {
+                              status: "needs_auth" as const,
+                              message: `Not signed in to Antigravity. Run \`${loginCommand(home)}\` to sign in.`,
+                            },
+                      ),
+                    )
+                yield* setStatus(status)
+              }
+              yield* Effect.logWarning("Antigravity models unavailable; check agy and agy acp --login", { error })
+            }),
+          ),
+        )
+      })
+    yield* ProviderRefresh.onSwitch(ID, FiberHandle.run(discovery, runDiscovery(false)))
+    yield* FiberHandle.run(discovery, runDiscovery(true)).pipe(Effect.asVoid)
   }),
 } satisfies PluginInternal.InternalPlugin)

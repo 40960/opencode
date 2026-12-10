@@ -8,7 +8,12 @@ const TITLE_MS = 30_000
 const TITLE_MAX_INPUT = 2_000
 
 export const generateTitle = Effect.fn("SessionAcpTurn.generateTitle")(function* (
-  input: { backend: AcpBackend.Descriptor; cwd: string; modelID?: string } & ({ text: string } | { prompt: string }),
+  input: {
+    backend: AcpBackend.Descriptor
+    cwd: string
+    modelID?: string
+    account?: AcpBackend.Account
+  } & ({ text: string } | { prompt: string }),
 ) {
   const prompt =
     "prompt" in input
@@ -41,6 +46,9 @@ export const generateTitle = Effect.fn("SessionAcpTurn.generateTitle")(function*
         sessionUpdate: (event) => client.sessionUpdate(event),
       },
       signal,
+      undefined,
+      undefined,
+      input.account?.env,
     )
     client.sessionUpdate = ({ sessionId, update }) => {
       if (signal.aborted || sessionId !== peer.sessionId) return

@@ -3,6 +3,7 @@ import type { AcpBackend } from "../../../session/acp/backend.js"
 import { antigravityCommand } from "./command.js"
 import { connectAntigravity } from "./connection.js"
 import { antigravityRoute, recordContextLimit } from "./models.js"
+import { resolveAntigravityAccount } from "./profile.js"
 
 const quotaBanner =
   /^⚠\uFE0F?\s+(?:(?:Individual|Team|Enterprise|Workspace|Daily|Weekly|Monthly|Model)\s+)?quota\s+(?:reached|exceeded)\.(?:\s+Please\s+upgrade\s+your\s+subscription[^.]*\.)?(?:\s+Resets\s+in\s+[^.]+\.?)?$/i
@@ -21,6 +22,7 @@ export const antigravityBackend: AcpBackend.Descriptor = {
   flag: "antigravity",
   command: antigravityCommand,
   connect: connectAntigravity,
+  resolveAccount: resolveAntigravityAccount,
   async loadTools() {
     const { antigravityTools } = await import("./tools.js")
     return antigravityTools

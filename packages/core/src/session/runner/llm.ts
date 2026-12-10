@@ -238,6 +238,7 @@ const layer = Layer.effect(
                         model: target.model,
                         backend,
                         modelID: target.modelID,
+                        account: target.account,
                         cwd: target.cwd,
                         history,
                         reason: "manual",
@@ -338,6 +339,7 @@ const layer = Layer.effect(
                       model: autoCompact.target.model,
                       backend,
                       modelID: autoCompact.target.modelID,
+                      account: autoCompact.target.account,
                       cwd: autoCompact.target.cwd,
                       history: promoted
                         ? transcript(yield* store.context(sessionID, "local"))
@@ -389,6 +391,7 @@ const layer = Layer.effect(
                             backend,
                             cwd: target.cwd,
                             modelID: target.modelID,
+                            account: target.account,
                             text: firstUser.text,
                           }),
                           { onlyIfMissing: true },
@@ -403,6 +406,7 @@ const layer = Layer.effect(
                         agent: selected.agent.id,
                         model: target.model,
                         modelID: target.modelID,
+                        account: target.account,
                         backend,
                         cwd: target.cwd,
                         onContextLimit: target.onContextLimit,
@@ -483,8 +487,10 @@ const layer = Layer.effect(
               selected.session.location.directory,
             )
           : undefined
+      const account = target ? yield* backends.account(backend) : undefined
       return {
         ...target,
+        account,
         model: resolved,
         active,
         cwd: active?.absolute ?? selected.session.location.directory,
