@@ -84,7 +84,8 @@ The plugin skips registration where opencode cannot start local processes
   remain authoritative per model and are never overwritten by discovery probing or concurrent projects. Models start at
   0 if the agent does not emit `usage_update` during setup. The provider publishes no
   prices. Input is text, plus images only when the agent advertises image prompts.
-  Tools are marked unsupported because OpenCode does not offer its tools to the agent.
+  Model-level tool calling is marked unsupported because OpenCode does not run the
+  native LLM tool loop for ACP. Eligible host tools use the ACP tool bridge instead.
 - `provider.list` keeps the provider registered even when discovery fails, with an
   empty model list. The error is logged with the `agy` hint.
 
@@ -119,6 +120,24 @@ The plugin skips registration where opencode cannot start local processes
   translated into opencode's native tool names and input fields (`read`, `shell`,
   `edit`, `write`, `grep`, `glob`, `webfetch`, `websearch`). Mapped calls store
   native input fields; unmapped calls retain their ACP input.
+
+## OpenCode Tool Bridge
+
+On the `acp-full-support` branch, an ACP agent that advertises HTTP MCP support
+can use eligible OpenCode MCP and plugin tools through a loopback HTTP bridge.
+OpenCode gives each bridge instance its own name and bearer token, and accepts
+tool calls while an interactive ACP prompt is active.
+
+- If the agent requests ACP approval, OpenCode accepts the routing request only
+  for the active bridge and one of its advertised tools. The tool still runs
+  through OpenCode's tool registry and uses its normal permission checks.
+- The bridge follows OpenCode's Code Mode tool policy. When `execute` is
+  available, it runs in the foreground in plain mode, with no direct filesystem
+  or shell access. Denying `execute` exposes eligible tools directly instead.
+  A failed script returns its error text with MCP's `isError` flag.
+- OpenCode passes along instructions for MCP servers whose tools the agent can
+  reach through the bridge. A fresh session gets the current instructions; a
+  resumed session gets an update when they change or are removed.
 
 ## Context Handoff
 
@@ -207,6 +226,7 @@ live in opencode's database, so an opencode restart can restore the same ACP ses
     resources, an `external_directory` approval first for paths outside the project,
     and the ACP diff as the edit approval's preview.
   - `fetch` with a URL asks for `webfetch` on that URL.
+  - `call_mcp_tool` for OpenCode's active bridge follows the bridge checks above.
   - Everything else (delete, move, other) is rejected without asking, and the tool's
     result says the action has no matching opencode permission.
 - The adapter normalizes each permission request against the displayed tool call.
@@ -268,8 +288,8 @@ results, remote ACP session IDs, raw peer errors, or credentials.
 
 ## Not Implemented
 
-- opencode's MCP servers and OpenCode-internal tool prompts are not forwarded to the
-  agent; the agent uses its own tools. Portable user/project instructions (`AGENTS.md`,
+- OpenCode's built-in file and shell tools are not forwarded to the agent; the
+  agent uses its own harness for those operations. Portable user/project instructions (`AGENTS.md`,
   `CLAUDE.md`, configured references, API instruction entries, and selected agent prompt)
   and an ACP skills catalog (with `SKILL.md` file paths for on-demand reading) are
   injected when starting or rebuilding an ACP session (including after compaction).

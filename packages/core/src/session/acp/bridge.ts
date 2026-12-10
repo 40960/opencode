@@ -337,7 +337,10 @@ async function handleRequest(
       writeJson(response, 200, {
         jsonrpc: "2.0",
         id,
-        result: { content: toMcpContent(result.content) },
+        result: {
+          content: toMcpContent(result.content),
+          ...(result.metadata?.error === true ? { isError: true } : {}),
+        },
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)

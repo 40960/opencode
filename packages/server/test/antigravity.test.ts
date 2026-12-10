@@ -562,20 +562,31 @@ test("switches providers through the session API and preserves ACP context", () 
       })
       const codeRoot = `/api/session/${bridgeCode.id}`
       yield* call(`${codeRoot}/model`, { model: { providerID: "antigravity", id: "gemini-one" } })
-      yield* call(`${codeRoot}/prompt`, {
-        text: `bridge case:${JSON.stringify({ tool: "execute", arguments: { code: "return await tools.fixture.echo({})" } })}`,
+      const executeCode = Effect.fnUntraced(function* (code: string) {
+        yield* call(`${codeRoot}/prompt`, {
+          text: `bridge case:${JSON.stringify({ tool: "execute", arguments: { code } })}`,
+        })
+        yield* call(`/api/experimental/session/${bridgeCode.id}/wait`, {})
+        const messages = yield* call<SessionMessage.Info[]>(`${codeRoot}/message?order=asc&limit=200`)
+        const message = messages.findLast((item) => item.type === "assistant")
+        if (!message) throw new Error("No assistant message")
+        const text = reply(message)
+        expect(text).toContain("bridge:true:")
+        return { message, result: text.slice(text.lastIndexOf("bridge:true:")) }
       })
-      yield* call(`/api/experimental/session/${bridgeCode.id}/wait`, {})
-      const codeMessages = yield* call<SessionMessage.Info[]>(`${codeRoot}/message?order=asc&limit=200`)
-      const codeReply = codeMessages.findLast((item) => item.type === "assistant")
-      if (!codeReply) throw new Error("No assistant message")
-      expect(reply(codeReply)).toContain("bridge:true:")
-      expect(reply(codeReply).slice(reply(codeReply).lastIndexOf("bridge:true:"))).toContain("fixture-result")
+      const codeReply = yield* executeCode("return await tools.fixture.echo({})")
+      expect(codeReply.result).toContain("fixture-result")
+      expect(codeReply.result).not.toContain('"isError":true')
       expect(yield* invocations()).toBe("called\ncalled\ncalled\n")
-      const codeNative = codeReply.type === "assistant" ? codeReply.native?.acp : undefined
+      const codeNative = codeReply.message.native?.acp
       if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(codeNative)) throw new Error("No ACP checkpoint")
       const codeTranscript = yield* transcript(codeNative.sessionId)
       expect(codeTranscript.at(-1)).toContain("through `execute`")
+
+      const invalidCode = yield* executeCode("const = ;")
+      expect(invalidCode.result).toContain("SyntaxError")
+      expect(invalidCode.result).toContain('"isError":true')
+      expect(yield* invocations()).toBe("called\ncalled\ncalled\n")
 
       const migration = yield* call<{ id: string }>("/api/session", {
         location: { directory: tmp.path },
