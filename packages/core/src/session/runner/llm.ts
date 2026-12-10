@@ -45,6 +45,7 @@ import { SessionRunnerRetry } from "./retry.js"
 import { SessionStep } from "./step.js"
 import { PersistentPty } from "../../persistent-pty/index.js"
 import { ToolOutput } from "../../tool-output.js"
+import { McpInstructions } from "../../mcp/instructions.js"
 import { Plugin } from "../../plugin.js"
 import { PluginHooks } from "../../plugin/hooks.js"
 import { MAX_STEPS_PROMPT } from "./max-steps.js"
@@ -833,6 +834,7 @@ export const node = makeLocationNode({
     ServerHandoff.node,
     CodeModeRepl.node,
     ToolOutput.node,
+    McpInstructions.node,
     Database.node,
   ],
 })

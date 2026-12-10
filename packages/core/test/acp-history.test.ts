@@ -20,6 +20,25 @@ function userMessage(text: string): SessionMessage.Info {
 }
 
 describe("ACP history handoff", () => {
+  test("places MCP instructions between project and agent instructions", () => {
+    const prompt = content([], [userMessage("hello")], model, false, {
+      instructions: "project",
+      mcpInstructions: "<mcp_instructions>fixture</mcp_instructions>",
+      agentSystem: "agent",
+    })
+    expect(prompt.blocks).toEqual([
+      { type: "text", text: expect.stringContaining("project") },
+      {
+        type: "text",
+        text: "These MCP server instructions apply to the tools OpenCode provides in this session. They replace any MCP server instructions OpenCode sent earlier.\n\n<mcp_instructions>fixture</mcp_instructions>",
+      },
+      { type: "text", text: expect.stringContaining("agent") },
+      { type: "text", text: "hello" },
+    ])
+    expect(content([], [userMessage("hello")], model, false, { mcpInstructions: " " }).blocks).toEqual([
+      { type: "text", text: "hello" },
+    ])
+  })
   test("preserves API message metadata on a model with the Antigravity provider ID", () => {
     const reply = SessionMessage.Assistant.make({
       id: SessionMessage.ID.create(),

@@ -1,14 +1,16 @@
 export * as AcpToolBridge from "./bridge.js"
 
 import type { McpServer } from "@agentclientprotocol/sdk"
-import type { ToolDefinition } from "@opencode/ai/effect"
+import { ToolDefinition } from "@opencode/ai/effect"
 import { isRecord } from "@opencode/util/record"
-import { createHash, timingSafeEqual } from "node:crypto"
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
 import { Effect, Option, Schema } from "effect"
 import { PermissionPolicy } from "../../permission/policy.js"
 import { Tool } from "../../tool.js"
+import { CodeModeCatalog } from "../../codemode/catalog.js"
+import { CodeModeInstructions } from "../../codemode/instructions.js"
 
 export const SERVER_NAME = "opencode"
 
@@ -37,7 +39,6 @@ const EXCLUDED_TOOL_NAMES = new Set([
   "question",
   "subagent",
   "task",
-  "execute",
   "cancel",
   "classify",
   "image_generate",
@@ -66,6 +67,8 @@ export interface ActiveTurn {
 
 export interface Instance {
   readonly mcpServer: McpServer
+  readonly name: string
+  readonly toolNames: ReadonlySet<string>
   readonly fingerprint: string
   readonly bind: (turn: ActiveTurn) => void
   readonly unbind: () => void
@@ -78,9 +81,13 @@ export function isExcludedTool(name: string) {
   return EXCLUDED_TOOL_PREFIXES.some((prefix) => lower.startsWith(prefix))
 }
 
+export function isServerName(name: string) {
+  return /^opencode-[0-9a-f]{8}$/.test(name)
+}
+
 /**
  * Resolves the OpenCode host tools (configured external MCP servers and plugin tools) eligible to be
- * bridged into an ACP session. Built-in harness tools and Code Mode `execute` are excluded.
+ * bridged into an ACP session. Built-in harness tools are excluded.
  */
 export const select = Effect.fn("AcpToolBridge.select")(function* (
   tools: Tool.Interface,
@@ -88,10 +95,17 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
 ): Effect.fn.Return<Selection | undefined> {
   const registered = yield* tools.list()
   const hidden = new Set(registered.map((tool) => tool.id).filter(isExcludedTool))
-  // Denying `execute` disables Code Mode so every eligible MCP and plugin tool is exposed directly.
-  const bridgePolicy = PermissionPolicy.override(policy, [{ action: "execute", resource: "*", effect: "deny" }])
-  const snapshot = yield* tools.snapshot(bridgePolicy, { tools: { hidden } })
-  const definitions = snapshot.definitions.filter((item) => !isExcludedTool(item.name))
+  const snapshot = yield* tools.snapshot(policy, { tools: { hidden }, foreground: true })
+  const definitions = snapshot.definitions
+    .filter((item) => !isExcludedTool(item.name))
+    .map((item) =>
+      item.name === "execute" && snapshot.codeModeCatalog
+        ? new ToolDefinition({
+            ...item,
+            description: `${item.description}\n\n${CodeModeInstructions.render(CodeModeCatalog.summarize(snapshot.codeModeCatalog))}`,
+          })
+        : item,
+    )
   if (definitions.length === 0) return undefined
   const byName = new Map(definitions.map((item) => [item.name, item]))
   return {
@@ -110,6 +124,7 @@ export async function start(selection: Selection): Promise<Instance> {
   const { createServer } = await import("node:http")
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
   const expectedAuth = Buffer.from(`Bearer ${token}`)
+  const name = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
   const mcpTools = selection.definitions.map(toMcpTool)
   let active: ActiveTurn | undefined
 
@@ -129,9 +144,11 @@ export async function start(selection: Selection): Promise<Instance> {
   let closing: Promise<void> | undefined
   return {
     fingerprint: selection.fingerprint,
+    name,
+    toolNames: new Set(selection.byName.keys()),
     mcpServer: {
       type: "http",
-      name: SERVER_NAME,
+      name,
       url: `http://127.0.0.1:${port}/mcp`,
       headers: [{ name: "Authorization", value: `Bearer ${token}` }],
     },

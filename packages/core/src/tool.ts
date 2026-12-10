@@ -107,6 +107,8 @@ export interface SnapshotOptions {
   /** What runs Code Mode's agent() and llm() with `mode.agents`. */
   readonly agents?: CodeModeAgents.Interface
   readonly tools?: Policy
+  /** Keep Code Mode in the request instead of starting a job or saving its run. */
+  readonly foreground?: boolean
 }
 
 export interface Interface extends State.Transformable<Editor> {
@@ -317,6 +319,7 @@ const layer = Layer.effect(
       input: unknown,
       context: Call,
       reachable: ReadonlyMap<string, Tool.Info>,
+      foreground = false,
     ) {
       yield* annotateCall(name, context.id, context)
       const phases = Tool.durablePhases(tool.execute)
@@ -324,6 +327,7 @@ const layer = Layer.effect(
       // runs the durable execute itself, which always cancels on failure.
       const runnable =
         phases === undefined ||
+        foreground ||
         tool.name !== "execute" ||
         context.codemode === true ||
         !flags.current().full_codemode.enabled
@@ -730,9 +734,9 @@ const layer = Layer.effect(
                 const run = (ctx: Tool.Context) =>
                   (found
                     ? executeTool(found.registration, found.id, event.input, { ...ctx, codemode: true }, reachable)
-                    : executeTool(codemode.tool, name, event.input, ctx, reachable)
+                    : executeTool(codemode.tool, name, event.input, ctx, reachable, options?.foreground)
                   ).pipe(Effect.provideService(CodeModeSnapshots.Service, snapshots))
-                const background = yield* CodeModeJob.Current
+                const background = options?.foreground ? undefined : yield* CodeModeJob.Current
                 if (!background) return yield* run(context)
                 if (found) return yield* background(context, run)
                 // Decoded as the tool will and prepared before a job starts, so bad code fails on this call.

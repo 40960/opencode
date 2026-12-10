@@ -3,6 +3,7 @@ import type { FileDiff } from "@opencode/schema/file-diff"
 import type { TodoTool } from "../../tool/plugin/todo.js"
 
 export type ToolPermission =
+  | { action: "bridge"; server: string; tool: string }
   | { action: "shell"; command: string; cwd?: string }
   | { action: "webfetch"; url: string }
   | { action: "read"; paths: string[] }

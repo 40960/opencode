@@ -237,7 +237,13 @@ export function content(
   current: readonly SessionMessage.Info[],
   model: Model.Ref,
   image: boolean,
-  options?: { backendID?: string; maxHistoryBytes?: number; instructions?: string; agentSystem?: string },
+  options?: {
+    backendID?: string
+    maxHistoryBytes?: number
+    instructions?: string
+    mcpInstructions?: string
+    agentSystem?: string
+  },
 ) {
   const blocks: ContentBlock[] = []
   const userMessageIDs: string[] = []
@@ -248,6 +254,10 @@ export function content(
       `The following OpenCode project instructions and available skills apply to this session. Follow them alongside your own capabilities.\n\n${instructions}`,
     )
   }
+  if (options?.mcpInstructions?.trim())
+    text(
+      `These MCP server instructions apply to the tools OpenCode provides in this session. They replace any MCP server instructions OpenCode sent earlier.\n\n${options.mcpInstructions}`,
+    )
   if (options?.agentSystem?.trim())
     text(`Follow these OpenCode agent instructions for this request only:\n\n${options.agentSystem}`)
   const entries = history.map((message) => ({

@@ -34,6 +34,8 @@ export const make = Effect.gen(function* () {
     context: FileAccess.Invocation,
     cwd: string,
   ) {
+    // Bridge approvals require the active turn's bridge and must not reach this authorizer.
+    if (request.action === "bridge") return false
     const metadata = { [backendID]: true, title: tool.title, input: tool.rawInput }
     const base = { absolute: AbsolutePath.make(cwd), environment }
     const assert = (input: Omit<Permission.AssertInput, "sessionID" | "agent" | "source">) =>
