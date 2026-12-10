@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test"
+import { fileURLToPath } from "node:url"
 import { ToolDefinition } from "@opencode/ai/effect"
 import { Effect } from "effect"
 import { PermissionPolicy } from "../src/permission/policy.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { AcpToolBridge } from "../src/session/acp/bridge.js"
 import type { Tool } from "../src/tool.js"
+import { tmpdir } from "./fixture/tmpdir"
 
 function makeToolRegistry(entries: Array<{ id: string; description?: string; schema?: Record<string, unknown> }>) {
   const list = entries.map((entry) => ({
@@ -65,6 +67,32 @@ async function rpcJson(url: string, headers: Record<string, string>, body: unkno
 }
 
 describe("AcpToolBridge", () => {
+  test.skipIf(process.platform === "win32")("ACP close tolerates EPERM from an exited process group", async () => {
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/.acp-fixed-session-id`, "fixture-session")
+    const connection = new URL("../src/session/acp/connection.ts", import.meta.url).href
+    const agent = fileURLToPath(new URL("../../server/test/fixture/acp-fixed-agent.ts", import.meta.url))
+    const program = `
+      import { connect } from ${JSON.stringify(connection)};
+      const peer = await connect(
+        [process.execPath, ${JSON.stringify(agent)}],
+        ${JSON.stringify(tmp.path)},
+        { sessionUpdate() {}, async requestPermission() { return { outcome: { outcome: "cancelled" } }; } },
+        new AbortController().signal,
+      );
+      const kill = process.kill.bind(process);
+      process.kill = (pid, signal) => {
+        const result = kill(pid, signal);
+        if (pid < 0) throw Object.assign(new Error("already exited"), { code: "EPERM" });
+        return result;
+      };
+      await peer.close();
+    `
+    const child = Bun.spawn([process.execPath, "--eval", program], { stdout: "pipe", stderr: "pipe" })
+    const stderr = await new Response(child.stderr).text()
+    expect({ code: await child.exited, stderr }).toEqual({ code: 0, stderr: "" })
+  })
+
   test("excludes OpenCode built-in harness tools and keeps MCP and plugin tools", () => {
     expect(AcpToolBridge.isExcludedTool("read")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("shell")).toBe(false)

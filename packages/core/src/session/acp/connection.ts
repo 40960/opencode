@@ -45,7 +45,8 @@ export async function connect(
     try {
       process.kill(-child.pid, "SIGKILL")
     } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error
+      // macOS can report EPERM for a group whose leader exited but has not yet been reaped.
+      if (!(error instanceof Error && "code" in error && (error.code === "ESRCH" || error.code === "EPERM"))) throw error
     }
   }
   let closing: Promise<void> | undefined
