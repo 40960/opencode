@@ -273,6 +273,19 @@ for await (const line of createInterface({ input: process.stdin })) {
       )
         text("fixture received PNG")
       const current = request.params.prompt.at(-1)?.text ?? ""
+      if (current === "inspect bridged subagents" && bridge) {
+        const response = await fetch(bridge.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...Object.fromEntries(bridge.headers.map((item) => [item.name, item.value])),
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        })
+        text(`bridge-tools:${JSON.stringify(await response.json())}`)
+        reply(request.id, { stopReason: "end_turn" })
+        break
+      }
       if (current.startsWith("bridge case:")) {
         const test = JSON.parse(current.slice("bridge case:".length))
         const server = test.wrong

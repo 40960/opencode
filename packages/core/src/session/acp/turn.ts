@@ -361,9 +361,13 @@ export const make = Effect.gen(function* () {
       input.account?.key,
     )
     const selected = Option.isSome(agentRegistry) ? yield* agentRegistry.value.resolve(input.agent) : undefined
+    // An agent without its own model inherits ACP, which cannot run in a child session.
     const subagents =
       selected && Option.isSome(agentRegistry)
-        ? SubagentTool.availableSubagents(yield* agentRegistry.value.list(), selected)
+        ? SubagentTool.availableSubagents(
+            (yield* agentRegistry.value.list()).filter((agent) => agent.model !== undefined),
+            selected,
+          )
         : undefined
     const bridgeSelection = Option.isSome(toolRegistry)
       ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy, subagents)

@@ -104,7 +104,8 @@ describe("AcpToolBridge", () => {
     expect(first?.byName.get("subagent")?.description).toEndWith(
       "These are OpenCode's subagents. Each one reports back to this session when it finishes, and its report starts your next turn. Subagents you start with your own tools don't report back to OpenCode.",
     )
-    expect(plain?.byName.get("subagent")?.description).toStartWith("Tool subagent\n\nThese are OpenCode's subagents.")
+    expect(plain?.byName.has("subagent")).toBe(false)
+    expect(first?.byName.has("subagent")).toBe(true)
     expect(first?.fingerprint).not.toBe(second?.fingerprint)
   })
 

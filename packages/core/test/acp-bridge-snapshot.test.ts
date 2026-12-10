@@ -40,7 +40,7 @@ describe("ACP bridge real tool snapshot", () => {
             })
           }
         })
-        const selection = yield* AcpToolBridge.select(tools)
+        const selection = yield* AcpToolBridge.select(tools, undefined, "Available subagents:\n- runnable")
         if (!selection) throw new Error("Expected bridge")
         expect(selection.byName.has("shell")).toBe(true)
         expect(selection.byName.has("bash")).toBe(false)

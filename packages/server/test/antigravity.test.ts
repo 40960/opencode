@@ -73,6 +73,7 @@ test("switches providers through the session API and preserves ACP context", () 
           }),
       )
       const regularPrompts: string[] = []
+      const regularTools: string[] = []
       const regular = yield* Effect.acquireRelease(
         Effect.sync(() =>
           Bun.serve({
@@ -81,6 +82,7 @@ test("switches providers through the session API and preserves ACP context", () 
             async fetch(request) {
               const body = await request.json()
               regularPrompts.push(JSON.stringify(body.messages ?? body.input))
+              regularTools.push(JSON.stringify(body.tools))
               const response = {
                 id: "answer",
                 object: "chat.completion.chunk",
@@ -110,6 +112,10 @@ test("switches providers through the session API and preserves ACP context", () 
             },
             agents: {
               "acp-custom": { mode: "primary", system: "ACP_CUSTOM_AGENT_BODY" },
+              "acp-no-child": {
+                mode: "primary",
+                permissions: [{ action: "subagent", resource: "acp-child", effect: "deny" }],
+              },
               "acp-child": { mode: "subagent", model: "regular/ordinary" },
               "acp-inherited": { mode: "subagent" },
             },
@@ -209,6 +215,8 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* send("regular", "ordinary", "write initial code")
       yield* wait()
       expect(yield* last()).toBe("ORDINARY_REPLY")
+      expect(regularTools.at(-1)).toContain("- acp-child:")
+      expect(regularTools.at(-1)).toContain("- acp-inherited:")
       yield* Effect.gen(function* () {
         const model = Model.Ref.make({ providerID: Provider.ID.openai, id: Model.ID.make("gpt") })
         yield* bus.publish(SessionEvent.Compaction.Started, { sessionID, reason: "manual" })
@@ -669,6 +677,23 @@ test("switches providers through the session API and preserves ACP context", () 
       const workMessages = () => call<SessionMessage.Info[]>(`${workRoot}/message?order=asc&limit=200`)
       const workWait = () => call(`/api/experimental/session/${work.id}/wait`, {})
       yield* call(`${workRoot}/model`, { model: { providerID: "antigravity", id: "gemini-one" } })
+      yield* call(`${workRoot}/prompt`, { text: "inspect bridged subagents" })
+      yield* workWait()
+      const listedSubagents = (yield* workMessages()).findLast((item) => item.type === "assistant")
+      if (!listedSubagents) throw new Error("No bridged tool listing")
+      expect(reply(listedSubagents)).toContain("- acp-child:")
+      expect(reply(listedSubagents)).not.toContain("- acp-inherited:")
+      const noChild = yield* call<{ id: string }>("/api/session", { location: { directory: tmp.path } })
+      const noChildRoot = `/api/session/${noChild.id}`
+      yield* call(`${noChildRoot}/model`, { model: { providerID: "antigravity", id: "gemini-one" } })
+      yield* call(`${noChildRoot}/agent`, { agent: "acp-no-child" })
+      yield* call(`${noChildRoot}/prompt`, { text: "inspect bridged subagents" })
+      yield* call(`/api/experimental/session/${noChild.id}/wait`, {})
+      const noChildMessages = yield* call<SessionMessage.Info[]>(`${noChildRoot}/message?order=asc&limit=200`)
+      const noChildReply = noChildMessages.findLast((item) => item.type === "assistant")
+      if (!noChildReply) throw new Error("No bridged tool listing")
+      const noChildTools = reply(noChildReply).slice(reply(noChildReply).lastIndexOf("bridge-tools:"))
+      expect(noChildTools).not.toContain('"name":"subagent"')
       yield* call(`${workRoot}/prompt`, {
         text: `bridge case:${JSON.stringify({ tool: "shell", arguments: { command: "echo fg-ok" } })}`,
       })

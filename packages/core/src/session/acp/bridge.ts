@@ -113,7 +113,7 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
   const hidden = new Set(registered.map((tool) => tool.id).filter(isExcludedTool))
   const snapshot = yield* tools.snapshot(policy, { tools: { hidden, direct: DIRECT_TOOL_NAMES }, foreground: true })
   const definitions = snapshot.definitions
-    .filter((item) => !isExcludedTool(item.name))
+    .filter((item) => !isExcludedTool(item.name) && (item.name !== "subagent" || subagents !== undefined))
     .map((item) => {
       if (item.name === "execute" && snapshot.codeModeCatalog)
         return new ToolDefinition({
