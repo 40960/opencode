@@ -167,6 +167,12 @@ tool calls while an interactive ACP prompt is active.
   their own, because a child that inherits the ACP model is refused. A background
   command's completion and a subagent's report start the agent's next turn. Both
   descriptions say that only OpenCode's tools report back to the session.
+- The `subagent` description tells the parent how to brief a new child: give it
+  one bounded implementation patch with the goal, scope, constraints, and checks.
+  When a worker rejects the scope, for example with `NEEDS_SCOPE`, the parent
+  should narrow the assignment and follow up in that session or send a complete
+  brief to a new worker. The bridge lists worker names and descriptions;
+  OpenCode applies each worker's system prompt when it runs the child.
 - A call the bridge accepted ends when its prompt settles or the bridge closes,
   unless it already returned, as a background command, a subagent, or a
   foreground command that moved into a job does. A bridged foreground command has
