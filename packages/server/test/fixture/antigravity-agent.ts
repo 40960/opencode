@@ -1,12 +1,18 @@
 // A stateful ACP peer. Its first session is also used by catalog discovery, without a prompt.
 // State lives in the working directory so a killed process can be resumed like a real agent.
 import { createInterface } from "node:readline"
+import { rename } from "node:fs/promises"
 import { join } from "node:path"
 
 const statePath = (id: string) => join(process.cwd(), `.acp-fixture-${id}.json`)
 const fresh = () => ({ sessionId: crypto.randomUUID(), transcript: [] as string[], invalid: false })
 let state = fresh()
-const writeState = () => Bun.write(statePath(state.sessionId), JSON.stringify(state))
+const writeState = async () => {
+  const target = statePath(state.sessionId)
+  const temporary = `${target}.${crypto.randomUUID()}.tmp`
+  await Bun.write(temporary, JSON.stringify(state))
+  await rename(temporary, target)
+}
 
 let model = ""
 let reportedLimit: number | undefined
