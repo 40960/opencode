@@ -6,6 +6,8 @@ import type { Model } from "@opencode/schema/model"
 import type { FileAttachment } from "@opencode/schema/prompt"
 import type { SessionMessage } from "../message.js"
 import { toLLMMessages } from "../runner/to-llm-message.js"
+import { ImageGenerateTool } from "../../tool/plugin/image-generate.js"
+import { VideoGenerateTool } from "../../tool/plugin/video-generate.js"
 import { backendOf, Checkpoint, type Mapping } from "./mapping.js"
 export type Checkpoint = typeof Checkpoint.Type
 
@@ -279,8 +281,22 @@ export function content(
 ) {
   const blocks: ContentBlock[] = []
   const userMessageIDs: string[] = []
+  // The shell, Code Mode and subagent result producers use these source literals.
+  const sources = ["shell", "codemode", ImageGenerateTool.name, VideoGenerateTool.name]
+  const background = (message: SessionMessage.Info) => {
+    if (message.type !== "synthetic") return false
+    const metadata = message.metadata
+    if (metadata?.source === "subagent") return typeof metadata.childID === "string" && metadata.childID.length > 0
+    return (
+      typeof metadata?.source === "string" &&
+      sources.includes(metadata.source) &&
+      typeof metadata.jobID === "string" &&
+      metadata.jobID.length > 0
+    )
+  }
   const resultOnly =
-    current.some((message) => message.type === "synthetic") && !current.some((message) => message.type === "user")
+    current.some(background) &&
+    !current.some((message) => message.type === "user" || (message.type === "synthetic" && !background(message)))
   const text = (value: string) => blocks.push({ type: "text", text: value })
   const runtime = options?.runtimeInstructions?.trim()
   if (runtime) text(runtime)
@@ -332,7 +348,11 @@ export function content(
       continue
     }
     if (message.type === "synthetic") {
-      text(`OpenCode background context (not a user request):\n${JSON.stringify(message.text)}`)
+      if (background(message)) {
+        text(`OpenCode background context (not a user request):\n${JSON.stringify(message.text)}`)
+        continue
+      }
+      text(message.text)
       continue
     }
     if (message.type !== "user") continue
