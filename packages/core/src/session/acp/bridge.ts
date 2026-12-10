@@ -24,7 +24,6 @@ const EXCLUDED_TOOL_NAMES = new Set([
   "write",
   "patch",
   "apply_patch",
-  "shell",
   "bash",
   "cd",
   "grep",
@@ -36,7 +35,6 @@ const EXCLUDED_TOOL_NAMES = new Set([
   "todo",
   "todowrite",
   "todoread",
-  "subagent",
   "task",
   "cancel",
   "classify",
@@ -53,6 +51,13 @@ const ALLOWED_OPENCODE_TOOLS = new Set([
   "opencode_session_rename",
   "opencode_models",
 ])
+
+// Code Mode's shell schema has no `background` or `timeout`, so the bridge always lists the direct shell.
+const DIRECT_TOOL_NAMES: ReadonlySet<string> = new Set(["shell"])
+const SHELL_NOTE =
+  "This is OpenCode's shell. A command run with `background: true` reports back to this session when it ends, and its report starts your next turn. Commands you run with your own tools don't report back to OpenCode."
+const SUBAGENT_NOTE =
+  "These are OpenCode's subagents. Each one reports back to this session when it finishes, and its report starts your next turn. Subagents you start with your own tools don't report back to OpenCode."
 
 const EXCLUDED_TOOL_PREFIXES = ["opencode_", "session_", "artifact_", "automation_", "machine_", "browser_"]
 
@@ -102,20 +107,28 @@ export function isServerName(name: string) {
 export const select = Effect.fn("AcpToolBridge.select")(function* (
   tools: Tool.Interface,
   policy: PermissionPolicy.Policy = PermissionPolicy.empty,
+  subagents?: string,
 ): Effect.fn.Return<Selection | undefined> {
   const registered = yield* tools.list()
   const hidden = new Set(registered.map((tool) => tool.id).filter(isExcludedTool))
-  const snapshot = yield* tools.snapshot(policy, { tools: { hidden }, foreground: true })
+  const snapshot = yield* tools.snapshot(policy, { tools: { hidden, direct: DIRECT_TOOL_NAMES }, foreground: true })
   const definitions = snapshot.definitions
     .filter((item) => !isExcludedTool(item.name))
-    .map((item) =>
-      item.name === "execute" && snapshot.codeModeCatalog
-        ? new ToolDefinition({
-            ...item,
-            description: `${item.description}\n\n${CodeModeInstructions.render(CodeModeCatalog.summarize(snapshot.codeModeCatalog))}`,
-          })
-        : item,
-    )
+    .map((item) => {
+      if (item.name === "execute" && snapshot.codeModeCatalog)
+        return new ToolDefinition({
+          ...item,
+          description: `${item.description}\n\n${CodeModeInstructions.render(CodeModeCatalog.summarize(snapshot.codeModeCatalog))}`,
+        })
+      if (item.name === "shell")
+        return new ToolDefinition({ ...item, description: `${item.description}\n\n${SHELL_NOTE}` })
+      if (item.name === "subagent")
+        return new ToolDefinition({
+          ...item,
+          description: [item.description, subagents, SUBAGENT_NOTE].filter((part) => part !== undefined).join("\n\n"),
+        })
+      return item
+    })
   if (definitions.length === 0) return undefined
   const byName = new Map(definitions.map((item) => [item.name, item]))
   return {

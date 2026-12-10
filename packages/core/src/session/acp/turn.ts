@@ -1,7 +1,7 @@
 export * as SessionAcpTurn from "./turn.js"
 
 import type { Client } from "@agentclientprotocol/sdk"
-import type { Agent } from "@opencode/schema/agent"
+import { Agent } from "../../agent.js"
 import { Money } from "@opencode/schema/money"
 import type { Model } from "@opencode/schema/model"
 import { Tool } from "../../tool.js"
@@ -33,6 +33,7 @@ import { LocationServiceMap } from "../../location-service-map.js"
 import type { PermissionPolicy } from "../../permission/policy.js"
 import { ToolOutput } from "../../tool-output.js"
 import { AcpToolBridge } from "./bridge.js"
+import { SubagentTool } from "../../tool/plugin/subagent.js"
 import { McpInstructions } from "../../mcp/instructions.js"
 import { generateTitle } from "./title.js"
 
@@ -165,6 +166,7 @@ export const make = Effect.gen(function* () {
   const store = yield* SessionStore.Service
   const kv = yield* KV.Service
   const toolRegistry = yield* Effect.serviceOption(Tool.Service)
+  const agentRegistry = yield* Effect.serviceOption(Agent.Service)
   const mcpInstructionsService = yield* Effect.serviceOption(McpInstructions.Service)
   const toolOutput = yield* Effect.serviceOption(ToolOutput.Service)
   const location = yield* Location.Service
@@ -358,8 +360,13 @@ export const make = Effect.gen(function* () {
       Option.getOrUndefined(mapping),
       input.account?.key,
     )
+    const selected = Option.isSome(agentRegistry) ? yield* agentRegistry.value.resolve(input.agent) : undefined
+    const subagents =
+      selected && Option.isSome(agentRegistry)
+        ? SubagentTool.availableSubagents(yield* agentRegistry.value.list(), selected)
+        : undefined
     const bridgeSelection = Option.isSome(toolRegistry)
-      ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy)
+      ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy, subagents)
       : undefined
     const mcpInstructions =
       bridgeSelection && Option.isSome(mcpInstructionsService)

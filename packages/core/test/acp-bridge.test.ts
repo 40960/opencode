@@ -67,10 +67,10 @@ async function rpcJson(url: string, headers: Record<string, string>, body: unkno
 describe("AcpToolBridge", () => {
   test("excludes OpenCode built-in harness tools and keeps MCP and plugin tools", () => {
     expect(AcpToolBridge.isExcludedTool("read")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("shell")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("shell")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("execute")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("question")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("subagent")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("subagent")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("generate_image")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("generate_video")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("opencode_session_search")).toBe(false)
@@ -90,6 +90,22 @@ describe("AcpToolBridge", () => {
     expect(AcpToolBridge.isExcludedTool("openchamber_workflow")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("github_list_issues")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("linear_create_issue")).toBe(false)
+  })
+
+  test("describes the available subagents and fingerprints their list", async () => {
+    const tools = makeToolRegistry([{ id: "shell" }, { id: "subagent" }])
+    const first = await Effect.runPromise(AcpToolBridge.select(tools, undefined, "Available subagents:\n- first"))
+    const second = await Effect.runPromise(AcpToolBridge.select(tools, undefined, "Available subagents:\n- second"))
+    const plain = await Effect.runPromise(AcpToolBridge.select(tools))
+    expect(first?.byName.get("shell")?.description).toEndWith(
+      "This is OpenCode's shell. A command run with `background: true` reports back to this session when it ends, and its report starts your next turn. Commands you run with your own tools don't report back to OpenCode.",
+    )
+    expect(first?.byName.get("subagent")?.description).toContain("Available subagents:\n- first")
+    expect(first?.byName.get("subagent")?.description).toEndWith(
+      "These are OpenCode's subagents. Each one reports back to this session when it finishes, and its report starts your next turn. Subagents you start with your own tools don't report back to OpenCode.",
+    )
+    expect(plain?.byName.get("subagent")?.description).toStartWith("Tool subagent\n\nThese are OpenCode's subagents.")
+    expect(first?.fingerprint).not.toBe(second?.fingerprint)
   })
 
   test("offers Code Mode with its catalog when execute is allowed", async () => {
@@ -223,7 +239,7 @@ describe("AcpToolBridge", () => {
   })
 
   test("select returns undefined when only built-ins exist and respects permission denies", async () => {
-    const builtinsOnly = makeToolRegistry([{ id: "read" }, { id: "shell" }, { id: "opencode_session_move" }])
+    const builtinsOnly = makeToolRegistry([{ id: "read" }, { id: "bash" }, { id: "opencode_session_move" }])
     const none = await Effect.runPromise(AcpToolBridge.select(builtinsOnly))
     expect(none).toBeUndefined()
 
@@ -401,7 +417,7 @@ describe("AcpToolBridge", () => {
     }
   })
 
-  test("antigravityTools unwraps bridged opencode MCP calls without colliding with built-ins", () => {
+  test("antigravityTools unwraps bridged opencode MCP calls", () => {
     const bridged = antigravityTools.normalize({
       toolCallId: "call-1",
       name: "call_mcp_tool",
@@ -443,6 +459,7 @@ describe("AcpToolBridge", () => {
         Arguments: { command: "ls" },
       },
     })
-    expect(builtinCollision.name).toBe("call_mcp_tool")
+    expect(builtinCollision.name).toBe("shell")
+    expect(builtinCollision.permission).toMatchObject({ action: "bridge" })
   })
 })
