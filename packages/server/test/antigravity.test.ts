@@ -645,7 +645,12 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(bridgeReply.slice(bridgeReply.lastIndexOf("bridge:true:"))).toContain("fixture-result")
       const invocations = () => Effect.promise(() => Bun.file(path.join(tmp.path, ".acp-mcp-calls")).text())
       expect(yield* invocations()).toBe("called\n")
-      for (const test of [{ tool: "fixture_echo", wrong: true }, { tool: "not_advertised" }]) {
+      for (const test of [
+        { tool: "fixture_echo", wrong: true },
+        { tool: "not_advertised" },
+        { tool: "fixture_echo", wrong: true, direct: true },
+        { tool: "not_advertised", direct: true },
+      ]) {
         yield* call(`${guardedRoot}/prompt`, { text: `bridge case:${JSON.stringify(test)}` })
         expect(reply(yield* settled())).toEndWith("bridge:false")
         expect(yield* invocations()).toBe("called\n")
@@ -764,6 +769,13 @@ test("switches providers through the session API and preserves ACP context", () 
       const foreground = (yield* workMessages()).findLast((item) => item.type === "assistant")
       if (!foreground) throw new Error("No foreground reply")
       expect(reply(foreground).slice(reply(foreground).lastIndexOf("bridge:true:"))).toContain("fg-ok")
+      yield* call(`${workRoot}/prompt`, {
+        text: `bridge case:${JSON.stringify({ tool: "shell", direct: true, arguments: { command: "echo direct-ok" } })}`,
+      })
+      yield* workWait()
+      const directShell = (yield* workMessages()).findLast((item) => item.type === "assistant")
+      if (!directShell) throw new Error("No direct shell reply")
+      expect(reply(directShell).slice(reply(directShell).lastIndexOf("bridge:true:"))).toContain("direct-ok")
       const workNative = foreground.type === "assistant" ? foreground.native?.acp : undefined
       if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(workNative)) throw new Error("No ACP checkpoint")
       yield* call(`${workRoot}/prompt`, {
@@ -960,6 +972,8 @@ test("switches providers through the session API and preserves ACP context", () 
         Effect.provide(server.context),
       )
 
+      const migrationPromptCapability = path.join(tmp.path, ".acp-fixture-system-prompt")
+      yield* Effect.promise(() => Bun.write(migrationPromptCapability, "1"))
       const migration = yield* call<{ id: string }>("/api/session", {
         location: { directory: tmp.path },
         permissions: [
@@ -995,6 +1009,10 @@ test("switches providers through the session API and preserves ACP context", () 
         sessionId: migrationNative.sessionId,
         mcpInstructions: expect.any(String),
       })
+      const migrationState = () =>
+        Effect.promise(() => Bun.file(path.join(tmp.path, `.acp-fixture-${migrationNative.sessionId}.json`)).json())
+      const oldBridge = (yield* migrationState()).bridgeName as string
+      expect(oldBridge).toMatch(/^opencode-[0-9a-f]{8}$/)
       yield* migrationPrompt("after bridge again")
       expect((yield* migrationTranscript()).at(-1)).not.toContain("<mcp_instructions>")
       yield* call(migrationRoot, { permissions: [] }, "PATCH")
@@ -1002,6 +1020,25 @@ test("switches providers through the session API and preserves ACP context", () 
       expect((yield* migrationTranscript()).at(-1)).toContain("through `execute`")
       yield* migrationPrompt("after Code Mode again")
       expect((yield* migrationTranscript()).at(-1)).not.toContain("<mcp_instructions>")
+      expect((yield* migrationState()).bridgeName).not.toBe(oldBridge)
+      yield* migrationPrompt(`permission case:${JSON.stringify({
+        toolCallId: "replacement-shell",
+        kind: "execute",
+        title: "echo hi",
+        rawInput: { CommandLine: "echo hi" },
+      })}`)
+      const migrationShell = (yield* migrationMessages()).findLast((item) => item.type === "assistant")
+      if (!migrationShell) throw new Error("No replacement bridge shell reply")
+      expect(reply(migrationShell)).toEndWith("permission:false")
+      yield* migrationPrompt(`permission case:${JSON.stringify({
+        toolCallId: "old-bridge",
+        name: `mcp_${oldBridge}_shell`,
+        kind: "other",
+        rawInput: { command: "echo hi" },
+      })}`)
+      const oldBridgeReply = (yield* migrationMessages()).findLast((item) => item.type === "assistant")
+      if (!oldBridgeReply) throw new Error("No old bridge reply")
+      expect(reply(oldBridgeReply)).toEndWith("permission:false")
       yield* call(
         migrationRoot,
         {
@@ -1024,6 +1061,7 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(afterRemoval).not.toContain("MCP server instructions are no longer available.")
       expect(afterRemoval).not.toContain("<mcp_instructions>")
       expect(afterRemoval).not.toContain("These MCP server instructions apply to the tools OpenCode provides")
+      yield* Effect.promise(() => fs.unlink(migrationPromptCapability))
 
       const noMcp = path.join(tmp.path, ".acp-fixture-no-mcp")
       yield* Effect.promise(() => Bun.write(noMcp, "1"))
@@ -1092,6 +1130,16 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(childShell.action).toBe("shell")
       yield* call(`${steered.root}/permission/${childShell.id}/reply`, { decision: "reject" })
       yield* call(`/api/experimental/session/${steered.id}/wait`, {})
+
+      const noDiscover = path.join(tmp.path, ".acp-fixture-no-discover")
+      yield* Effect.promise(() => Bun.write(noDiscover, "1"))
+      const undiscovered = yield* routingSession()
+      yield* call(`${undiscovered.root}/prompt`, { text: `permission case:${JSON.stringify(nativeShell)}` })
+      const undiscoveredShell = yield* pendingShell(undiscovered.root)
+      expect(undiscoveredShell.action).toBe("shell")
+      yield* call(`${undiscovered.root}/permission/${undiscoveredShell.id}/reply`, { decision: "reject" })
+      yield* call(`/api/experimental/session/${undiscovered.id}/wait`, {})
+      yield* Effect.promise(() => fs.unlink(noDiscover))
 
       yield* Effect.promise(() => Bun.write(noMcp, "1"))
       const unavailable = yield* routingSession()

@@ -111,6 +111,7 @@ describe("ACP output translation", () => {
       expect(antigravityTools.normalize({ ...toolCall, name }).permission).toBeUndefined()
     }
     expect(antigravityTools.fromSubagent?.({ ...toolCall, toolCallId: "059a9106-d552-434a-a6a2-376514ca0053:call_1" })).toBe(true)
+    expect(antigravityTools.fromSubagent?.({ ...toolCall, toolCallId: "059a9106-d552-434a-a6a2-376514ca0053:other_1" })).toBe(false)
     expect(antigravityTools.fromSubagent?.(toolCall)).toBe(false)
   })
   test("translates update_steps tool calls into native todowrite events", () => {

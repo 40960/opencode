@@ -508,7 +508,7 @@ function formatResultBody(
 }
 
 export const antigravityTools: ToolAdapter = {
-  fromSubagent: (update) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:/i.test(update.toolCallId),
+  fromSubagent: (update) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:call_/i.test(update.toolCallId),
   normalize(update, cwd) {
     const translated = translateTool(update)
     return { ...translated, permission: permissionRequest(update, translated, cwd) }

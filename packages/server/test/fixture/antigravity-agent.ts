@@ -10,6 +10,7 @@ const fresh = () => ({
   transcript: [] as string[],
   invalid: false,
   sessionMeta: undefined as unknown,
+  bridgeName: undefined as string | undefined,
 })
 let state = fresh()
 const writeState = async () => {
@@ -23,6 +24,19 @@ let model = ""
 let reportedLimit: number | undefined
 let permission: string | number | undefined
 let bridge: { name: string; url: string; headers: { name: string; value: string }[] } | undefined
+const discoverBridge = async () => {
+  if (!bridge || (await Bun.file(".acp-fixture-no-discover").exists())) return
+  const response = await fetch(bridge.url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...Object.fromEntries(bridge.headers.map((item) => [item.name, item.value])),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  })
+  if (!response.ok) throw new Error("Bridge discovery failed")
+  await response.json()
+}
 let bridgeCall: { name: string; arguments: Record<string, unknown> } | undefined
 let bridgeStartMarker: string | undefined
 let bridgeHold = false
@@ -137,7 +151,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       bridge = request.params.mcpServers?.find((server: { name: string }) => /^opencode-[0-9a-f]{8}$/.test(server.name))
       state = fresh()
       state.sessionMeta = request.params._meta
+      state.bridgeName = bridge?.name
       await writeState()
+      await discoverBridge()
       reply(request.id, {
         sessionId: state.sessionId,
         configOptions: [
@@ -191,7 +207,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       state = saved
       state.sessionMeta = request.params._meta
+      state.bridgeName = bridge?.name
       await writeState()
+      await discoverBridge()
       reply(request.id, {})
       break
     }

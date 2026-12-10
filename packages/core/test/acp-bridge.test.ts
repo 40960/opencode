@@ -388,6 +388,9 @@ describe("AcpToolBridge", () => {
 
     try {
       // Auth & method checks
+      expect(bridge.listed()).toBe(false)
+      expect((await rpc(url, {}, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(401)
+      expect(bridge.listed()).toBe(false)
       expect((await rpc(url, {}, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(401)
       expect((await rpc(url, { Authorization: "Bearer wrong" }, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(
         401,
@@ -419,6 +422,7 @@ describe("AcpToolBridge", () => {
 
       const listed = await rpcJson(url, auth, { jsonrpc: "2.0", id: 3, method: "tools/list" })
       expect(listed.result?.tools?.map((tool) => tool.name)).toEqual(["openchamber_render", "slow_tool"])
+      expect(bridge.listed()).toBe(true)
 
       // Calling while unbound returns isError
       const unbound = await rpcJson(url, auth, {

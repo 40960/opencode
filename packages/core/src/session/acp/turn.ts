@@ -183,7 +183,7 @@ export const make = Effect.gen(function* () {
       peer: Peer
       client: Client
       bridge?: AcpToolBridge.Instance
-      steered: boolean
+      routingOffered: boolean
       closed: boolean
       idle?: ReturnType<typeof setTimeout>
     }
@@ -253,7 +253,7 @@ export const make = Effect.gen(function* () {
         await bridge?.close()
         throw error
       }
-      const steered = metadataSent && !!bridge && peer.mcpServers.includes(bridge.name)
+      const routingOffered = metadataSent && !!bridge && peer.mcpServers.includes(bridge.name)
       const entry = {
         cwd,
         backendID: backend.id,
@@ -262,7 +262,7 @@ export const make = Effect.gen(function* () {
         peer,
         client,
         bridge,
-        steered,
+        routingOffered,
         closed: false,
       }
       sessions.set(sessionID, entry)
@@ -466,12 +466,14 @@ export const make = Effect.gen(function* () {
                     if (request.action === "bridge")
                       return (
                         selectedOwner.bridge?.name === request.server &&
+                        selectedOwner.peer.mcpServers.includes(request.server) &&
                         selectedOwner.bridge.toolNames.has(request.tool)
                       )
                     if (
                       request.action === "shell" &&
-                      selectedOwner.steered &&
+                      selectedOwner.routingOffered &&
                       selectedOwner.bridge?.toolNames.has("shell") &&
+                      selectedOwner.bridge.listed() &&
                       tools.fromSubagent?.(tool) !== true
                     )
                       return false

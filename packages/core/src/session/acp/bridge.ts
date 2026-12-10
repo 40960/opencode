@@ -84,6 +84,7 @@ export interface Instance {
   readonly name: string
   readonly toolNames: ReadonlySet<string>
   readonly fingerprint: string
+  readonly listed: () => boolean
   readonly bind: (turn: ActiveTurn) => void
   readonly unbind: () => void
   readonly close: () => Promise<void>
@@ -181,9 +182,12 @@ export async function start(
   const name = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
   const mcpTools = selection.definitions.map((item) => toMcpTool(item, toolMeta))
   let active: { readonly turn: ActiveTurn; readonly ended: AbortController } | undefined
+  let listed = false
 
   const server = createServer((request, response) => {
-    void handleRequest(request, response, expectedAuth, mcpTools, selection.byName, () => active)
+    void handleRequest(request, response, expectedAuth, mcpTools, selection.byName, () => active, () => {
+      listed = true
+    })
   })
 
   const port = await new Promise<number>((resolve, reject) => {
@@ -200,6 +204,7 @@ export async function start(
     fingerprint: selection.fingerprint,
     name,
     toolNames: new Set(selection.byName.keys()),
+    listed: () => listed,
     mcpServer: {
       type: "http",
       name,
@@ -285,6 +290,7 @@ async function handleRequest(
   mcpTools: ReadonlyArray<ReturnType<typeof toMcpTool>>,
   byName: ReadonlyMap<string, ToolDefinition>,
   getActive: () => { readonly turn: ActiveTurn; readonly ended: AbortController } | undefined,
+  onList: () => void,
 ) {
   const path = request.url?.split("?")[0]
   if (path !== "/mcp") {
@@ -361,6 +367,7 @@ async function handleRequest(
 
   if (parsed.method === "tools/list") {
     writeJson(response, 200, { jsonrpc: "2.0", id, result: { tools: mcpTools } })
+    onList()
     return
   }
 
