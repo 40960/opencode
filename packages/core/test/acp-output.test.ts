@@ -5,8 +5,217 @@ import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 
 const permissionRequest = (tool: ToolCallUpdate, cwd?: string) => antigravityTools.normalize(tool, cwd).permission
+const bridgeServer = "opencode-12345678"
+const approveBridge = (turn: ReturnType<typeof output>, toolCall: ToolCallUpdate) =>
+  turn.permission({
+    sessionId: "s",
+    toolCall,
+    options: [{ kind: "allow_once", name: "Allow", optionId: "allow" }],
+  })
 
 describe("ACP output translation", () => {
+  test("pairs a bridged shell with its transcript ID and metadata", async () => {
+    const events: StreamEvent[] = []
+    const completed: Array<{ id: string; metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      (event) => events.push(event),
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (id, _name, result) => completed.push({ id, metadata: result.metadata }),
+      },
+    )
+    const call = {
+      sessionUpdate: "tool_call",
+      toolCallId: "shell",
+      name: "mcp_opencode-12345678_shell",
+      title: "Shell",
+      kind: "other",
+      status: "pending",
+      rawInput: { command: "sleep 60", background: true, toolSummary: "x" },
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    const event = events.find((item) => item.type === "tool-call")
+    if (!event || event.type !== "tool-call") throw new Error("No tool call")
+    const id = turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })
+    expect(id).toBe(event.id)
+    if (!id) throw new Error("No claimed ID")
+    turn.bridgeResult(id, { status: "running", shellID: "sh_1", pid: 42, truncated: false })
+    turn.update({ sessionUpdate: "tool_call_update", toolCallId: "shell", status: "completed" })
+    expect(completed).toEqual([
+      { id, metadata: expect.objectContaining({ status: "running", shellID: "sh_1", pid: 42 }) },
+    ])
+  })
+
+  test("keeps metadata for a bridged render page", async () => {
+    const completed: Array<{ metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (_id, _name, result) => completed.push(result),
+      },
+    )
+    const args = { action: "render.page", parameters: { html: "<p>mockup</p>", title: "Mockup" } }
+    const call = {
+      sessionUpdate: "tool_call",
+      toolCallId: "page",
+      name: "call_mcp_tool",
+      title: "Render",
+      kind: "execute",
+      status: "pending",
+      rawInput: { ServerName: "opencode-12345678", ToolName: "openchamber_render", Arguments: args },
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    const id = turn.claimBridge(bridgeServer, "openchamber_render", args)
+    expect(id).toBeDefined()
+    if (!id) throw new Error("No claimed ID")
+    turn.bridgeResult(id, { openchamber: { ok: true } })
+    turn.update({ sessionUpdate: "tool_call_update", toolCallId: "page", status: "completed" })
+    expect(completed[0]?.metadata).toEqual(expect.objectContaining({ openchamber: { ok: true } }))
+  })
+
+  test("does not claim ambiguous bridged calls", async () => {
+    const completed: Array<{ metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (_id, _name, result) => completed.push(result),
+      },
+    )
+    for (const id of ["a", "b"]) {
+      const call = {
+        sessionUpdate: "tool_call",
+        toolCallId: id,
+        name: "mcp_opencode-12345678_shell",
+        title: "Shell",
+        kind: "other",
+        status: "pending",
+        rawInput: { command: "sleep 60", background: true, toolSummary: "x" },
+      } as const
+      turn.update(call)
+      await approveBridge(turn, call)
+    }
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })).toBeUndefined()
+    for (const id of ["a", "b"]) turn.update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
+    expect(completed).toHaveLength(2)
+    expect(completed.every((item) => item.metadata?.shellID === undefined)).toBe(true)
+  })
+
+  test("does not claim native agent commands", () => {
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+    )
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "native",
+      name: "run_command",
+      title: "Shell",
+      kind: "execute",
+      status: "pending",
+      rawInput: { CommandLine: "sleep 60" },
+    })
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60" })).toBeUndefined()
+  })
+
+  test("claims only an approved exact call for the active bridge", async () => {
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+    const call = {
+      sessionUpdate: "tool_call", toolCallId: "target", name: "mcp_opencode-12345678_shell",
+      title: "Shell", kind: "other", status: "pending", rawInput: { command: "sleep 60" },
+    } as const
+    turn.update(call)
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60" })).toBeUndefined()
+    await approveBridge(turn, call)
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })).toBeUndefined()
+    expect(turn.claimBridge("opencode-87654321", "shell", { command: "sleep 60" })).toBeUndefined()
+    turn.update({ sessionUpdate: "tool_call_update", toolCallId: "target", rawInput: { command: "changed" } })
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "changed" })).toBeUndefined()
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", toolSummary: "x" })).toBeDefined()
+  })
+
+  test("does not pair an approved empty input with a nonempty call", async () => {
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+    const call = {
+      sessionUpdate: "tool_call", toolCallId: "empty", name: "mcp_opencode-12345678_shell",
+      title: "Shell", kind: "other", status: "pending", rawInput: {},
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60" })).toBeUndefined()
+  })
+
+  test("does not claim when raw and normalized arguments match different approved calls", async () => {
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+    for (const [id, args] of [["a", {}], ["b", { toolSummary: "B" }]] as const) {
+      const call = {
+        sessionUpdate: "tool_call", toolCallId: id, name: "call_mcp_tool", title: "MCP",
+        kind: "execute", status: "pending",
+        rawInput: { ServerName: bridgeServer, ToolName: "shell", Arguments: args },
+      } as const
+      turn.update(call)
+      await approveBridge(turn, call)
+    }
+    expect(turn.claimBridge(bridgeServer, "shell", { toolSummary: "B" })).toBeUndefined()
+  })
+
+  test("claims a wrapped call with a real toolSummary argument", async () => {
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+    const call = {
+      sessionUpdate: "tool_call", toolCallId: "wrapped", name: "call_mcp_tool", title: "MCP",
+      kind: "execute", status: "pending",
+      rawInput: { ServerName: bridgeServer, ToolName: "shell", Arguments: { toolSummary: "B" } },
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    expect(turn.claimBridge(bridgeServer, "shell", { toolSummary: "B" })).toBeDefined()
+  })
+
+  test("claims a direct call when the MCP arguments add a toolSummary", async () => {
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+    const call = {
+      sessionUpdate: "tool_call", toolCallId: "direct", name: "mcp_opencode-12345678_shell", title: "Shell",
+      kind: "other", status: "pending", rawInput: { command: "sleep 60" },
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", toolSummary: "B" })).toBeDefined()
+  })
+
+  test("ignores bridged metadata after completion", async () => {
+    const completed: Array<{ metadata?: Record<string, unknown> }> = []
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal, {
+      complete: (_id, _name, result) => completed.push(result),
+    })
+    const call = {
+      sessionUpdate: "tool_call", toolCallId: "late", name: "mcp_opencode-12345678_shell",
+      title: "Shell", kind: "other", status: "pending", rawInput: { command: "sleep 60" },
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    const id = turn.claimBridge(bridgeServer, "shell", { command: "sleep 60" })
+    if (!id) throw new Error("No claimed ID")
+    turn.update({ sessionUpdate: "tool_call_update", toolCallId: "late", status: "completed" })
+    turn.bridgeResult(id, { shellID: "sh_late" })
+    expect(completed).toHaveLength(1)
+    expect(completed[0].metadata?.shellID).toBeUndefined()
+  })
+
   test("authorizes only eligible calls to the OpenCode MCP bridge", async () => {
     const events: StreamEvent[] = []
     const asked: unknown[] = []

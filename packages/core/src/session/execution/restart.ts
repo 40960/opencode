@@ -35,7 +35,7 @@ import { SessionHistory } from "../history.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
-import { SessionInboxTable, SessionPartTable } from "../sql.js"
+import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "../sql.js"
 import { ShellResult } from "../../shell/result.js"
 import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
@@ -860,6 +860,7 @@ export const layer = (options?: Options) =>
         sessionID: SessionSchema.ID,
         notices: Notices,
         reattached: ReadonlySet<string>,
+        pending: ReadonlyArray<Job.Background>,
       ) {
         const calls = (yield* SessionHistory.incompleteAssistants(db, sessionID)).flatMap((message) =>
           message.type === "assistant"
@@ -882,6 +883,41 @@ export const layer = (options?: Options) =>
               callID: call.part.id,
             })
             if (!info) return
+            const job = pending.find(
+              (item) =>
+                item.recovery.kind === "shell" &&
+                item.recovery.sessionID === sessionID &&
+                item.recovery.shellID === info.id,
+            )
+            // Acknowledging a completed job deletes its row, but its admitted or delivered notice remains durable.
+            const notice =
+              info.metadata.bridged === true && !job
+                ? (yield* db
+                    .select({ id: SessionInboxTable.id })
+                    .from(SessionInboxTable)
+                    .where(and(
+                      eq(SessionInboxTable.session_id, sessionID),
+                      eq(SessionInboxTable.type, "synthetic"),
+                      sql`json_extract(${SessionInboxTable.payload}, '$.metadata.source') = 'shell'`,
+                      sql`json_extract(${SessionInboxTable.payload}, '$.metadata.shellID') = ${info.id}`,
+                      sql`json_extract(${SessionInboxTable.payload}, '$.metadata.jobID') = ${info.id}`,
+                    ))
+                    .get()
+                    .pipe(Effect.orDie)) ??
+                  (yield* db
+                    .select({ id: SessionMessageTable.id })
+                    .from(SessionMessageTable)
+                    .where(and(
+                      eq(SessionMessageTable.session_id, sessionID),
+                      eq(SessionMessageTable.type, "synthetic"),
+                      sql`json_extract(${SessionMessageTable.data}, '$.metadata.source') = 'shell'`,
+                      sql`json_extract(${SessionMessageTable.data}, '$.metadata.shellID') = ${info.id}`,
+                      sql`json_extract(${SessionMessageTable.data}, '$.metadata.jobID') = ${info.id}`,
+                    ))
+                    .get()
+                    .pipe(Effect.orDie))
+                : undefined
+            if (info.metadata.bridged === true && !job && !notice) return
             const result = ShellTool.backgroundToolResult(info)
             if (!isReadonlyArrayNonEmpty(result.content)) return
             yield* bus.publish(SessionEvent.Tool.Success, {
@@ -895,6 +931,8 @@ export const layer = (options?: Options) =>
             // Backgrounded but stopped before the call was settled: its job row was already reattached (and, for a
             // command that already finished, may even be done).
             if (reattached.has(info.id)) return
+            if (job && job.status !== "running") return
+            if (notice) return
             yield* ShellTool.reattach({ shell, jobs, sessions: notices, sessionID, info })
           }),
           { discard: true },
@@ -1331,7 +1369,7 @@ export const layer = (options?: Options) =>
             new Set([...suspended, ...settledCodeModeSessions]),
             (sessionID) =>
               Effect.suspend(() =>
-                suspended.has(sessionID) ? settleBackgroundedCalls(sessionID, notices, reattached) : Effect.void,
+                suspended.has(sessionID) ? settleBackgroundedCalls(sessionID, notices, reattached, pending) : Effect.void,
               ).pipe(
                 Effect.catch((error) =>
                   Effect.logWarning("failed to settle backgrounded shell calls", { sessionID, error }),

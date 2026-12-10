@@ -93,6 +93,9 @@ export function output(
     published: boolean
     conflicting: boolean
     supplemented: boolean
+    claimed?: boolean
+    bridgeApproved?: boolean
+    bridgeMetadata?: Record<string, unknown>
     update: ToolCallUpdate
     review?: { tool: Required<NormalizedTool>; rawInput: unknown }
     pending?: Promise<boolean>
@@ -160,7 +163,10 @@ export function output(
       return entry
     }
     entry.settled = true
-    const rawResult = adapter.format(entry.name, entry.update, entry.input, options?.cwd)
+    const formattedResult = adapter.format(entry.name, entry.update, entry.input, options?.cwd)
+    const rawResult = entry.bridgeMetadata
+      ? { ...formattedResult, metadata: { ...formattedResult.metadata, ...entry.bridgeMetadata } }
+      : formattedResult
     const result = entry.supplemented
       ? {
           ...rawResult,
@@ -192,6 +198,42 @@ export function output(
     return entry
   }
   return {
+    claimBridge(server: string, name: string, args: Record<string, unknown>) {
+      const normalized = adapter.normalize(
+        {
+          toolCallId: "bridge",
+          name: `mcp_${server}_${name}`,
+          kind: "other",
+          rawInput: args,
+        },
+        options?.cwd,
+      )
+      if (
+        normalized.permission?.action !== "bridge" ||
+        normalized.permission.server !== server ||
+        normalized.permission.tool !== name
+      )
+        return
+      const matches = [...tools.values()].filter(
+        (entry) =>
+          !entry.settled &&
+          !entry.claimed &&
+          entry.bridgeApproved &&
+          entry.review?.tool.permission.action === "bridge" &&
+          entry.review.tool.permission.server === server &&
+          entry.review.tool.permission.tool === name &&
+          (isDeepStrictEqual(entry.review.tool.input, args) ||
+            isDeepStrictEqual(entry.review.tool.input, normalized.input)),
+      )
+      if (matches.length !== 1) return
+      matches[0].claimed = true
+      return matches[0].id
+    },
+    bridgeResult(id: string, metadata: Record<string, unknown> | undefined) {
+      if (!metadata) return
+      const entry = [...tools.values()].find((item) => item.id === id && item.claimed && !item.settled)
+      if (entry) entry.bridgeMetadata = metadata
+    },
     update(update: SessionUpdate) {
       if (signal.aborted) return
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
@@ -284,6 +326,7 @@ export function output(
         unsupported.add(entry.id)
         return cancelled()
       }
+      if (approved.permission.action === "bridge") entry.bridgeApproved = true
       return { outcome: { outcome: "selected" as const, optionId: allow.optionId } }
     },
     end() {

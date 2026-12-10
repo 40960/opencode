@@ -876,8 +876,11 @@ test("switches providers through the session API and preserves ACP context", () 
         .result.tools as { name: string; _meta?: Record<string, unknown> }[]
       expect(listedTools.find((tool) => tool.name === "shell")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(listedTools.find((tool) => tool.name === "subagent")?._meta).toEqual({ "antigravity/alwaysLoad": true })
-      for (const tool of listedTools.filter((item) => item.name !== "shell" && item.name !== "subagent"))
-        expect(tool._meta).toBeUndefined()
+      expect(
+        listedTools
+          .filter((item) => item.name !== "shell" && item.name !== "subagent" && item._meta !== undefined)
+          .map((item) => item.name),
+      ).toEqual([])
       const noChild = yield* call<{ id: string }>("/api/session", { location: { directory: tmp.path } })
       const noChildRoot = `/api/session/${noChild.id}`
       yield* call(`${noChildRoot}/model`, { model: { providerID: "antigravity", id: "gemini-one" } })
@@ -894,7 +897,8 @@ test("switches providers through the session API and preserves ACP context", () 
         _meta?: Record<string, unknown>
       }[]
       expect(noChildListing.find((tool) => tool.name === "shell")?._meta).toEqual({ "antigravity/alwaysLoad": true })
-      for (const tool of noChildListing.filter((item) => item.name !== "shell")) expect(tool._meta).toBeUndefined()
+      expect(noChildListing.filter((item) => item.name !== "shell" && item._meta !== undefined).map((item) => item.name))
+        .toEqual([])
       yield* call(`${workRoot}/prompt`, {
         text: `bridge case:${JSON.stringify({ tool: "shell", arguments: { command: "echo fg-ok" } })}`,
       })
@@ -909,10 +913,16 @@ test("switches providers through the session API and preserves ACP context", () 
       const directShell = (yield* workMessages()).findLast((item) => item.type === "assistant")
       if (!directShell) throw new Error("No direct shell reply")
       expect(reply(directShell).slice(reply(directShell).lastIndexOf("bridge:true:"))).toContain("direct-ok")
+      if (directShell.type !== "assistant") throw new Error("Not an assistant message")
+      const directPart = directShell.content.find((part) => part.type === "tool" && part.name === "shell")
+      if (!directPart || directPart.type !== "tool" || directPart.state.status !== "completed")
+        throw new Error("No completed direct shell")
+      expect(directPart.state.metadata?.exit).toBe(0)
       const workNative = foreground.type === "assistant" ? foreground.native?.acp : undefined
       if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(workNative)) throw new Error("No ACP checkpoint")
+      const releaseShell = path.join(tmp.path, "release-background-shell")
       yield* call(`${workRoot}/prompt`, {
-        text: `bridge case:${JSON.stringify({ tool: "shell", arguments: { command: "sleep 1; echo bg-ok", background: true } })}`,
+        text: `bridge case:${JSON.stringify({ tool: "shell", direct: true, arguments: { command: `while [ ! -f "${releaseShell}" ]; do sleep 0.05; done; sleep 1; echo bg-ok`, background: true } })}`,
       })
       yield* workWait()
       const background = (yield* workMessages()).findLast(
@@ -923,6 +933,17 @@ test("switches providers through the session API and preserves ACP context", () 
       )
       if (!background) throw new Error("No background reply")
       expect(reply(background)).toContain("shell ID: sh_")
+      const shellID = reply(background).match(/shell ID: (sh_[\w-]+)/)?.[1]
+      if (!shellID || background.type !== "assistant") throw new Error("No background shell ID")
+      const backgroundPart = background.content.find((part) => part.type === "tool" && part.name === "shell")
+      if (!backgroundPart || backgroundPart.type !== "tool" || backgroundPart.state.status !== "completed")
+        throw new Error("No completed background shell")
+      expect(backgroundPart.state.metadata?.status).toBe("running")
+      expect(backgroundPart.state.metadata?.shellID).toBe(shellID)
+      expect(typeof backgroundPart.state.metadata?.pid).toBe("number")
+      const shells = yield* call<Array<{ id: string; metadata: { callID?: string } }>>("/api/shell")
+      expect(shells.find((item) => item.id === shellID)?.metadata.callID).toBe(backgroundPart.id)
+      yield* Effect.promise(() => fs.writeFile(releaseShell, "release"))
       const reported = yield* transcript(workNative.sessionId).pipe(
         Effect.flatMap((items) =>
           items.some((item) => item.includes("bg-ok") && item.startsWith("Background work you started"))

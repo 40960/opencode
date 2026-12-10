@@ -497,7 +497,6 @@ export const make = Effect.gen(function* () {
                 const permissionLifetime = new AbortController()
                 const permissionSignal = AbortSignal.any([signal, permissionLifetime.signal])
                 const pendingPermissions = new Set<ReturnType<Client["requestPermission"]>>()
-                const bridgeMetadata = new Map<string, Array<Record<string, unknown>>>()
                 const turn = output(
                   tools,
                   (event) => enqueue(publisher.publish(event)),
@@ -549,13 +548,10 @@ export const make = Effect.gen(function* () {
                         publisher.failTool(id, { type: "tool.execution", message: result.text }, result.metadata),
                       ),
                     complete: (id, name, result) => {
-                      const extra = bridgeMetadata.get(name)?.shift()
-                      const metadata =
-                        extra || result.metadata ? { ...(extra ?? {}), ...(result.metadata ?? {}) } : undefined
                       enqueue(
                         publisher.toolExecution(id, name, {
                           content: [{ type: "text", text: result.text }],
-                          ...(metadata ? { metadata } : {}),
+                          ...(result.metadata ? { metadata: result.metadata } : {}),
                         }),
                       )
                     },
@@ -599,10 +595,12 @@ export const make = Effect.gen(function* () {
                 }
                 const stopListening = cancelOnAbort(peer, signal)
                 if (selectedOwner.bridge && bridgeSelection) {
+                  const bridge = selectedOwner.bridge
                   selectedOwner.bridge.bind({
                     signal,
-                    execute: (name, args, callSignal) =>
-                      runEffect(
+                    execute: async (name, args, callSignal) => {
+                      const claimed = turn.claimBridge(bridge.name, name, args)
+                      const outcome = await runEffect(
                         bridgeSelection.snapshot
                           .execute({
                             sessionID: input.sessionID,
@@ -611,7 +609,7 @@ export const make = Effect.gen(function* () {
                             bridged: true,
                             call: {
                               type: "tool-call",
-                              id: Tool.CallID.make(`acp_bridge_${crypto.randomUUID()}`),
+                              id: Tool.CallID.make(claimed ?? `acp_bridge_${crypto.randomUUID()}`),
                               name,
                               input: args,
                             },
@@ -621,17 +619,12 @@ export const make = Effect.gen(function* () {
                             Effect.flatMap((outcome) =>
                               Option.isSome(toolOutput) ? toolOutput.value.truncate(outcome) : Effect.succeed(outcome),
                             ),
-                            Effect.tap((outcome) =>
-                              Effect.sync(() => {
-                                if (!outcome.metadata || outcome.metadata.error === true) return
-                                const queue = bridgeMetadata.get(name) ?? []
-                                queue.push(outcome.metadata)
-                                bridgeMetadata.set(name, queue)
-                              }),
-                            ),
                           ),
                         { signal: callSignal },
-                      ),
+                      )
+                      if (claimed) turn.bridgeResult(claimed, outcome.metadata)
+                      return outcome
+                    },
                   })
                 }
                 try {
