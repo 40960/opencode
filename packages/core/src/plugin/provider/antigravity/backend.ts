@@ -23,6 +23,22 @@ export const antigravityBackend: AcpBackend.Descriptor = {
   command: antigravityCommand,
   connect: connectAntigravity,
   resolveAccount: resolveAntigravityAccount,
+  systemPromptMeta(initialized, text) {
+    const antigravity = initialized.agentCapabilities?._meta?.antigravity
+    if (typeof antigravity !== "object" || antigravity === null || !("systemPrompt" in antigravity)) return
+    const systemPrompt = antigravity.systemPrompt
+    if (
+      typeof systemPrompt !== "object" ||
+      systemPrompt === null ||
+      !("append" in systemPrompt) ||
+      systemPrompt.append !== true
+    )
+      return
+    return { antigravity: { systemPrompt: { append: text } } }
+  },
+  bridgeToolMeta(name) {
+    if (name === "shell" || name === "subagent") return { "antigravity/alwaysLoad": true }
+  },
   async loadTools() {
     const { antigravityTools } = await import("./tools.js")
     return antigravityTools

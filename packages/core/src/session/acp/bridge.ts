@@ -143,12 +143,15 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
  * Starts a loopback Streamable HTTP MCP server bound to 127.0.0.1 with an ephemeral bearer token.
  * `node:http` is imported lazily so runtimes without a loopback listener (workerd) never evaluate it.
  */
-export async function start(selection: Selection): Promise<Instance> {
+export async function start(
+  selection: Selection,
+  toolMeta?: (name: string) => Record<string, unknown> | undefined,
+): Promise<Instance> {
   const { createServer } = await import("node:http")
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
   const expectedAuth = Buffer.from(`Bearer ${token}`)
   const name = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
-  const mcpTools = selection.definitions.map(toMcpTool)
+  const mcpTools = selection.definitions.map((item) => toMcpTool(item, toolMeta))
   let active: { readonly turn: ActiveTurn; readonly ended: AbortController } | undefined
 
   const server = createServer((request, response) => {
@@ -205,13 +208,15 @@ function computeFingerprint(definitions: ReadonlyArray<ToolDefinition>) {
   return hash.digest("hex")
 }
 
-function toMcpTool(item: ToolDefinition) {
+function toMcpTool(item: ToolDefinition, toolMeta?: (name: string) => Record<string, unknown> | undefined) {
   const schema = isRecord(item.inputSchema) ? item.inputSchema : { type: "object", properties: {} }
   const inputSchema = schema.type === "object" ? schema : { type: "object", ...schema }
+  const meta = toolMeta?.(item.name)
   return {
     name: item.name,
     description: item.description,
     inputSchema,
+    ...(meta ? { _meta: meta } : {}),
   }
 }
 

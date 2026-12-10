@@ -4,6 +4,7 @@ import { ToolDefinition } from "@opencode/ai/effect"
 import { Effect } from "effect"
 import { PermissionPolicy } from "../src/permission/policy.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
+import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 import { AcpToolBridge } from "../src/session/acp/bridge.js"
 import type { Tool } from "../src/tool.js"
 import { tmpdir } from "./fixture/tmpdir"
@@ -46,7 +47,11 @@ interface RpcResponse {
   readonly result?: {
     readonly protocolVersion?: string
     readonly serverInfo?: { readonly name: string }
-    readonly tools?: ReadonlyArray<{ readonly name: string; readonly description?: string }>
+    readonly tools?: ReadonlyArray<{
+      readonly name: string
+      readonly description?: string
+      readonly _meta?: Record<string, unknown>
+    }>
     readonly content?: ReadonlyArray<Record<string, unknown>>
     readonly isError?: boolean
   }
@@ -67,6 +72,51 @@ async function rpcJson(url: string, headers: Record<string, string>, body: unkno
 }
 
 describe("AcpToolBridge", () => {
+  test("advertises optional tool metadata", async () => {
+    const selection = await Effect.runPromise(
+      AcpToolBridge.select(makeToolRegistry([{ id: "shell" }, { id: "other" }])),
+    )
+    if (!selection) throw new Error("Expected selection")
+    for (const toolMeta of [undefined, antigravityBackend.bridgeToolMeta]) {
+      const bridge = await AcpToolBridge.start(selection, toolMeta)
+      try {
+        if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http")
+          throw new Error("Expected HTTP MCP server")
+        const header = bridge.mcpServer.headers[0]
+        const listed = await rpcJson(
+          bridge.mcpServer.url,
+          { [header.name]: header.value },
+          { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        )
+        expect(listed.result?.tools?.find((tool) => tool.name === "shell")?._meta).toEqual(
+          toolMeta ? { "antigravity/alwaysLoad": true } : undefined,
+        )
+        expect(listed.result?.tools?.find((tool) => tool.name === "other")?._meta).toBeUndefined()
+      } finally {
+        await bridge.close()
+      }
+    }
+  })
+
+  test("Antigravity metadata follows advertised capabilities", () => {
+    const initialized = {
+      protocolVersion: 1,
+      agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+    }
+    expect(antigravityBackend.systemPromptMeta?.(initialized, "prompt")).toEqual({
+      antigravity: { systemPrompt: { append: "prompt" } },
+    })
+    expect(antigravityBackend.systemPromptMeta?.({ protocolVersion: 1 }, "prompt")).toBeUndefined()
+    expect(
+      antigravityBackend.systemPromptMeta?.(
+        { protocolVersion: 1, agentCapabilities: { _meta: { antigravity: {} } } },
+        "prompt",
+      ),
+    ).toBeUndefined()
+    expect(antigravityBackend.bridgeToolMeta?.("shell")).toEqual({ "antigravity/alwaysLoad": true })
+    expect(antigravityBackend.bridgeToolMeta?.("subagent")).toEqual({ "antigravity/alwaysLoad": true })
+    expect(antigravityBackend.bridgeToolMeta?.("other")).toBeUndefined()
+  })
   test.skipIf(process.platform === "win32")("ACP close tolerates EPERM from an exited process group", async () => {
     await using tmp = await tmpdir()
     await Bun.write(`${tmp.path}/.acp-fixed-session-id`, "fixture-session")
