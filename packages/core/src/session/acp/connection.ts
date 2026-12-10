@@ -133,6 +133,7 @@ export async function connect(
       close,
       closed: Promise.race([connection.closed, reaped]),
       session,
+      mcpServers: servers.map((server) => server.name),
       image: initialized.agentCapabilities?.promptCapabilities?.image === true,
       prompt: (prompt: Parameters<typeof connection.prompt>[0]["prompt"], written?: () => void) => {
         promptWritten = written

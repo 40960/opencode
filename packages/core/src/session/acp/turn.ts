@@ -32,6 +32,7 @@ import { LocationServiceMap } from "../../location-service-map.js"
 import type { PermissionPolicy } from "../../permission/policy.js"
 import { ToolOutput } from "../../tool-output.js"
 import { AcpToolBridge } from "./bridge.js"
+import { McpInstructions } from "../../mcp/instructions.js"
 import { generateTitle } from "./title.js"
 
 export { generateTitle } from "./title.js"
@@ -160,6 +161,7 @@ export const make = Effect.gen(function* () {
   const store = yield* SessionStore.Service
   const kv = yield* KV.Service
   const toolRegistry = yield* Effect.serviceOption(Tool.Service)
+  const mcpInstructionsService = yield* Effect.serviceOption(McpInstructions.Service)
   const toolOutput = yield* Effect.serviceOption(ToolOutput.Service)
   const location = yield* Location.Service
   const self = LocationServiceMap.canonical(
@@ -327,6 +329,13 @@ export const make = Effect.gen(function* () {
     const bridgeSelection = Option.isSome(toolRegistry)
       ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy)
       : undefined
+    const mcpInstructions =
+      bridgeSelection && Option.isSome(mcpInstructionsService)
+        ? yield* mcpInstructionsService.value.render({
+            definitions: bridgeSelection.definitions,
+            codeModeCatalog: bridgeSelection.snapshot.codeModeCatalog,
+          })
+        : undefined
     const context = yield* Effect.context<never>()
     const runEffect = Effect.runPromiseWith(context)
     const trace =
@@ -344,7 +353,12 @@ export const make = Effect.gen(function* () {
     const writes = orderedWrites()
     const enqueue = (effect: Effect.Effect<unknown>) => writes.enqueue(() => runEffect(effect))
     let task:
-      | Promise<{ peer: Peer; response: Awaited<ReturnType<Peer["prompt"]>>; usageUpdate?: UsageSnapshot }>
+      | Promise<{
+          peer: Peer
+          response: Awaited<ReturnType<Peer["prompt"]>>
+          usageUpdate?: UsageSnapshot
+          mcpInstructions?: string
+        }>
       | undefined
     let produced = false
 
@@ -501,9 +515,19 @@ export const make = Effect.gen(function* () {
                 }
                 try {
                   signal.throwIfAborted()
+                  const offered = selectedOwner.bridge && peer.mcpServers.includes(selectedOwner.bridge.name)
+                  const current = offered ? mcpInstructions : undefined
+                  const recordedMcp = current === undefined ? undefined : fingerprint([current])
+                  const sendMcp =
+                    current !== undefined && (offset === 0 || saved?.value.mcpInstructions !== recordedMcp)
+                      ? current
+                      : current === undefined && offset > 0 && saved?.value.mcpInstructions !== undefined
+                        ? McpInstructions.REMOVED
+                        : undefined
                   const prompt = content(input.prior.slice(offset), input.current, input.model, peer.image, {
                     backendID: input.backend.id,
                     instructions: offset === 0 ? input.instructions : undefined,
+                    mcpInstructions: sendMcp,
                     agentSystem: input.agentSystem,
                   })
                   if (trace) {
@@ -527,7 +551,7 @@ export const make = Effect.gen(function* () {
                   if (response.stopReason === "cancelled") throw new Error("ACP agent cancelled the turn")
                   turn.end()
                   await writes.drain()
-                  return { peer, response, usageUpdate }
+                  return { peer, response, usageUpdate, mcpInstructions: recordedMcp }
                 } finally {
                   stopListening()
                   selectedOwner.bridge?.unbind()
@@ -578,7 +602,7 @@ export const make = Effect.gen(function* () {
           if (aborted) return yield* Effect.interrupt
           return yield* new StepFailedError({ error })
         }
-        const { peer, response, usageUpdate } = result.value
+        const { peer, response, usageUpdate, mcpInstructions: recordedMcp } = result.value
         yield* publisher.failUnsettledTools({
           type: "tool.result-missing",
           message: "ACP tool returned no terminal update",
@@ -626,6 +650,7 @@ export const make = Effect.gen(function* () {
                     cursor: assistantMessageID,
                     prefix: fingerprint([...input.prior, ...input.current]),
                     reply: fingerprint(recorded.content),
+                    ...(recordedMcp === undefined ? {} : { mcpInstructions: recordedMcp }),
                     ...(usageUpdate ? { contextSize: usageUpdate.size, contextUsed: usageUpdate.used } : {}),
                   }
                 : undefined,

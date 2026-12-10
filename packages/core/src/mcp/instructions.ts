@@ -9,6 +9,8 @@ import { normalizedName } from "../tool/runtime.js"
 import { Mcp } from "./index.js"
 import { Instructions } from "../instructions/index.js"
 
+export const REMOVED = "MCP server instructions are no longer available."
+
 const Summary = Schema.Struct({
   server: Schema.String,
   instructions: Schema.String,
@@ -57,6 +59,7 @@ function catalogPaths(
 export interface Interface {
   /** Lists instructions for MCP servers that have at least one tool in the Session's tool snapshot. */
   readonly load: (tools: Pick<Tool.Snapshot, "definitions" | "codeModeCatalog">) => Effect.Effect<Instructions.List>
+  readonly render: (tools: Pick<Tool.Snapshot, "definitions" | "codeModeCatalog">) => Effect.Effect<string | undefined>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/McpInstructions") {}
@@ -65,41 +68,47 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const mcp = yield* Mcp.Service
-
+    const visible = Effect.fn("McpInstructions.visible")(function* (
+      snapshot: Pick<Tool.Snapshot, "definitions" | "codeModeCatalog">,
+    ) {
+      const [instructions, tools] = yield* Effect.all([mcp.instructions(), mcp.tools()], {
+        concurrency: "unbounded",
+      })
+      const direct = new Set(snapshot.definitions.map((tool) => tool.name))
+      const codemode = new Set(snapshot.codeModeCatalog ? catalogPaths(snapshot.codeModeCatalog.tools) : [])
+      // Instructions are useful only when this Session can reach at least one server tool.
+      return instructions
+        .flatMap((item) => {
+          const namespace = McpTool.namespace(item.server)
+          const owned = tools.filter((tool) => tool.server === item.server)
+          const inCodeMode = owned.some((tool) => codemode.has(`${namespace}.${normalizedName({ name: tool.name })}`))
+          const inDirect = owned.some((tool) => direct.has(McpTool.name(item.server, tool.name)))
+          if (!inCodeMode && !inDirect) return []
+          return [
+            inCodeMode
+              ? { server: item.server, instructions: item.instructions }
+              : { server: item.server, instructions: item.instructions, codemode: false as const },
+          ]
+        })
+        .toSorted((a, b) => a.server.localeCompare(b.server))
+    })
     return Service.of({
       load: Effect.fn("McpInstructions.load")(function* (snapshot) {
-        const source = (value: ReadonlyArray<Summary> | Instructions.Removed) =>
-          Instructions.make<ReadonlyArray<Summary>>({
-            key: Instructions.Key.make("core/mcp-guidance"),
-            codec: Schema.toCodecJson(Schema.Array(Summary)),
-            read: Effect.succeed(value),
-            render: {
-              initial: render,
-              changed: update,
-              removed: () => "MCP server instructions are no longer available.",
-            },
-          })
-        const [instructions, tools] = yield* Effect.all([mcp.instructions(), mcp.tools()], {
-          concurrency: "unbounded",
+        const servers = yield* visible(snapshot)
+        return Instructions.make<ReadonlyArray<Summary>>({
+          key: Instructions.Key.make("core/mcp-guidance"),
+          codec: Schema.toCodecJson(Schema.Array(Summary)),
+          read: Effect.succeed(servers.length === 0 ? Instructions.removed : servers),
+          render: {
+            initial: render,
+            changed: update,
+            removed: () => REMOVED,
+          },
         })
-        const direct = new Set(snapshot.definitions.map((tool) => tool.name))
-        const codemode = new Set(snapshot.codeModeCatalog ? catalogPaths(snapshot.codeModeCatalog.tools) : [])
-        // Instructions are useful only when this Session can reach at least one server tool.
-        const visible = instructions
-          .flatMap((item) => {
-            const namespace = McpTool.namespace(item.server)
-            const owned = tools.filter((tool) => tool.server === item.server)
-            const inCodeMode = owned.some((tool) => codemode.has(`${namespace}.${normalizedName({ name: tool.name })}`))
-            const inDirect = owned.some((tool) => direct.has(McpTool.name(item.server, tool.name)))
-            if (!inCodeMode && !inDirect) return []
-            return [
-              inCodeMode
-                ? { server: item.server, instructions: item.instructions }
-                : { server: item.server, instructions: item.instructions, codemode: false as const },
-            ]
-          })
-          .toSorted((a, b) => a.server.localeCompare(b.server))
-        return source(visible.length === 0 ? Instructions.removed : visible)
+      }),
+      render: Effect.fn("McpInstructions.render")(function* (snapshot) {
+        const servers = yield* visible(snapshot)
+        return servers.length ? render(servers) : undefined
       }),
     })
   }),

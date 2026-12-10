@@ -498,17 +498,30 @@ test("switches providers through the session API and preserves ACP context", () 
         message.type === "assistant"
           ? message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
           : ""
+      const transcript = (sessionId: string) =>
+        Effect.promise(async () =>
+          Schema.decodeUnknownSync(Schema.Array(Schema.String))(
+            (await Bun.file(path.join(tmp.path, `.acp-fixture-${sessionId}.json`)).json()).transcript,
+          ),
+        )
 
       yield* call(`${guardedRoot}/prompt`, { text: `bridge case:${JSON.stringify({ tool: "fixture_echo" })}` })
-      const bridgeReply = reply(yield* settled())
+      const bridgeFirst = yield* settled()
+      const bridgeReply = reply(bridgeFirst)
+      const bridgeNative = bridgeFirst.type === "assistant" ? bridgeFirst.native?.acp : undefined
+      if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(bridgeNative)) throw new Error("No ACP checkpoint")
+      const bridgeTranscript = () => transcript(bridgeNative.sessionId)
+      expect((yield* bridgeTranscript()).at(-1)).toContain("Fixture instructions: echo returns fixture-result.")
+      expect((yield* bridgeTranscript()).at(-1)).not.toContain("through `execute`")
       expect(bridgeReply).toContain("bridge:true:")
-      expect(bridgeReply).toContain("fixture-result")
+      expect(bridgeReply.slice(bridgeReply.lastIndexOf("bridge:true:"))).toContain("fixture-result")
       const invocations = () => Effect.promise(() => Bun.file(path.join(tmp.path, ".acp-mcp-calls")).text())
       expect(yield* invocations()).toBe("called\n")
       for (const test of [{ tool: "fixture_echo", wrong: true }, { tool: "not_advertised" }]) {
         yield* call(`${guardedRoot}/prompt`, { text: `bridge case:${JSON.stringify(test)}` })
         expect(reply(yield* settled())).toEndWith("bridge:false")
         expect(yield* invocations()).toBe("called\n")
+        expect((yield* bridgeTranscript()).at(-1)).not.toContain("<mcp_instructions>")
       }
 
       const bridgeGuarded = yield* call<{ id: string }>("/api/session", {
@@ -533,7 +546,7 @@ test("switches providers through the session API and preserves ACP context", () 
         const messages = yield* call<SessionMessage.Info[]>(`${bridgeRoot}/message?order=asc&limit=200`)
         const message = messages.findLast((item) => item.type === "assistant")
         if (!message) throw new Error("No assistant message")
-        const outcome = reply(message)
+        const outcome = reply(message).slice(reply(message).lastIndexOf("bridge:true:"))
         expect(outcome).toContain("bridge:true:")
         if (decision === "once") expect(outcome).toContain("fixture-result")
         else {
@@ -557,8 +570,93 @@ test("switches providers through the session API and preserves ACP context", () 
       const codeReply = codeMessages.findLast((item) => item.type === "assistant")
       if (!codeReply) throw new Error("No assistant message")
       expect(reply(codeReply)).toContain("bridge:true:")
-      expect(reply(codeReply)).toContain("fixture-result")
+      expect(reply(codeReply).slice(reply(codeReply).lastIndexOf("bridge:true:"))).toContain("fixture-result")
       expect(yield* invocations()).toBe("called\ncalled\ncalled\n")
+      const codeNative = codeReply.type === "assistant" ? codeReply.native?.acp : undefined
+      if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(codeNative)) throw new Error("No ACP checkpoint")
+      const codeTranscript = yield* transcript(codeNative.sessionId)
+      expect(codeTranscript.at(-1)).toContain("through `execute`")
+
+      const migration = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        permissions: [
+          { action: "execute", resource: "*", effect: "deny" },
+          { action: "fixture_echo", resource: "*", effect: "deny" },
+        ],
+      })
+      const migrationRoot = `/api/session/${migration.id}`
+      yield* call(`${migrationRoot}/model`, { model: { providerID: "antigravity", id: "gemini-one" } })
+      const migrationPrompt = (text: string) =>
+        call(`${migrationRoot}/prompt`, { text }).pipe(
+          Effect.andThen(call(`/api/experimental/session/${migration.id}/wait`, {})),
+        )
+      yield* migrationPrompt("before bridge")
+      const migrationMessages = () => call<SessionMessage.Info[]>(`${migrationRoot}/message?order=asc&limit=200`)
+      const first = (yield* migrationMessages()).findLast((item) => item.type === "assistant")
+      const migrationNative = first?.type === "assistant" ? first.native?.acp : undefined
+      if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(migrationNative)) throw new Error("No ACP checkpoint")
+      expect(migrationNative).not.toHaveProperty("mcpInstructions")
+      const migrationTranscript = () => transcript(migrationNative.sessionId)
+      expect((yield* migrationTranscript()).at(-1)).not.toContain("<mcp_instructions>")
+      yield* call(
+        migrationRoot,
+        {
+          permissions: [{ action: "execute", resource: "*", effect: "deny" }],
+        },
+        "PATCH",
+      )
+      yield* migrationPrompt("after bridge")
+      expect((yield* migrationTranscript()).at(-1)).toContain("Fixture instructions: echo returns fixture-result.")
+      const migrationResumed = (yield* migrationMessages()).findLast((item) => item.type === "assistant")
+      expect(migrationResumed?.native?.acp).toMatchObject({
+        sessionId: migrationNative.sessionId,
+        mcpInstructions: expect.any(String),
+      })
+      yield* migrationPrompt("after bridge again")
+      expect((yield* migrationTranscript()).at(-1)).not.toContain("<mcp_instructions>")
+      yield* call(migrationRoot, { permissions: [] }, "PATCH")
+      yield* migrationPrompt("after Code Mode")
+      expect((yield* migrationTranscript()).at(-1)).toContain("through `execute`")
+      yield* migrationPrompt("after Code Mode again")
+      expect((yield* migrationTranscript()).at(-1)).not.toContain("<mcp_instructions>")
+      yield* call(
+        migrationRoot,
+        {
+          permissions: [
+            { action: "execute", resource: "*", effect: "deny" },
+            { action: "fixture_echo", resource: "*", effect: "deny" },
+          ],
+        },
+        "PATCH",
+      )
+      yield* migrationPrompt("instructions removed")
+      expect((yield* migrationTranscript()).at(-1)).toContain("MCP server instructions are no longer available.")
+      expect((yield* migrationTranscript()).at(-1)).toContain(
+        "These MCP server instructions apply to the tools OpenCode provides in this session.",
+      )
+      const removed = (yield* migrationMessages()).findLast((item) => item.type === "assistant")
+      expect(removed?.native?.acp).not.toHaveProperty("mcpInstructions")
+      yield* migrationPrompt("instructions still removed")
+      const afterRemoval = (yield* migrationTranscript()).at(-1)
+      expect(afterRemoval).not.toContain("MCP server instructions are no longer available.")
+      expect(afterRemoval).not.toContain("<mcp_instructions>")
+      expect(afterRemoval).not.toContain("These MCP server instructions apply to the tools OpenCode provides")
+
+      const noMcp = path.join(tmp.path, ".acp-fixture-no-mcp")
+      yield* Effect.promise(() => Bun.write(noMcp, "1"))
+      const noHttpSession = yield* call<{ id: string }>("/api/session", { location: { directory: tmp.path } })
+      const unsupportedRoot = `/api/session/${noHttpSession.id}`
+      yield* call(`${unsupportedRoot}/model`, { model: { providerID: "antigravity", id: "gemini-one" } })
+      yield* call(`${unsupportedRoot}/prompt`, { text: "without HTTP MCP" })
+      yield* call(`/api/experimental/session/${noHttpSession.id}/wait`, {})
+      const unsupportedMessages = yield* call<SessionMessage.Info[]>(`${unsupportedRoot}/message?order=asc&limit=200`)
+      const unsupportedReply = unsupportedMessages.findLast((item) => item.type === "assistant")
+      const unsupportedNative = unsupportedReply?.type === "assistant" ? unsupportedReply.native?.acp : undefined
+      if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(unsupportedNative))
+        throw new Error("No ACP checkpoint")
+      const unsupportedTranscript = yield* transcript(unsupportedNative.sessionId)
+      expect(unsupportedTranscript.at(-1)).not.toContain("<mcp_instructions>")
+      yield* Effect.promise(() => fs.unlink(noMcp))
 
       yield* ask({ toolCallId: "allowed", kind: "execute", rawInput: { CommandLine: "git status" } })
       expect(reply(yield* settled())).toEndWith("permission:true")

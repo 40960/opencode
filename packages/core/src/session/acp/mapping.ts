@@ -16,6 +16,7 @@ export const Checkpoint = Schema.Struct({
   prefix: Schema.String,
   reply: Schema.String,
   cursor: Schema.String,
+  mcpInstructions: Schema.optionalKey(Schema.String),
 })
 
 export const backendOf = (message: SessionMessage.Assistant) => {
