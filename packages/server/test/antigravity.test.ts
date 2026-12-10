@@ -1015,21 +1015,40 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(oldBridge).toMatch(/^opencode-[0-9a-f]{8}$/)
       yield* migrationPrompt("after bridge again")
       expect((yield* migrationTranscript()).at(-1)).not.toContain("<mcp_instructions>")
-      yield* call(migrationRoot, { permissions: [] }, "PATCH")
+      const migrationNoDiscover = path.join(tmp.path, ".acp-fixture-no-discover")
+      yield* Effect.promise(() => Bun.write(migrationNoDiscover, "1"))
+      yield* call(migrationRoot, { permissions: [{ action: "shell", resource: "*", effect: "ask" }] }, "PATCH")
       yield* migrationPrompt("after Code Mode")
       expect((yield* migrationTranscript()).at(-1)).toContain("through `execute`")
-      yield* migrationPrompt("after Code Mode again")
-      expect((yield* migrationTranscript()).at(-1)).not.toContain("<mcp_instructions>")
-      expect((yield* migrationState()).bridgeName).not.toBe(oldBridge)
-      yield* migrationPrompt(`permission case:${JSON.stringify({
+      const replacementState = yield* migrationState()
+      expect(replacementState.bridgeName).not.toBe(oldBridge)
+      expect(replacementState.sessionMeta.antigravity.systemPrompt.append).toContain("OpenCode's `shell` tool")
+      const migrationShellCall = {
         toolCallId: "replacement-shell",
         kind: "execute",
         title: "echo hi",
         rawInput: { CommandLine: "echo hi" },
-      })}`)
+      }
+      const migrationPending = () =>
+        call<{ id: string; action: string }[]>(`${migrationRoot}/permission`).pipe(
+          Effect.flatMap((data) => (data[0] ? Effect.succeed(data[0]) : Effect.fail("waiting for shell permission"))),
+          Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+        )
+      yield* call(`${migrationRoot}/prompt`, { text: `permission case:${JSON.stringify(migrationShellCall)}` })
+      const beforeDiscovery = yield* migrationPending()
+      expect(beforeDiscovery.action).toBe("shell")
+      yield* call(`${migrationRoot}/permission/${beforeDiscovery.id}/reply`, { decision: "reject" })
+      yield* call(`/api/experimental/session/${migration.id}/wait`, {})
+      yield* Effect.promise(() => fs.unlink(migrationNoDiscover))
+      yield* migrationPrompt("inspect bridged subagents")
+      yield* migrationPrompt("after Code Mode again")
+      expect((yield* migrationTranscript()).at(-1)).not.toContain("<mcp_instructions>")
+      expect((yield* migrationState()).bridgeName).not.toBe(oldBridge)
+      yield* migrationPrompt(`permission case:${JSON.stringify(migrationShellCall)}`)
       const migrationShell = (yield* migrationMessages()).findLast((item) => item.type === "assistant")
       if (!migrationShell) throw new Error("No replacement bridge shell reply")
       expect(reply(migrationShell)).toEndWith("permission:false")
+      expect(yield* call(`${migrationRoot}/permission`)).toEqual([])
       yield* migrationPrompt(`permission case:${JSON.stringify({
         toolCallId: "old-bridge",
         name: `mcp_${oldBridge}_shell`,
@@ -1061,6 +1080,38 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(afterRemoval).not.toContain("MCP server instructions are no longer available.")
       expect(afterRemoval).not.toContain("<mcp_instructions>")
       expect(afterRemoval).not.toContain("These MCP server instructions apply to the tools OpenCode provides")
+      const holdPermission = path.join(tmp.path, ".acp-fixture-hold-permission")
+      const permissionWaiting = path.join(tmp.path, ".acp-fixture-permission-waiting")
+      yield* Effect.promise(() => Bun.write(holdPermission, "1"))
+      yield* call(
+        migrationRoot,
+        { permissions: [{ action: "shell", resource: "*", effect: "deny" }] },
+        "PATCH",
+      )
+      yield* migrationPrompt("inspect bridged subagents")
+      const shellRemovedList = (yield* migrationMessages()).findLast((item) => item.type === "assistant")
+      if (!shellRemovedList) throw new Error("No replacement bridge tool list")
+      expect(reply(shellRemovedList)).toContain("bridge-tools:")
+      expect(reply(shellRemovedList)).toContain('"name":"subagent"')
+      expect(reply(shellRemovedList)).not.toContain('"name":"shell"')
+      yield* call(`${migrationRoot}/prompt`, { text: `permission case:${JSON.stringify(migrationShellCall)}` })
+      yield* Effect.promise(() => Bun.file(permissionWaiting).exists()).pipe(
+        Effect.filterOrFail((exists) => exists, () => "waiting for fixture permission"),
+        Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+      )
+      const withoutShell = yield* migrationState()
+      expect(withoutShell.sessionMeta.antigravity.systemPrompt.append).not.toContain("OpenCode's `shell` tool")
+      yield* call(
+        migrationRoot,
+        { permissions: [{ action: "shell", resource: "*", effect: "ask" }] },
+        "PATCH",
+      )
+      yield* Effect.promise(() => fs.unlink(holdPermission))
+      const removedShellPermission = yield* migrationPending()
+      expect(removedShellPermission.action).toBe("shell")
+      yield* call(`${migrationRoot}/permission/${removedShellPermission.id}/reply`, { decision: "reject" })
+      yield* call(`/api/experimental/session/${migration.id}/wait`, {})
+      yield* Effect.promise(() => fs.unlink(permissionWaiting))
       yield* Effect.promise(() => fs.unlink(migrationPromptCapability))
 
       const noMcp = path.join(tmp.path, ".acp-fixture-no-mcp")

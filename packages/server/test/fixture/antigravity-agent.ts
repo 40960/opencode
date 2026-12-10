@@ -364,6 +364,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (input.includes("permission case:")) {
         // The request's tool call is the JSON after the marker, so a test can probe any permission mapping.
         const toolCall = JSON.parse(input.slice(input.lastIndexOf("permission case:") + "permission case:".length))
+        if (await Bun.file(".acp-fixture-hold-permission").exists()) {
+          await Bun.write(".acp-fixture-permission-waiting", "1")
+          while (await Bun.file(".acp-fixture-hold-permission").exists()) await Bun.sleep(10)
+        }
         permission = request.id
         permissionTool = toolCall.toolCallId
         send({

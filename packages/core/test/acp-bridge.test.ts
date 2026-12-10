@@ -391,6 +391,18 @@ describe("AcpToolBridge", () => {
       expect(bridge.listed()).toBe(false)
       expect((await rpc(url, {}, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(401)
       expect(bridge.listed()).toBe(false)
+      for (const invalid of [
+        { id: {} },
+        { id: [] },
+        { id: true },
+        { id: null },
+        { id: 1, params: [] },
+        { id: 1, params: null },
+      ]) {
+        const response = await rpc(url, auth, { jsonrpc: "2.0", method: "tools/list", ...invalid })
+        expect(response.status).toBe(200)
+        expect(bridge.listed()).toBe(false)
+      }
       expect((await rpc(url, {}, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(401)
       expect((await rpc(url, { Authorization: "Bearer wrong" }, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(
         401,

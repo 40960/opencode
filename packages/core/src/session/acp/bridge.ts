@@ -367,7 +367,11 @@ async function handleRequest(
 
   if (parsed.method === "tools/list") {
     writeJson(response, 200, { jsonrpc: "2.0", id, result: { tools: mcpTools } })
-    onList()
+    if (
+      (typeof id === "string" || (typeof id === "number" && Number.isFinite(id))) &&
+      (parsed.params === undefined || isRecord(parsed.params))
+    )
+      onList()
     return
   }
 
