@@ -53,6 +53,7 @@ type Input = {
   readonly agentSystem?: string
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly delegation?: { readonly tools: Tool.Snapshot; readonly execute: AcpDelegation.Executor }
+  readonly onDelegationDecline?: Effect.Effect<void>
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
 }
@@ -385,6 +386,7 @@ export const make = Effect.gen(function* () {
             )
         : undefined
     const writes = orderedWrites()
+    const declined = new AbortController()
     const enqueue = (effect: Effect.Effect<unknown>) => writes.enqueue(() => runEffect(effect))
     let task:
       | Promise<{
@@ -411,7 +413,7 @@ export const make = Effect.gen(function* () {
             try: (interrupt) => {
               // Interactive ACP turns run multi-step tool loops and wait on user permissions, so they have
               // no wall-clock cap; user cancellation and child-process exit remain the terminal bounds.
-              const signal = AbortSignal.any([interrupt, writes.signal])
+              const signal = AbortSignal.any([interrupt, writes.signal, declined.signal])
               task = (async () => {
                 if (input.unavailable) throw new Error(input.unavailable)
                 const tools = await input.backend.loadTools()
@@ -490,7 +492,7 @@ export const make = Effect.gen(function* () {
                   },
                 )
                 selectedOwner.client.sessionUpdate = ({ sessionId, update }) => {
-                  if (sessionId !== peer.sessionId) return
+                  if (sessionId !== peer.sessionId || declined.signal.aborted) return
                   const kind = update.sessionUpdate
                   if (kind === "usage_update") {
                     // ACP attaches no model or request to usage_update, so a setup or resume
@@ -553,6 +555,7 @@ export const make = Effect.gen(function* () {
                                 assistantMessageID,
                                 tools: delegation.tools,
                                 publisher,
+                                onDecline: () => declined.abort(),
                               },
                               name,
                               args,
@@ -641,6 +644,7 @@ export const make = Effect.gen(function* () {
                   await endDelegation()
                   turn.end()
                   await writes.drain()
+                  declined.signal.throwIfAborted()
                   return { peer, response, usageUpdate, mcpInstructions: recordedMcp }
                 } finally {
                   stopListening()
@@ -665,7 +669,7 @@ export const make = Effect.gen(function* () {
           }),
         ).pipe(Effect.exit)
         if (Exit.isFailure(result)) {
-          trace?.(Exit.hasInterrupts(result) ? "interrupted" : "failed")
+          trace?.(Exit.hasInterrupts(result) || declined.signal.aborted ? "interrupted" : "failed")
           yield* Effect.promise(async () => {
             await task?.catch(() => {})
             await remove(input.sessionID)
@@ -682,14 +686,17 @@ export const make = Effect.gen(function* () {
               : yield* snapshots.files({ from: start, to: end }).pipe(Effect.orElseSucceed(() => undefined))
             : undefined
         if (Exit.isFailure(result)) {
-          const aborted = Exit.hasInterrupts(result)
+          const aborted = Exit.hasInterrupts(result) || declined.signal.aborted
           const error = aborted
             ? ({ type: "aborted", message: "ACP turn interrupted" } as const)
             : ({ type: "unknown", message: `${input.backend.name}: ${causeMessage(result.cause)}` } as const)
           yield* publisher.failUnsettledTools(error)
           yield* publisher.failAssistant(error)
           yield* publisher.publishStepFailure({ native: { acpBackend: input.backend.id }, snapshot: end, files })
-          if (aborted) return yield* Effect.interrupt
+          if (aborted) {
+            if (declined.signal.aborted && input.onDelegationDecline) yield* input.onDelegationDecline
+            return yield* Effect.interrupt
+          }
           return yield* new StepFailedError({ error })
         }
         const { peer, response, usageUpdate, mcpInstructions: recordedMcp } = result.value

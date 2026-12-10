@@ -21,6 +21,7 @@ import { Event } from "@opencode/schema/job"
 import type { Info as JobInfo } from "@opencode/schema/job"
 import { Bus } from "./bus.js"
 import { Database } from "./database/database.js"
+import { KeyedMutex } from "./effect/keyed-mutex.js"
 import { JobList } from "./job/list.js"
 import { type Recovery, RecoverySchema } from "./job/recovery.js"
 import { JobTable } from "./job/sql.js"
@@ -139,6 +140,7 @@ export type StartInput = {
   title?: string
   metadata?: Record<string, unknown>
   recovery?: Recovery
+  /** For subagents this reattaches a specific durable round, never creates that round anew. */
   notificationID?: SessionMessage.ID
   background?: boolean
   run: Effect.Effect<string, unknown>
@@ -182,6 +184,11 @@ export interface Interface {
   /** With `quiet`, like a quiet `cancel` for each job: none of them sends a notice. */
   readonly cancelSession: (sessionID: SessionSchema.ID, options?: { readonly quiet?: boolean }) => Effect.Effect<Info[]>
   readonly pendingBackground: Effect.Effect<readonly Background[]>
+  readonly withSubagentFollowUp: <A, E>(childID: SessionSchema.ID, effect: Effect.Effect<A, E>) => Effect.Effect<A, E>
+  readonly subagentFollowUpBlock: (
+    parentID: SessionSchema.ID,
+    childID: SessionSchema.ID,
+  ) => Effect.Effect<"recovering" | "settling" | undefined>
   /** Checks whether an exact subagent round is still in the durable job outbox. */
   readonly hasSubagentRound: (
     parentID: SessionSchema.ID,
@@ -266,6 +273,7 @@ export const make = Effect.gen(function* () {
     scope: yield* Scope.Scope,
   }
   const bus = Option.getOrUndefined(yield* Effect.serviceOption(Bus.Service))
+  const followUps = KeyedMutex.makeUnsafe<string>()
 
   // Clients follow listed jobs through this instead of polling the list.
   const updated = (listed: JobInfo | undefined) =>
@@ -398,6 +406,41 @@ export const make = Effect.gen(function* () {
             if (existing?.info.status === "running" && !existing.settling) {
               return [{ info: snapshot(existing) }, jobs]
             }
+            const recovery = input.recovery?.kind === "subagent" ? input.recovery : undefined
+            const reattaching = recovery && input.notificationID
+            if (reattaching && recovery) {
+              // Startup enumerates candidates before resuming them. A cancel, report or another
+              // recovery can retire this marker in the meantime; never resurrect the old round.
+              const row = yield* db
+                .select({ status: JobTable.status })
+                .from(JobTable)
+                .where(
+                  and(
+                    eq(JobTable.notification_id, reattaching),
+                    eq(JobTable.session_id, recovery.parentSessionID),
+                    eq(JobTable.child_session_id, recovery.childSessionID),
+                    eq(JobTable.kind, "subagent"),
+                  ),
+                )
+                .get()
+                .pipe(Effect.orDie)
+              if (existing?.info.notificationID === reattaching || row?.status !== "running") {
+                return [
+                  {
+                    info: existing
+                      ? snapshot(existing)
+                      : {
+                          id: input.id,
+                          type: input.type,
+                          title: input.title,
+                          status: "cancelled",
+                          started_at,
+                        },
+                  },
+                  jobs,
+                ]
+              }
+            }
             const scope = yield* Scope.fork(state.scope, "parallel")
             // Closing the registry interrupts the work without settling it; interrupt its observers too.
             yield* Scope.addFinalizer(scope, Deferred.interrupt(done))
@@ -428,7 +471,7 @@ export const make = Effect.gen(function* () {
             }
             // Background work becomes durable before its run is forked, so no drain can observe
             // an unmarked period.
-            if (job.isBackgrounded) yield* persistBackground(job)
+            if (job.isBackgrounded && !reattaching) yield* persistBackground(job)
             return [{ info: snapshot(job), job }, new Map(jobs).set(input.id, job)]
           }),
         )
@@ -673,6 +716,33 @@ export const make = Effect.gen(function* () {
     )
   }).pipe(Effect.withSpan("Job.pendingBackground"))
 
+  const subagentFollowUpBlock: Interface["subagentFollowUpBlock"] = Effect.fn("Job.subagentFollowUpBlock")(
+    (parentID, childID) =>
+      // Compare the durable marker and the in-memory registration under the same lock that rehydrates it.
+      SynchronizedRef.modifyEffect(state.jobs, (jobs) =>
+        Effect.gen(function* () {
+          const current = jobs.get(childID)
+          const rows = yield* db
+            .select({ id: JobTable.notification_id })
+            .from(JobTable)
+            .where(
+              and(
+                eq(JobTable.session_id, parentID),
+                eq(JobTable.child_session_id, childID),
+                eq(JobTable.kind, "subagent"),
+                eq(JobTable.status, "running"),
+              ),
+            )
+            .all()
+            .pipe(Effect.orDie)
+          if (rows.some(({ id }) => current?.info.notificationID !== id)) return ["recovering", jobs] as const
+          if (rows.length > 0 && (current?.settling || current?.info.status !== "running"))
+            return ["settling", jobs] as const
+          return [undefined, jobs] as const
+        }),
+      ),
+  )
+
   const hasSubagentRound: Interface["hasSubagentRound"] = Effect.fn("Job.hasSubagentRound")(
     function* (parentID, childID, notificationID) {
       const row = yield* db
@@ -789,6 +859,9 @@ export const make = Effect.gen(function* () {
         ]
       })
     },
+    // Once an ACP follow-up passes its durable-round check, admission and job
+    // registration finish before settlement can mark that round as closing.
+    (effect, id) => followUps.withLock(id)(effect),
   )
 
   // Called from inside Bus.publish's BEGIN IMMEDIATE commit callback: pure SQL only, never state.jobs.
@@ -826,6 +899,8 @@ export const make = Effect.gen(function* () {
     cancel,
     cancelSession,
     pendingBackground,
+    withSubagentFollowUp: (childID, effect) => followUps.withLock(childID)(effect),
+    subagentFollowUpBlock,
     hasSubagentRound,
     runningBackground,
     backgroundJobs: JobList.read(db, state.jobs),

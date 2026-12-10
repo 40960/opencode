@@ -802,7 +802,6 @@ describe("Job", () => {
   it.live("persists a background marker before forking background work", () =>
     Effect.gen(function* () {
       const jobs = yield* Job.Service
-      const notificationID = SessionMessage.ID.create()
       const recovery = {
         kind: "subagent" as const,
         parentSessionID: SessionSchema.ID.make("ses_atomic_parent"),
@@ -814,20 +813,52 @@ describe("Job", () => {
         id: recovery.childSessionID,
         type: "subagent",
         recovery,
-        notificationID,
         background: true,
         // The row must already be durable when the run begins, not after an async handoff.
         run: jobs.pendingBackground.pipe(
           Effect.map((rows) =>
-            String(rows.some((row) => row.notificationID === notificationID && row.status === "running")),
+            String(rows.some((row) => row.id === recovery.childSessionID && row.status === "running")),
           ),
         ),
       })
 
-      expect(job.notificationID).toBe(notificationID)
+      const notificationID = job.notificationID
+      if (!notificationID) return yield* Effect.die("round missing")
       expect((yield* jobs.wait({ id: job.id })).info).toMatchObject({ status: "completed", output: "true" })
       expect(yield* jobs.pendingBackground).toMatchObject([{ notificationID, status: "completed", output: "true" }])
       yield* jobs.completeBackground(notificationID)
+    }),
+  )
+
+  it.live("does not revive a subagent round retired after the restart sweep read it", () =>
+    Effect.gen(function* () {
+      const jobs = yield* Job.Service
+      const notificationID = SessionMessage.ID.create()
+      const recovery = {
+        kind: "subagent" as const,
+        parentSessionID: SessionSchema.ID.make("ses_resume_race_parent"),
+        childSessionID: SessionSchema.ID.make("ses_resume_race_child"),
+        agent: "explore",
+        description: "Already finished",
+      }
+      const staleStart = jobs.start({
+        id: recovery.childSessionID,
+        type: "subagent",
+        notificationID,
+        recovery,
+        background: true,
+        run: Effect.die("retired work must not run"),
+      })
+      yield* jobs.recordSubagentReport({ notificationID, recovery, status: "completed", output: "prior result" })
+      yield* staleStart
+      expect(yield* jobs.get(recovery.childSessionID)).toBeUndefined()
+      expect(yield* jobs.pendingBackground).toMatchObject([
+        { notificationID, status: "completed", output: "prior result" },
+      ])
+      yield* jobs.completeBackground(notificationID)
+      yield* staleStart
+      expect(yield* jobs.get(recovery.childSessionID)).toBeUndefined()
+      expect(yield* jobs.pendingBackground).toEqual([])
     }),
   )
 

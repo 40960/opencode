@@ -21,6 +21,11 @@ export const Delegation = Context.Reference<boolean>("@opencode/SubagentTool/Del
   defaultValue: () => false,
 })
 
+/** Supplied by the ACP caller so the native tool does not depend on the ACP backend registry. */
+export const DelegatedModelValidator = Context.Reference<
+  (model: Model.Ref | undefined) => Effect.Effect<void, ToolFailure>
+>("@opencode/SubagentTool/DelegatedModelValidator", { defaultValue: () => () => Effect.void })
+
 export function visibleProfiles(agents: readonly Agent.Info[], policy: Permission.Policy.Policy) {
   return agents
     .filter(
@@ -146,7 +151,7 @@ export const Plugin = {
               const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
               // Continuing with a different agent switches the child, mirroring create semantics
               // where an explicit model wins over the agent's configured model, which wins over the inherited one.
-              if (existing !== undefined) {
+              if (existing !== undefined && !delegation) {
                 const switched = existing.agent !== agent.id
                 const model = override ?? (switched ? agent.model : undefined)
                 yield* Effect.all([
@@ -175,28 +180,6 @@ export const Plugin = {
                     ),
                   ))
 
-              // A child that is not draining yet must be admitted without waking: the job's resume
-              // owns the start, so the period cannot run before its boundary is registered.
-              const running =
-                existing !== undefined &&
-                ((yield* sessions.active).has(existing.id) || (yield* jobs.get(existing.id))?.status === "running")
-              yield* context.progress({ sessionID: child.id, status: "running" })
-
-              yield* sessions
-                .prompt({
-                  sessionID: child.id,
-                  text:
-                    existing === undefined
-                      ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
-                      : input.prompt,
-                  ...(running ? {} : { resume: false }),
-                })
-                .pipe(
-                  Effect.mapError(
-                    (error) => new ToolFailure({ message: `Failed to prompt subagent: ${child.id}`, error }),
-                  ),
-                )
-
               const recovery = {
                 kind: "subagent" as const,
                 parentSessionID: context.sessionID,
@@ -204,7 +187,61 @@ export const Plugin = {
                 agent: agent.name,
                 description: input.description,
               }
-              const job = yield* subagents.start(recovery)
+              const validateModel = yield* DelegatedModelValidator
+              const beforeAdmission =
+                delegation && existing !== undefined
+                  ? Effect.gen(function* () {
+                      const current = yield* sessions.get(child.id)
+                      if (current.agent !== agent.id)
+                        return yield* new ToolFailure({
+                          message: `Subagent session ${child.id} changed its worker profile. Retry the follow-up.`,
+                        })
+                      yield* validateModel(current.model)
+                    })
+                  : undefined
+              let notificationID: Job.Info["notificationID"]
+              const prompt = Effect.gen(function* () {
+                const blocked =
+                  delegation && existing ? yield* jobs.subagentFollowUpBlock(parent.id, child.id) : undefined
+                if (blocked)
+                  return yield* new ToolFailure({
+                    message:
+                      blocked === "recovering"
+                        ? `Subagent session ${child.id} still has a work round awaiting recovery. Try again after recovery.`
+                        : `Subagent session ${child.id} is saving the previous work round. Try again once the result is available.`,
+                  })
+                // The job resumes a new round. A live one needs a wake to see the added prompt.
+                const running =
+                  existing !== undefined &&
+                  ((yield* sessions.active).has(existing.id) || (yield* jobs.get(existing.id))?.status === "running")
+                yield* context.progress({ sessionID: child.id, status: "running" })
+                return yield* sessions.prompt(
+                  {
+                    sessionID: child.id,
+                    text:
+                      existing === undefined
+                        ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
+                        : input.prompt,
+                    ...(running ? {} : { resume: false }),
+                  },
+                  subagents.start(recovery).pipe(
+                    Effect.tap((job) =>
+                      Effect.sync(() => {
+                        notificationID = job.notificationID
+                      }),
+                    ),
+                    Effect.asVoid,
+                  ),
+                  delegation ? { beforeAdmission, checkpointBeforeWake: true } : undefined,
+                )
+              }).pipe(
+                Effect.mapError((error) =>
+                  error instanceof ToolFailure
+                    ? error
+                    : new ToolFailure({ message: `Failed to prompt subagent: ${child.id}`, error }),
+                ),
+              )
+              yield* delegation && existing !== undefined ? jobs.withSubagentFollowUp(child.id, prompt) : prompt
               const output = backgroundResult(child.id)
               return {
                 output,
@@ -212,7 +249,7 @@ export const Plugin = {
                 metadata: {
                   sessionID: output.sessionID,
                   status: output.status,
-                  ...(delegation && job.notificationID !== undefined && { notificationID: job.notificationID }),
+                  ...(delegation && notificationID !== undefined && { notificationID }),
                 },
               }
             }),

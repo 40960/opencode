@@ -225,11 +225,15 @@ export interface Interface {
     cwd: Environment.Place | undefined
   }) => Effect.Effect<void, NotFoundError>
   readonly move: SessionMove.Interface["move"]
-  readonly prompt: (
+  readonly prompt: <E = never>(
     input: Parameters<Session.Handle["prompt"]>[0] & { sessionID: SessionSchema.ID },
     /** A bounded durability step after successful admission and wake, in the same interruption mask. */
     onAccepted?: Effect.Effect<void>,
-  ) => ReturnType<Session.Handle["prompt"]>
+    checkpoint?: Session.PromptCheckpoint<E>,
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<Session.Handle["prompt"]>>,
+    Effect.Error<ReturnType<Session.Handle["prompt"]>> | E
+  >
   /** Generates text from current Session context without admitting input or mutating history. Its usage counts toward the Session's totals. */
   readonly generate: (
     input: Omit<SessionGenerate.Input, "session"> & { sessionID: SessionSchema.ID },
@@ -515,7 +519,8 @@ const layer = Layer.effect(
               Bus.isSynced(item) || isDurableSessionEvent(item),
           ),
         ),
-      prompt: (input, onAccepted) => sessions.operations.prompt(input.sessionID, input, onAccepted),
+      prompt: (input, onAccepted, checkpoint) =>
+        sessions.operations.prompt(input.sessionID, input, onAccepted, checkpoint),
       generate: Effect.fn("Session.generate")(function* (input) {
         const session = yield* result.get(input.sessionID)
         const { sessionID: _, ...rest } = input

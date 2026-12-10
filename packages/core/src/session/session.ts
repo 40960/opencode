@@ -39,6 +39,13 @@ type PromptRequest = SessionPrompt.Input & {
   resume?: boolean
 }
 
+export interface PromptCheckpoint<E> {
+  /** An interruptible check after preparation but before committing a revert or admitting the prompt. */
+  readonly beforeAdmission?: Effect.Effect<void, E>
+  /** Run the accepted checkpoint before wake when the caller needs to register work first. */
+  readonly checkpointBeforeWake?: boolean
+}
+
 /**
  * Build once in the host Scope: `const sessions = yield* Session.make()`.
  * Use `sessions.forSession(id)` for handles that share host services and reload current state.
@@ -167,7 +174,12 @@ export const make = Effect.fn("Session.make")(function* () {
     Effect.uninterruptible,
   )
   const prompt = Effect.fn("Session.prompt")(
-    (sessionID: SessionSchema.ID, input: PromptRequest, onAccepted?: Effect.Effect<void>) =>
+    <E = never>(
+      sessionID: SessionSchema.ID,
+      input: PromptRequest,
+      onAccepted?: Effect.Effect<void>,
+      checkpoint?: PromptCheckpoint<E>,
+    ) =>
       Effect.uninterruptibleMask((restore) =>
         Effect.gen(function* () {
           const session = yield* get(sessionID)
@@ -185,6 +197,7 @@ export const make = Effect.fn("Session.make")(function* () {
             // services, so projections see its config whoever called prompt.
             return yield* Effect.gen(function* () {
               const item = yield* restore(SessionPrompt.prepare({ session, messageID, input }))
+              if (checkpoint?.beforeAdmission) yield* restore(checkpoint.beforeAdmission)
               // Commit a staged revert only after preparation succeeds, before admitting new work.
               if (session.revert) yield* SessionRevert.commit(bus, session)
               return yield* admission.admit({
@@ -200,9 +213,11 @@ export const make = Effect.fn("Session.make")(function* () {
           }).pipe(
             Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
           )
+          // Checkpoint accepted work before observing interruption. By default wake first so
+          // callers like automation can record completion only after the prompt is runnable.
+          if (onAccepted && checkpoint?.checkpointBeforeWake) yield* onAccepted
           if (input.resume !== false) yield* execution.wake(sessionID)
-          // Checkpoint an accepted handoff before observing cancellation. Prompt preparation above stays interruptible.
-          if (onAccepted) yield* onAccepted
+          if (onAccepted && !checkpoint?.checkpointBeforeWake) yield* onAccepted
           return admitted
         }),
       ),
@@ -387,7 +402,8 @@ export const make = Effect.fn("Session.make")(function* () {
     const switchAgent = operations.switchAgent.bind(undefined, sessionID)
     const switchModel = operations.switchModel.bind(undefined, sessionID)
     const inbox = operations.inbox.bind(undefined, sessionID)
-    const prompt = operations.prompt.bind(undefined, sessionID)
+    const prompt = (input: PromptRequest, onAccepted?: Effect.Effect<void>) =>
+      operations.prompt(sessionID, input, onAccepted)
     const synthetic = operations.synthetic.bind(undefined, sessionID)
     const shell = operations.shell.bind(undefined, sessionID)
     const skill = operations.skill.bind(undefined, sessionID)

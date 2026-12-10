@@ -414,6 +414,9 @@ const layer = Layer.effect(
                         onContextLimit: target.onContextLimit,
                         instructions: acpInstructions,
                         agentSystem: selected.agent.info.system,
+                        onDelegationDecline: Effect.suspend(() =>
+                          lifecycle.isClosed() ? Effect.void : (input.stopReason?.("user") ?? Effect.void),
+                        ),
                         delegation:
                           AcpDelegation.available(selected.tools) && (yield* flags.enabled("acp_delegation"))
                             ? { tools: selected.tools, execute: delegate }

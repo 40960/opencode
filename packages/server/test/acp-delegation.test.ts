@@ -71,11 +71,11 @@ it.live(
               const body = await request.json()
               const pathname = new URL(request.url).pathname
               const prompt = JSON.stringify(body.messages)
-              const task = ["RECOVER_TASK", "SECOND_TASK", "FAIL_TASK", "FIRST_TASK"].find((item) =>
-                prompt.includes(item),
-              )
+              const task = (
+                ["RECOVERY_FOLLOW_UP", "RECOVER_TASK", "SECOND_TASK", "FAIL_TASK", "FIRST_TASK"] as const
+              ).find((item) => prompt.includes(item))
               nativeRequests.push({ pathname, model: body.model, task })
-              const expected = task === "RECOVER_TASK" ? auditorModel : reviewerModel
+              const expected = task === "RECOVER_TASK" || task === "RECOVERY_FOLLOW_UP" ? auditorModel : reviewerModel
               if (pathname !== `/${expected.providerID}/chat/completions` || body.model !== expected.id) {
                 return Response.json({ error: { message: "Wrong fixture provider or model" } }, { status: 400 })
               }
@@ -86,8 +86,12 @@ it.live(
                 await recoverTask.promise
               }
               if (task === "FIRST_TASK") await firstTask.promise
-              const text =
-                task === "RECOVER_TASK" ? "RECOVERED_RESULT" : task === "SECOND_TASK" ? "SECOND_RESULT" : "FIRST_RESULT"
+              const text = {
+                RECOVERY_FOLLOW_UP: "RECOVERY_FOLLOW_UP_RESULT",
+                RECOVER_TASK: "RECOVERED_RESULT",
+                SECOND_TASK: "SECOND_RESULT",
+                FIRST_TASK: "FIRST_RESULT",
+              }[task ?? "FIRST_TASK"]
               const response = {
                 id: "answer",
                 object: "chat.completion.chunk",
@@ -202,8 +206,10 @@ it.live(
           })
 
         const wait = (id: string) => call(`/api/experimental/session/${id}/wait`, {})
+        const submit = (id: string, actions: readonly Action[]) =>
+          call(`/api/session/${id}/prompt`, { text: `fixture-tools:${JSON.stringify(actions)}` })
         const ask = Effect.fnUntraced(function* (id: string, actions: readonly Action[]) {
-          yield* call(`/api/session/${id}/prompt`, { text: `fixture-tools:${JSON.stringify(actions)}` })
+          yield* submit(id, actions)
           yield* wait(id)
           const messages = yield* call<SessionMessage.Info[]>(`/api/session/${id}/message?order=asc&limit=100`)
           const answer = messages.findLast((message) => message.type === "assistant")
@@ -215,7 +221,13 @@ it.live(
           return output
         })
 
-        return { ask, call, wait, recover: Context.get(server.context, SessionRestart.Service).resumeSuspendedSessions }
+        return {
+          ask,
+          call,
+          submit,
+          wait,
+          recover: Context.get(server.context, SessionRestart.Service).resumeSuspendedSessions,
+        }
       })
 
       const interrupted = yield* Effect.scoped(
@@ -258,6 +270,20 @@ it.live(
             sessionId: interrupted.sessionId,
           })
           expect(beforeRecovery.results[0]?.structuredContent).toMatchObject({ ...interrupted.run, status: "pending" })
+          const followUp = {
+            name: "follow_up",
+            arguments: { sessionID: interrupted.run.sessionID, prompt: "RECOVERY_FOLLOW_UP" },
+          }
+          const premature = yield* ask(interrupted.parent.id, [followUp])
+          expect(premature.results[0]).toMatchObject({
+            isError: true,
+            content: [{ text: expect.stringContaining("work round awaiting recovery") }],
+          })
+          expect(nativeRequests).toHaveLength(interrupted.attempts)
+          expect((yield* readRound()).results[0]?.structuredContent).toMatchObject({
+            ...interrupted.run,
+            status: "pending",
+          })
           yield* recover
           const response = yield* readRound(4)
           expect(response.results[0]?.structuredContent).toEqual({
@@ -274,12 +300,26 @@ it.live(
             model: auditorModel.id,
             task: "RECOVER_TASK",
           })
+          const continued = yield* ask(interrupted.parent.id, [
+            followUp,
+            { name: "delegation_result", arguments: { waitSeconds: 4 } },
+          ])
+          const newRound = decodeRun(continued.results[0]?.structuredContent)
+          expect(newRound.sessionID).toBe(interrupted.run.sessionID)
+          expect(newRound.roundID).not.toBe(interrupted.run.roundID)
+          expect(continued.results[1]?.structuredContent).toMatchObject({
+            ...newRound,
+            status: "completed",
+            report: expect.stringContaining("RECOVERY_FOLLOW_UP_RESULT"),
+          })
+          expect(nativeRequests.filter((request) => request.task === "RECOVERY_FOLLOW_UP")).toHaveLength(1)
+          expect((yield* readRound()).results[0]?.structuredContent).toEqual(response.results[0]?.structuredContent)
         }),
       )
 
       const first = yield* Effect.scoped(
         Effect.gen(function* () {
-          const { ask, call, wait } = yield* start
+          const { ask, call, submit, wait, recover } = yield* start
           yield* Effect.addFinalizer(() => Effect.sync(() => firstTask.resolve()))
           const parent = yield* call<Session.Info>("/api/session", {
             title: "Delegation parent",
@@ -413,17 +453,20 @@ it.live(
           const reply = (request: Permission.Request, decision: Permission.Reply, message?: string) =>
             call(`/api/session/${controlled.id}/permission/${request.id}/reply`, { decision, message })
 
-          const refused = yield* ask(controlled.id, [delegate, { name: "delegation_profiles", arguments: {} }]).pipe(
-            Effect.forkChild,
-          )
+          yield* submit(controlled.id, [
+            delegate,
+            { ...delegate, arguments: { ...delegate.arguments, agent: "auditor" } },
+          ])
           yield* reply(yield* approval(), "reject")
-          const rejection = yield* Fiber.join(refused)
-          expect(rejection.results[0]).toMatchObject({ isError: true })
-          expect(rejection.results[1]?.structuredContent).toMatchObject({ profiles: expect.any(Array) })
+          yield* wait(controlled.id)
           const messages = yield* call<SessionMessage.Info[]>(
             `/api/session/${controlled.id}/message?order=asc&limit=100`,
           )
-          expect(messages.findLast((message) => message.type === "assistant")).toMatchObject({
+          const declined = messages.findLast((message) => message.type === "assistant")
+          const messageIDs = messages.map((message) => message.id)
+          expect(declined?.content.some((part) => part.type === "text")).toBe(false)
+          expect(declined).toMatchObject({
+            error: { type: "aborted" },
             content: expect.arrayContaining([
               expect.objectContaining({
                 type: "tool",
@@ -436,14 +479,25 @@ it.live(
             ]),
           })
           expect(yield* controlledChildren()).toEqual([unsupported.id])
+          expect(yield* call<Permission.Request[]>("/api/permission/request")).toEqual([])
+          yield* recover
+          yield* wait(controlled.id)
+          const afterRecovery = yield* call<SessionMessage.Info[]>(
+            `/api/session/${controlled.id}/message?order=asc&limit=100`,
+          )
+          expect(afterRecovery.map((message) => message.id)).toEqual(messageIDs)
 
-          const corrected = yield* ask(controlled.id, [delegate]).pipe(Effect.forkChild)
+          const corrected = yield* ask(controlled.id, [delegate, { name: "delegation_profiles", arguments: {} }]).pipe(
+            Effect.forkChild,
+          )
           const feedback = "Do not delegate this request."
           yield* reply(yield* approval(), "reject", feedback)
-          expect((yield* Fiber.join(corrected)).results[0]).toMatchObject({
+          const correctedResults = (yield* Fiber.join(corrected)).results
+          expect(correctedResults[0]).toMatchObject({
             isError: true,
             content: [{ text: feedback }],
           })
+          expect(correctedResults[1]?.structuredContent).toMatchObject({ profiles: expect.any(Array) })
           const correctedMessages = yield* call<SessionMessage.Info[]>(
             `/api/session/${controlled.id}/message?order=asc&limit=100`,
           )
@@ -480,6 +534,21 @@ it.live(
           yield* wait(approvedRun.sessionID)
           const children = yield* controlledChildren()
           expect(children.sort()).toEqual([unsupported.id, approvedRun.sessionID].sort())
+          const beforeModelChange = yield* call<SessionMessage.Info[]>(`/api/session/${approvedRun.sessionID}/message`)
+          const modelChanged = yield* ask(controlled.id, [
+            { name: "follow_up", arguments: { sessionID: approvedRun.sessionID, prompt: "Must not run on ACP" } },
+          ]).pipe(Effect.forkChild)
+          const followUpApproval = yield* approval()
+          yield* call(`/api/session/${approvedRun.sessionID}/model`, { model: terminalModel })
+          yield* reply(followUpApproval, "once")
+          expect((yield* Fiber.join(modelChanged)).results[0]).toMatchObject({
+            isError: true,
+            content: [{ text: expect.stringContaining("ACP backend") }],
+          })
+          const afterModelChange = yield* call<SessionMessage.Info[]>(`/api/session/${approvedRun.sessionID}/message`)
+          expect(afterModelChange.filter((message) => message.type !== "model-switched")).toEqual(
+            beforeModelChange.filter((message) => message.type !== "model-switched"),
+          )
           return { parent: parent.id, sessionId, run }
         }),
       )

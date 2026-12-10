@@ -1,6 +1,6 @@
 export * as AcpDelegation from "./delegation.js"
 
-import { StreamEvent } from "@opencode/ai/effect"
+import { StreamEvent, ToolFailure } from "@opencode/ai/effect"
 import type { Tool as McpTool } from "@modelcontextprotocol/server"
 import { Effect, Exit, Option, Schema } from "effect"
 import { randomUUID } from "node:crypto"
@@ -91,6 +91,7 @@ type Turn = {
   readonly assistantMessageID: SessionMessage.ID
   readonly tools: Tool.Snapshot
   readonly publisher: Publisher
+  readonly onDecline: () => void
 }
 
 export const available = (snapshot: Tool.Snapshot) =>
@@ -106,6 +107,13 @@ export const make = Effect.gen(function* () {
   const readSpawn = Schema.decodeUnknownEffect(spawn, { onExcessProperty: "error" })
   const readFollowUp = Schema.decodeUnknownEffect(followUp, { onExcessProperty: "error" })
   const readResult = Schema.decodeUnknownEffect(result, { onExcessProperty: "error" })
+
+  const validateChildModel = Effect.fnUntraced(function* (ref: Model.Ref | undefined) {
+    if (!ref) return
+    const model = yield* models.get(ref.providerID, ref.id)
+    if (yield* backends.has(ref.providerID, undefined, model?.package))
+      return yield* new ToolFailure({ message: "Cannot continue a child configured to use an ACP backend." })
+  })
 
   const childOf = Effect.fnUntraced(function* (parentID: SessionSchema.ID, childID: SessionSchema.ID) {
     const child = yield* store.get(childID)
@@ -150,13 +158,15 @@ export const make = Effect.gen(function* () {
     })
     const settled = yield* execution.pipe(
       Effect.provideService(SubagentTool.Delegation, true),
+      Effect.provideService(SubagentTool.DelegatedModelValidator, validateChildModel),
       Effect.onExit((exit) => {
         if (Exit.isSuccess(exit)) return Effect.void
         const decline = SessionModelRequest.interactionDecline(exit.cause)
         const failure = Option.getOrUndefined(Exit.findErrorOption(exit))
-        return turn.publisher.failTool(
+        const declined = decline instanceof Permission.DeclinedError
+        const settle = turn.publisher.failTool(
           call.id,
-          decline instanceof Permission.DeclinedError
+          declined
             ? { type: "aborted", message: "The user declined this tool call" }
             : Exit.hasInterrupts(exit)
               ? { type: "aborted", message: "OpenCode delegation was interrupted" }
@@ -165,6 +175,7 @@ export const make = Effect.gen(function* () {
                 : { type: "tool.execution", message: "OpenCode delegation did not complete." },
           failure?.metadata,
         )
+        return declined ? Effect.sync(turn.onDecline).pipe(Effect.andThen(settle)) : settle
       }),
     )
     yield* turn.publisher.toolExecution(call.id, definition.name, settled)
@@ -224,11 +235,7 @@ export const make = Effect.gen(function* () {
         const input = yield* readFollowUp(args)
         const child = yield* childOf(turn.parentID, input.sessionID)
         if (!child.agent) return yield* new Tool.Error({ message: "The child has no OpenCode worker profile." })
-        if (child.model) {
-          const model = yield* models.get(child.model.providerID, child.model.id)
-          if (yield* backends.has(child.model.providerID, undefined, model?.package))
-            return yield* new Tool.Error({ message: "Cannot continue a child configured to use an ACP backend." })
-        }
+        yield* validateChildModel(child.model)
         return yield* execute(turn, {
           ...input,
           agent: child.agent,

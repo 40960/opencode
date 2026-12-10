@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Option, Schema, Scope, Stream } from "effect"
-import { AIError, InvalidRequestError, LanguageModel, StreamEvent } from "@opencode/ai/effect"
+import { AIError, InvalidRequestError, LanguageModel, StreamEvent, ToolFailure } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import path from "path"
@@ -623,16 +623,21 @@ describe("SubagentTool", () => {
                 name: SubagentTool.name,
                 input: { agent: "reviewer", description: "review", prompt: id, ...input },
               },
-            }).pipe(Effect.timeout("2 seconds"))
+            }).pipe(Effect.provideService(SubagentTool.Delegation, true), Effect.timeout("2 seconds"))
 
           const launched = yield* call("call-launch", {})
           const childID = outputSessionID(launched.metadata)
           yield* gate.started
-          const steered = yield* call("call-steer", { sessionID: childID })
-          const followed = yield* call("call-steer-again", { sessionID: childID })
-          ;[launched, steered, followed].forEach((result) =>
-            expect(result).toMatchObject({ metadata: { sessionID: childID, status: "running" } }),
+          const [steered, followed] = yield* Effect.all(
+            [call("call-steer", { sessionID: childID }), call("call-steer-again", { sessionID: childID })],
+            { concurrency: "unbounded" },
           )
+          ;[launched, steered, followed].forEach((result) =>
+            expect(result).toMatchObject({
+              metadata: { sessionID: childID, status: "running", notificationID: launched.metadata?.notificationID },
+            }),
+          )
+          expect(launched.metadata?.notificationID).toBeDefined()
 
           yield* gate.release
           yield* Fiber.join(delivered).pipe(Effect.timeout("2 seconds"))
@@ -982,6 +987,143 @@ describe("SubagentTool reporting", () => {
 })
 
 describe("SubagentTool delegation permissions", () => {
+  it.live("joins a recovered round and waits for its durable result before admitting a new round", () =>
+    Effect.gen(function* () {
+      const fixture = yield* reportingFixture()
+      const jobs = yield* Job.Service
+      const db = (yield* Database.Service).db
+      const child = yield* fixture.sessions.create({
+        parentID: fixture.parent.id,
+        agent: Agent.ID.make("reviewer"),
+        model: childModel,
+      })
+      const notificationID = SessionMessage.ID.create()
+      const recovery = {
+        kind: "subagent" as const,
+        parentSessionID: fixture.parent.id,
+        childSessionID: child.id,
+        agent: "reviewer",
+        description: "interrupted review",
+      }
+      yield* db
+        .insert(JobTable)
+        .values({
+          notification_id: notificationID,
+          id: child.id,
+          session_id: fixture.parent.id,
+          child_session_id: child.id,
+          kind: "subagent",
+          status: "running",
+          recovery,
+        })
+        .run()
+      const call = fixture
+        .call("call-follow-up-recovered", { sessionID: child.id })
+        .pipe(Effect.provideService(SubagentTool.Delegation, true))
+      expect(yield* call).toMatchObject({
+        status: "error",
+        error: { message: expect.stringContaining("still has a work round awaiting recovery") },
+      })
+      expect(yield* fixture.sessions.inbox(child.id)).toEqual([])
+      expect(yield* jobs.get(child.id)).toBeUndefined()
+      expect(yield* jobs.pendingBackground).toMatchObject([{ notificationID, status: "running" }])
+
+      yield* jobs.start({
+        id: child.id,
+        type: "subagent",
+        notificationID,
+        recovery,
+        background: true,
+        run: Effect.never,
+      })
+      expect(yield* call).toMatchObject({ status: "completed", metadata: { notificationID } })
+      expect(yield* fixture.sessions.inbox(child.id)).toHaveLength(1)
+      expect(yield* jobs.pendingBackground).toMatchObject([{ notificationID, status: "running" }])
+
+      expect(yield* jobs.prepareSubagentReport(child.id)).toMatchObject({ mode: "background", notificationID })
+      expect(yield* call).toMatchObject({
+        status: "error",
+        error: { message: expect.stringContaining("saving the previous work round") },
+      })
+      expect(yield* fixture.sessions.inbox(child.id)).toHaveLength(1)
+      expect(yield* jobs.pendingBackground).toEqual([expect.objectContaining({ notificationID, status: "running" })])
+
+      yield* jobs.recordSubagentReport({ notificationID, recovery, status: "completed", output: "first answer" })
+      const next = yield* call
+      expect(next).toMatchObject({ status: "completed", metadata: { notificationID: expect.any(String) } })
+      expect(next.metadata?.notificationID).not.toBe(notificationID)
+      yield* jobs.wait({ id: child.id })
+      expect(yield* jobs.pendingBackground).toMatchObject([
+        { notificationID, status: "completed", output: "first answer" },
+        { notificationID: next.metadata?.notificationID, status: "completed", output: "" },
+      ])
+      yield* jobs.cancel(child.id, { quiet: true })
+    }),
+  )
+
+  it.live("validates the current model after prompt preparation before admitting a delegated follow-up", () =>
+    Effect.gen(function* () {
+      const fixture = yield* reportingFixture()
+      const child = yield* fixture.sessions.create({
+        parentID: fixture.parent.id,
+        agent: Agent.ID.make("reviewer"),
+        model: childModel,
+      })
+      const locations = yield* LocationServiceMap.Service
+      const hooks = yield* PluginHooks.Service.pipe(Effect.provide(locations.get(child.location)))
+      yield* hooks.register("session", "prompt", (event) =>
+        event.sessionID === child.id
+          ? fixture.sessions.switchModel({ sessionID: child.id, model: overrideModel }).pipe(Effect.orDie)
+          : Effect.void,
+      )
+      const call = fixture
+        .call("call-follow-up-changed-model", { sessionID: child.id })
+        .pipe(
+          Effect.provideService(SubagentTool.DelegatedModelValidator, (model) =>
+            model?.id === overrideModel.id
+              ? Effect.fail(new ToolFailure({ message: "Model changed before admission" }))
+              : Effect.void,
+          ),
+        )
+
+      expect(yield* call.pipe(Effect.provideService(SubagentTool.Delegation, true))).toMatchObject({
+        status: "error",
+        error: { message: "Model changed before admission" },
+      })
+      expect(yield* fixture.sessions.inbox(child.id)).toEqual([])
+      expect(yield* call).toMatchObject({ status: "completed" })
+      expect(yield* fixture.sessions.inbox(child.id)).toHaveLength(1)
+    }),
+  )
+
+  it.live("registers a delegated job even if the caller is interrupted during admission", () =>
+    Effect.gen(function* () {
+      const fixture = yield* reportingFixture()
+      const bus = yield* Bus.Service
+      const jobs = yield* Job.Service
+      const admitted = yield* Deferred.make<Session.ID>()
+      const release = yield* Deferred.make<void>()
+      yield* bus.project(SessionEvent.InboxEnqueued, (event) =>
+        event.data.item.type === "user" && event.data.sessionID !== fixture.parent.id
+          ? Deferred.succeed(admitted, event.data.sessionID).pipe(Effect.andThen(Deferred.await(release)))
+          : Effect.void,
+      )
+      const execution = yield* fixture
+        .call("call-delegation-interrupted-admission")
+        .pipe(Effect.provideService(SubagentTool.Delegation, true), Effect.forkScoped({ startImmediately: true }))
+      const childID = yield* Deferred.await(admitted)
+      const interrupt = yield* Fiber.interrupt(execution).pipe(Effect.forkChild({ startImmediately: true }))
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(interrupt)
+
+      expect(Exit.hasInterrupts(yield* Fiber.await(execution))).toBe(true)
+      expect(yield* fixture.sessions.inbox(childID)).toHaveLength(1)
+      const job = yield* jobs.get(childID)
+      expect(job?.notificationID).toBeDefined()
+      expect(yield* jobs.pendingBackground).toMatchObject([{ id: childID, notificationID: job?.notificationID }])
+    }),
+  )
+
   it.live("settles an interrupted permission prompt without starting a worker", () =>
     Effect.gen(function* () {
       const dir = yield* tmpdirScoped()
