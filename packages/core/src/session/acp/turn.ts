@@ -50,6 +50,7 @@ type Input = {
   readonly prior: readonly SessionMessage.Info[]
   readonly current: readonly SessionMessage.Info[]
   readonly instructions?: string
+  readonly agentInstructions?: string
   readonly agentSystem?: string
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly unavailable?: string
@@ -184,6 +185,7 @@ export const make = Effect.gen(function* () {
       client: Client
       bridge?: AcpToolBridge.Instance
       routingOffered: boolean
+      commands: () => ReadonlySet<string> | undefined
       closed: boolean
       idle?: ReturnType<typeof setTimeout>
     }
@@ -205,8 +207,9 @@ export const make = Effect.gen(function* () {
     signal: AbortSignal
     bridgeSelection?: AcpToolBridge.Selection
     matchBridge?: boolean
+    agent?: Agent.ID
   }) => {
-    const { sessionID, backend, cwd, modelID, account, saved, signal, bridgeSelection, matchBridge } = options
+    const { sessionID, backend, cwd, modelID, account, saved, signal, bridgeSelection, matchBridge, agent } = options
     let owner = sessions.get(sessionID)
     if (owner && (owner.closed || owner.backendID !== backend.id || owner.accountKey !== account?.key)) {
       await remove(sessionID, owner)
@@ -227,6 +230,7 @@ export const make = Effect.gen(function* () {
       const instructions = bridge && AcpToolBridge.routingInstructions(bridge.toolNames)
       const systemPromptMeta = backend.systemPromptMeta
       let metadataSent = false
+      let advertisedCommands: { sessionId: string; names: ReadonlySet<string> } | undefined
       let peer: Peer
       try {
         peer = await backend.connect(
@@ -234,7 +238,14 @@ export const make = Effect.gen(function* () {
           cwd,
           {
             requestPermission: (request) => client.requestPermission(request),
-            sessionUpdate: (event) => client.sessionUpdate(event),
+            sessionUpdate: (event) => {
+              if (event.update.sessionUpdate === "available_commands_update" && (!peer || peer.sessionId === event.sessionId))
+                advertisedCommands = {
+                  sessionId: event.sessionId,
+                  names: new Set(event.update.availableCommands.map((command) => command.name)),
+                }
+              return client.sessionUpdate(event)
+            },
           },
           AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]),
           resume,
@@ -263,6 +274,7 @@ export const make = Effect.gen(function* () {
         client,
         bridge,
         routingOffered,
+        commands: () => advertisedCommands?.sessionId === peer.sessionId ? advertisedCommands.names : undefined,
         closed: false,
       }
       sessions.set(sessionID, entry)
@@ -275,25 +287,33 @@ export const make = Effect.gen(function* () {
       return entry
     }
     let offset = saved?.offset ?? 0
-    const restorePeer = async () => {
-      try {
-        return await open(saved?.value)
-      } catch {
-        signal.throwIfAborted()
-        // Restoration has not sent a prompt or enabled tools, so rebuilding is safe.
-        offset = 0
-        return open()
-      }
-    }
-    const selectModel = async (peer: Peer) => {
+    const rebuild = () => {
       signal.throwIfAborted()
-      if (modelID === undefined) return
-      if (!peer.select) throw new Error("ACP agent does not provide model selection")
+      // Restoration has not sent a prompt or enabled tools, so rebuilding is safe.
+      offset = 0
+      return open()
+    }
+    const restorePeer = async () => {
+      let restored: Awaited<ReturnType<typeof open>>
+      try {
+        restored = await open(saved?.value)
+      } catch {
+        return rebuild()
+      }
+      // A checkpoint from a mode-capable session cannot continue on a peer that lost its mode selector.
+      if (saved?.value.agentMode === true && restored.peer.selectAgent === undefined) {
+        await remove(sessionID, restored)
+        return rebuild()
+      }
+      return restored
+    }
+    const bounded = async (peer: Peer, action: () => Promise<void>, timeout: string) => {
+      signal.throwIfAborted()
       const limit = AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)])
       let onAbort: (() => void) | undefined
       try {
         await Promise.race([
-          peer.select(modelID),
+          action(),
           new Promise<never>((_, reject) => {
             onAbort = () => {
               if (signal.aborted) {
@@ -301,7 +321,7 @@ export const make = Effect.gen(function* () {
                 reject(signal.reason)
                 return
               }
-              reject(new Error(`Timed out selecting ACP model ${modelID}`))
+              reject(new Error(timeout))
             }
             limit.addEventListener("abort", onAbort, { once: true })
           }),
@@ -310,10 +330,29 @@ export const make = Effect.gen(function* () {
         if (onAbort) limit.removeEventListener("abort", onAbort)
       }
     }
+    // The model is configured first, so the agent's mode is never applied to a peer that rejected the model.
+    const configure = async (peer: Peer) => {
+      signal.throwIfAborted()
+      if (modelID !== undefined) {
+        await bounded(
+          peer,
+          async () => {
+            if (!peer.select) throw new Error("ACP agent does not provide model selection")
+            await peer.select(modelID)
+          },
+          `Timed out selecting ACP model ${modelID}`,
+        )
+      }
+      // Peers without mode support keep the OpenCode agent instructions; only a peer that offers the hook is synchronized.
+      if (agent !== undefined && peer.selectAgent) {
+        const selectAgent = peer.selectAgent
+        await bounded(peer, () => selectAgent(agent), `Timed out selecting ACP agent ${agent}`)
+      }
+    }
     if (!owner) owner = saved ? await restorePeer() : await open()
     clearTimeout(owner.idle)
     try {
-      await selectModel(owner.peer)
+      await configure(owner.peer)
     } catch (error) {
       if (!offset || !invalidSession(error) || signal.aborted) throw error
       // The saved ACP session may have outlived this process. Reconnect first, and only
@@ -321,13 +360,13 @@ export const make = Effect.gen(function* () {
       await remove(sessionID, owner)
       owner = await restorePeer()
       try {
-        await selectModel(owner.peer)
+        await configure(owner.peer)
       } catch (again) {
         if (!offset || !invalidSession(again) || signal.aborted) throw again
         await remove(sessionID, owner)
         owner = await open()
         offset = 0
-        await selectModel(owner.peer)
+        await configure(owner.peer)
       }
     }
     return { owner, offset }
@@ -449,6 +488,7 @@ export const make = Effect.gen(function* () {
                   signal,
                   bridgeSelection,
                   matchBridge: true,
+                  agent: input.agent,
                 })
                 const peer = selectedOwner.peer
                 const reported = new Set<string>()
@@ -612,11 +652,13 @@ export const make = Effect.gen(function* () {
                         ? runtimeInstructions({
                             bridgeName: offered ? selectedOwner.bridge?.name : undefined,
                             bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
+                            routingOffered: selectedOwner.routingOffered,
                           })
                         : undefined,
                     instructions: offset === 0 ? input.instructions : undefined,
                     mcpInstructions: sendMcp,
-                    agentSystem: input.agentSystem,
+                    agent: { id: input.agent, instructions: input.agentInstructions, system: input.agentSystem },
+                    commands: selectedOwner.commands(),
                   })
                   if (trace) {
                     const current = prompt.blocks.slice(prompt.currentOffset)
@@ -746,6 +788,7 @@ export const make = Effect.gen(function* () {
                     reply: fingerprint(recorded.content),
                     ...(recordedMcp === undefined ? {} : { mcpInstructions: recordedMcp }),
                     ...(input.account?.key ? { accountKey: input.account.key } : {}),
+                    agentMode: peer.selectAgent !== undefined,
                     ...(usageUpdate ? { contextSize: usageUpdate.size, contextUsed: usageUpdate.used } : {}),
                   }
                 : undefined,

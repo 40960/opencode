@@ -193,6 +193,139 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(yield* call("/api/provider")).toEqual(
         expect.arrayContaining([expect.objectContaining({ id: "antigravity" })]),
       )
+      const modeFixture = path.join(tmp.path, ".acp-fixture-mode")
+      for (const transport of ["config", "legacy", "unsupported"]) {
+        yield* Effect.promise(() => Bun.write(modeFixture, transport))
+        const modeSession = yield* call<{ id: string }>("/api/session", {
+          location: { directory: tmp.path },
+          title: `ACP agent mode: ${transport}`,
+          agent: "build",
+          model: { providerID: "antigravity", id: "gemini-one" },
+        })
+        const modeRoot = `/api/session/${modeSession.id}`
+        const waitForMode = () => call(`/api/experimental/session/${modeSession.id}/wait`, {})
+        yield* call(`${modeRoot}/prompt`, { text: "build mode, original peer" })
+        yield* waitForMode()
+        yield* call(`${modeRoot}/agent`, { agent: "plan" })
+        yield* call(`${modeRoot}/synthetic`, { text: "switch mode on background result" })
+        yield* waitForMode()
+        yield* call(`${modeRoot}/prompt`, { text: "plan mode, exit after reply" })
+        yield* waitForMode()
+        yield* call(`${modeRoot}/agent`, { agent: "build" })
+        yield* call(`${modeRoot}/prompt`, { text: "build mode, resumed peer" })
+        yield* waitForMode()
+        const replies = (yield* call<SessionMessage.Info[]>(`${modeRoot}/message?order=asc&limit=40`)).filter(
+          (message) => message.type === "assistant",
+        )
+        expect(replies.map((reply) => String(reply.agent))).toEqual(["build", "plan", "plan", "build"])
+        const hasPeerID = Schema.is(Schema.Struct({ sessionId: Schema.String }))
+        const peerIDs = replies.map((reply) => {
+          const checkpoint = reply.native?.acp
+          return hasPeerID(checkpoint) ? checkpoint.sessionId : undefined
+        })
+        const peerID = peerIDs[0]
+        expect(typeof peerID).toBe("string")
+        expect(peerIDs).toEqual([peerID, peerID, peerID, peerID])
+        const recorded = yield* Effect.promise(() => Bun.file(path.join(tmp.path, `.acp-fixture-${peerID}.json`)).json())
+        const expectedModes =
+          transport === "unsupported" ? ["default", "default", "default", "default"] : ["default", "plan", "plan", "default"]
+        expect(recorded.promptModes).toEqual(expectedModes)
+        expect(recorded.promptPids[1]).toBe(recorded.promptPids[0])
+        expect(recorded.promptPids[3]).not.toBe(recorded.promptPids[2])
+        expect(recorded.transcript[0]).toContain("ACP_AGENTS_RULE")
+        expect(recorded.transcript[1]).toContain("You are in Plan mode.")
+        expect(recorded.transcript[1]).toContain("switch mode on background result")
+        expect(recorded.transcript[2]).toContain("You are in Plan mode.")
+        expect(recorded.transcript[3]).not.toContain("You are in Plan mode.")
+        expect(recorded.transcript[3]).not.toContain("ACP_AGENTS_RULE")
+        if (transport === "config") {
+          yield* call(`${modeRoot}/prompt`, { text: "/mode-fixture test" })
+          yield* waitForMode()
+          const afterCommand = yield* Effect.promise(() =>
+            Bun.file(path.join(tmp.path, `.acp-fixture-${peerID}.json`)).json(),
+          )
+          expect(afterCommand.transcript.at(-1)).toBe("/mode-fixture test")
+        }
+      }
+      const peerOf = (items: SessionMessage.Info[]) => {
+        const acp = items.findLast((item) => item.type === "assistant")?.native?.acp
+        return Schema.is(Schema.Struct({ sessionId: Schema.String }))(acp) ? acp.sessionId : undefined
+      }
+      const isAlive = (pid: number) => {
+        try {
+          process.kill(pid, 0)
+          return true
+        } catch {
+          return false
+        }
+      }
+      const readPeer = (id: string | undefined) =>
+        Effect.promise(() => Bun.file(path.join(tmp.path, `.acp-fixture-${id}.json`)).json())
+
+      // A checkpoint saved with Plan selected must not resume into a peer that lost its mode selector.
+      yield* Effect.promise(() => Bun.write(modeFixture, "config"))
+      const resumeSession = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP mode resume",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini-one" },
+      })
+      const resumeRoot = `/api/session/${resumeSession.id}`
+      const resumeWait = () => call(`/api/experimental/session/${resumeSession.id}/wait`, {})
+      const resumeMessages = () => call<SessionMessage.Info[]>(`${resumeRoot}/message?order=asc&limit=40`)
+      yield* call(`${resumeRoot}/prompt`, { text: "restore build, original peer" })
+      yield* resumeWait()
+      yield* call(`${resumeRoot}/agent`, { agent: "plan" })
+      yield* call(`${resumeRoot}/prompt`, { text: "restore plan, saved checkpoint" })
+      yield* resumeWait()
+      const oldPeer = peerOf(yield* resumeMessages())
+      expect(typeof oldPeer).toBe("string")
+      const oldPID = (yield* readPeer(oldPeer)).promptPids.at(-1)
+      yield* Effect.sync(() => process.kill(oldPID, "SIGKILL"))
+      yield* Effect.promise(async () => {
+        for (let attempt = 0; attempt < 100 && isAlive(oldPID); attempt++) await Bun.sleep(20)
+      })
+      yield* Effect.promise(() => Bun.write(modeFixture, "unsupported"))
+      yield* call(`${resumeRoot}/prompt`, { text: "restore after resume without modes" })
+      yield* resumeWait()
+      const restored = yield* resumeMessages()
+      expect(restored.findLast((item) => item.type === "assistant")?.error).toBeUndefined()
+      const freshPeer = peerOf(restored)
+      expect(freshPeer).toBeString()
+      expect(freshPeer).not.toBe(oldPeer)
+      expect((yield* readPeer(oldPeer)).transcript).toHaveLength(2)
+      const rebuilt = yield* readPeer(freshPeer)
+      expect(rebuilt.promptModes).toEqual(["default"])
+      expect(rebuilt.transcript[0]).toContain("ACP_AGENTS_RULE")
+      expect(rebuilt.transcript[0]).toContain("You are in Plan mode.")
+      expect(rebuilt.transcript[0]).toContain("restore after resume without modes")
+
+      // Both mode surfaces are advertised, but the peer acknowledges the stale mode: the turn must fail closed.
+      yield* Effect.promise(() => Bun.write(modeFixture, "stale"))
+      const staleSession = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP stale mode acknowledgement",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini-one" },
+      })
+      const staleRoot = `/api/session/${staleSession.id}`
+      const staleWait = () => call(`/api/experimental/session/${staleSession.id}/wait`, {})
+      yield* call(`${staleRoot}/prompt`, { text: "stale build, accepted" })
+      yield* staleWait()
+      yield* call(`${staleRoot}/agent`, { agent: "plan" })
+      yield* call(`${staleRoot}/prompt`, { text: "stale plan, must not send" })
+      yield* staleWait()
+      const staleMessages = yield* call<SessionMessage.Info[]>(`${staleRoot}/message?order=asc&limit=40`)
+      expect(staleMessages.findLast((item) => item.type === "assistant")?.error?.message).toContain(
+        "did not select mode plan",
+      )
+      const acceptedReply = staleMessages.find((item) => item.type === "assistant")
+      const stalePeer = yield* readPeer(peerOf(acceptedReply ? [acceptedReply] : []))
+      expect(stalePeer.transcript).toHaveLength(1)
+      expect(stalePeer.transcript.join("\n")).not.toContain("stale plan, must not send")
+      expect(stalePeer.modeRequests).toEqual(["session/set_config_option", "session/set_config_option"])
+
+      yield* Effect.promise(() => fs.unlink(modeFixture))
       const session = yield* call<{ id: string }>("/api/session", {
         location: { directory: tmp.path },
         title: "ACP test",
@@ -285,9 +418,9 @@ test("switches providers through the session API and preserves ACP context", () 
           (await Bun.file(path.join(tmp.path, `.acp-fixture-${idleNative.sessionId}.json`)).json()).transcript,
         ),
       )
-      expect(clientTranscript.at(-1)).toBe(clientInput)
+      expect(clientTranscript.at(-1)).toEndWith(clientInput)
       expect(clientTranscript.at(-1)).not.toContain("OpenCode background context")
-      expect(clientTranscript.at(-1)).not.toStartWith("Background work you started")
+      expect(clientTranscript.at(-1)).not.toContain("Background work you started")
       yield* call(`${root}/synthetic`, { text: "explicit wake result", resume: true })
       yield* wait()
       expect(yield* last()).toContain("explicit wake result")

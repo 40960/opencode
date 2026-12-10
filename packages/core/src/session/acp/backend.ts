@@ -6,6 +6,7 @@ import type { InitializeResponse } from "@agentclientprotocol/sdk"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Option } from "effect"
 import type { connect } from "#acp-connection"
+import type { Agent } from "../../agent.js"
 import { Flag } from "../../flag.js"
 import { Integration } from "../../integration.js"
 import { antigravityBackend } from "../../plugin/provider/antigravity/backend.js"
@@ -15,6 +16,8 @@ import type { ToolAdapter } from "./tool.js"
 export type Peer = Omit<Awaited<ReturnType<typeof connect>>, "session" | "setConfig" | "extension"> & {
   readonly legacy?: boolean
   readonly select?: (id: string) => Promise<void>
+  // Only peers that can mirror the OpenCode agent's mode implement this.
+  readonly selectAgent?: (agent: Agent.ID) => Promise<void>
 }
 
 export type Account = {

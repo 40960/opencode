@@ -8,11 +8,35 @@ const statePath = (id: string) => join(process.cwd(), `.acp-fixture-${id}.json`)
 const fresh = () => ({
   sessionId: crypto.randomUUID(),
   transcript: [] as string[],
+  mode: "default",
+  promptModes: [] as string[],
+  promptPids: [] as number[],
+  modeRequests: [] as string[],
   invalid: false,
   sessionMeta: undefined as unknown,
   bridgeName: undefined as string | undefined,
 })
 let state = fresh()
+const availableModes = [
+  { id: "default", name: "Default" },
+  { id: "plan", name: "Plan" },
+]
+const modeTransport = () =>
+  Bun.file(".acp-fixture-mode")
+    .text()
+    .catch(() => "")
+// "stale" advertises both surfaces but acknowledges the mode it was not asked to keep.
+const advertisesModern = (transport: string) => transport === "config" || transport === "stale"
+const advertisesLegacy = (transport: string) => transport === "legacy" || transport === "stale"
+const modeOption = () => ({
+  id: "provider-mode",
+  category: "mode",
+  type: "select",
+  name: "Mode",
+  currentValue: state.mode,
+  options: availableModes.map(({ id, name }) => ({ value: id, name })),
+})
+const legacyModes = () => ({ currentModeId: state.mode, availableModes })
 const writeState = async () => {
   const target = statePath(state.sessionId)
   const temporary = `${target}.${crypto.randomUUID()}.tmp`
@@ -157,6 +181,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply(request.id, {
         sessionId: state.sessionId,
         configOptions: [
+          ...(advertisesModern(await modeTransport()) ? [modeOption()] : []),
           {
             id: "model",
             type: "select",
@@ -191,6 +216,7 @@ for await (const line of createInterface({ input: process.stdin })) {
             { modelId: "new-model-low", name: "New Model (Low)" },
           ],
         },
+        ...(advertisesLegacy(await modeTransport()) ? { modes: legacyModes() } : {}),
       })
       reportedLimit = undefined
       emitLimit("gemini-one")
@@ -210,7 +236,37 @@ for await (const line of createInterface({ input: process.stdin })) {
       state.bridgeName = bridge?.name
       await writeState()
       await discoverBridge()
-      reply(request.id, {})
+      const transport = await modeTransport()
+      if (transport === "config")
+        update({
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "mode-fixture", description: "Fixture command" }],
+        })
+      reply(request.id, {
+        ...(advertisesModern(transport) ? { configOptions: [modeOption()] } : {}),
+        ...(advertisesLegacy(transport) ? { modes: legacyModes() } : {}),
+      })
+      break
+    }
+    case "session/set_config_option":
+    case "session/set_mode": {
+      const modern = request.method === "session/set_config_option"
+      state.modeRequests.push(request.method)
+      const transport = await modeTransport()
+      const mode = modern ? request.params.value : request.params.modeId
+      if (
+        request.params.sessionId !== state.sessionId ||
+        (modern
+          ? !advertisesModern(transport) || request.params.configId !== modeOption().id
+          : !advertisesLegacy(transport)) ||
+        !availableModes.some((option) => option.id === mode)
+      ) {
+        send({ id: request.id, error: { code: -32602, message: "Invalid mode selection" } })
+        break
+      }
+      if (transport !== "stale") state.mode = mode
+      await writeState()
+      reply(request.id, modern ? { configOptions: [modeOption()] } : {})
       break
     }
     case "session/set_model":
@@ -236,6 +292,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "session/prompt": {
       const input = request.params.prompt.map((part: { text?: string }) => part.text).join("\n")
       state.transcript.push(input)
+      state.promptModes.push(state.mode)
+      state.promptPids.push(process.pid)
       await writeState()
       // Arrives after the prompt frame was written but before any output for the turn.
       flushPendingUsage("on-prompt")

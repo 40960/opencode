@@ -58,7 +58,8 @@ import { splitInput, transcript } from "../acp/history.js"
 import { AcpBackend } from "../acp/backend.js"
 import { backendOf } from "../acp/mapping.js"
 
-const ACP_INSTRUCTION_KEYS = new Set(["core/instructions", "core/reference-guidance", "core/agent"])
+const AGENT_INSTRUCTION_KEY = "core/agent"
+const ACP_INSTRUCTION_KEYS = new Set(["core/instructions", "core/reference-guidance", AGENT_INSTRUCTION_KEY])
 const isAcpInstructionKey = (key: string) => ACP_INSTRUCTION_KEYS.has(key) || key.startsWith("api/")
 
 const renderAcpSkills = (skills: ReadonlyArray<Skill.Info>) => {
@@ -415,7 +416,8 @@ const layer = Layer.effect(
                         backend,
                         cwd: target.cwd,
                         onContextLimit: target.onContextLimit,
-                        instructions: acpInstructions,
+                        instructions: acpInstructions?.instructions,
+                        agentInstructions: acpInstructions?.agentInstructions,
                         agentSystem: selected.agent.info.system,
                         toolPolicy: Permission.Policy.fromRules(
                           selected.agent.info.permissions,
@@ -512,11 +514,17 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
     ) {
       const portable = selected.instructions.filter((source) => isAcpInstructionKey(source.key))
-      const rendered = Instructions.join(yield* InstructionState.renderCurrent(db, sessionID, portable))
+      const rendered = yield* InstructionState.renderCurrent(db, sessionID, portable)
+      // The active agent is sent on every turn, so it is kept apart from the project and skill preamble.
+      const agent = Instructions.join(rendered.filter((part) => part.key === AGENT_INSTRUCTION_KEY))
+      const project = Instructions.join(rendered.filter((part) => part.key !== AGENT_INSTRUCTION_KEY))
       const policy = Permission.Policy.fromRules(selected.agent.info.permissions, selected.session.permissions ?? [])
       const catalog = renderAcpSkills(Skill.available(yield* skills.list(), policy))
-      const combined = [rendered, catalog].filter((part): part is string => Boolean(part && part.trim())).join("\n\n")
-      return combined || undefined
+      const combined = [project, catalog].filter((part): part is string => Boolean(part && part.trim())).join("\n\n")
+      return {
+        instructions: combined || undefined,
+        agentInstructions: agent.trim() || undefined,
+      }
     })
 
     const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (sessionID: SessionSchema.ID) {

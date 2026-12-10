@@ -45,7 +45,7 @@ describe("ACP history handoff", () => {
       runtimeInstructions: runtime,
       instructions: "project",
       mcpInstructions: "<mcp_instructions>fixture</mcp_instructions>",
-      agentSystem: "agent",
+      agent: { id: "build", system: "agent" },
     })
     expect(prompt.blocks).toEqual([
       { type: "text", text: runtime },
@@ -60,6 +60,24 @@ describe("ACP history handoff", () => {
     expect(content([], [userMessage("hello")], model, false, { mcpInstructions: " " }).blocks).toEqual([
       { type: "text", text: "hello" },
     ])
+  })
+  test("keeps native tool guidance only where routing was not offered", () => {
+    const tools = new Set(["shell", "subagent", "question"])
+    const inactive = runtimeInstructions({ bridgeName: "opencode-12345678", bridgeTools: tools })
+    expect(inactive).toContain("shell commands")
+    expect(inactive).toContain("your own subagents")
+    const shell = runtimeInstructions({ bridgeName: "opencode-12345678", bridgeTools: tools, routingOffered: true })
+    expect(shell).not.toContain("shell commands")
+    expect(shell).not.toContain("your own subagents")
+    expect(shell).toContain("call the `question` tool")
+    const partial = runtimeInstructions({
+      bridgeName: "opencode-12345678",
+      bridgeTools: new Set(["shell"]),
+      routingOffered: true,
+    })
+    expect(partial).not.toContain("shell commands")
+    expect(partial).toContain("your own subagents")
+    expect(partial).toContain("Ask clarifying questions directly in plain text instead")
   })
   test("gives result-only input continuation wording while preserving mixed user wording", () => {
     const result = SessionMessage.Synthetic.make({
@@ -172,7 +190,7 @@ describe("ACP history handoff", () => {
     const prompt = content([], [userMessage("hello")], model, false, {
       instructions: "project",
       mcpInstructions: "<mcp_instructions>fixture</mcp_instructions>",
-      agentSystem: "agent",
+      agent: { id: "build", system: "system fixture", instructions: "selection fixture" },
     })
     expect(prompt.blocks).toEqual([
       { type: "text", text: expect.stringContaining("project") },
@@ -180,12 +198,27 @@ describe("ACP history handoff", () => {
         type: "text",
         text: "These MCP server instructions apply to the tools OpenCode provides in this session. They replace any MCP server instructions OpenCode sent earlier.\n\n<mcp_instructions>fixture</mcp_instructions>",
       },
-      { type: "text", text: expect.stringContaining("agent") },
+      { type: "text", text: expect.stringContaining('"build"') },
       { type: "text", text: "hello" },
     ])
+    expect(prompt.blocks[2]).toMatchObject({
+      text: expect.stringContaining("system fixture\n\nselection fixture"),
+    })
     expect(content([], [userMessage("hello")], model, false, { mcpInstructions: " " }).blocks).toEqual([
       { type: "text", text: "hello" },
     ])
+  })
+  test("preserves a bare leading ACP slash command while sending context for ordinary prompts", () => {
+    const agent = { id: "build", system: "system fixture" }
+    const options = { agent, commands: new Set(["plan"]) }
+    expect(content([], [userMessage("/plan explain the change")], model, false, options).blocks).toEqual([
+      { type: "text", text: "/plan explain the change" },
+    ])
+    for (const input of ["/tmp is the project root", "/tmp/report.txt is the input"]) {
+      expect(content([], [userMessage(input)], model, false, options).blocks[0]).toMatchObject({
+        text: expect.stringContaining("system fixture"),
+      })
+    }
   })
   test("preserves API message metadata on a model with the Antigravity provider ID", () => {
     const reply = SessionMessage.Assistant.make({

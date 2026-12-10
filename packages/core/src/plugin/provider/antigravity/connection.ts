@@ -1,5 +1,6 @@
 import type { SessionConfigOption } from "@agentclientprotocol/sdk"
-import { Schema } from "effect"
+import { Option, Schema } from "effect"
+import type { Agent } from "../../../agent.js"
 import { connect } from "#acp-connection"
 
 const LegacyModels = Schema.Struct({
@@ -7,6 +8,17 @@ const LegacyModels = Schema.Struct({
   availableModels: Schema.Array(Schema.Struct({ modelId: Schema.String, name: Schema.String })),
 })
 const decodeModels = Schema.decodeUnknownSync(LegacyModels)
+const LegacyModes = Schema.Struct({
+  currentModeId: Schema.String,
+  availableModes: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.String })),
+})
+const decodeModes = Schema.decodeUnknownOption(LegacyModes)
+
+// agy's Plan mode is native `plan`; every other OpenCode agent runs in `default`, so leaving Plan clears its rules.
+const PLAN_MODE = "plan"
+const DEFAULT_MODE = "default"
+const nativeMode = (agent: Agent.ID) => (agent === "plan" ? PLAN_MODE : DEFAULT_MODE)
+const offersBothModes = (modes: readonly string[]) => modes.includes(PLAN_MODE) && modes.includes(DEFAULT_MODE)
 
 function choices(option: SessionConfigOption | undefined) {
   if (option?.type !== "select") return []
@@ -31,10 +43,38 @@ export async function connectAntigravity(...args: Parameters<typeof connect>) {
     if (!resume && !models.length) throw new Error("ACP agent returned no selectable models")
     if (resume && !legacy && !hasNative)
       throw new Error("ACP restored session did not advertise a model selector")
+    // Synchronize the mode only when both values are advertised; the option ID comes from the agent, not a constant.
+    const modeOption = peer.session.configOptions?.find((entry) => entry.category === "mode")
+    const configMode =
+      modeOption?.type === "select" && offersBothModes(choices(modeOption).map((mode) => mode.value))
+        ? modeOption
+        : undefined
+    const declaredModes = Option.getOrUndefined(
+      decodeModes("modes" in peer.session ? (peer.session.modes ?? undefined) : undefined),
+    )
+    const legacyMode =
+      configMode === undefined && declaredModes !== undefined
+        ? offersBothModes(declaredModes.availableModes.map((mode) => mode.id))
+        : false
     return {
       ...peer,
       models,
       legacy,
+      ...(configMode || legacyMode
+        ? {
+            selectAgent: async (agent: Agent.ID) => {
+              const mode = nativeMode(agent)
+              if (configMode) {
+                const selected = await peer.setConfig(configMode.id, mode)
+                const current = selected.configOptions.find((entry) => entry.id === configMode.id)
+                if (current?.type !== "select" || current.currentValue !== mode)
+                  throw new Error(`agy acp did not select mode ${mode}`)
+                return
+              }
+              await peer.extension("session/set_mode", { modeId: mode })
+            },
+          }
+        : {}),
       select: async (id: string) => {
         if ((!resume || published) && !models.some((model) => model.id === id))
           throw new Error(`ACP agent does not offer model ${id}`)

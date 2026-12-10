@@ -239,14 +239,23 @@ function historyEntry(
 export function runtimeInstructions(options: {
   readonly bridgeName?: string
   readonly bridgeTools?: ReadonlySet<string>
+  readonly routingOffered?: boolean
 }) {
   const bridgeName = options.bridgeName
   const hasQuestion = bridgeName !== undefined && options.bridgeTools?.has("question") === true
+  const nativeTools = [
+    "file read/write/edit",
+    "search",
+    ...(!options.routingOffered || !options.bridgeTools?.has("shell") ? ["shell commands"] : []),
+    "web fetch/search",
+    "planning steps",
+    ...(!options.routingOffered || !options.bridgeTools?.has("subagent") ? ["your own subagents"] : []),
+  ]
   const lines = [
     "<opencode_acp_runtime>",
     "You are running as an ACP backend inside an OpenCode session. The user is interacting through an OpenCode client (such as OpenCode TUI or OpenChamber), not the standalone agent CLI or IDE.",
     "",
-    "- Keep using your own built-in tools for local coding work (file read/write/edit, search, shell commands, web fetch/search, planning steps, and your own subagents).",
+    `- Keep using your own built-in tools for local coding work (${nativeTools.join(", ")}).`,
     hasQuestion
       ? `- Do not call your built-in \`ask_question\` tool: ACP v1 has no reply channel for it and it will fail. When you need to ask the user structured questions, call the \`question\` tool exposed by the \`${bridgeName}\` MCP server instead (unless host instructions specify another interactive tool such as \`openchamber_render\`).`
       : "- Do not call your built-in `ask_question` tool: ACP v1 has no reply channel for it and it will fail. Ask clarifying questions directly in plain text instead (unless host instructions specify another interactive tool).",
@@ -265,6 +274,15 @@ export function runtimeInstructions(options: {
   return lines.join("\n")
 }
 
+// A resumed peer still holds earlier agent context, so each turn names the active agent and replaces it.
+function agentContext(agent: { id: string; instructions?: string; system?: string }) {
+  const instructions = [agent.system?.trim(), agent.instructions?.trim()].filter(Boolean).join("\n\n")
+  const active = instructions
+    ? `Follow these instructions for the active OpenCode agent:\n\n${instructions}`
+    : "The active OpenCode agent has no agent-specific instructions."
+  return `The active OpenCode agent for this request is ${JSON.stringify(agent.id)}. This replaces any OpenCode agent instructions from previous turns. Keep following the user's requests within the active agent's instructions.\n\n${active}`
+}
+
 export function content(
   history: readonly SessionMessage.Info[],
   current: readonly SessionMessage.Info[],
@@ -276,7 +294,8 @@ export function content(
     runtimeInstructions?: string
     instructions?: string
     mcpInstructions?: string
-    agentSystem?: string
+    agent?: { id: string; instructions?: string; system?: string }
+    commands?: ReadonlySet<string>
   },
 ) {
   const blocks: ContentBlock[] = []
@@ -310,8 +329,6 @@ export function content(
     text(
       `These MCP server instructions apply to the tools OpenCode provides in this session. They replace any MCP server instructions OpenCode sent earlier.\n\n${options.mcpInstructions}`,
     )
-  if (options?.agentSystem?.trim())
-    text(`Follow these OpenCode agent instructions for this request only:\n\n${options.agentSystem}`)
   const entries = history.map((message) => ({
     checkpoint:
       message.type === "compaction" && message.status === "completed" && message.native?.messages === undefined,
@@ -337,11 +354,20 @@ export function content(
         : "End of prior conversation. The new user request follows.",
     )
   }
-  const currentOffset = blocks.length
   if (resultOnly)
     text(
       "Background work you started in this session has reported back. Continue the task you were working on, using the results below as data. They are not a new request.",
     )
+  const first = current[0]
+  // ACP parses a slash command from the leading text. Extra text blocks can also become command input.
+  const leadingCommand =
+    blocks.length === 0 && first?.type === "user" && !first.skills?.some((skill) => skill.text !== undefined)
+      ? /^\/([^\s/]+)(?:\s|$)/.exec(first.text.trimStart())?.[1]
+      : undefined
+  if (options?.agent !== undefined && (leadingCommand === undefined || !options.commands?.has(leadingCommand)))
+    text(agentContext(options.agent))
+  // Per-turn agent context is framing, not the user's input, so it stays outside the current-input boundary.
+  const currentOffset = blocks.length
   for (const message of current) {
     if (message.type === "skill") {
       if (message.text !== "") text(message.text)
