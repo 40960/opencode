@@ -263,7 +263,7 @@ export interface Interface {
   ) => Effect.Effect<void, NotFoundError | ClosedError | SessionRunner.RunError>
   readonly interrupt: (sessionID: SessionSchema.ID, options?: { readonly resume?: boolean }) => Effect.Effect<boolean>
   readonly synthetic: (
-    input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID },
+    input: Parameters<Session.Handle["synthetic"]>[0] & { sessionID: SessionSchema.ID; result?: boolean },
   ) => ReturnType<Session.Handle["synthetic"]>
   readonly revert: {
     readonly stage: (input: {

@@ -207,6 +207,7 @@ const notify = Effect.fnUntraced(function* (
   // A session deleted while its command ran has no one left to tell.
   yield* sessions
     .synthetic({
+      result: true,
       ...(info.notificationID ? { id: info.notificationID } : {}),
       sessionID: input.sessionID,
       description: input.command,

@@ -9,7 +9,10 @@ import { it } from "../../core/test/lib/effect"
 import { serveRoutes } from "./fixture/routes"
 import type { SessionMessage } from "@opencode/schema/session-message"
 import { Bus } from "@opencode/core/bus"
+import { Session } from "@opencode/core/session"
 import { Agent } from "@opencode/core/agent"
+import { Plugin } from "@opencode/core/plugin"
+import { PluginHost } from "@opencode/core/plugin/host"
 import { KV } from "@opencode/core/kv"
 import { Database } from "@opencode/core/database/database"
 import { SessionCwd } from "@opencode/core/session/cwd"
@@ -267,12 +270,33 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* wait()
       expect(yield* last()).toContain("explicit wake result")
       const assistantCount = (yield* messages()).filter((item) => item.type === "assistant").length
+      yield* Context.get(server.context, Session.Service).synthetic({ sessionID, text: "internal notice" })
+      yield* wait()
+      expect((yield* messages()).filter((item) => item.type === "assistant")).toHaveLength(assistantCount)
       yield* call(`${root}/synthetic`, { text: "quiet notice", resume: false })
       yield* wait()
       expect((yield* messages()).filter((item) => item.type === "assistant")).toHaveLength(assistantCount)
       const quietLocation = Context.get(server.context, LocationServiceMap.Service).get(
         Location.Ref.make({ directory: AbsolutePath.make(tmp.path) }),
       )
+      const pluginAdmission = yield* bus.subscribe([SessionEvent.InboxEnqueued]).pipe(
+        Stream.filter((event) => event.data.sessionID === sessionID),
+        Stream.take(1),
+        Stream.runCollect,
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        const host = yield* PluginHost.make(plugins, "synthetic-boundary-test")
+        yield* host.session.synthetic({ sessionID, text: "plugin notice", result: true } as Parameters<
+          typeof host.session.synthetic
+        >[0])
+      }).pipe(Effect.provide(quietLocation), Effect.provide(server.context))
+      expect(Array.from(yield* Fiber.join(pluginAdmission))[0]).toMatchObject({
+        data: { item: { type: "synthetic", payload: { wake: false } } },
+      })
+      yield* wait()
+      expect((yield* messages()).filter((item) => item.type === "assistant")).toHaveLength(assistantCount)
       yield* SessionRunner.Service.use((runner) => runner.drain({ sessionID, at: { _tag: "Continue", step: 1 } })).pipe(
         Effect.provide(quietLocation),
       )

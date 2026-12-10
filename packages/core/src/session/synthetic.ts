@@ -20,6 +20,8 @@ export const make = (
     metadata?: Record<string, unknown>
     delivery?: SessionInbox.Delivery
     resume?: boolean
+    /** Background result of work the session started; only results start an ACP turn on their own. */
+    result?: boolean
     deferWake?: boolean
   }) {
     const sessionID = input.sessionID
@@ -39,7 +41,7 @@ export const make = (
             text: input.text,
             description: input.description,
             metadata: input.metadata,
-            wake: input.resume !== false,
+            wake: input.result === true && input.resume !== false,
           }),
         },
       })

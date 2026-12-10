@@ -230,6 +230,7 @@ export const layer = (options?: Options) =>
       ) {
         const delivered = yield* (notice?.notices ?? sessions)
           .synthetic({
+            result: true,
             id: background.notificationID,
             sessionID: recovery.sessionID,
             ...restartMessage(background, recovery),
@@ -643,6 +644,7 @@ export const layer = (options?: Options) =>
       }): Effect.fn.Return<boolean> {
         const delivered = yield* input.notices
           .synthetic({
+            result: true,
             id: CodeModeJob.noticeID(input.call.runID),
             sessionID: input.sessionID,
             ...CodeModeJob.notice({ id: input.call.runID, status: "running" }),
