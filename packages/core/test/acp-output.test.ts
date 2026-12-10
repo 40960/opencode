@@ -64,6 +64,55 @@ describe("ACP output translation", () => {
       expect(tool.permission).toBeUndefined()
     }
   })
+
+  test("authorizes direct bridge calls and removes agy's tool summary", async () => {
+    const events: StreamEvent[] = []
+    const asked: unknown[] = []
+    const turn = output(
+      antigravityTools,
+      (event) => events.push(event),
+      async (permission) => {
+        asked.push(permission)
+        return true
+      },
+      () => {},
+      new AbortController().signal,
+    )
+    const toolCall = {
+      sessionUpdate: "tool_call" as const,
+      toolCallId: "call_17911344986167716129",
+      name: "mcp_opencode-12345678_demo_marker",
+      kind: "other" as const,
+      title: "Run mcp_opencode-12345678_demo_marker",
+      status: "pending" as const,
+      rawInput: { command: "sleep 3; echo X", description: "Sleep and echo", toolSummary: "Echo marker" },
+    }
+    turn.update(toolCall)
+    expect(
+      await turn.permission({
+        sessionId: "s",
+        toolCall,
+        options: [{ kind: "allow_once", name: "Allow", optionId: "allow" }],
+      }),
+    ).toEqual({ outcome: { outcome: "selected", optionId: "allow" } })
+    expect(asked).toEqual([{ action: "bridge", server: "opencode-12345678", tool: "demo_marker" }])
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "tool-call",
+        name: "demo_marker",
+        input: { command: "sleep 3; echo X", description: "Sleep and echo" },
+      }),
+    )
+    for (const name of [
+      "mcp_other-server_demo_marker",
+      "mcp_opencode-xyz_demo_marker",
+      "mcp_opencode-12345678_read",
+    ]) {
+      expect(antigravityTools.normalize({ ...toolCall, name }).permission).toBeUndefined()
+    }
+    expect(antigravityTools.fromSubagent?.({ ...toolCall, toolCallId: "059a9106-d552-434a-a6a2-376514ca0053:call_1" })).toBe(true)
+    expect(antigravityTools.fromSubagent?.(toolCall)).toBe(false)
+  })
   test("translates update_steps tool calls into native todowrite events", () => {
     const events: StreamEvent[] = []
     const controller = new AbortController()

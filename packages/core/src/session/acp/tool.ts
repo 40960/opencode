@@ -19,6 +19,7 @@ export type ToolResult = { text: string; metadata?: Record<string, unknown> }
 
 export type ToolAdapter = {
   normalize: (update: ToolCallUpdate, cwd?: string) => NormalizedTool
+  fromSubagent?: (update: ToolCallUpdate) => boolean
   format: (name: string, update: ToolCallUpdate, input: Record<string, unknown>, cwd?: string) => ToolResult
   title?: (name: string, update: ToolCallUpdate, input: Record<string, unknown>) => string | undefined
   waitForInput?: (name: string, input: Record<string, unknown>) => boolean

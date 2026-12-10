@@ -168,8 +168,17 @@ const toolsByKind: Readonly<Record<string, string>> = {
 }
 
 function bridgeTarget(update: ToolCallUpdate) {
-  if (update.name?.toLowerCase() !== "call_mcp_tool" || !isRecord(update.rawInput)) return
+  if (!isRecord(update.rawInput)) return
   const raw = update.rawInput
+  const direct = /^mcp_(opencode-[0-9a-f]{8})_(.+)$/.exec(update.name ?? "")
+  if (direct) {
+    const [, server, tool] = direct
+    if (!AcpToolBridge.isServerName(server) || AcpToolBridge.isExcludedTool(tool)) return
+    const { toolSummary, ...args } = raw
+    void toolSummary
+    return { server, tool, args }
+  }
+  if (update.name?.toLowerCase() !== "call_mcp_tool") return
   const alias = (...keys: string[]) => {
     const values = keys.filter((key) => Object.hasOwn(raw, key)).map((key) => raw[key])
     if (values.some((value) => !isDeepStrictEqual(value, values[0]))) return { conflict: true as const }
@@ -188,7 +197,7 @@ function bridgeTarget(update: ToolCallUpdate) {
 function translateTool(update: ToolCallUpdate): { name: string; input: Record<string, unknown> } {
   const raw = isRecord(update.rawInput) ? update.rawInput : undefined
   const nameLower = (update.name ?? "").toLowerCase()
-  if (nameLower === "call_mcp_tool") {
+  if (nameLower === "call_mcp_tool" || nameLower.startsWith("mcp_")) {
     const target = bridgeTarget(update)
     if (target) return { name: target.tool, input: target.args }
     return unmappedTool(update)
@@ -310,7 +319,7 @@ function translateTool(update: ToolCallUpdate): { name: string; input: Record<st
 
 /** What OpenCode's own tool would ask permission for to do the same work; undefined when nothing maps. */
 function permissionRequest(tool: ToolCallUpdate, translated: NormalizedTool, cwd?: string): ToolPermission | undefined {
-  if (tool.name?.toLowerCase() === "call_mcp_tool") {
+  if (tool.name?.toLowerCase() === "call_mcp_tool" || tool.name?.toLowerCase().startsWith("mcp_")) {
     const target = bridgeTarget(tool)
     if (target && translated.name === target.tool) return { action: "bridge", server: target.server, tool: target.tool }
     return
@@ -499,6 +508,7 @@ function formatResultBody(
 }
 
 export const antigravityTools: ToolAdapter = {
+  fromSubagent: (update) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:/i.test(update.toolCallId),
   normalize(update, cwd) {
     const translated = translateTool(update)
     return { ...translated, permission: permissionRequest(update, translated, cwd) }
