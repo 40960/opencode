@@ -99,12 +99,16 @@ The plugin skips registration where opencode cannot start local processes
   Antigravity's legacy model list and model-selection requirements live in its adapter.
 - Antigravity turns never enter opencode's LLM tool loop and are never wrapped as an
   AI SDK language model or an OpenAI-compatible endpoint.
-- Only a direct user prompt on a top-level local session (including an explicit `opencode run -m antigravity/...`
-  or continuing an existing Antigravity session) can dispatch an ACP turn. Subagent sessions,
-  synthetic/background messages, and recovery drains that have no newly promoted user
-  input settle without calling the agent, so a crashed or failed turn is never re-run
-  automatically. When a delivery batch contains user prompts and background notices,
-  the notices accompany the prompts as context.
+- An ACP turn runs only on a top-level local session (including an explicit `opencode run -m antigravity/...`
+  or continuing an existing Antigravity session), for a newly promoted user prompt or background
+  result. A background result is a synthetic input its producer marks as one, and the inbox stores
+  `wake` with it: a background shell's completion, a Code Mode, image or video job's notice, a
+  subagent's report, restart recovery's job notice, or a synthetic input posted through the HTTP API.
+  Subagent sessions, other synthetic notices, and recovery drains that have no newly promoted
+  eligible input settle without calling the agent, so a crashed or failed turn is never re-run
+  automatically. When a delivery batch contains user prompts and background notices, the notices
+  accompany the prompts as context. A batch of results alone opens with a note that background
+  work reported back, so the agent continues its task with the results as data.
 - The same opencode session ID, working directory, and transcript are kept. The reply,
   reasoning, ACP tool calls/results, permission requests, usage, and cancellation are
   recorded through the normal Message, Part, Tool, Permission, and Event mechanisms.
@@ -138,6 +142,16 @@ tool calls while an interactive ACP prompt is active.
 - OpenCode passes along instructions for MCP servers whose tools the agent can
   reach through the bridge. A fresh session gets the current instructions; a
   resumed session gets an update when they change or are removed.
+- The bridge also offers OpenCode's `shell`, always as a direct tool with
+  `background` and `timeout`, and `subagent`, listing only agents with a model of
+  their own, because a child that inherits the ACP model is refused. A background
+  command's completion and a subagent's report start the agent's next turn. Both
+  descriptions say that only OpenCode's tools report back to the session.
+- A call the bridge accepted ends when its prompt settles or the bridge closes,
+  unless it already returned, as a background command, a subagent, or a
+  foreground command that moved into a job does. A bridged foreground command has
+  no tool part a later server could take over, so a server handoff stops it, and
+  boot recovery stops one a crash left behind.
 
 ## Context Handoff
 
@@ -288,8 +302,9 @@ results, remote ACP session IDs, raw peer errors, or credentials.
 
 ## Not Implemented
 
-- OpenCode's built-in file and shell tools are not forwarded to the agent; the
-  agent uses its own harness for those operations. Portable user/project instructions (`AGENTS.md`,
+- OpenCode's built-in file tools are not forwarded to the agent; the agent uses its
+  own harness for those operations, and reaches OpenCode's `shell` and `subagent`
+  only through the bridge. Portable user/project instructions (`AGENTS.md`,
   `CLAUDE.md`, configured references, API instruction entries, and selected agent prompt)
   and an ACP skills catalog (with `SKILL.md` file paths for on-demand reading) are
   injected when starting or rebuilding an ACP session (including after compaction).
