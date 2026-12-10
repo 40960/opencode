@@ -117,6 +117,19 @@ The plugin skips registration where opencode cannot start local processes
 - The same opencode session ID, working directory, and transcript are kept. The reply,
   reasoning, ACP tool calls/results, permission requests, usage, and cancellation are
   recorded through the normal Message, Part, Tool, Permission, and Event mechanisms.
+- Each interactive prompt identifies the active OpenCode agent and includes its
+  current instructions. That block replaces earlier agent instructions, including
+  when switching back to Build after Plan. Project instructions and skills still
+  go out when the ACP conversation starts or is rebuilt. A bare leading slash
+  command that agy advertised keeps its original prompt blocks.
+- When agy offers both `plan` and `default`, OpenCode selects `plan` for its Plan
+  agent and `default` for Build and custom agents. It uses agy's advertised mode
+  config option, or the legacy mode method when only legacy modes support both
+  values. The current OpenCode selection applies before user prompts and background
+  results, including after resume. OpenCode still evaluates permissions with its
+  own policy. Older peers without those modes receive the agent instructions only.
+  If a previously mode-capable peer omits its selector after resume, OpenCode
+  starts a fresh ACP conversation from its transcript before prompting.
 - **Step semantics (intentional exception to native one-LLM-call-per-Step):** Because an
   ACP agent owns its internal multi-step tool loop, OpenCode records one `Step` per
   completed ACP turn rather than per internal model call. For ACP turns, step count
