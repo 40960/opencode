@@ -149,7 +149,7 @@ export async function start(selection: Selection): Promise<Instance> {
   const expectedAuth = Buffer.from(`Bearer ${token}`)
   const name = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
   const mcpTools = selection.definitions.map(toMcpTool)
-  let active: ActiveTurn | undefined
+  let active: { readonly turn: ActiveTurn; readonly ended: AbortController } | undefined
 
   const server = createServer((request, response) => {
     void handleRequest(request, response, expectedAuth, mcpTools, selection.byName, () => active)
@@ -176,13 +176,15 @@ export async function start(selection: Selection): Promise<Instance> {
       headers: [{ name: "Authorization", value: `Bearer ${token}` }],
     },
     bind: (turn) => {
-      active = turn
+      active = { turn, ended: new AbortController() }
     },
     unbind: () => {
+      active?.ended.abort(new Error("ACP prompt ended"))
       active = undefined
     },
     close: () =>
       (closing ??= new Promise<void>((resolve) => {
+        active?.ended.abort(new Error("ACP prompt ended"))
         active = undefined
         server.close(() => resolve())
         server.closeAllConnections()
@@ -249,7 +251,7 @@ async function handleRequest(
   expectedAuth: Buffer,
   mcpTools: ReadonlyArray<ReturnType<typeof toMcpTool>>,
   byName: ReadonlyMap<string, ToolDefinition>,
-  getActive: () => ActiveTurn | undefined,
+  getActive: () => { readonly turn: ActiveTurn; readonly ended: AbortController } | undefined,
 ) {
   const path = request.url?.split("?")[0]
   if (path !== "/mcp") {
@@ -339,8 +341,8 @@ async function handleRequest(
       })
       return
     }
-    const turn = getActive()
-    if (!turn || turn.signal.aborted) {
+    const active = getActive()
+    if (!active || active.turn.signal.aborted) {
       writeJson(response, 200, {
         jsonrpc: "2.0",
         id,
@@ -355,8 +357,8 @@ async function handleRequest(
     }
     response.once("close", onClose)
     try {
-      const callSignal = AbortSignal.any([turn.signal, disconnect.signal])
-      const result = await turn.execute(toolName, args, callSignal)
+      const callSignal = AbortSignal.any([active.turn.signal, active.ended.signal, disconnect.signal])
+      const result = await active.turn.execute(toolName, args, callSignal)
       writeJson(response, 200, {
         jsonrpc: "2.0",
         id,

@@ -417,6 +417,64 @@ describe("AcpToolBridge", () => {
     }
   })
 
+  test("unbind aborts calls accepted during the prompt", async () => {
+    const selection = await Effect.runPromise(AcpToolBridge.select(makeToolRegistry([{ id: "slow_tool" }])))
+    if (!selection) throw new Error("Expected selection")
+    const bridge = await AcpToolBridge.start(selection)
+    if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http") throw new Error("Expected HTTP bridge")
+    const header = bridge.mcpServer.headers[0]
+    const started = Promise.withResolvers<AbortSignal>()
+    bridge.bind({
+      signal: new AbortController().signal,
+      execute: async (_name, _args, signal) => {
+        started.resolve(signal)
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+        )
+      },
+    })
+    const pending = rpcJson(bridge.mcpServer.url, { [header.name]: header.value }, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "slow_tool", arguments: {} },
+    })
+    const signal = await started.promise
+    bridge.unbind()
+    expect(signal.aborted).toBe(true)
+    await pending
+    await bridge.close()
+  })
+
+  test("closing the bridge aborts an accepted call", async () => {
+    const selection = await Effect.runPromise(AcpToolBridge.select(makeToolRegistry([{ id: "slow_tool" }])))
+    if (!selection) throw new Error("Expected selection")
+    const bridge = await AcpToolBridge.start(selection)
+    if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http") throw new Error("Expected HTTP bridge")
+    const header = bridge.mcpServer.headers[0]
+    const started = Promise.withResolvers<AbortSignal>()
+    bridge.bind({
+      signal: new AbortController().signal,
+      execute: async (_name, _args, signal) => {
+        started.resolve(signal)
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+        )
+      },
+    })
+    const pending = rpcJson(bridge.mcpServer.url, { [header.name]: header.value }, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "slow_tool", arguments: {} },
+    }).catch(() => undefined)
+    const signal = await started.promise
+    await bridge.close()
+    expect(signal.aborted).toBe(true)
+    expect(signal.reason).toEqual(new Error("ACP prompt ended"))
+    await pending
+  })
+
   test("antigravityTools unwraps bridged opencode MCP calls", () => {
     const bridged = antigravityTools.normalize({
       toolCallId: "call-1",

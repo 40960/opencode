@@ -599,10 +599,12 @@ export const make = Effect.gen(function* () {
                       imageBlocks: current.filter((part) => part.type === "image").length,
                     })
                   }
-                  const response = await peer.prompt(prompt.blocks, () => {
-                    dispatched = true
-                    trace?.("prompt.written")
-                  })
+                  const response = await peer
+                    .prompt(prompt.blocks, () => {
+                      dispatched = true
+                      trace?.("prompt.written")
+                    })
+                    .finally(() => selectedOwner.bridge?.unbind())
                   trace?.("peer.response", {
                     stopReason: stopReasons.has(response.stopReason) ? response.stopReason : "unknown",
                     usageReported: response.usage != null,

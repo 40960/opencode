@@ -13,6 +13,9 @@ let reportedLimit: number | undefined
 let permission: string | number | undefined
 let bridge: { name: string; url: string; headers: { name: string; value: string }[] } | undefined
 let bridgeCall: { name: string; arguments: Record<string, unknown> } | undefined
+let bridgeStartMarker: string | undefined
+let bridgeHold = false
+let bridgeDrainProbe = false
 // Setup usage_update can be deferred so a test can prove the client does not attribute it to a turn.
 let pendingUsage: { size: number; when: "on-prompt" | "after-output" } | undefined
 const limitFor = (id: string) => (id.startsWith("new-model") ? 1_000_000 : 524_288)
@@ -54,7 +57,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       const call = bridgeCall
       bridgeCall = undefined
       if (accepted && bridge) {
-        const response = await fetch(bridge.url, {
+        const pending = fetch(bridge.url, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -62,13 +65,31 @@ for await (const line of createInterface({ input: process.stdin })) {
           },
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: call }),
         })
-        text(`bridge:${accepted}:${JSON.stringify(await response.json())}`)
+        if (bridgeStartMarker) {
+          const marker = bridgeStartMarker
+          bridgeStartMarker = undefined
+          const deadline = Date.now() + 10_000
+          while (!(await Bun.file(marker).exists()) && Date.now() < deadline) await Bun.sleep(10)
+          if (!(await Bun.file(marker).exists())) throw new Error("Bridge command did not start")
+          void pending.catch(() => undefined)
+          if (bridgeHold) {
+            bridgeHold = false
+            continue
+          }
+        } else {
+          const response = await pending
+          text(`bridge:${accepted}:${JSON.stringify(await response.json())}`)
+        }
       } else text(`bridge:${accepted}`)
       update({
         sessionUpdate: "tool_call_update",
         toolCallId: permissionTool,
         status: accepted ? "completed" : "failed",
       })
+      if (bridgeDrainProbe) {
+        bridgeDrainProbe = false
+        text("drain-probe")
+      }
       reply(permission, { stopReason: "end_turn" })
       permission = undefined
       continue
@@ -260,6 +281,9 @@ for await (const line of createInterface({ input: process.stdin })) {
             : "opencode-00000000"
           : bridge?.name
         bridgeCall = { name: test.tool, arguments: test.arguments ?? {} }
+        bridgeStartMarker = test.startMarker
+        bridgeHold = test.hold === true
+        bridgeDrainProbe = test.drainProbe === true
         permission = request.id
         permissionTool = `bridge-${crypto.randomUUID()}`
         const toolCall = {
