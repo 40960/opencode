@@ -138,8 +138,10 @@ OpenCode gives each bridge instance its own name and bearer token, and accepts
 tool calls while an interactive ACP prompt is active.
 
 - If the agent requests ACP approval, OpenCode accepts the routing request only
-  for the active bridge and one of its advertised tools. The tool still runs
-  through OpenCode's tool registry and uses its normal permission checks.
+  for the active bridge, when the agent was offered it, and one of its advertised
+  tools. A request can name the tool through `call_mcp_tool` or, for an
+  always-loaded tool, as `mcp_<bridge>_<tool>`. The tool still runs through
+  OpenCode's tool registry and uses its normal permission checks.
 - The bridge follows OpenCode's Code Mode tool policy. When `execute` is
   available, it runs in the foreground in plain mode, with no direct filesystem
   or shell access. Denying `execute` exposes eligible tools directly instead.
@@ -157,6 +159,22 @@ tool calls while an interactive ACP prompt is active.
   foreground command that moved into a job does. A bridged foreground command has
   no tool part a later server could take over, so a server handoff stops it, and
   boot recovery stops one a crash left behind.
+- A backend can steer its agent to the bridged `shell` and `subagent`. For
+  Antigravity, the bridge marks both tools `antigravity/alwaysLoad`, so agy lists
+  them next to its own tools and calls them as `mcp_<bridge>_<tool>`. When agy
+  advertises `systemPrompt.append` and HTTP MCP, session setup appends a rule to
+  its system prompt: run commands with OpenCode's `shell`, use `background: true`
+  for long ones, delegate with OpenCode's `subagent`, and don't use `run_command`
+  or `invoke_subagent`, whose work OpenCode can't show, stop or recover. The rule
+  goes out on `session/resume` too, where agy also applies it, and it names the
+  tools, never a bridge instance, so a resume with a new bridge keeps it true.
+- Once the rule went out with a bridge the agent was offered, and the agent has
+  listed that bridge's tools, OpenCode rejects agy's own command permission
+  requests without asking while the bridge offers `shell`. Requests from agy's
+  own subagents, whose call IDs read `<conversation UUID>:call_…`, still go
+  through the normal permission checks, because their system prompt has no rule.
+  Without the rule nothing is rejected: a bare rejection gives agy no reason,
+  and it ends the turn silently.
 
 ## Context Handoff
 
@@ -309,7 +327,8 @@ results, remote ACP session IDs, raw peer errors, or credentials.
 
 - OpenCode's built-in file tools are not forwarded to the agent; the agent uses its
   own harness for those operations, and reaches OpenCode's `shell` and `subagent`
-  only through the bridge. Portable user/project instructions (`AGENTS.md`,
+  only through the bridge. Its own `invoke_subagent` asks no permission, so only
+  the system prompt rule steers delegation. Portable user/project instructions (`AGENTS.md`,
   `CLAUDE.md`, configured references, API instruction entries, and selected agent prompt)
   and an ACP skills catalog (with `SKILL.md` file paths for on-demand reading) are
   injected when starting or rebuilding an ACP session (including after compaction).
