@@ -638,6 +638,7 @@ test("switches providers through the session API and preserves ACP context", () 
       const bridgeNative = bridgeFirst.type === "assistant" ? bridgeFirst.native?.acp : undefined
       if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(bridgeNative)) throw new Error("No ACP checkpoint")
       const bridgeTranscript = () => transcript(bridgeNative.sessionId)
+      expect((yield* Effect.promise(() => Bun.file(path.join(tmp.path, `.acp-fixture-${bridgeNative.sessionId}.json`)).json())).sessionMeta).toBeUndefined()
       expect((yield* bridgeTranscript()).at(-1)).toContain("Fixture instructions: echo returns fixture-result.")
       expect((yield* bridgeTranscript()).at(-1)).not.toContain("through `execute`")
       expect(bridgeReply).toContain("bridge:true:")
@@ -715,6 +716,9 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(invalidCode.result).toContain('"isError":true')
       expect(yield* invocations()).toBe("called\ncalled\ncalled\n")
 
+      yield* call(`${guardedRoot}/prompt`, { text: `bridge case:${JSON.stringify({ tool: "fixture_echo", direct: true })}` })
+      expect(reply(yield* settled())).toContain("fixture-result")
+
       const work = yield* call<{ id: string }>("/api/session", {
         location: { directory: tmp.path },
         title: "ACP background work",
@@ -729,6 +733,13 @@ test("switches providers through the session API and preserves ACP context", () 
       if (!listedSubagents) throw new Error("No bridged tool listing")
       expect(reply(listedSubagents)).toContain("- acp-child:")
       expect(reply(listedSubagents)).not.toContain("- acp-inherited:")
+      const listedText = reply(listedSubagents)
+      const listedTools = JSON.parse(listedText.slice(listedText.lastIndexOf("bridge-tools:") + "bridge-tools:".length))
+        .result.tools as { name: string; _meta?: Record<string, unknown> }[]
+      expect(listedTools.find((tool) => tool.name === "shell")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      expect(listedTools.find((tool) => tool.name === "subagent")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      for (const tool of listedTools.filter((item) => item.name !== "shell" && item.name !== "subagent"))
+        expect(tool._meta).toBeUndefined()
       const noChild = yield* call<{ id: string }>("/api/session", { location: { directory: tmp.path } })
       const noChildRoot = `/api/session/${noChild.id}`
       yield* call(`${noChildRoot}/model`, { model: { providerID: "antigravity", id: "gemini-one" } })
@@ -740,6 +751,12 @@ test("switches providers through the session API and preserves ACP context", () 
       if (!noChildReply) throw new Error("No bridged tool listing")
       const noChildTools = reply(noChildReply).slice(reply(noChildReply).lastIndexOf("bridge-tools:"))
       expect(noChildTools).not.toContain('"name":"subagent"')
+      const noChildListing = JSON.parse(noChildTools.slice("bridge-tools:".length)).result.tools as {
+        name: string
+        _meta?: Record<string, unknown>
+      }[]
+      expect(noChildListing.find((tool) => tool.name === "shell")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      for (const tool of noChildListing.filter((item) => item.name !== "shell")) expect(tool._meta).toBeUndefined()
       yield* call(`${workRoot}/prompt`, {
         text: `bridge case:${JSON.stringify({ tool: "shell", arguments: { command: "echo fg-ok" } })}`,
       })
@@ -1023,6 +1040,68 @@ test("switches providers through the session API and preserves ACP context", () 
       const unsupportedTranscript = yield* transcript(unsupportedNative.sessionId)
       expect(unsupportedTranscript.at(-1)).not.toContain("<mcp_instructions>")
       yield* Effect.promise(() => fs.unlink(noMcp))
+
+      const nativeShell = {
+        toolCallId: "call_1",
+        kind: "execute",
+        title: "echo hi",
+        rawInput: { CommandLine: "echo hi" },
+      }
+      yield* ask(nativeShell)
+      const ordinaryShell = yield* guardedPending()
+      expect(ordinaryShell.action).toBe("shell")
+      yield* call(`${guardedRoot}/permission/${ordinaryShell.id}/reply`, { decision: "reject" })
+      expect(reply(yield* settled())).toEndWith("permission:false")
+
+      const systemPrompt = path.join(tmp.path, ".acp-fixture-system-prompt")
+      yield* Effect.promise(() => Bun.write(systemPrompt, "1"))
+      const routingSession = Effect.fnUntraced(function* () {
+        const session = yield* call<{ id: string }>("/api/session", {
+          location: { directory: tmp.path },
+          permissions: [{ action: "shell", resource: "*", effect: "ask" }],
+        })
+        const root = `/api/session/${session.id}`
+        yield* call(`${root}/model`, { model: { providerID: "antigravity", id: "gemini-one" } })
+        yield* call(`${root}/prompt`, { text: "routing setup" })
+        yield* call(`/api/experimental/session/${session.id}/wait`, {})
+        const messages = yield* call<SessionMessage.Info[]>(`${root}/message?order=asc&limit=200`)
+        const message = messages.findLast((item) => item.type === "assistant")
+        const native = message?.type === "assistant" ? message.native?.acp : undefined
+        if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(native)) throw new Error("No ACP checkpoint")
+        const state = yield* Effect.promise(() => Bun.file(path.join(tmp.path, `.acp-fixture-${native.sessionId}.json`)).json())
+        return { id: session.id, root, state }
+      })
+      const pendingShell = (root: string) =>
+        call<{ id: string; action: string }[]>(`${root}/permission`).pipe(
+          Effect.flatMap((data) => (data[0] ? Effect.succeed(data[0]) : Effect.fail("waiting for shell permission"))),
+          Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+        )
+      const steered = yield* routingSession()
+      expect(steered.state.sessionMeta.antigravity.systemPrompt.append).toContain("OpenCode's `shell` tool")
+      yield* call(`${steered.root}/prompt`, { text: `permission case:${JSON.stringify(nativeShell)}` })
+      yield* call(`/api/experimental/session/${steered.id}/wait`, {})
+      const steeredMessages = yield* call<SessionMessage.Info[]>(`${steered.root}/message?order=asc&limit=200`)
+      const rejectedShell = steeredMessages.findLast((item) => item.type === "assistant")
+      if (!rejectedShell) throw new Error("No assistant message")
+      expect(reply(rejectedShell)).toEndWith("permission:false")
+      expect(yield* call(`${steered.root}/permission`)).toEqual([])
+      yield* call(`${steered.root}/prompt`, {
+        text: `permission case:${JSON.stringify({ ...nativeShell, toolCallId: "059a9106-d552-434a-a6a2-376514ca0053:call_1" })}`,
+      })
+      const childShell = yield* pendingShell(steered.root)
+      expect(childShell.action).toBe("shell")
+      yield* call(`${steered.root}/permission/${childShell.id}/reply`, { decision: "reject" })
+      yield* call(`/api/experimental/session/${steered.id}/wait`, {})
+
+      yield* Effect.promise(() => Bun.write(noMcp, "1"))
+      const unavailable = yield* routingSession()
+      expect(unavailable.state.sessionMeta).toBeUndefined()
+      yield* call(`${unavailable.root}/prompt`, { text: `permission case:${JSON.stringify(nativeShell)}` })
+      const unavailableShell = yield* pendingShell(unavailable.root)
+      expect(unavailableShell.action).toBe("shell")
+      yield* call(`${unavailable.root}/permission/${unavailableShell.id}/reply`, { decision: "reject" })
+      yield* call(`/api/experimental/session/${unavailable.id}/wait`, {})
+      yield* Effect.promise(() => Promise.all([fs.unlink(noMcp), fs.unlink(systemPrompt)]))
 
       yield* ask({ toolCallId: "allowed", kind: "execute", rawInput: { CommandLine: "git status" } })
       expect(reply(yield* settled())).toEndWith("permission:true")

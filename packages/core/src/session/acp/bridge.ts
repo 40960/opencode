@@ -100,6 +100,34 @@ export function isServerName(name: string) {
   return /^opencode-[0-9a-f]{8}$/.test(name)
 }
 
+export function routingInstructions(toolNames: ReadonlySet<string>): string | undefined {
+  const shell = toolNames.has("shell")
+  const subagent = toolNames.has("subagent")
+  if (!shell && !subagent) return
+  const ownership = shell && subagent ? "command execution and delegation" : shell ? "command execution" : "delegation"
+  const lines = [
+    `This session runs inside OpenCode, which owns ${ownership} here. OpenCode's tools are on its MCP server, whose name starts with \`opencode-\`.`,
+  ]
+  if (shell)
+    lines.push(
+      "- Run every shell command with OpenCode's `shell` tool. Pass `background: true` for anything that may take more than a minute; its result comes back to you as a new message, so end your turn instead of waiting for it.",
+    )
+  if (subagent) lines.push("- Delegate work with OpenCode's `subagent` tool.")
+  if (shell && subagent)
+    lines.push(
+      "- Don't use `run_command` or `invoke_subagent`. OpenCode can't show, stop or recover the work they start, and the user sees a session that looks stuck. If a `run_command` call is rejected, run the same command with OpenCode's `shell` tool.",
+    )
+  else if (shell)
+    lines.push(
+      "- Don't use `run_command`. OpenCode can't show, stop or recover the work it starts, and the user sees a session that looks stuck. If a `run_command` call is rejected, run the same command with OpenCode's `shell` tool.",
+    )
+  else
+    lines.push(
+      "- Don't use `invoke_subagent`. OpenCode can't show, stop or recover the work it starts, and the user sees a session that looks stuck.",
+    )
+  return lines.join("\n")
+}
+
 /**
  * Resolves the OpenCode host tools (configured external MCP servers and plugin tools) eligible to be
  * bridged into an ACP session. Built-in harness tools are excluded.

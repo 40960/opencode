@@ -72,6 +72,22 @@ async function rpcJson(url: string, headers: Record<string, string>, body: unkno
 }
 
 describe("AcpToolBridge", () => {
+  test("routing instructions reflect available shell and subagent tools", () => {
+    const both = AcpToolBridge.routingInstructions(new Set(["shell", "subagent"]))
+    expect(both).toContain("command execution and delegation")
+    expect(both).toContain("OpenCode's `shell` tool")
+    expect(both).toContain("OpenCode's `subagent` tool")
+    expect(both).toContain("Don't use `run_command` or `invoke_subagent`.")
+    const shell = AcpToolBridge.routingInstructions(new Set(["shell"]))
+    expect(shell).toContain("owns command execution here")
+    expect(shell).toContain("Don't use `run_command`.")
+    expect(shell).not.toContain("`invoke_subagent`")
+    const subagent = AcpToolBridge.routingInstructions(new Set(["subagent"]))
+    expect(subagent).toContain("owns delegation here")
+    expect(subagent).toContain("Don't use `invoke_subagent`.")
+    expect(subagent).not.toContain("`run_command`")
+    expect(AcpToolBridge.routingInstructions(new Set(["other"]))).toBeUndefined()
+  })
   test("advertises optional tool metadata", async () => {
     const selection = await Effect.runPromise(
       AcpToolBridge.select(makeToolRegistry([{ id: "shell" }, { id: "other" }])),

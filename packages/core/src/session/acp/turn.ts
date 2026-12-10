@@ -183,6 +183,7 @@ export const make = Effect.gen(function* () {
       peer: Peer
       client: Client
       bridge?: AcpToolBridge.Instance
+      steered: boolean
       closed: boolean
       idle?: ReturnType<typeof setTimeout>
     }
@@ -222,7 +223,10 @@ export const make = Effect.gen(function* () {
     const client: Client = { requestPermission: cancelled, sessionUpdate: () => {} }
     const open = async (resume?: { sessionId: string; legacy: boolean }) => {
       signal.throwIfAborted()
-      const bridge = bridgeSelection ? await AcpToolBridge.start(bridgeSelection) : undefined
+      const bridge = bridgeSelection ? await AcpToolBridge.start(bridgeSelection, backend.bridgeToolMeta) : undefined
+      const instructions = bridge && AcpToolBridge.routingInstructions(bridge.toolNames)
+      const systemPromptMeta = backend.systemPromptMeta
+      let metadataSent = false
       let peer: Peer
       try {
         peer = await backend.connect(
@@ -236,11 +240,20 @@ export const make = Effect.gen(function* () {
           resume,
           bridge ? [bridge.mcpServer] : undefined,
           account?.env,
+          instructions && systemPromptMeta
+            ? (initialized) => {
+                if (initialized.agentCapabilities?.mcpCapabilities?.http !== true) return
+                const meta = systemPromptMeta(initialized, instructions)
+                metadataSent = meta !== undefined
+                return meta
+              }
+            : undefined,
         )
       } catch (error) {
         await bridge?.close()
         throw error
       }
+      const steered = metadataSent && !!bridge && peer.mcpServers.includes(bridge.name)
       const entry = {
         cwd,
         backendID: backend.id,
@@ -249,6 +262,7 @@ export const make = Effect.gen(function* () {
         peer,
         client,
         bridge,
+        steered,
         closed: false,
       }
       sessions.set(sessionID, entry)
@@ -454,6 +468,13 @@ export const make = Effect.gen(function* () {
                         selectedOwner.bridge?.name === request.server &&
                         selectedOwner.bridge.toolNames.has(request.tool)
                       )
+                    if (
+                      request.action === "shell" &&
+                      selectedOwner.steered &&
+                      selectedOwner.bridge?.toolNames.has("shell") &&
+                      tools.fromSubagent?.(tool) !== true
+                    )
+                      return false
                     return runEffect(
                       authorize(
                         request,

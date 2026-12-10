@@ -5,7 +5,12 @@ import { rename } from "node:fs/promises"
 import { join } from "node:path"
 
 const statePath = (id: string) => join(process.cwd(), `.acp-fixture-${id}.json`)
-const fresh = () => ({ sessionId: crypto.randomUUID(), transcript: [] as string[], invalid: false })
+const fresh = () => ({
+  sessionId: crypto.randomUUID(),
+  transcript: [] as string[],
+  invalid: false,
+  sessionMeta: undefined as unknown,
+})
 let state = fresh()
 const writeState = async () => {
   const target = statePath(state.sessionId)
@@ -122,12 +127,16 @@ for await (const line of createInterface({ input: process.stdin })) {
           mcpCapabilities: { http: !(await Bun.file(".acp-fixture-no-mcp").exists()) },
           promptCapabilities: { image: true },
           sessionCapabilities: { resume: {} },
+          ...((await Bun.file(".acp-fixture-system-prompt").exists())
+            ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
+            : {}),
         },
       })
       break
     case "session/new":
       bridge = request.params.mcpServers?.find((server: { name: string }) => /^opencode-[0-9a-f]{8}$/.test(server.name))
       state = fresh()
+      state.sessionMeta = request.params._meta
       await writeState()
       reply(request.id, {
         sessionId: state.sessionId,
@@ -181,6 +190,8 @@ for await (const line of createInterface({ input: process.stdin })) {
         break
       }
       state = saved
+      state.sessionMeta = request.params._meta
+      await writeState()
       reply(request.id, {})
       break
     }
@@ -308,12 +319,14 @@ for await (const line of createInterface({ input: process.stdin })) {
         const toolCall = {
           sessionUpdate: "tool_call",
           toolCallId: permissionTool,
-          name: "call_mcp_tool",
+          name: test.direct ? `mcp_${server}_${test.tool}` : "call_mcp_tool",
           args: { ServerName: server, ToolName: test.tool, Arguments: bridgeCall.arguments },
-          rawInput: { ServerName: server, ToolName: test.tool, Arguments: bridgeCall.arguments },
+          rawInput: test.direct
+            ? { ...bridgeCall.arguments, toolSummary: "fixture" }
+            : { ServerName: server, ToolName: test.tool, Arguments: bridgeCall.arguments },
           status: "pending",
-          kind: "execute",
-          title: `MCP Tool ${test.tool}`,
+          kind: test.direct ? "other" : "execute",
+          title: test.direct ? `Run mcp_${server}_${test.tool}` : `MCP Tool ${test.tool}`,
         }
         update(toolCall)
         send({
