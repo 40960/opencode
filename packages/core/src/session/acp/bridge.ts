@@ -56,6 +56,8 @@ const ALLOWED_OPENCODE_TOOLS = new Set([
 const DIRECT_TOOL_NAMES: ReadonlySet<string> = new Set(["shell"])
 const SHELL_NOTE =
   "This is OpenCode's shell. A command run with `background: true` reports back to this session when it ends, and its report starts your next turn. Commands you run with your own tools don't report back to OpenCode."
+const SUBAGENT_HANDOFF =
+  "In a new handoff, include the goal, files in scope, expected result, constraints and verification. Give each implementation worker one bounded patch and split unrelated work into separate calls. If a worker rejects the scope, for example with NEEDS_SCOPE, narrow the assignment. Use the same sessionID for a follow-up, or give a new worker a complete brief."
 const SUBAGENT_NOTE =
   "These are OpenCode's subagents. Each one reports back to this session when it finishes, and its report starts your next turn. Subagents you start with your own tools don't report back to OpenCode."
 
@@ -154,7 +156,9 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
       if (item.name === "subagent")
         return new ToolDefinition({
           ...item,
-          description: [item.description, subagents, SUBAGENT_NOTE].filter((part) => part !== undefined).join("\n\n"),
+          description: [item.description, subagents, SUBAGENT_HANDOFF, SUBAGENT_NOTE]
+            .filter((part) => part !== undefined)
+            .join("\n\n"),
         })
       return item
     })

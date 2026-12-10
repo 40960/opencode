@@ -6,6 +6,7 @@ import { PermissionPolicy } from "../src/permission/policy.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 import { AcpToolBridge } from "../src/session/acp/bridge.js"
+import { SubagentTool } from "../src/tool/plugin/subagent.js"
 import type { Tool } from "../src/tool.js"
 import { tmpdir } from "./fixture/tmpdir"
 
@@ -201,6 +202,35 @@ describe("AcpToolBridge", () => {
     expect(plain?.byName.has("subagent")).toBe(false)
     expect(first?.byName.has("subagent")).toBe(true)
     expect(first?.fingerprint).not.toBe(second?.fingerprint)
+  })
+
+  test("tools/list gives agy bounded subagent handoff guidance", async () => {
+    const selection = await Effect.runPromise(
+      AcpToolBridge.select(
+        makeToolRegistry([{ id: "shell" }, { id: "subagent", description: SubagentTool.description }]),
+        undefined,
+        "Available subagents:\n- coder",
+      ),
+    )
+    if (!selection) throw new Error("Expected selection")
+    const bridge = await AcpToolBridge.start(selection)
+    try {
+      if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http") throw new Error("Expected HTTP MCP server")
+      const header = bridge.mcpServer.headers[0]
+      const listed = await rpcJson(
+        bridge.mcpServer.url,
+        { [header.name]: header.value },
+        { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      )
+      const description = listed.result?.tools?.find((tool) => tool.name === "subagent")?.description ?? ""
+      expect(description).toContain("Available subagents:\n- coder")
+      expect(description).toContain("New child sessions start with fresh context")
+      expect(description).toContain("one bounded patch")
+      expect(description).toContain("NEEDS_SCOPE")
+      expect(description).toContain("reports back to this session")
+    } finally {
+      await bridge.close()
+    }
   })
 
   test("offers Code Mode with its catalog when execute is allowed", async () => {
