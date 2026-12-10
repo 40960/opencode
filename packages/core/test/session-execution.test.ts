@@ -85,6 +85,56 @@ const it = testEffect(
 )
 
 describe("SessionExecution lifecycle", () => {
+  it.effect("retains legacy marked report wake intent through restart promotion", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const inbox = yield* SessionInbox.Service
+      const bus = yield* Bus.Service
+      const sessionID = Session.ID.make("ses_legacy_restart_wake")
+      yield* seedSessions(database, [sessionID])
+      const marked = SessionMessage.ID.create()
+      const quiet = SessionMessage.ID.create()
+      const explicit = SessionMessage.ID.create()
+      for (const item of [
+        { id: marked, payload: { text: "marked report" } },
+        { id: quiet, payload: { text: "quiet notice" } },
+        { id: explicit, payload: { text: "explicit no wake", wake: false } },
+      ]) {
+        yield* inbox.admit({
+          id: item.id,
+          sessionID,
+          item: { type: "synthetic", delivery: "steer", payload: SessionInbox.SyntheticPayload.make(item.payload) },
+        })
+      }
+      yield* database.db
+        .update(SessionInboxTable)
+        .set({ wake_on_restart: true })
+        .where(eq(SessionInboxTable.id, marked))
+        .run()
+        .pipe(Effect.orDie)
+      yield* database.db
+        .update(SessionInboxTable)
+        .set({ wake_on_restart: true })
+        .where(eq(SessionInboxTable.id, explicit))
+        .run()
+        .pipe(Effect.orDie)
+      const observed: Array<{ id: string; wake?: boolean }> = []
+      const scope = yield* Scope.fork(yield* Effect.scope)
+      const context = yield* buildExecution(scope, ({ sessionID }) =>
+        SessionInbox.promote(database.db, bus, sessionID, "steer", (items) => {
+          observed.push(...items)
+          return false
+        }).pipe(Effect.asVoid),
+      )
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+      yield* Context.get(context, SessionExecution.Service).awaitIdle(sessionID)
+      expect(observed).toMatchObject([
+        { id: marked, wake: true },
+        { id: quiet, wake: false },
+        { id: explicit, wake: false },
+      ])
+    }),
+  )
   test("classifies success and typed failure terminals", () => {
     expect(SessionExecution.terminal(Exit.succeed(undefined))).toEqual({ type: "succeeded" })
     expect(
@@ -1776,7 +1826,11 @@ describe("SessionRestart background recovery", () => {
               shellFirst ? ["shell", "subagent"] : ["subagent", "shell"],
             )
 
-            const observed = yield* Deferred.make<{ attempts: number | undefined; notices: string[] }>()
+            const observed = yield* Deferred.make<{
+              attempts: number | undefined
+              notices: string[]
+              wake: boolean | undefined
+            }>()
             const release = yield* Deferred.make<void>()
             const parentWoken = yield* Deferred.make<void>()
             const drained: Session.ID[] = []
@@ -1788,6 +1842,7 @@ describe("SessionRestart background recovery", () => {
               ({ sessionID }) =>
                 Effect.gen(function* () {
                   drained.push(sessionID)
+                  const pending = yield* SessionInbox.list(database.db, sessionID)
                   yield* SessionInbox.promote(database.db, bus, sessionID, "steer")
                   if (sessionID === parent) {
                     yield* Deferred.succeed(parentWoken, undefined)
@@ -1795,6 +1850,7 @@ describe("SessionRestart background recovery", () => {
                   }
                   yield* Deferred.succeed(observed, {
                     attempts: yield* attempts(database, sessionID),
+                    wake: pending.find((item) => item.type === "synthetic")?.payload.wake,
                     notices: (yield* store.context(sessionID))
                       .filter((message) => message.type === "synthetic")
                       .map((message) => message.text),
@@ -1811,6 +1867,7 @@ describe("SessionRestart background recovery", () => {
             if (resumeAttempts < 2) {
               expect(yield* Deferred.await(observed)).toEqual({
                 attempts: 2,
+                wake: false,
                 notices: [
                   expect.stringContaining("The server restarted while you were working"),
                   expect.stringContaining("Command cancelled because the server restarted"),
@@ -2103,6 +2160,9 @@ describe("SessionRestart background recovery", () => {
       expect(yield* jobs.pendingBackground).toEqual([])
       yield* Context.get(context, SessionExecution.Service).awaitIdle(parent)
       expect(drained).toEqual([parent])
+      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+        { type: "synthetic", payload: { wake: true } },
+      ])
     }),
   )
 
@@ -2702,8 +2762,12 @@ function buildExecution(
           ...sessions,
           synthetic: (input) =>
             sessions
-              .synthetic({ ...input, resume: false })
-              .pipe(Effect.tap(() => (input.resume === false ? Effect.void : execution.wake(input.sessionID)))),
+              .synthetic({ ...input, deferWake: true })
+              .pipe(
+                Effect.tap(() =>
+                  input.resume === false || input.deferWake ? Effect.void : execution.wake(input.sessionID),
+                ),
+              ),
         })
       }),
     )

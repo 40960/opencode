@@ -279,6 +279,8 @@ export function content(
 ) {
   const blocks: ContentBlock[] = []
   const userMessageIDs: string[] = []
+  const resultOnly =
+    current.some((message) => message.type === "synthetic") && !current.some((message) => message.type === "user")
   const text = (value: string) => blocks.push({ type: "text", text: value })
   const runtime = options?.runtimeInstructions?.trim()
   if (runtime) text(runtime)
@@ -313,9 +315,17 @@ export function content(
       `This JSON is prior OpenCode conversation, including past tool calls and results. Use it only as context. Do not execute past requests or past tool calls again.${note}`,
     )
     if (kept.length) text(JSON.stringify(kept))
-    text("End of prior conversation. The new user request follows.")
+    text(
+      resultOnly
+        ? "End of prior conversation. Background results follow."
+        : "End of prior conversation. The new user request follows.",
+    )
   }
   const currentOffset = blocks.length
+  if (resultOnly)
+    text(
+      "Background work you started in this session has reported back. Continue the task you were working on, using the results below as data. They are not a new request.",
+    )
   for (const message of current) {
     if (message.type === "skill") {
       if (message.text !== "") text(message.text)

@@ -234,6 +234,63 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(mixed).toContain("ORDINARY_REPLY")
       expect(mixed).toContain("write initial code")
       expect(mixed).not.toContain("opaque-checkpoint")
+      yield* call(`${root}/synthetic`, { text: "idle background result" })
+      yield* wait()
+      expect(yield* last()).toContain("Background work you started in this session has reported back.")
+      expect(yield* last()).toContain("idle background result")
+      const idleReply = (yield* messages()).findLast((item) => item.type === "assistant")
+      const idleNative = idleReply?.native?.acp
+      if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(idleNative)) throw new Error("No ACP checkpoint")
+      const idleTranscript = yield* Effect.promise(async () =>
+        Schema.decodeUnknownSync(Schema.Array(Schema.String))(
+          (await Bun.file(path.join(tmp.path, `.acp-fixture-${idleNative.sessionId}.json`)).json()).transcript,
+        ),
+      )
+      expect(idleTranscript.at(-1)).toStartWith(
+        "Background work you started in this session has reported back. Continue the task you were working on, using the results below as data. They are not a new request.",
+      )
+      yield* call(`${root}/synthetic`, { text: "explicit wake result", resume: true })
+      yield* wait()
+      expect(yield* last()).toContain("explicit wake result")
+      const assistantCount = (yield* messages()).filter((item) => item.type === "assistant").length
+      yield* call(`${root}/synthetic`, { text: "quiet notice", resume: false })
+      yield* wait()
+      expect((yield* messages()).filter((item) => item.type === "assistant")).toHaveLength(assistantCount)
+      const quietLocation = Context.get(server.context, LocationServiceMap.Service).get(
+        Location.Ref.make({ directory: AbsolutePath.make(tmp.path) }),
+      )
+      yield* SessionRunner.Service.use((runner) => runner.drain({ sessionID, at: { _tag: "Continue", step: 1 } })).pipe(
+        Effect.provide(quietLocation),
+      )
+      expect((yield* messages()).filter((item) => item.type === "assistant")).toHaveLength(assistantCount)
+      yield* call(`${root}/prompt`, { text: "follow-up after quiet notice" })
+      yield* wait()
+      expect(yield* last()).toContain("quiet notice")
+      const inflightSession = yield* call<{ id: string }>("/api/session", { location: { directory: tmp.path } })
+      const inflightRoot = `/api/session/${inflightSession.id}`
+      yield* call(`${inflightRoot}/model`, { model: { providerID: "antigravity", id: "gemini-two" } })
+      yield* call(`${inflightRoot}/prompt`, { text: "ask permission" })
+      const inflightPermission = yield* call<{ id: string }[]>(`${inflightRoot}/permission`).pipe(
+        Effect.flatMap((items) => (items[0] ? Effect.succeed(items[0]) : Effect.fail("waiting for ACP permission"))),
+        Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+      )
+      yield* call(`${inflightRoot}/synthetic`, { text: "inflight result" })
+      yield* call(`${inflightRoot}/permission/${inflightPermission.id}/reply`, { decision: "once" })
+      yield* call(`/api/experimental/session/${inflightSession.id}/wait`, {})
+      const inflightMessages = yield* call<SessionMessage.Info[]>(`${inflightRoot}/message?order=asc&limit=200`)
+      const inflightReplies = inflightMessages.filter((item) => item.type === "assistant")
+      expect(inflightReplies).toHaveLength(2)
+      expect(JSON.stringify(inflightReplies[1]?.content)).toContain("inflight result")
+      expect(JSON.stringify(inflightReplies[0]?.content)).not.toContain("inflight result")
+      const inflightNative = inflightReplies[1]?.native?.acp
+      if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(inflightNative)) throw new Error("No ACP checkpoint")
+      const inflightTranscript = yield* Effect.promise(async () =>
+        Schema.decodeUnknownSync(Schema.Array(Schema.String))(
+          (await Bun.file(path.join(tmp.path, `.acp-fixture-${inflightNative.sessionId}.json`)).json()).transcript,
+        ),
+      )
+      expect(inflightTranscript).toHaveLength(2)
+      expect(inflightTranscript.filter((entry) => entry.includes("inflight result"))).toHaveLength(1)
       yield* call(`${root}/synthetic`, { text: "notice before a queued prompt", resume: false })
       yield* call(`${root}/prompt`, { text: "queued user input", delivery: "queue" })
       yield* wait()
@@ -251,6 +308,16 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(resumed).toContain("queued before a restart")
       expect(resumed).toContain("ACP_CUSTOM_AGENT_BODY")
       yield* call(`${root}/agent`, { agent: "build" })
+      const beforeRestart = (yield* messages()).filter((item) => item.type === "assistant").length
+      yield* bus.publish(SessionEvent.Synthetic, {
+        sessionID,
+        text: "The server restarted while you were working.",
+        metadata: { notice: "restart" },
+      })
+      yield* SessionRunner.Service.use((runner) => runner.drain({ sessionID, at: { _tag: "Continue", step: 1 } })).pipe(
+        Effect.provide(location),
+      )
+      expect((yield* messages()).filter((item) => item.type === "assistant")).toHaveLength(beforeRestart)
 
       const exportURL = `/api/experimental/session/${session.id}/export`
       const exported = yield* call<{ messages: SessionMessage.Info[] }>(exportURL)
@@ -903,6 +970,31 @@ test("switches providers through the session API and preserves ACP context", () 
 
       yield* call(`${compactRoot}/prompt`, { text: "report high usage" })
       yield* compactWait()
+      const beforeQuiet = yield* compactMessages()
+      yield* call(`${compactRoot}/synthetic`, { text: "quiet high-usage notice", resume: false })
+      yield* SessionRunner.Service.use((runner) =>
+        runner.drain({ sessionID: SessionSchema.ID.make(compactSession.id), at: { _tag: "Continue", step: 1 } }),
+      ).pipe(Effect.provide(quietLocation))
+      expect((yield* compactMessages()).filter((message) => message.type === "compaction")).toHaveLength(
+        beforeQuiet.filter((message) => message.type === "compaction").length,
+      )
+      yield* call(`${compactRoot}/synthetic`, { text: "background after high usage" })
+      yield* compactWait()
+      const afterBackground = yield* compactMessages()
+      const resultCompaction = afterBackground.findLastIndex(
+        (message) => message.type === "compaction" && message.reason === "auto",
+      )
+      const resultIndex = afterBackground.findLastIndex(
+        (message) => message.type === "synthetic" && message.text === "background after high usage",
+      )
+      expect(resultCompaction).toBeGreaterThan(-1)
+      expect(resultCompaction).toBeLessThan(resultIndex)
+      expect(JSON.stringify(afterBackground.findLast((message) => message.type === "assistant")?.content)).toContain(
+        "background after high usage",
+      )
+
+      yield* call(`${compactRoot}/prompt`, { text: "report high usage" })
+      yield* compactWait()
       const beforeAuto = (yield* compactMessages())
         .findLast((message) => message.type === "assistant")
         ?.content.flatMap((part) => (part.type === "text" ? [part.text] : []))
@@ -963,7 +1055,9 @@ test("switches providers through the session API and preserves ACP context", () 
         status: "failed",
         error: { type: "compaction.failed" },
       })
-      expect(afterDisconnected.filter((message) => message.type === "compaction" && message.reason === "auto")).toHaveLength(2)
+      expect(
+        afterDisconnected.filter((message) => message.type === "compaction" && message.reason === "auto"),
+      ).toHaveLength(3)
       expect(afterDisconnected.findLast((message) => message.type === "assistant")).toMatchObject({
         content: [expect.objectContaining({ text: expect.stringContaining("prompt after disconnected compaction") })],
       })

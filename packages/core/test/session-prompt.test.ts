@@ -1438,6 +1438,23 @@ describe("Session.prompt", () => {
       ).toEqual(["First prompt", "Background completion", "Second prompt"])
     }),
   )
+
+  it.effect("stores synthetic wake intent even when delivery is deferred", () =>
+    Effect.gen(function* () {
+      yield* setup
+      const session = yield* Session.Service
+      yield* session.synthetic({ sessionID, text: "context", resume: false })
+      yield* session.synthetic({ sessionID, text: "deferred result", deferWake: true })
+      yield* session.synthetic({ sessionID, text: "explicit result", resume: true, deferWake: true })
+      const items = yield* session.inbox(sessionID)
+      expect(items).toMatchObject([
+        { type: "synthetic", payload: { text: "context", wake: false } },
+        { type: "synthetic", payload: { text: "deferred result", wake: true } },
+        { type: "synthetic", payload: { text: "explicit result", wake: true } },
+      ])
+      expect(Schema.decodeUnknownSync(SessionInbox.SyntheticPayload)({ text: "legacy" })).toEqual({ text: "legacy" })
+    }),
+  )
 })
 
 describe("Session.inbox", () => {

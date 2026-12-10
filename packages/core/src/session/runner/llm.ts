@@ -321,17 +321,22 @@ const layer = Layer.effect(
                         })
                       : undefined
                   const deferred = { compact: false }
+                  let acpInput = false
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
                   const promoted = yield* inbox.promote(
                     sessionID,
                     entering && at._tag !== "Continue" ? promotable : "steer",
-                    autoCompact
-                      ? (items) => {
-                          if (!items.some((item) => item.type === "user")) return false
-                          deferred.compact = true
-                          return true
-                        }
-                      : undefined,
+                    (items) => {
+                      const eligible = items.some(
+                        (item) => item.type === "user" || (item.type === "synthetic" && item.wake === true),
+                      )
+                      if (autoCompact && eligible) {
+                        deferred.compact = true
+                        return true
+                      }
+                      acpInput ||= eligible
+                      return false
+                    },
                   )
                   if (deferred.compact && autoCompact && backend) {
                     const compacted = yield* acp.compact({
@@ -357,8 +362,8 @@ const layer = Layer.effect(
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined
                   if (model && backend) {
-                    // Forced recovery can settle an interrupted transcript, but only new user
-                    // input may dispatch an external agent that can have performed side effects.
+                    // Forced recovery can settle an interrupted transcript, but only newly promoted
+                    // eligible input may dispatch an external agent that can have performed side effects.
                     if (!promoted) {
                       if (at._tag !== "Continue") return DrainResult.Complete()
                       at = { _tag: "Fresh", forced: false }
@@ -366,8 +371,8 @@ const layer = Layer.effect(
                     }
                     const messages = transcript(yield* store.context(sessionID, "local"))
                     const batch = splitInput(messages, promoted)
-                    if (!batch?.current.some((message) => message.type === "user")) {
-                      // A background-only batch cannot dispatch ACP, but queued user input may follow.
+                    if (!batch || !acpInput) {
+                      // Context-only notices do not dispatch ACP, but queued user input may follow.
                       at = { _tag: "Fresh", forced: false }
                       return undefined
                     }

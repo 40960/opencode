@@ -1124,7 +1124,7 @@ export const layer = (options?: Options) =>
           // child cannot settle mid-sweep and wake its parent past that budget.
           const notices: Notices = {
             synthetic: (input) =>
-              sessions.synthetic({ ...input, resume: false }).pipe(
+              sessions.synthetic({ ...input, deferWake: true }).pipe(
                 Effect.tap(() => {
                   // A notice that asks for no wake stays in the inbox; a torn-down or worker session is not revived.
                   if (input.resume === false) return Effect.void
