@@ -155,6 +155,16 @@ tool calls while an interactive ACP prompt is active.
   tools. A request can name the tool through `call_mcp_tool` or, for an
   always-loaded tool, as `mcp_<bridge>_<tool>`. The tool still runs through
   OpenCode's tool registry and uses its normal permission checks.
+- OpenCode pairs a bridged call with the agent's tool entry when OpenCode approved
+  that entry for the active bridge and its arguments match the call. The tool
+  then runs under the entry's ID, so IDs the tool hands out, such as a waiting
+  page's or a secret request's call ID, match the entry. The metadata the tool
+  returns before the agent reports the call finished is added to the entry, such
+  as the `shellID` clients use to recognize a background command. When no
+  approved entry matches uniquely, the call runs under its own ID and the entry
+  keeps the agent's report alone. Boot recovery does not settle a paired
+  foreground command as backgrounded; it stops it like any bridged foreground
+  command.
 - The bridge follows OpenCode's Code Mode tool policy. When `execute` is
   available, it runs in the foreground in plain mode, with no direct filesystem
   or shell access. Denying `execute` exposes eligible tools directly instead.
