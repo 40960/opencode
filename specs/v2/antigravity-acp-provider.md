@@ -100,15 +100,20 @@ The plugin skips registration where opencode cannot start local processes
 - Antigravity turns never enter opencode's LLM tool loop and are never wrapped as an
   AI SDK language model or an OpenAI-compatible endpoint.
 - An ACP turn runs only on a top-level local session (including an explicit `opencode run -m antigravity/...`
-  or continuing an existing Antigravity session), for a newly promoted user prompt or background
-  result. A background result is a synthetic input its producer marks as one, and the inbox stores
-  `wake` with it: a background shell's completion, a Code Mode, image or video job's notice, a
-  subagent's report, restart recovery's job notice, or a synthetic input posted through the HTTP API.
+  or continuing an existing Antigravity session), for a newly promoted user prompt or synthetic
+  item stored with `wake: true`: its producer marked it as a result and did not pass `resume: false`.
+  These include a background shell's completion, a Code Mode, image or video job's notice, a
+  subagent's report, restart recovery's job notice, and synthetic input posted through the HTTP API.
   Subagent sessions, other synthetic notices, and recovery drains that have no newly promoted
   eligible input settle without calling the agent, so a crashed or failed turn is never re-run
-  automatically. When a delivery batch contains user prompts and background notices, the notices
-  accompany the prompts as context. A batch of results alone opens with a note that background
-  work reported back, so the agent continues its task with the results as data.
+  automatically. Only results of background work the session started are framed as background
+  results: a shell command's, a Code Mode, image or video job's, or a subagent's report, including
+  restart recovery's notices about them. Their producers mark them with `metadata.source` and the
+  `jobID` or `childID` of the work they report on. A batch of those alone opens with a note that
+  background work reported back, so the agent continues its task with the results as data; next to
+  other input they arrive as background context. Any other synthetic input, such as a client's answer
+  to a question the agent asked or the output of a shell command the user ran, reaches the agent as
+  the turn's text, the way a native model receives it.
 - The same opencode session ID, working directory, and transcript are kept. The reply,
   reasoning, ACP tool calls/results, permission requests, usage, and cancellation are
   recorded through the normal Message, Part, Tool, Permission, and Event mechanisms.
