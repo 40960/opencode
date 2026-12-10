@@ -12,7 +12,17 @@ import { connectAntigravity } from "./connection.js"
 import { which } from "../../../util/which.js"
 import { antigravityCommand } from "./command.js"
 import { catalog, hydrateContextLimit, registerContextLimitReloader } from "./models.js"
-import { checkAuthStatus, loginCommand, METHOD_ID, profileEnv, resolveHome } from "./profile.js"
+import {
+  antigravityCredentialLabel,
+  authorizeAntigravityLogin,
+  checkAuthStatus,
+  LOGIN_METHOD_ID,
+  loginCommand,
+  METHOD_ID,
+  profileEnv,
+  resolveCredentialHome,
+  revokeAntigravityLogin,
+} from "./profile.js"
 
 const ID = Provider.ID.antigravity
 const CONTEXT_LIMITS_KEY = "antigravity:context-limits"
@@ -214,15 +224,26 @@ export const AntigravityPlugin = define({
       editor.method.update({
         integrationID: ID,
         method: {
+          id: LOGIN_METHOD_ID,
+          type: "oauth",
+          label: "Sign in with Google Antigravity (agy login)",
+        },
+        authorize: () => authorizeAntigravityLogin(),
+        label: antigravityCredentialLabel,
+        revoke: (value) => revokeAntigravityLogin(value),
+      })
+      editor.method.update({
+        integrationID: ID,
+        method: {
           id: METHOD_ID,
           type: "external",
-          label: "Antigravity profile (agy login)",
+          label: "Existing Antigravity profile directory",
           form: [
             {
               key: "home",
               type: "string",
               title: "Profile home directory",
-              description: "Isolated HOME directory for this Antigravity account. Leave empty to use your default HOME.",
+              description: "Isolated HOME directory for an existing agy login. Leave empty to use your default HOME.",
               required: false,
               placeholder: "~/.antigravity-profiles/work",
             },
@@ -250,8 +271,7 @@ export const AntigravityPlugin = define({
         const value = connection
           ? yield* ctx.integration.connection.resolve(connection).pipe(Effect.orElseSucceed(() => undefined))
           : undefined
-        const home =
-          value?.type === "external" && value.methodID === METHOD_ID ? resolveHome(value.metadata?.home) : undefined
+        const home = resolveCredentialHome(value)
         const env = profileEnv(home)
         const stillActive = () =>
           ctx.integration.connection

@@ -4,6 +4,7 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { DateTime, Effect, Exit, Scope } from "effect"
+import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { Agent } from "../src/agent.js"
@@ -15,11 +16,15 @@ import { KV } from "../src/kv.js"
 import { Location } from "../src/location.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 import {
+  antigravityCredentialLabel,
+  authorizeAntigravityLogin,
+  LOGIN_METHOD_ID,
   loginCommand,
   METHOD_ID,
   profileEnv,
   resolveAntigravityAccount,
   resolveHome,
+  revokeAntigravityLogin,
 } from "../src/plugin/provider/antigravity/profile.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { AcpBackend, type Peer } from "../src/session/acp/backend.js"
@@ -91,6 +96,32 @@ describe("Antigravity profile helpers", () => {
     })
     expect(isolated?.key).toBe("cred_work")
     expect(isolated?.env?.HOME).toBe(path.resolve("/tmp/agy-work"))
+
+    const oauth = resolveAntigravityAccount({
+      id: "cred_oauth",
+      value: Credential.OAuth.make({
+        type: "oauth",
+        methodID: LOGIN_METHOD_ID,
+        access: "",
+        refresh: "",
+        expires: 0,
+        metadata: { home: "/tmp/agy-oauth", managed: true, email: "work@example.com" },
+      }),
+    })
+    expect(oauth?.key).toBe("cred_oauth")
+    expect(oauth?.env?.HOME).toBe(path.resolve("/tmp/agy-oauth"))
+    expect(
+      antigravityCredentialLabel(
+        Credential.OAuth.make({
+          type: "oauth",
+          methodID: LOGIN_METHOD_ID,
+          access: "",
+          refresh: "",
+          expires: 0,
+          metadata: { email: "work@example.com" },
+        }),
+      ),
+    ).toBe("work@example.com")
   })
 
   test("formats login command for default and isolated profile homes", () => {
@@ -377,6 +408,110 @@ describe("AcpBackend account resolution and manual switching", () => {
         sessionId: "acp-2",
         accountKey: "cred_b",
       })
+    }),
+  )
+})
+
+describe("Antigravity interactive OAuth login", () => {
+  async function writeFakeAgy(dir: string) {
+    const script = path.join(dir, "fake-agy.sh")
+    await fs.writeFile(
+      script,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "login" ] && [ "$2" = "--no-browser" ]; then',
+        '  echo "Open this URL in a browser to sign in with Google:"',
+        '  echo "  https://accounts.google.com/o/oauth2/auth?state=test-state"',
+        '  echo "Paste the authorization code (or full callback URL) and press Enter:"',
+        "  IFS= read -r code",
+        '  if [ "$code" != "valid-code" ]; then',
+        '    echo "Error: invalid authorization code" >&2',
+        "    exit 1",
+        "  fi",
+        '  printf "signed-in" > "$HOME/.agy-signed-in"',
+        '  echo "Signed in as work@example.com"',
+        "  exit 0",
+        "fi",
+        'if [ "$1" = "login" ] && [ "$2" = "--status" ]; then',
+        '  if [ -f "$HOME/.agy-signed-in" ]; then',
+        '    echo "Signed in as work@example.com"',
+        "    exit 0",
+        "  fi",
+        '  echo "Error: not signed in" >&2',
+        "  exit 1",
+        "fi",
+        "exit 1",
+      ].join("\n"),
+      { mode: 0o755 },
+    )
+    return script
+  }
+
+  it.live(
+    "spawns agy login --no-browser in an isolated HOME, exchanges the pasted code, and revokes managed dirs",
+    Effect.fnUntraced(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const script = yield* Effect.promise(() => writeFakeAgy(dir))
+      const rootDir = path.join(dir, "profiles")
+
+      const attemptScope = yield* Scope.make()
+      const auth = yield* authorizeAntigravityLogin({
+        command: [script],
+        rootDir,
+        startTimeoutMs: 5_000,
+        completeTimeoutMs: 5_000,
+      }).pipe(Scope.provide(attemptScope))
+
+      expect(auth.mode).toBe("code")
+      expect(auth.url).toBe("https://accounts.google.com/o/oauth2/auth?state=test-state")
+
+      const credential = yield* auth.callback("valid-code")
+      yield* Scope.close(attemptScope, Exit.void)
+
+      expect(credential.type).toBe("oauth")
+      expect(credential.methodID).toBe(LOGIN_METHOD_ID)
+      expect(credential.metadata?.managed).toBe(true)
+      expect(credential.metadata?.email).toBe("work@example.com")
+      const profileHome = String(credential.metadata?.home)
+      expect(profileHome.startsWith(rootDir)).toBe(true)
+      expect(yield* Effect.promise(() => fs.readFile(path.join(profileHome, ".agy-signed-in"), "utf8"))).toBe(
+        "signed-in",
+      )
+
+      // Revoking a managed credential deletes its isolated profile directory.
+      yield* revokeAntigravityLogin(credential, rootDir)
+      expect(yield* Effect.promise(() => fs.stat(profileHome).then(() => true, () => false))).toBe(false)
+    }),
+  )
+
+  it.live(
+    "cleans up the isolated profile directory when login is cancelled or fails",
+    Effect.fnUntraced(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const script = yield* Effect.promise(() => writeFakeAgy(dir))
+      const rootDir = path.join(dir, "profiles")
+
+      const cancelScope = yield* Scope.make()
+      yield* authorizeAntigravityLogin({
+        command: [script],
+        rootDir,
+        startTimeoutMs: 5_000,
+      }).pipe(Scope.provide(cancelScope))
+      expect((yield* Effect.promise(() => fs.readdir(rootDir))).length).toBe(1)
+      yield* Scope.close(cancelScope, Exit.void)
+      expect((yield* Effect.promise(() => fs.readdir(rootDir))).length).toBe(0)
+
+      const failScope = yield* Scope.make()
+      const auth = yield* authorizeAntigravityLogin({
+        command: [script],
+        rootDir,
+        startTimeoutMs: 5_000,
+        completeTimeoutMs: 5_000,
+      }).pipe(Scope.provide(failScope))
+      const exit = yield* auth.callback("bad-code").pipe(Effect.exit)
+      yield* Scope.close(failScope, Exit.void)
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect((yield* Effect.promise(() => fs.readdir(rootDir))).length).toBe(0)
     }),
   )
 })

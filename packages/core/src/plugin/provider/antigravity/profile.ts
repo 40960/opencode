@@ -1,12 +1,25 @@
-import type { Credential } from "@opencode/schema/credential"
+import { Credential } from "@opencode/schema/credential"
 import { IntegrationMethodID } from "@opencode/schema/integration-id"
-import { execFile } from "node:child_process"
+import { Global } from "@opencode/util/global"
+import { Effect } from "effect"
+import { execFile, spawn } from "node:child_process"
+import crypto from "node:crypto"
+import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { antigravityCommand } from "./command.js"
 
+export const LOGIN_METHOD_ID = IntegrationMethodID.make("antigravity-login")
 export const METHOD_ID = IntegrationMethodID.make("antigravity-profile")
 
 const AUTH_STATUS_TIMEOUT_MS = 10_000
+const LOGIN_START_TIMEOUT_MS = 15_000
+const LOGIN_COMPLETE_TIMEOUT_MS = 30_000
+const MAX_OUTPUT_BYTES = 64 * 1024
+
+export function profilesRoot(dataDir = Global.Path.data) {
+  return path.join(dataDir, "antigravity-profiles")
+}
 
 export function resolveHome(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined
@@ -29,17 +42,34 @@ export function profileEnv(
   }
 }
 
+export function isAntigravityCredential(value: Credential.Value | undefined): boolean {
+  if (!value) return false
+  if (value.type === "oauth" && value.methodID === LOGIN_METHOD_ID) return true
+  return value.type === "external" && value.methodID === METHOD_ID
+}
+
+export function resolveCredentialHome(value: Credential.Value | undefined): string | undefined {
+  if (!isAntigravityCredential(value) || !value) return undefined
+  return resolveHome(value.metadata?.home)
+}
+
 export function resolveAntigravityAccount(
   credential: { readonly id: string; readonly value: Credential.Value } | undefined,
 ) {
-  if (!credential) return undefined
-  if (credential.value.type !== "external" || credential.value.methodID !== METHOD_ID) return undefined
+  if (!credential || !isAntigravityCredential(credential.value)) return undefined
   const home = resolveHome(credential.value.metadata?.home)
   const env = profileEnv(home)
   return {
     key: credential.id,
     ...(env ? { env } : {}),
   }
+}
+
+export function antigravityCredentialLabel(value: Credential.OAuth): string | undefined {
+  const email = value.metadata?.email
+  if (typeof email !== "string") return undefined
+  const trimmed = email.trim()
+  return trimmed || undefined
 }
 
 function shellQuote(value: string) {
@@ -52,11 +82,26 @@ export function loginCommand(home: string | undefined) {
   return `HOME=${shellQuote(home)} agy login`
 }
 
+export function extractLoginUrl(output: string): string | undefined {
+  const match = output.match(/https:\/\/[^\s"'<>]+/)
+  return match?.[0]
+}
+
+export function extractEmail(output: string): string | undefined {
+  const match = output.match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i)
+  return match?.[0]
+}
+
+function appendBounded(current: string, chunk: string) {
+  if (current.length >= MAX_OUTPUT_BYTES) return current
+  return (current + chunk).slice(0, MAX_OUTPUT_BYTES)
+}
+
 export async function checkAuthStatus(
   command: readonly [string, ...string[]],
   env: NodeJS.ProcessEnv | undefined,
   signal: AbortSignal,
-): Promise<{ readonly signedIn: boolean; readonly message?: string }> {
+): Promise<{ readonly signedIn: boolean; readonly message?: string; readonly output?: string }> {
   return new Promise((resolve) => {
     const child = execFile(
       command[0],
@@ -68,14 +113,218 @@ export async function checkAuthStatus(
         windowsHide: true,
       },
       (error, stdout, stderr) => {
+        const text = (stdout || stderr || "").trim()
         if (!error) {
-          resolve({ signedIn: true })
+          resolve({ signedIn: true, ...(text ? { output: text } : {}) })
           return
         }
-        const output = (stderr || stdout || error.message).trim()
-        resolve({ signedIn: false, ...(output ? { message: output } : {}) })
+        const message = (stderr || stdout || error.message).trim()
+        resolve({ signedIn: false, ...(message ? { message } : {}) })
       },
     )
     child.stdin?.end()
   })
+}
+
+export function authorizeAntigravityLogin(options?: {
+  readonly command?: readonly [string, ...string[]]
+  readonly rootDir?: string
+  readonly startTimeoutMs?: number
+  readonly completeTimeoutMs?: number
+}) {
+  return Effect.gen(function* () {
+    const command = options?.command ?? antigravityCommand
+    const rootDir = options?.rootDir ?? profilesRoot()
+    const startTimeoutMs = options?.startTimeoutMs ?? LOGIN_START_TIMEOUT_MS
+    const completeTimeoutMs = options?.completeTimeoutMs ?? LOGIN_COMPLETE_TIMEOUT_MS
+    const profileDir = path.join(rootDir, `profile_${crypto.randomUUID()}`)
+    yield* Effect.tryPromise({
+      try: () => fs.mkdir(profileDir, { recursive: true, mode: 0o700 }),
+      catch: (error) => new Error(`Failed to create Antigravity profile directory: ${String(error)}`),
+    })
+
+    const env = profileEnv(profileDir)
+    const child = spawn(command[0], ["login", "--no-browser"], {
+      env: env ?? process.env,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    })
+
+    let exited = false
+    let exitCode: number | null = null
+    let exitError: Error | undefined
+    let committed = false
+    let startupOutput = ""
+    let completionOutput = ""
+    let capturingCompletion = false
+    let notifyUpdate: (() => void) | undefined
+
+    const wake = () => {
+      const fn = notifyUpdate
+      notifyUpdate = undefined
+      fn?.()
+    }
+
+    const onChunk = (chunk: Buffer | string) => {
+      const text = typeof chunk === "string" ? chunk : chunk.toString("utf8")
+      if (capturingCompletion) completionOutput = appendBounded(completionOutput, text)
+      if (!capturingCompletion) startupOutput = appendBounded(startupOutput, text)
+      wake()
+    }
+
+    child.stdout?.on("data", onChunk)
+    child.stderr?.on("data", onChunk)
+    child.on("error", (error) => {
+      exitError = error
+      exited = true
+      wake()
+    })
+    child.on("close", (code) => {
+      exitCode = code
+      exited = true
+      wake()
+    })
+
+    yield* Effect.addFinalizer(() =>
+      Effect.promise(async () => {
+        if (!exited) child.kill()
+        if (!committed) await fs.rm(profileDir, { recursive: true, force: true }).catch(() => {})
+      }),
+    )
+
+    const url = yield* Effect.tryPromise({
+      try: (signal) =>
+        new Promise<string>((resolve, reject) => {
+          const check = () => {
+            const found = extractLoginUrl(startupOutput)
+            if (found) {
+              cleanup()
+              resolve(found)
+              return true
+            }
+            if (!exited) return false
+            cleanup()
+            const detail = startupOutput.trim() || exitError?.message || `exit code ${exitCode ?? "unknown"}`
+            reject(new Error(`Antigravity login failed to start: ${detail}`))
+            return true
+          }
+          const onAbort = () => {
+            cleanup()
+            reject(new Error("Antigravity login cancelled."))
+          }
+          const timer = setTimeout(() => {
+            cleanup()
+            const detail = startupOutput.trim()
+            reject(
+              new Error(
+                detail
+                  ? `Timed out waiting for Antigravity sign-in URL: ${detail}`
+                  : "Timed out waiting for Antigravity sign-in URL.",
+              ),
+            )
+          }, startTimeoutMs)
+          const cleanup = () => {
+            clearTimeout(timer)
+            signal.removeEventListener("abort", onAbort)
+            notifyUpdate = undefined
+          }
+          const loop = () => {
+            if (check()) return
+            notifyUpdate = loop
+          }
+          signal.addEventListener("abort", onAbort, { once: true })
+          loop()
+        }),
+      catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+    })
+
+    return {
+      mode: "code" as const,
+      url,
+      instructions:
+        "Sign in to Google Antigravity in your browser, then paste the authorization code (or full callback URL) below.",
+      callback: (code: string) =>
+        Effect.tryPromise({
+          try: async (signal) => {
+            const trimmed = code.trim()
+            if (!trimmed) throw new Error("Authorization code is required.")
+            if (exited) {
+              const detail = startupOutput.trim() || exitError?.message
+              throw new Error(detail ? `Antigravity login ended early: ${detail}` : "Antigravity login ended early.")
+            }
+            capturingCompletion = true
+            await new Promise<void>((resolve, reject) => {
+              const finish = () => {
+                if (!exited) return false
+                cleanup()
+                if (exitError) {
+                  reject(exitError)
+                  return true
+                }
+                if (exitCode !== 0) {
+                  const detail = completionOutput.trim() || startupOutput.trim()
+                  reject(new Error(detail || `Antigravity login exited with code ${exitCode ?? "unknown"}.`))
+                  return true
+                }
+                resolve()
+                return true
+              }
+              const onAbort = () => {
+                cleanup()
+                if (!exited) child.kill()
+                reject(new Error("Antigravity login cancelled."))
+              }
+              const timer = setTimeout(() => {
+                cleanup()
+                if (!exited) child.kill()
+                reject(new Error("Timed out waiting for Antigravity login to complete."))
+              }, completeTimeoutMs)
+              const cleanup = () => {
+                clearTimeout(timer)
+                signal.removeEventListener("abort", onAbort)
+                notifyUpdate = undefined
+              }
+              const loop = () => {
+                if (finish()) return
+                notifyUpdate = loop
+              }
+              signal.addEventListener("abort", onAbort, { once: true })
+              child.stdin?.write(`${trimmed}\n`)
+              child.stdin?.end()
+              loop()
+            })
+
+            const status = await checkAuthStatus(command, env, signal)
+            if (!status.signedIn) {
+              throw new Error(status.message || "Antigravity login did not produce a signed-in profile.")
+            }
+            const email = extractEmail(completionOutput) ?? (status.output ? extractEmail(status.output) : undefined)
+            committed = true
+            return Credential.OAuth.make({
+              type: "oauth",
+              methodID: LOGIN_METHOD_ID,
+              access: "",
+              refresh: "",
+              expires: 0,
+              metadata: {
+                home: profileDir,
+                managed: true,
+                ...(email ? { email } : {}),
+              },
+            })
+          },
+          catch: (error) => (error instanceof Error ? error : new Error(String(error))),
+        }),
+    }
+  })
+}
+
+export function revokeAntigravityLogin(value: Credential.OAuth, rootDir = profilesRoot()) {
+  if (value.metadata?.managed !== true) return Effect.void
+  const home = resolveHome(value.metadata?.home)
+  if (!home) return Effect.void
+  const resolvedRoot = path.resolve(rootDir)
+  const rel = path.relative(resolvedRoot, home)
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return Effect.void
+  return Effect.promise(() => fs.rm(home, { recursive: true, force: true }).catch(() => {}))
 }
