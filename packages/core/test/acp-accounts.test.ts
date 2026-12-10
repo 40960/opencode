@@ -1,0 +1,382 @@
+import { describe, expect, test } from "bun:test"
+import { AbsolutePath } from "@opencode/core/schema"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { DateTime, Effect, Exit, Scope } from "effect"
+import os from "node:os"
+import path from "node:path"
+import { Agent } from "../src/agent.js"
+import { Bus } from "../src/bus.js"
+import { Credential } from "../src/credential.js"
+import { AppNodeBuilder } from "../src/effect/app-node-builder.js"
+import { Integration } from "../src/integration.js"
+import { KV } from "../src/kv.js"
+import { Location } from "../src/location.js"
+import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
+import {
+  loginCommand,
+  METHOD_ID,
+  profileEnv,
+  resolveAntigravityAccount,
+  resolveHome,
+} from "../src/plugin/provider/antigravity/profile.js"
+import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
+import { AcpBackend, type Peer } from "../src/session/acp/backend.js"
+import { checkpoint, fingerprint } from "../src/session/acp/history.js"
+import { Mapping, mappingKey } from "../src/session/acp/mapping.js"
+import { Session } from "../src/session.js"
+import { SessionAcpTurn } from "../src/session/acp/turn.js"
+import { SessionMessage } from "../src/session/message.js"
+import { SessionStore } from "../src/session/store.js"
+import { Snapshot } from "../src/snapshot.js"
+import { Database } from "../src/database/database.js"
+import { Environment } from "../src/environment/index.js"
+import { FileAccess } from "../src/file-access.js"
+import { Permission } from "../src/permission.js"
+import { ShellSelect } from "../src/shell/select.js"
+import { testEffect } from "./lib/effect.js"
+import { tmpdirScoped } from "./fixture/tmpdir.js"
+
+const model = Model.Ref.make({ providerID: Provider.ID.antigravity, id: Model.ID.make("gemini-4-neon") })
+
+function userMessage(text: string): SessionMessage.Info {
+  return {
+    type: "user",
+    id: SessionMessage.ID.create(),
+    time: { created: DateTime.makeUnsafe(1) },
+    text,
+  }
+}
+
+describe("Antigravity profile helpers", () => {
+  test("resolves profile home paths with ~ expansion and trims blanks", () => {
+    expect(resolveHome(undefined)).toBeUndefined()
+    expect(resolveHome("")).toBeUndefined()
+    expect(resolveHome("   ")).toBeUndefined()
+    expect(resolveHome("~")).toBe(os.homedir())
+    expect(resolveHome("~/agy-work")).toBe(path.join(os.homedir(), "agy-work"))
+    expect(resolveHome("/tmp/agy-personal")).toBe(path.resolve("/tmp/agy-personal"))
+  })
+
+  test("builds isolated profile env only when a home directory is configured", () => {
+    expect(profileEnv(undefined, { PATH: "/usr/bin" })).toBeUndefined()
+    const env = profileEnv("/tmp/agy-work", { PATH: "/usr/bin", FOO: "bar" })
+    expect(env?.HOME).toBe("/tmp/agy-work")
+    expect(env?.PATH).toBe("/usr/bin")
+    expect(env?.FOO).toBe("bar")
+  })
+
+  test("resolves account from external antigravity-profile credentials", () => {
+    expect(resolveAntigravityAccount(undefined)).toBeUndefined()
+    expect(
+      resolveAntigravityAccount({
+        id: "cred_wrong",
+        value: Credential.Key.make({ type: "key", key: "secret" }),
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveAntigravityAccount({
+        id: "cred_default",
+        value: Credential.External.make({ type: "external", methodID: METHOD_ID }),
+      }),
+    ).toEqual({ key: "cred_default" })
+    const isolated = resolveAntigravityAccount({
+      id: "cred_work",
+      value: Credential.External.make({
+        type: "external",
+        methodID: METHOD_ID,
+        metadata: { home: "/tmp/agy-work" },
+      }),
+    })
+    expect(isolated?.key).toBe("cred_work")
+    expect(isolated?.env?.HOME).toBe(path.resolve("/tmp/agy-work"))
+  })
+
+  test("formats login command for default and isolated profile homes", () => {
+    expect(loginCommand(undefined)).toBe("agy login")
+    expect(loginCommand("/tmp/agy work")).toContain("/tmp/agy work")
+    expect(loginCommand("/tmp/agy work")).toContain("agy login")
+  })
+})
+
+describe("ACP checkpoint account isolation", () => {
+  test("invalidates checkpoints when the active account changes", () => {
+    const prior = [userMessage("remember this")]
+    const id = SessionMessage.ID.create()
+    const replyContent = [SessionMessage.AssistantText.make({ type: "text", text: "remembered" })]
+    const makeHistory = (accountKey?: string) => {
+      const mapping: Mapping = {
+        sessionId: "remote-1",
+        cursor: id,
+        ...(accountKey ? { accountKey } : {}),
+      }
+      const reply = SessionMessage.Assistant.make({
+        id,
+        type: "assistant",
+        agent: Agent.ID.make("build"),
+        model,
+        finish: "stop",
+        time: { created: DateTime.makeUnsafe(1) },
+        content: replyContent,
+        native: {
+          acp: {
+            ...mapping,
+            openCodeSessionID: "local",
+            cwd: "/repo",
+            legacy: true,
+            prefix: fingerprint(prior),
+            reply: fingerprint(replyContent),
+          },
+        },
+      })
+      return { history: [...prior, reply], mapping }
+    }
+
+    const legacy = makeHistory(undefined)
+    expect(checkpoint(legacy.history, Provider.ID.antigravity, "/repo", "local", legacy.mapping, undefined)?.offset).toBe(
+      2,
+    )
+    expect(
+      checkpoint(legacy.history, Provider.ID.antigravity, "/repo", "local", legacy.mapping, "cred_a"),
+    ).toBeUndefined()
+
+    const accountA = makeHistory("cred_a")
+    expect(
+      checkpoint(accountA.history, Provider.ID.antigravity, "/repo", "local", accountA.mapping, "cred_a")?.offset,
+    ).toBe(2)
+    expect(
+      checkpoint(accountA.history, Provider.ID.antigravity, "/repo", "local", accountA.mapping, "cred_b"),
+    ).toBeUndefined()
+    expect(
+      checkpoint(accountA.history, Provider.ID.antigravity, "/repo", "local", accountA.mapping, undefined),
+    ).toBeUndefined()
+  })
+})
+
+const it = testEffect(
+  AppNodeBuilder.build(
+    LayerNode.group([
+      AcpBackend.node,
+      Agent.node,
+      Integration.node,
+      Credential.node,
+      Bus.node,
+      KV.node,
+      Database.node,
+      Session.node,
+      SessionStore.node,
+      Snapshot.node,
+      Permission.node,
+      Environment.node,
+      FileAccess.node,
+      ShellSelect.node,
+      Location.node,
+    ]),
+    [Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") }))],
+  ),
+)
+
+describe("AcpBackend account resolution and manual switching", () => {
+  it.effect("resolves the active Antigravity profile and updates when switched manually", () =>
+    Effect.gen(function* () {
+      const integrations = yield* Integration.Service
+      const credentials = yield* Credential.Service
+      const backends = yield* AcpBackend.Service
+      const scope = yield* Scope.fork(yield* Scope.Scope)
+      const antigravity = Integration.ID.make(Provider.ID.antigravity)
+
+      yield* integrations
+        .transform((editor) => {
+          editor.update(antigravity, (integration) => {
+            integration.name = "Google Antigravity"
+          })
+          editor.method.update({
+            integrationID: antigravity,
+            method: {
+              id: METHOD_ID,
+              type: "external",
+              label: "Antigravity profile (agy login)",
+              form: [{ key: "home", type: "string", title: "Profile home directory", required: false }],
+            },
+          })
+        })
+        .pipe(Scope.provide(scope))
+
+      // No credentials stored yet -> default host HOME (account is undefined).
+      expect(yield* backends.account(antigravityBackend)).toBeUndefined()
+
+      yield* integrations.connection.external({
+        integrationID: antigravity,
+        methodID: METHOD_ID,
+        label: "Default",
+        answer: {},
+      })
+      const firstList = yield* credentials.list(antigravity)
+      const firstCred = firstList[0]!
+      expect(yield* backends.account(antigravityBackend)).toEqual({ key: firstCred.id })
+
+      yield* integrations.connection.external({
+        integrationID: antigravity,
+        methodID: METHOD_ID,
+        label: "Work",
+        answer: { home: "/tmp/agy-work" },
+      })
+      const secondList = yield* credentials.list(antigravity)
+      const workCred = secondList.find((cred) => cred.label === "Work")!
+      const workAccount = yield* backends.account(antigravityBackend)
+      expect(workAccount?.key).toBe(workCred.id)
+      expect(workAccount?.env?.HOME).toBe(path.resolve("/tmp/agy-work"))
+
+      // Manual switch back to Default
+      yield* integrations.connection.activate(firstCred.id)
+      expect(yield* backends.account(antigravityBackend)).toEqual({ key: firstCred.id })
+
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.live("evicts cached ACP peers on credential switch and hands off canonical history to the new account", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const bus = yield* Bus.Service
+      const kv = yield* KV.Service
+      const sessions = yield* Session.Service
+      const store = yield* SessionStore.Service
+      const turn = yield* SessionAcpTurn.make
+      const created = yield* sessions.create({
+        title: "Multi-account test",
+        location: { directory: AbsolutePath.make(dir) },
+      })
+      const sessionID = created.id
+
+      const connects: Array<{
+        sessionId: string
+        home?: string
+        resume?: string
+        closed: boolean
+        prompts: string[]
+      }> = []
+      let seq = 0
+
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        loadTools: async () => antigravityTools,
+        connect: async (_command, _cwd, client, _signal, resume, _mcpServers, env) => {
+          const id = `acp-${++seq}`
+          const record = {
+            sessionId: resume?.sessionId ?? id,
+            home: env?.HOME,
+            resume: resume?.sessionId,
+            closed: false,
+            prompts: [] as string[],
+          }
+          connects.push(record)
+          const closed = Promise.withResolvers<void>()
+          const peer: Peer = {
+            sessionId: record.sessionId,
+            mcpServers: [],
+            image: false,
+            legacy: false,
+            closed: closed.promise,
+            close: async () => {
+              record.closed = true
+              closed.resolve()
+            },
+            cancel: async () => {},
+            select: async () => {},
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.map((block) => (block.type === "text" ? block.text : "")).join("\n")
+              record.prompts.push(text)
+              await client.sessionUpdate({
+                sessionId: record.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `reply from ${record.home}` },
+                },
+              })
+              return { stopReason: "end_turn" }
+            },
+          }
+          return peer
+        },
+      }
+
+      const accountA: AcpBackend.Account = { key: "cred_a", env: { ...process.env, HOME: "/profiles/a" } }
+      const accountB: AcpBackend.Account = { key: "cred_b", env: { ...process.env, HOME: "/profiles/b" } }
+
+      const u1 = userMessage("hello from turn 1")
+      yield* turn.run({
+        backend,
+        cwd: dir,
+        sessionID,
+        agent: Agent.ID.make("build"),
+        model,
+        modelID: "gemini-4-neon",
+        account: accountA,
+        prior: [],
+        current: [u1],
+      })
+
+      expect(connects).toHaveLength(1)
+      expect(connects[0]!.home).toBe("/profiles/a")
+      expect(connects[0]!.closed).toBe(false)
+      expect(yield* kv.get(mappingKey(sessionID, backend.id))).toMatchObject({
+        sessionId: "acp-1",
+        accountKey: "cred_a",
+      })
+      const a1 = (yield* store.context(sessionID, "local")).at(-1)!
+
+      // Turn 2 on the same account reuses peer 1 without reconnecting.
+      const u2 = userMessage("follow up on account A")
+      yield* turn.run({
+        backend,
+        cwd: dir,
+        sessionID,
+        agent: Agent.ID.make("build"),
+        model,
+        modelID: "gemini-4-neon",
+        account: accountA,
+        prior: [u1, a1],
+        current: [u2],
+      })
+
+      expect(connects).toHaveLength(1)
+      expect(connects[0]!.prompts).toHaveLength(2)
+      expect(connects[0]!.prompts[1]).not.toContain("hello from turn 1")
+      const a2 = (yield* store.context(sessionID, "local")).at(-1)!
+
+      // Manual credential switch evicts peer 1 and hands off canonical history to account B.
+      yield* bus.publish(Credential.Event.Switched, {
+        integrationID: Integration.ID.make(Provider.ID.antigravity),
+        credentialID: Credential.ID.make("cred_b"),
+      })
+      const u3 = userMessage("continue on account B")
+      yield* turn.run({
+        backend,
+        cwd: dir,
+        sessionID,
+        agent: Agent.ID.make("build"),
+        model,
+        modelID: "gemini-4-neon",
+        account: accountB,
+        prior: [u1, a1, u2, a2],
+        current: [u3],
+      })
+
+      expect(connects).toHaveLength(2)
+      expect(connects[0]!.closed).toBe(true)
+      expect(connects[1]!.home).toBe("/profiles/b")
+      expect(connects[1]!.resume).toBeUndefined()
+      // Account B received canonical prior history plus the new user prompt.
+      expect(connects[1]!.prompts[0]).toContain("hello from turn 1")
+      expect(connects[1]!.prompts[0]).toContain("follow up on account A")
+      expect(connects[1]!.prompts[0]).toContain("continue on account B")
+      expect(yield* kv.get(mappingKey(sessionID, backend.id))).toMatchObject({
+        sessionId: "acp-2",
+        accountKey: "cred_b",
+      })
+    }),
+  )
+})

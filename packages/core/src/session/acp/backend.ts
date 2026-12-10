@@ -1,10 +1,12 @@
 export * as AcpBackend from "./backend.js"
 
+import type { Credential } from "@opencode/schema/credential"
 import type { Model } from "@opencode/schema/model"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Option } from "effect"
 import type { connect } from "#acp-connection"
 import { Flag } from "../../flag.js"
+import { Integration } from "../../integration.js"
 import { antigravityBackend } from "../../plugin/provider/antigravity/backend.js"
 import { Provider } from "../../provider.js"
 import type { ToolAdapter } from "./tool.js"
@@ -12,6 +14,11 @@ import type { ToolAdapter } from "./tool.js"
 export type Peer = Omit<Awaited<ReturnType<typeof connect>>, "session" | "setConfig" | "extension"> & {
   readonly legacy?: boolean
   readonly select?: (id: string) => Promise<void>
+}
+
+export type Account = {
+  readonly key: string
+  readonly env?: NodeJS.ProcessEnv
 }
 
 type Target = {
@@ -28,6 +35,9 @@ export interface Descriptor {
   readonly connect: (...args: Parameters<typeof connect>) => Promise<Peer>
   readonly loadTools: () => Promise<ToolAdapter>
   readonly resolve: (available: readonly Model.Info[], model: Model.Ref, directory: string) => Target | undefined
+  readonly resolveAccount?: (
+    credential: { readonly id: string; readonly value: Credential.Value } | undefined,
+  ) => Account | undefined
   readonly unavailable?: (model: Model.Ref) => string
 }
 
@@ -42,6 +52,7 @@ export interface Interface {
     flags?: Option.Option<Flag.Interface>,
     modelPackage?: string,
   ) => Effect.Effect<boolean>
+  readonly account: (backend: Descriptor) => Effect.Effect<Account | undefined>
 }
 
 export const builtins: readonly Descriptor[] = [antigravityBackend]
@@ -56,6 +67,7 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
     Service,
     Effect.gen(function* () {
       const providers = yield* Effect.serviceOption(Provider.Service)
+      const integrations = yield* Effect.serviceOption(Integration.Service)
       const get = Effect.fnUntraced(function* (
         providerID: Provider.ID,
         flags?: Option.Option<Flag.Interface>,
@@ -72,13 +84,25 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
         }
         return backend
       })
+      const account = Effect.fnUntraced(function* (backend: Descriptor) {
+        if (!backend.resolveAccount) return undefined
+        if (Option.isNone(integrations)) return backend.resolveAccount(undefined)
+        const active = yield* integrations.value.connection.active(Integration.ID.make(backend.providerID))
+        if (!active || active.type !== "credential") return backend.resolveAccount(undefined)
+        const value = yield* integrations.value.connection
+          .resolve(active)
+          .pipe(Effect.orElseSucceed(() => undefined))
+        if (!value) return backend.resolveAccount(undefined)
+        return backend.resolveAccount({ id: active.id, value })
+      })
       return Service.of({
         get,
         has: (providerID, flags, modelPackage) =>
           get(providerID, flags, modelPackage).pipe(Effect.map((backend) => backend !== undefined)),
+        account,
       })
     }),
   )
 }
 
-export const node = makeLocationNode({ service: Service, layer: layer(), deps: [Provider.node] })
+export const node = makeLocationNode({ service: Service, layer: layer(), deps: [Provider.node, Integration.node] })

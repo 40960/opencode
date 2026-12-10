@@ -18,6 +18,7 @@ export function checkpoint(
   cwd: string,
   sessionID: string,
   expected: Mapping | undefined,
+  accountKey?: string,
 ) {
   if (!expected) return
   const index = messages.findLastIndex((message) => message.type === "assistant" && backendOf(message) === backendID)
@@ -26,6 +27,7 @@ export function checkpoint(
   const value = Option.getOrUndefined(Schema.decodeUnknownOption(Checkpoint)(reply.native?.acp))
   if (!value || value.openCodeSessionID !== sessionID || value.cwd !== cwd || value.cursor !== reply.id) return
   if (expected.cursor !== reply.id || expected.sessionId !== value.sessionId) return
+  if ((value.accountKey ?? undefined) !== accountKey || (expected.accountKey ?? undefined) !== accountKey) return
   if (value.prefix !== fingerprint(messages.slice(0, index))) return
   if (value.reply !== fingerprint(reply.content)) return
   return { value, offset: index + 1 }

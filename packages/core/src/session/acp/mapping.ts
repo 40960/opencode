@@ -5,6 +5,7 @@ import type { SessionMessage } from "../message.js"
 export const Mapping = Schema.Struct({
   sessionId: Schema.String,
   cursor: Schema.String,
+  accountKey: Schema.optionalKey(Schema.String),
 })
 export type Mapping = typeof Mapping.Type
 
@@ -17,6 +18,7 @@ export const Checkpoint = Schema.Struct({
   reply: Schema.String,
   cursor: Schema.String,
   mcpInstructions: Schema.optionalKey(Schema.String),
+  accountKey: Schema.optionalKey(Schema.String),
 })
 
 export const backendOf = (message: SessionMessage.Assistant) => {

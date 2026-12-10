@@ -9,6 +9,7 @@ import { Cause, Clock, Effect, Exit, Option, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
 import { TextBoundary } from "@opencode/util/text-boundary"
 import { Bus } from "../../bus.js"
+import { Credential } from "../../credential.js"
 import { Database } from "../../database/database.js"
 import { Snapshot } from "../../snapshot.js"
 import { buildPrompt } from "../compaction.js"
@@ -44,6 +45,7 @@ type Input = {
   readonly agent: Agent.ID
   readonly model: Model.Ref
   readonly modelID?: string
+  readonly account?: AcpBackend.Account
   readonly prior: readonly SessionMessage.Info[]
   readonly current: readonly SessionMessage.Info[]
   readonly instructions?: string
@@ -59,6 +61,7 @@ type CompactInput = {
   readonly sessionID: SessionSchema.ID
   readonly model: Model.Ref
   readonly modelID?: string
+  readonly account?: AcpBackend.Account
   readonly history: readonly SessionMessage.Info[]
   readonly reason: "manual" | "auto"
   readonly inputID?: SessionMessage.ID
@@ -111,6 +114,7 @@ type TitleInput = {
   readonly cwd: string
   readonly sessionID: SessionSchema.ID
   readonly modelID?: string
+  readonly account?: AcpBackend.Account
   readonly text: string
 }
 
@@ -172,6 +176,8 @@ export const make = Effect.gen(function* () {
     {
       cwd: string
       backendID: string
+      providerID: string
+      accountKey?: string
       peer: Peer
       client: Client
       bridge?: AcpToolBridge.Instance
@@ -191,14 +197,15 @@ export const make = Effect.gen(function* () {
     backend: AcpBackend.Descriptor
     cwd: string
     modelID?: string
+    account?: AcpBackend.Account
     saved: ReturnType<typeof checkpoint>
     signal: AbortSignal
     bridgeSelection?: AcpToolBridge.Selection
     matchBridge?: boolean
   }) => {
-    const { sessionID, backend, cwd, modelID, saved, signal, bridgeSelection, matchBridge } = options
+    const { sessionID, backend, cwd, modelID, account, saved, signal, bridgeSelection, matchBridge } = options
     let owner = sessions.get(sessionID)
-    if (owner && (owner.closed || owner.backendID !== backend.id)) {
+    if (owner && (owner.closed || owner.backendID !== backend.id || owner.accountKey !== account?.key)) {
       await remove(sessionID, owner)
       owner = undefined
     }
@@ -226,12 +233,22 @@ export const make = Effect.gen(function* () {
           AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]),
           resume,
           bridge ? [bridge.mcpServer] : undefined,
+          account?.env,
         )
       } catch (error) {
         await bridge?.close()
         throw error
       }
-      const entry = { cwd, backendID: backend.id, peer, client, bridge, closed: false }
+      const entry = {
+        cwd,
+        backendID: backend.id,
+        providerID: backend.providerID,
+        accountKey: account?.key,
+        peer,
+        client,
+        bridge,
+        closed: false,
+      }
       sessions.set(sessionID, entry)
       void peer.closed
         .then(() => {
@@ -310,6 +327,14 @@ export const make = Effect.gen(function* () {
     }),
     Effect.forkScoped({ startImmediately: true }),
   )
+  yield* bus.subscribe(Credential.Event.Switched).pipe(
+    Stream.runForEach((event) => {
+      const targets = [...sessions.entries()].filter(([, owner]) => owner.providerID === event.data.integrationID)
+      if (!targets.length) return Effect.void
+      return Effect.promise(() => Promise.all(targets.map(([id, owner]) => remove(id, owner)))).pipe(Effect.asVoid)
+    }),
+    Effect.forkScoped({ startImmediately: true }),
+  )
   const run = Effect.fn("SessionAcpTurn.run")(function* (input: Input) {
     const assistantMessageID = SessionMessage.ID.create()
     const started = yield* Clock.currentTimeMillis
@@ -325,7 +350,14 @@ export const make = Effect.gen(function* () {
     })
     const key = mappingKey(input.sessionID, input.backend.id)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
-    const saved = checkpoint(input.prior, input.backend.id, input.cwd, input.sessionID, Option.getOrUndefined(mapping))
+    const saved = checkpoint(
+      input.prior,
+      input.backend.id,
+      input.cwd,
+      input.sessionID,
+      Option.getOrUndefined(mapping),
+      input.account?.key,
+    )
     const bridgeSelection = Option.isSome(toolRegistry)
       ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy)
       : undefined
@@ -387,6 +419,7 @@ export const make = Effect.gen(function* () {
                   backend: input.backend,
                   cwd: input.cwd,
                   modelID: input.modelID,
+                  account: input.account,
                   saved,
                   signal,
                   bridgeSelection,
@@ -631,7 +664,11 @@ export const make = Effect.gen(function* () {
           })
           return yield* new StepFailedError({ error })
         }
-        yield* kv.set(key, { sessionId: peer.sessionId, cursor: assistantMessageID })
+        yield* kv.set(key, {
+          sessionId: peer.sessionId,
+          cursor: assistantMessageID,
+          ...(input.account?.key ? { accountKey: input.account.key } : {}),
+        })
         const recorded = (yield* store.message(assistantMessageID))?.message
         yield* bus.publish(SessionEvent.Step.Ended, {
           sessionID: input.sessionID,
@@ -651,6 +688,7 @@ export const make = Effect.gen(function* () {
                     prefix: fingerprint([...input.prior, ...input.current]),
                     reply: fingerprint(recorded.content),
                     ...(recordedMcp === undefined ? {} : { mcpInstructions: recordedMcp }),
+                    ...(input.account?.key ? { accountKey: input.account.key } : {}),
                     ...(usageUpdate ? { contextSize: usageUpdate.size, contextUsed: usageUpdate.used } : {}),
                   }
                 : undefined,
@@ -689,7 +727,14 @@ export const make = Effect.gen(function* () {
       return { status: "failed" as const, error, recoverable: false as const }
     }
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
-    const saved = checkpoint(history, input.backend.id, input.cwd, input.sessionID, Option.getOrUndefined(mapping))
+    const saved = checkpoint(
+      history,
+      input.backend.id,
+      input.cwd,
+      input.sessionID,
+      Option.getOrUndefined(mapping),
+      input.account?.key,
+    )
     const context = yield* Effect.context<never>()
     const runEffect = Effect.runPromiseWith(context)
     const writes = orderedWrites()
@@ -719,6 +764,7 @@ export const make = Effect.gen(function* () {
                   backend: input.backend,
                   cwd: input.cwd,
                   modelID: input.modelID,
+                  account: input.account,
                   saved,
                   signal,
                 })

@@ -3,6 +3,7 @@ import type { AcpBackend } from "../../../session/acp/backend.js"
 import { antigravityCommand } from "./command.js"
 import { connectAntigravity } from "./connection.js"
 import { antigravityRoute, recordContextLimit } from "./models.js"
+import { resolveAntigravityAccount } from "./profile.js"
 
 export const antigravityBackend: AcpBackend.Descriptor = {
   id: Provider.ID.antigravity,
@@ -11,6 +12,7 @@ export const antigravityBackend: AcpBackend.Descriptor = {
   flag: "antigravity",
   command: antigravityCommand,
   connect: connectAntigravity,
+  resolveAccount: resolveAntigravityAccount,
   async loadTools() {
     const { antigravityTools } = await import("./tools.js")
     return antigravityTools
