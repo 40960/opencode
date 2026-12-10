@@ -545,6 +545,7 @@ export const make = Effect.gen(function* () {
                             sessionID: input.sessionID,
                             agent: input.agent,
                             messageID: assistantMessageID,
+                            bridged: true,
                             call: {
                               type: "tool-call",
                               id: Tool.CallID.make(`acp_bridge_${crypto.randomUUID()}`),

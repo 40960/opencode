@@ -114,6 +114,7 @@ const DurableData = Schema.Struct({
   timeout: Schema.Number,
   background: Schema.Boolean,
   automation: Schema.Boolean,
+  bridged: Schema.optionalKey(Schema.Boolean),
   timeoutBackgrounds: Schema.Boolean,
 })
 type Data = typeof DurableData.Type
@@ -250,6 +251,7 @@ const startJob = Effect.fnUntraced(function* (
     readonly background?: boolean
     readonly notificationID?: SessionMessage.ID
     readonly timeout?: () => number
+    readonly bridged?: boolean
   },
 ) {
   const info = input.info
@@ -273,12 +275,13 @@ const startJob = Effect.fnUntraced(function* (
     run: finished(shell, info).pipe(
       Effect.tap((output) => Deferred.succeed(settled, output)),
       Effect.map((output) => resultMessages(output, input.timeout?.()).join("\n\n")),
-      // Interrupting the job (its registry closing) stops the command too, unless the server is handing this daemon
-      // command over: then it keeps running for the next server, which still needs its result.
+      // A handoff keeps resumable commands and detached jobs; an undetached bridge call has no recovery owner.
       Effect.onInterrupt(() =>
-        shell.handoffPrepared(info.id)
-          ? Effect.void
-          : shell.stop(info.id, "killed").pipe(Effect.ignore, Effect.andThen(releasing)),
+        Effect.gen(function* () {
+          const job = yield* jobs.get(info.id)
+          if (shell.handoffPrepared(info.id) && (!input.bridged || job?.notificationID !== undefined)) return
+          yield* shell.stop(info.id, "killed").pipe(Effect.ignore, Effect.andThen(releasing))
+        }),
       ),
     ),
     // Cancelling the job stops the command, keeping it and its output file. Its retained flag goes with the result.
@@ -553,6 +556,7 @@ export const Plugin = {
                 metadata: {
                   sessionID: context.sessionID,
                   callID: (yield* CodeModeTool.Parent) ?? context.id,
+                  ...(context.bridged ? { bridged: true } : {}),
                   ...(background ? { background: true } : {}),
                 },
                 waited: timeoutBackgrounds,
@@ -608,6 +612,7 @@ export const Plugin = {
                 ? yield* startJob(jobs, shell, {
                     sessionID: context.sessionID,
                     info,
+                    bridged: context.bridged,
                     timeout: () => finalTimeout.value,
                   })
                 : undefined
@@ -625,6 +630,7 @@ export const Plugin = {
               timeout: finalTimeout.value,
               background,
               automation: context.automation !== undefined,
+              bridged: context.bridged === true,
               timeoutBackgrounds,
             }
             return data
@@ -752,14 +758,14 @@ export const Plugin = {
     })
 
     // A real interrupt stops the command, unless the server is handing its daemon over: then the command and its job
-    // keep running, and the next server takes the call over and moves the command to the background. An
-    // automation's command has no job to hand over.
+    // keep running, and the next server takes the call over and moves the command to the background. Automation and
+    // bridge calls have no transcript job to hand over.
     const cancel = (data: Data) =>
       Effect.gen(function* () {
         yield* release(data.shellID)
         if (!Schema.is(ID)(data.shellID)) return
         // A handed-over daemon command is resumed by the next server, which still needs the finished command.
-        if (!data.automation && shell.handoffPrepared(data.shellID)) return
+        if (!data.automation && !data.bridged && shell.handoffPrepared(data.shellID)) return
         // The call is over without reading a result, so nothing needs the shell kept.
         yield* shell.release(data.shellID).pipe(Effect.ignore)
         if (data.automation) return yield* shell.stop(data.shellID, "killed").pipe(Effect.ignore)

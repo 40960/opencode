@@ -1035,6 +1035,57 @@ describe("SessionRestart background recovery", () => {
     }),
   )
 
+  for (const flags of ["full_codemode", "-full_codemode"])
+    it.live(`stops orphaned bridge shells but preserves durable background shells on restart (${flags})`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const bus = yield* Bus.Service
+        const jobs = yield* Job.Service
+        const sessionID = Session.ID.make("ses_bridge_restart")
+        yield* seedSessions(database, [sessionID], { time_suspended: Date.now() })
+        const daemon = yield* daemonShells()
+        const [orphan, background] = yield* daemon.withShell("/project", (shell) =>
+          Effect.all([
+            shell.create({
+              shell: "/bin/sh",
+              command: "orphan",
+              cwd: "/tmp",
+              retain: true,
+              metadata: { sessionID, callID: "acp_bridge_orphan", bridged: true },
+            }),
+            shell.create({
+              shell: "/bin/sh",
+              command: "background",
+              cwd: "/tmp",
+              retain: true,
+              metadata: { sessionID, callID: "acp_bridge_background", bridged: true },
+            }),
+          ]),
+        )
+        yield* seedBackground(jobs, sessionID, [{ id: background.id, shellID: background.id, command: "background" }])
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const restarted = yield* Job.make.pipe(Effect.provideService(Scope.Scope, scope))
+        const shell = yield* daemon.openShell("/project").pipe(Effect.provideService(Scope.Scope, scope))
+        const context = yield* buildExecution(
+          scope,
+          ({ sessionID }) => SessionInbox.promote(database.db, bus, sessionID, "steer").pipe(Effect.asVoid),
+          undefined,
+          restarted,
+          shell,
+          undefined,
+          { flagOverrides: flags },
+        )
+        yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+        const processOf = (id: string) => daemon.daemon.processes.find((item) => item.pipe?.metadata.id === id)
+        const orphanProcess = processOf(orphan.id)
+        const backgroundProcess = processOf(background.id)
+        expect(orphanProcess && daemon.signals(orphanProcess.id)).toContain("SIGTERM")
+        expect(backgroundProcess && daemon.signals(backgroundProcess.id)).toEqual([])
+        expect((yield* restarted.get(background.id))?.status).toBe("running")
+      }),
+    )
+
   for (const exited of [false, true])
     it.live(
       `reattaches once a ${exited ? "finished" : "running"} shell a killed server backgrounded without settling its call`,

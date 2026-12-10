@@ -1107,6 +1107,24 @@ export const layer = (options?: Options) =>
               (sessionID) => !active.has(sessionID) && !deadSessions.has(sessionID),
             ),
           )
+          const backgroundShells = new Set(
+            allPending.flatMap((item) => (item.recovery.kind === "shell" ? [item.recovery.shellID] : [])),
+          )
+          yield* Effect.forEach(
+            suspended,
+            Effect.fnUntraced(function* (sessionID) {
+              const shell = yield* shellOf(sessionID)
+              if (!shell) return
+              const orphaned = (yield* shell.list()).filter(
+                (info) =>
+                  info.metadata.sessionID === sessionID &&
+                  info.metadata.bridged === true &&
+                  !backgroundShells.has(info.id),
+              )
+              yield* Effect.forEach(orphaned, (info) => stopAndReleaseShell(shell, info.id), { discard: true })
+            }),
+            { discard: true },
+          )
           const state = { defer: true }
           const marked = yield* db
             .selectDistinct({ sessionID: SessionInboxTable.session_id })
