@@ -199,17 +199,28 @@ export function output(
   }
   return {
     claimBridge(server: string, name: string, args: Record<string, unknown>) {
-      const matches = [...tools.values()].filter(
-        (entry) =>
-          !entry.settled &&
-          !entry.claimed &&
-          entry.bridgeApproved &&
-          entry.review?.tool.permission.action === "bridge" &&
-          entry.review.tool.permission.server === server &&
-          entry.review.tool.permission.tool === name &&
-          (isDeepStrictEqual(entry.review.tool.input, args) ||
-            adapter.bridgeArgumentsMatch?.(entry.review.update, entry.review.tool.input, args) === true),
-      )
+      const matches = [...tools.values()].filter((entry) => {
+        if (entry.settled || entry.claimed || entry.pending) return false
+        if (entry.review) {
+          return (
+            entry.bridgeApproved &&
+            entry.review.tool.permission.action === "bridge" &&
+            entry.review.tool.permission.server === server &&
+            entry.review.tool.permission.tool === name &&
+            (isDeepStrictEqual(entry.review.tool.input, args) ||
+              adapter.bridgeArgumentsMatch?.(entry.review.update, entry.review.tool.input, args) === true)
+          )
+        }
+        return (
+          entry.published &&
+          !entry.conflicting &&
+          entry.permission?.action === "bridge" &&
+          entry.permission.server === server &&
+          entry.permission.tool === name &&
+          (isDeepStrictEqual(entry.input, args) ||
+            adapter.bridgeArgumentsMatch?.(entry.update, entry.input, args) === true)
+        )
+      })
       if (matches.length !== 1) return
       matches[0].claimed = true
       return matches[0].id

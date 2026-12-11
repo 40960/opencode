@@ -133,20 +133,64 @@ describe("ACP output translation", () => {
     expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60" })).toBeUndefined()
   })
 
-  test("claims only an approved exact call for the active bridge", async () => {
-    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+  test("claims an auto-approved published bridge call without a permission request", () => {
+    const events: StreamEvent[] = []
+    const completed: Array<{ id: string; metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      (event) => events.push(event),
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (id, _name, result) => completed.push({ id, metadata: result.metadata }),
+      },
+    )
+    const args = { action: "render.page", parameters: { ui: 'root = Stack([Text("Hi")])', awaitAnswer: true } }
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "page-auto",
+      name: "call_mcp_tool",
+      title: "Render",
+      kind: "execute",
+      status: "pending",
+      rawInput: { ServerName: bridgeServer, ToolName: "openchamber_render", Arguments: args },
+    })
+    const event = events.find((item) => item.type === "tool-call")
+    if (!event || event.type !== "tool-call") throw new Error("No tool call")
+    expect(turn.claimBridge("opencode-87654321", "openchamber_render", args)).toBeUndefined()
+    const id = turn.claimBridge(bridgeServer, "openchamber_render", args)
+    expect(id).toBe(event.id)
+    if (!id) throw new Error("No claimed ID")
+    turn.bridgeResult(id, { openchamber: { ok: true, answer: { answered: true } } })
+    turn.update({ sessionUpdate: "tool_call_update", toolCallId: "page-auto", status: "completed" })
+    expect(completed).toEqual([
+      { id: event.id, metadata: expect.objectContaining({ openchamber: { ok: true, answer: { answered: true } } }) },
+    ])
+  })
+
+  test("claims only an approved exact call when permission is requested", async () => {
+    const turn = output(antigravityTools, () => {}, async () => false, () => {}, new AbortController().signal)
+    const deniedCall = {
+      sessionUpdate: "tool_call", toolCallId: "denied", name: "mcp_opencode-12345678_shell",
+      title: "Shell", kind: "other", status: "pending", rawInput: { command: "rm -rf /tmp/x" },
+    } as const
+    turn.update(deniedCall)
+    await approveBridge(turn, deniedCall)
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "rm -rf /tmp/x" })).toBeUndefined()
+
+    const approvedTurn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
     const call = {
       sessionUpdate: "tool_call", toolCallId: "target", name: "mcp_opencode-12345678_shell",
       title: "Shell", kind: "other", status: "pending", rawInput: { command: "sleep 60" },
     } as const
-    turn.update(call)
-    expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60" })).toBeUndefined()
-    await approveBridge(turn, call)
-    expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })).toBeUndefined()
-    expect(turn.claimBridge("opencode-87654321", "shell", { command: "sleep 60" })).toBeUndefined()
-    turn.update({ sessionUpdate: "tool_call_update", toolCallId: "target", rawInput: { command: "changed" } })
-    expect(turn.claimBridge(bridgeServer, "shell", { command: "changed" })).toBeUndefined()
-    expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", toolSummary: "x" })).toBeDefined()
+    approvedTurn.update(call)
+    await approveBridge(approvedTurn, call)
+    expect(approvedTurn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })).toBeUndefined()
+    expect(approvedTurn.claimBridge("opencode-87654321", "shell", { command: "sleep 60" })).toBeUndefined()
+    approvedTurn.update({ sessionUpdate: "tool_call_update", toolCallId: "target", rawInput: { command: "changed" } })
+    expect(approvedTurn.claimBridge(bridgeServer, "shell", { command: "changed" })).toBeUndefined()
+    expect(approvedTurn.claimBridge(bridgeServer, "shell", { command: "sleep 60", toolSummary: "x" })).toBeDefined()
   })
 
   test("does not pair an approved empty input with a nonempty call", async () => {

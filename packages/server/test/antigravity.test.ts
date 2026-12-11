@@ -837,7 +837,7 @@ test("switches providers through the session API and preserves ACP context", () 
       )
       expect(nativeQuestion.metadata).toMatchObject({
         kind: "question",
-        tool: { id: expect.stringMatching(/^acp_bridge_/) },
+        tool: { id: expect.any(String) },
       })
       yield* call(`${guardedRoot}/form/${nativeQuestion.id}/reply`, { answer: { q0: "B" } })
       const questionReply = yield* settled()
@@ -846,8 +846,10 @@ test("switches providers through the session API and preserves ACP context", () 
         'User has answered your questions: \\"Which layout?\\"=\\"B\\".',
       )
       const questionEntry = questionReply.content.find((part) => part.type === "tool" && part.name === "question")
-      expect(questionEntry).toMatchObject({ state: { status: "completed" } })
-      expect(questionEntry).not.toHaveProperty("state.metadata.answers")
+      expect(questionEntry).toMatchObject({
+        id: (nativeQuestion.metadata as { tool?: { id?: string } }).tool?.id,
+        state: { status: "completed", metadata: { answers: [["B"]] } },
+      })
 
       const bridgeGuarded = yield* call<{ id: string }>("/api/session", {
         location: { directory: tmp.path },
