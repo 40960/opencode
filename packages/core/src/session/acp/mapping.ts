@@ -18,6 +18,7 @@ export const Checkpoint = Schema.Struct({
   reply: Schema.String,
   cursor: Schema.String,
   mcpInstructions: Schema.optionalKey(Schema.String),
+  runtimeInstructions: Schema.optionalKey(Schema.String),
   accountKey: Schema.optionalKey(Schema.String),
 })
 

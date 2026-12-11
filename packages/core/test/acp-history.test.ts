@@ -404,4 +404,22 @@ describe("ACP history handoff", () => {
     expect(serialized).toContain("git status")
     expect(serialized).toContain("On branch dev")
   })
+
+  test("mentions native worker delegation in runtimeInstructions only when native delegation is enabled", async () => {
+    const { runtimeInstructions } = await import("../src/session/acp/history.js")
+    const unrelatedPlugin = runtimeInstructions({
+      bridgeName: "opencode-12345678",
+      bridgeTools: new Set(["question", "execute", "delegate"]),
+    })
+    expect(unrelatedPlugin).not.toContain("delegation_profiles")
+
+    const withDelegation = runtimeInstructions({
+      bridgeName: "opencode-12345678",
+      bridgeTools: new Set(["question", "delegate", "follow_up", "delegation_result", "delegation_profiles"]),
+      delegation: true,
+    })
+    expect(withDelegation).toContain("delegation_profiles")
+    expect(withDelegation).toContain("delegation_result")
+    expect(withDelegation).toContain("opencode-12345678")
+  })
 })

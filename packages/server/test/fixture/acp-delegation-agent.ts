@@ -157,6 +157,9 @@ for await (const line of createInterface({ input: process.stdin })) {
         const actions = compacting
           ? [{ name: "delegation_profiles", arguments: {} }]
           : last && JSON.parse(last.text.slice("fixture-tools:".length))
+        const runtime = request.params.prompt.find((part: { text?: string }) =>
+          part.text?.includes("<opencode_acp_runtime>"),
+        )?.text
         const output = mcp
           ? await callTools(mcp, actions ?? []).catch((error) => ({ error: String(error) }))
           : { tools: [], results: [] }
@@ -170,7 +173,15 @@ for await (const line of createInterface({ input: process.stdin })) {
                 type: "text",
                 text: compacting
                   ? `ACP compaction probe: ${JSON.stringify(output)}`
-                  : JSON.stringify({ setup, sessionId, backendID, registered: mcp !== undefined, ...output }),
+                  : JSON.stringify({
+                      setup,
+                      sessionId,
+                      backendID,
+                      registered: mcp !== undefined,
+                      bridgeName: mcp?.name,
+                      runtime,
+                      ...output,
+                    }),
               },
             },
           },

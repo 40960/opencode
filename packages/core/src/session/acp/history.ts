@@ -237,9 +237,11 @@ function historyEntry(
 export function runtimeInstructions(options: {
   readonly bridgeName?: string
   readonly bridgeTools?: ReadonlySet<string>
+  readonly delegation?: boolean
 }) {
   const bridgeName = options.bridgeName
   const hasQuestion = bridgeName !== undefined && options.bridgeTools?.has("question") === true
+  const hasDelegation = bridgeName !== undefined && options.delegation === true
   const lines = [
     "<opencode_acp_runtime>",
     "You are running as an ACP backend inside an OpenCode session. The user is interacting through an OpenCode client (such as OpenCode TUI or OpenChamber), not the standalone agent CLI or IDE.",
@@ -248,6 +250,11 @@ export function runtimeInstructions(options: {
     hasQuestion
       ? `- Do not call your built-in \`ask_question\` tool: ACP v1 has no reply channel for it and it will fail. When you need to ask the user structured questions, call the \`question\` tool exposed by the \`${bridgeName}\` MCP server instead (unless host instructions specify another interactive tool such as \`openchamber_render\`).`
       : "- Do not call your built-in `ask_question` tool: ACP v1 has no reply channel for it and it will fail. Ask clarifying questions directly in plain text instead (unless host instructions specify another interactive tool).",
+    ...(hasDelegation
+      ? [
+          `- OpenCode native worker delegation is enabled on the \`${bridgeName}\` MCP server. Use \`delegation_profiles\`, \`delegate\`, \`follow_up\`, and \`delegation_result\` via \`${bridgeName}\` when delegating to configured OpenCode workers or other model providers.`,
+        ]
+      : []),
   ]
   if (bridgeName) {
     const examples = ["question", "execute"].filter((name) => options.bridgeTools?.has(name))

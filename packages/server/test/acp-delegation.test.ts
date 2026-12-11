@@ -48,6 +48,8 @@ type Output = {
   sessionId: string
   backendID: string
   registered: boolean
+  bridgeName?: string
+  runtime?: string
   tools: string[]
   error?: string
   results: { isError?: boolean; content: { text: string }[]; structuredContent?: Record<string, unknown> }[]
@@ -564,6 +566,10 @@ it.live(
             { name: "follow_up", arguments: { sessionID: first.run.sessionID, prompt: "SECOND_TASK" } },
           ])
           expect(resumed).toMatchObject({ setup: "session/resume", sessionId: first.sessionId, registered: true })
+          expect(resumed.bridgeName).toBeString()
+          expect(resumed.runtime).toContain("<opencode_acp_runtime>")
+          expect(resumed.runtime).toContain(resumed.bridgeName!)
+          expect(resumed.runtime).toContain("delegation_profiles")
           expect(resumed.results[0]?.structuredContent).toMatchObject({
             status: "completed",
             report: expect.stringContaining("FIRST_RESULT"),

@@ -394,6 +394,7 @@ export const make = Effect.gen(function* () {
           response: Awaited<ReturnType<Peer["prompt"]>>
           usageUpdate?: UsageSnapshot
           mcpInstructions?: string
+          runtimeInstructions?: string
         }>
       | undefined
     let produced = false
@@ -609,15 +610,16 @@ export const make = Effect.gen(function* () {
                       : current === undefined && offset > 0 && saved?.value.mcpInstructions !== undefined
                         ? McpInstructions.REMOVED
                         : undefined
+                  const runtime = runtimeInstructions({
+                    bridgeName: offered ? selectedOwner.bridge?.name : undefined,
+                    bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
+                    delegation: Boolean(delegation && offered && bridgeSelection && bridgeSelection.delegation.size > 0),
+                  })
+                  const runtimeHash = fingerprint([runtime])
+                  const priorRuntimeHash = offset === 0 ? undefined : saved?.value.runtimeInstructions
                   const prompt = content(input.prior.slice(offset), input.current, input.model, peer.image, {
                     backendID: input.backend.id,
-                    runtimeInstructions:
-                      offset === 0
-                        ? runtimeInstructions({
-                            bridgeName: offered ? selectedOwner.bridge?.name : undefined,
-                            bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
-                          })
-                        : undefined,
+                    runtimeInstructions: runtimeHash !== priorRuntimeHash ? runtime : undefined,
                     instructions: offset === 0 ? input.instructions : undefined,
                     mcpInstructions: sendMcp,
                     agentSystem: input.agentSystem,
@@ -645,7 +647,13 @@ export const make = Effect.gen(function* () {
                   turn.end()
                   await writes.drain()
                   declined.signal.throwIfAborted()
-                  return { peer, response, usageUpdate, mcpInstructions: recordedMcp }
+                  return {
+                    peer,
+                    response,
+                    usageUpdate,
+                    mcpInstructions: recordedMcp,
+                    runtimeInstructions: runtimeHash,
+                  }
                 } finally {
                   stopListening()
                   selectedOwner.bridge?.unbind()
@@ -699,7 +707,13 @@ export const make = Effect.gen(function* () {
           }
           return yield* new StepFailedError({ error })
         }
-        const { peer, response, usageUpdate, mcpInstructions: recordedMcp } = result.value
+        const {
+          peer,
+          response,
+          usageUpdate,
+          mcpInstructions: recordedMcp,
+          runtimeInstructions: recordedRuntime,
+        } = result.value
         yield* publisher.failUnsettledTools({
           type: "tool.result-missing",
           message: "ACP tool returned no terminal update",
@@ -752,6 +766,7 @@ export const make = Effect.gen(function* () {
                     prefix: fingerprint([...input.prior, ...input.current]),
                     reply: fingerprint(recorded.content),
                     ...(recordedMcp === undefined ? {} : { mcpInstructions: recordedMcp }),
+                    ...(recordedRuntime === undefined ? {} : { runtimeInstructions: recordedRuntime }),
                     ...(input.account?.key ? { accountKey: input.account.key } : {}),
                     ...(usageUpdate ? { contextSize: usageUpdate.size, contextUsed: usageUpdate.used } : {}),
                   }
