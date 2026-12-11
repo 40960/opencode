@@ -99,12 +99,13 @@ The plugin skips registration where opencode cannot start local processes
   Antigravity's legacy model list and model-selection requirements live in its adapter.
 - Antigravity turns never enter opencode's LLM tool loop and are never wrapped as an
   AI SDK language model or an OpenAI-compatible endpoint.
-- An ACP turn runs only on a top-level local session (including an explicit `opencode run -m antigravity/...`
-  or continuing an existing Antigravity session), for a newly promoted user prompt or synthetic
+- An ACP turn runs on a local session (including top-level interactive sessions, explicit
+  `opencode run -m antigravity/...`, and subagent child sessions that inherit or explicitly select
+  an ACP model), for a newly promoted user prompt or synthetic
   item stored with `wake: true`: its producer marked it as a result and did not pass `resume: false`.
   These include a background shell's completion, a Code Mode, image or video job's notice, a
   subagent's report, restart recovery's job notice, and synthetic input posted through the HTTP API.
-  Subagent sessions, other synthetic notices, and recovery drains that have no newly promoted
+  Other synthetic notices and recovery drains that have no newly promoted
   eligible input settle without calling the agent, so a crashed or failed turn is never re-run
   automatically. Only results of background work the session started are framed as background
   results: a shell command's, a Code Mode, image or video job's, or a subagent's report, including
@@ -155,17 +156,21 @@ tool calls while an interactive ACP prompt is active.
   tools. A request can name the tool through `call_mcp_tool` or, for an
   always-loaded tool, as `mcp_<bridge>_<tool>`. The tool still runs through
   OpenCode's tool registry and uses its normal permission checks.
-- OpenCode pairs a bridged call with the agent's tool entry when OpenCode approved
-  that entry for the active bridge and its arguments match the call. The tool
-  then runs under the entry's ID, so IDs the tool hands out, such as a waiting
-  page's or a secret request's call ID, match the entry. The metadata the tool
-  returns before the agent reports the call finished is added to the entry, such
-  as the `shellID` clients use to recognize a background command. When no
-  approved entry matches uniquely, the call runs under its own ID and the entry
-  keeps the agent's report alone. An unpaired `question` still opens a form and
-  returns the answer to the caller over MCP. Its transcript entry does not show
-  the structured answers. Boot recovery does not settle a paired foreground
-  command as backgrounded; it stops it like any bridged foreground command.
+- OpenCode pairs a bridged call with the agent's tool entry when the active
+  bridge and arguments match uniquely—either after OpenCode approved the entry's
+  ACP permission request, or in auto-approve mode when the agent skipped
+  `session/request_permission` and the entry is published, unsettled, unclaimed,
+  and has no pending review. When an entry did request permission, approval is
+  still required before pairing. Paired tools run under the entry's ID, so IDs
+  the tool hands out (such as interactive form or secret-request call IDs) match
+  the entry. The metadata the tool returns before the agent reports the call
+  finished is added to the entry, such as the `shellID` clients use to recognize
+  a background command or structured `question` answers. When no eligible entry
+  matches uniquely, the call runs under its own ID and the entry keeps the
+  agent's report alone. An unpaired `question` still opens a form and returns
+  the answer to the caller over MCP. Its transcript entry does not show the
+  structured answers. Boot recovery does not settle a paired foreground command
+  as backgrounded; it stops it like any bridged foreground command.
 - The bridge follows OpenCode's Code Mode tool policy. When `execute` is
   available, it runs in the foreground in plain mode, with no direct filesystem
   or shell access. Denying `execute` exposes eligible tools directly instead.
@@ -178,10 +183,12 @@ tool calls while an interactive ACP prompt is active.
   other framing, OpenCode sends it as entered and saves the update for the next
   ordinary prompt.
 - The bridge also offers OpenCode's `shell`, always as a direct tool with
-  `background` and `timeout`, and `subagent`, listing only agents with a model of
-  their own, because a child that inherits the ACP model is refused. A background
-  command's completion and a subagent's report start the agent's next turn. Both
-  descriptions say that only OpenCode's tools report back to the session.
+  `background` and `timeout`, and `subagent` whenever the session has not
+  reached `experimental.subagent_depth` (default `1`). Subagents can inherit the
+  parent's ACP model and variant or explicitly select an ACP or non-ACP model. A
+  background command's completion and a subagent's report start the parent
+  agent's next turn. Both descriptions say that only OpenCode's tools report
+  back to the session.
 - The `subagent` description tells the parent how to brief a new child: give it
   one bounded implementation patch with the goal, scope, constraints, and checks.
   When a worker rejects the scope, for example with `NEEDS_SCOPE`, the parent
@@ -193,9 +200,11 @@ tool calls while an interactive ACP prompt is active.
   foreground command that moved into a job does. A bridged foreground command has
   no tool part a later server could take over, so a server handoff stops it, and
   boot recovery stops one a crash left behind.
-- A backend can steer its agent to the bridged `shell` and `subagent`. For
-  Antigravity, the bridge marks both tools `antigravity/alwaysLoad`, so agy lists
-  them next to its own tools and calls them as `mcp_<bridge>_<tool>`. When agy
+- A backend can steer its agent to bridged tools. For Antigravity, the bridge
+  marks every direct tool (`shell`, `execute` when Code Mode is active, and any
+  tool registered with `codemode: false` such as `subagent`, `question`, and
+  direct plugin tools) with `antigravity/alwaysLoad`, so agy lists them next to
+  its own tools and calls them as `mcp_<bridge>_<tool>`. When agy
   advertises `systemPrompt.append` and HTTP MCP, session setup appends a rule to
   its system prompt: run commands with OpenCode's `shell`, use `background: true`
   for long ones, delegate with OpenCode's `subagent`, and don't use `run_command`

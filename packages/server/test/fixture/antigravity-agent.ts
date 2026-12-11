@@ -368,7 +368,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       )
         text("fixture received PNG")
       const current = request.params.prompt.at(-1)?.text ?? ""
-      if (current === "inspect bridged subagents" && bridge) {
+      if (current.endsWith("inspect bridged subagents") && bridge) {
         const response = await fetch(bridge.url, {
           method: "POST",
           headers: {

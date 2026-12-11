@@ -118,10 +118,7 @@ test("switches providers through the session API and preserves ACP context", () 
               "acp-custom": { mode: "primary", system: "ACP_CUSTOM_AGENT_BODY" },
               "acp-no-child": {
                 mode: "primary",
-                permissions: [
-                  { action: "subagent", resource: "acp-child", effect: "deny" },
-                  { action: "subagent", resource: "acp-native-override", effect: "deny" },
-                ],
+                permissions: [{ action: "subagent", resource: "*", effect: "deny" }],
               },
               "acp-child": { mode: "subagent", model: "regular/ordinary" },
               "acp-inherited": { mode: "subagent" },
@@ -1017,8 +1014,8 @@ test("switches providers through the session API and preserves ACP context", () 
       if (!listedSubagents) throw new Error("No bridged tool listing")
       expect(reply(listedSubagents)).toContain("- acp-child:")
       expect(reply(listedSubagents)).toContain("- acp-native-override:")
-      expect(reply(listedSubagents)).not.toContain("- acp-inherited:")
-      expect(reply(listedSubagents)).not.toContain("- acp-model:")
+      expect(reply(listedSubagents)).toContain("- acp-inherited:")
+      expect(reply(listedSubagents)).toContain("- acp-model:")
       const listedText = reply(listedSubagents)
       const listedTools = JSON.parse(listedText.slice(listedText.lastIndexOf("bridge-tools:") + "bridge-tools:".length))
         .result.tools as { name: string; _meta?: Record<string, unknown> }[]
@@ -1218,29 +1215,67 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(childReport.findLast((item) => item.startsWith("Background work you started"))).toContain(
         "ORDINARY_REPLY",
       )
-      const childrenBeforeRefusal = yield* call<{ id: string }[]>(`/api/session?parentID=${work.id}`)
+      const childrenBeforeAcpSubagents = yield* call<{ id: string }[]>(`/api/session?parentID=${work.id}`)
       yield* call(`${workRoot}/prompt`, {
         text: `bridge case:${JSON.stringify({
           tool: "subagent",
-          arguments: { agent: "acp-inherited", description: "Inherited ACP child", prompt: "test inherited model" },
+          arguments: { agent: "acp-inherited", description: "Inherited ACP child", prompt: "inspect bridged subagents" },
         })}`,
       })
       yield* workWait()
-      const refusedInherited = (yield* workMessages()).findLast((item) => item.type === "assistant")
-      if (!refusedInherited) throw new Error("No inherited ACP refusal reply")
-      expect(reply(refusedInherited)).toContain("only available for top-level sessions")
+      const inheritedStart = (yield* workMessages()).findLast((item) => item.type === "assistant")
+      if (!inheritedStart) throw new Error("No inherited ACP child start reply")
+      expect(reply(inheritedStart)).toContain("sessionID")
+      const inheritedReport = yield* transcript(workNative.sessionId).pipe(
+        Effect.flatMap((items) =>
+          items.some((item) => item.startsWith("Background work you started") && item.includes("bridge-tools:"))
+            ? Effect.succeed(items)
+            : Effect.fail("waiting for inherited ACP child report"),
+        ),
+        Effect.retry({ schedule: Schedule.spaced("100 millis"), times: 100 }),
+      )
+      const inheritedChildren = yield* call<{ id: string; model?: { providerID: string; id: string } }[]>(
+        `/api/session?parentID=${work.id}`,
+      )
+      const inheritedChild = inheritedChildren.find(
+        (child) => !childrenBeforeAcpSubagents.some((before) => before.id === child.id),
+      )
+      if (!inheritedChild) throw new Error("No inherited ACP child session found")
+      expect(inheritedChild.model).toMatchObject({ providerID: "antigravity", id: "gemini-one" })
+      const inheritedChildReply = (
+        yield* call<SessionMessage.Info[]>(`/api/session/${inheritedChild.id}/message?order=asc&limit=200`)
+      ).findLast((item) => item.type === "assistant")
+      if (!inheritedChildReply) throw new Error("No inherited ACP child assistant reply")
+      // At default subagent_depth=1, the ACP child session must not be offered the subagent tool.
+      const childBridgeTools = JSON.parse(
+        reply(inheritedChildReply).slice(reply(inheritedChildReply).lastIndexOf("bridge-tools:") + "bridge-tools:".length),
+      ).result.tools as { name: string }[]
+      expect(childBridgeTools.some((tool) => tool.name === "shell")).toBe(true)
+      expect(childBridgeTools.some((tool) => tool.name === "subagent")).toBe(false)
+      expect(
+        inheritedReport.findLast((item) => item.startsWith("Background work you started") && item.includes("bridge-tools:")),
+      ).toContain("gemini-one:")
+
       yield* call(`${workRoot}/prompt`, {
         text: `bridge case:${JSON.stringify({
           tool: "subagent",
-          arguments: { agent: "acp-model", description: "Configured ACP child", prompt: "test configured model" },
+          arguments: { agent: "acp-model", description: "Configured ACP child", prompt: "configured-acp-child-ok" },
         })}`,
       })
       yield* workWait()
-      const refusedConfigured = (yield* workMessages()).findLast((item) => item.type === "assistant")
-      if (!refusedConfigured) throw new Error("No configured ACP refusal reply")
-      expect(reply(refusedConfigured)).toContain("only available for top-level sessions")
+      const configuredStart = (yield* workMessages()).findLast((item) => item.type === "assistant")
+      if (!configuredStart) throw new Error("No configured ACP child start reply")
+      expect(reply(configuredStart)).toContain("sessionID")
+      yield* transcript(workNative.sessionId).pipe(
+        Effect.flatMap((items) =>
+          items.some((item) => item.startsWith("Background work you started") && item.includes("configured-acp-child-ok"))
+            ? Effect.succeed(items)
+            : Effect.fail("waiting for configured ACP child report"),
+        ),
+        Effect.retry({ schedule: Schedule.spaced("100 millis"), times: 100 }),
+      )
       expect(yield* call<{ id: string }[]>(`/api/session?parentID=${work.id}`)).toHaveLength(
-        childrenBeforeRefusal.length,
+        childrenBeforeAcpSubagents.length + 2,
       )
 
       for (const mode of ["allow", "once", "reject", "deny"] as const) {

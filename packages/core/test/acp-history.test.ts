@@ -75,6 +75,14 @@ describe("ACP history handoff", () => {
     expect(partial).not.toContain("shell commands")
     expect(partial).toContain("your own subagents")
     expect(partial).toContain("Ask clarifying questions directly in plain text instead")
+    const depthLimited = runtimeInstructions({
+      bridgeName: "opencode-12345678",
+      bridgeTools: new Set(["shell"]),
+      routingOffered: true,
+      subagentLimitReached: true,
+    })
+    expect(depthLimited).not.toContain("shell commands")
+    expect(depthLimited).not.toContain("your own subagents")
   })
   test("gives result-only input continuation wording while preserving mixed user wording", () => {
     const result = SessionMessage.Synthetic.make({

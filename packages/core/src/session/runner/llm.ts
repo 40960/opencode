@@ -479,7 +479,6 @@ const layer = Layer.effect(
       })).model
       const active = yield* cwd.current(sessionID)
       const enabled =
-        !selected.session.parentID &&
         environment.local &&
         (!active || active.environment.local) &&
         (!backend.flag || (yield* flags.enabled(backend.flag)))
@@ -505,7 +504,7 @@ const layer = Layer.effect(
           ? undefined
           : enabled
             ? (backend.unavailable?.(resolved) ?? `Model ${resolved.id} is unavailable for ${backend.name}`)
-            : "ACP is only available for enabled, local, top-level Sessions",
+            : "ACP is only available for enabled, local Sessions",
       }
     })
 

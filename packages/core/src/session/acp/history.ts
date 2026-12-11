@@ -240,6 +240,7 @@ export function runtimeInstructions(options: {
   readonly bridgeName?: string
   readonly bridgeTools?: ReadonlySet<string>
   readonly routingOffered?: boolean
+  readonly subagentLimitReached?: boolean
 }) {
   const bridgeName = options.bridgeName
   const hasQuestion = bridgeName !== undefined && options.bridgeTools?.has("question") === true
@@ -249,7 +250,9 @@ export function runtimeInstructions(options: {
     ...(!options.routingOffered || !options.bridgeTools?.has("shell") ? ["shell commands"] : []),
     "web fetch/search",
     "planning steps",
-    ...(!options.routingOffered || !options.bridgeTools?.has("subagent") ? ["your own subagents"] : []),
+    ...(!options.subagentLimitReached && (!options.routingOffered || !options.bridgeTools?.has("subagent"))
+      ? ["your own subagents"]
+      : []),
   ]
   const lines = [
     "<opencode_acp_runtime>",

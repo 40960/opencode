@@ -570,7 +570,7 @@ const resolverLayer = Layer.effect(
           providerID: selected.providerID,
           modelID: selected.id,
           package: "",
-          detail: `${backend.name} is only available for direct top-level session turns`,
+          detail: `${backend.name} is only available for direct session turns`,
         })
       const { provider, credential, runtimeInfo } = yield* prepare(selected, variant)
       // An enabled provider without a key is a keyless host: the package gets `apiKey: false` and builds no auth. AI SDK
