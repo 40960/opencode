@@ -160,7 +160,7 @@ describe("ACP output translation", () => {
     expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60" })).toBeUndefined()
   })
 
-  test("does not claim when raw and normalized arguments match different approved calls", async () => {
+  test("claims the exact wrapped arguments even when another wrapped call has empty arguments", async () => {
     const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
     for (const [id, args] of [["a", {}], ["b", { toolSummary: "B" }]] as const) {
       const call = {
@@ -171,7 +171,7 @@ describe("ACP output translation", () => {
       turn.update(call)
       await approveBridge(turn, call)
     }
-    expect(turn.claimBridge(bridgeServer, "shell", { toolSummary: "B" })).toBeUndefined()
+    expect(turn.claimBridge(bridgeServer, "shell", { toolSummary: "B" })).toBeDefined()
   })
 
   test("claims a wrapped call with a real toolSummary argument", async () => {
@@ -184,6 +184,31 @@ describe("ACP output translation", () => {
     turn.update(call)
     await approveBridge(turn, call)
     expect(turn.claimBridge(bridgeServer, "shell", { toolSummary: "B" })).toBeDefined()
+  })
+
+  test("does not pair wrapped empty arguments with an actual toolSummary argument", async () => {
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+    const call = {
+      sessionUpdate: "tool_call", toolCallId: "wrapped-empty", name: "call_mcp_tool", title: "MCP",
+      kind: "execute", status: "pending",
+      rawInput: { ServerName: bridgeServer, ToolName: "shell", Arguments: {} },
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    expect(turn.claimBridge(bridgeServer, "shell", { toolSummary: "real argument" })).toBeUndefined()
+  })
+
+  test("matches using the approved wire shape after a later name update", async () => {
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+    const call = {
+      sessionUpdate: "tool_call", toolCallId: "wrapped-update", name: "call_mcp_tool", title: "MCP",
+      kind: "execute", status: "pending",
+      rawInput: { ServerName: bridgeServer, ToolName: "shell", Arguments: {} },
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    turn.update({ sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, name: `mcp_${bridgeServer}_shell` })
+    expect(turn.claimBridge(bridgeServer, "shell", { toolSummary: "real argument" })).toBeUndefined()
   })
 
   test("claims a direct call when the MCP arguments add a toolSummary", async () => {

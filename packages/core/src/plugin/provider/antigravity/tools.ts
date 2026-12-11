@@ -167,10 +167,12 @@ const toolsByKind: Readonly<Record<string, string>> = {
   fetch: "webfetch",
 }
 
+const directBridgeName = /^mcp_(opencode-[0-9a-f]{8})_(.+)$/
+
 function bridgeTarget(update: ToolCallUpdate) {
   if (!isRecord(update.rawInput)) return
   const raw = update.rawInput
-  const direct = /^mcp_(opencode-[0-9a-f]{8})_(.+)$/.exec(update.name ?? "")
+  const direct = directBridgeName.exec(update.name ?? "")
   if (direct) {
     const [, server, tool] = direct
     if (!AcpToolBridge.isServerName(server) || AcpToolBridge.isExcludedTool(tool)) return
@@ -508,6 +510,12 @@ function formatResultBody(
 }
 
 export const antigravityTools: ToolAdapter = {
+  bridgeArgumentsMatch(update, approved, args) {
+    if (!directBridgeName.test(update.name ?? "")) return false
+    const { toolSummary, ...direct } = args
+    void toolSummary
+    return isDeepStrictEqual(approved, direct)
+  },
   fromSubagent: (update) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:call_/i.test(update.toolCallId),
   normalize(update, cwd) {
     const translated = translateTool(update)

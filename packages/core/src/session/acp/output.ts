@@ -97,7 +97,7 @@ export function output(
     bridgeApproved?: boolean
     bridgeMetadata?: Record<string, unknown>
     update: ToolCallUpdate
-    review?: { tool: Required<NormalizedTool>; rawInput: unknown }
+    review?: { tool: Required<NormalizedTool>; rawInput: unknown; update: ToolCallUpdate }
     pending?: Promise<boolean>
   }
   const tools = new Map<string, Entry>()
@@ -199,21 +199,6 @@ export function output(
   }
   return {
     claimBridge(server: string, name: string, args: Record<string, unknown>) {
-      const normalized = adapter.normalize(
-        {
-          toolCallId: "bridge",
-          name: `mcp_${server}_${name}`,
-          kind: "other",
-          rawInput: args,
-        },
-        options?.cwd,
-      )
-      if (
-        normalized.permission?.action !== "bridge" ||
-        normalized.permission.server !== server ||
-        normalized.permission.tool !== name
-      )
-        return
       const matches = [...tools.values()].filter(
         (entry) =>
           !entry.settled &&
@@ -223,7 +208,7 @@ export function output(
           entry.review.tool.permission.server === server &&
           entry.review.tool.permission.tool === name &&
           (isDeepStrictEqual(entry.review.tool.input, args) ||
-            isDeepStrictEqual(entry.review.tool.input, normalized.input)),
+            adapter.bridgeArgumentsMatch?.(entry.review.update, entry.review.tool.input, args) === true),
       )
       if (matches.length !== 1) return
       matches[0].claimed = true
@@ -311,7 +296,7 @@ export function output(
         permission: translated.permission,
       }
       const rawInput = entry.update.rawInput
-      entry.review = { tool: approved, rawInput }
+      entry.review = { tool: approved, rawInput, update: entry.update }
       entry.input = approved.input
       entry.permission = approved.permission
       const pending = (entry.pending ??= ask(approved.permission, entry.update, entry.id, signal))
