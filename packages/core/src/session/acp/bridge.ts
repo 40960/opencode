@@ -24,7 +24,6 @@ const EXCLUDED_TOOL_NAMES = new Set([
   "write",
   "patch",
   "apply_patch",
-  "shell",
   "bash",
   "cd",
   "grep",
@@ -36,7 +35,6 @@ const EXCLUDED_TOOL_NAMES = new Set([
   "todo",
   "todowrite",
   "todoread",
-  "subagent",
   "task",
   "cancel",
   "classify",
@@ -53,6 +51,15 @@ const ALLOWED_OPENCODE_TOOLS = new Set([
   "opencode_session_rename",
   "opencode_models",
 ])
+
+// Code Mode's shell schema has no `background` or `timeout`, so the bridge always lists the direct shell.
+const DIRECT_TOOL_NAMES: ReadonlySet<string> = new Set(["shell"])
+const SHELL_NOTE =
+  "This is OpenCode's shell. A command run with `background: true` reports back to this session when it ends, and its report starts your next turn. Commands you run with your own tools don't report back to OpenCode."
+const SUBAGENT_HANDOFF =
+  "In a new handoff, include the goal, files in scope, expected result, constraints and verification. Give each implementation worker one bounded patch and split unrelated work into separate calls. If a worker rejects the scope, for example with NEEDS_SCOPE, narrow the assignment. Use the same sessionID for a follow-up, or give a new worker a complete brief."
+const SUBAGENT_NOTE =
+  "These are OpenCode's subagents. Each one reports back to this session when it finishes, and its report starts your next turn. Subagents you start with your own tools don't report back to OpenCode."
 
 const EXCLUDED_TOOL_PREFIXES = ["opencode_", "session_", "artifact_", "automation_", "machine_", "browser_"]
 
@@ -79,6 +86,7 @@ export interface Instance {
   readonly name: string
   readonly toolNames: ReadonlySet<string>
   readonly fingerprint: string
+  readonly listed: () => boolean
   readonly bind: (turn: ActiveTurn) => void
   readonly unbind: () => void
   readonly close: () => Promise<void>
@@ -95,6 +103,34 @@ export function isServerName(name: string) {
   return /^opencode-[0-9a-f]{8}$/.test(name)
 }
 
+export function routingInstructions(toolNames: ReadonlySet<string>): string | undefined {
+  const shell = toolNames.has("shell")
+  const subagent = toolNames.has("subagent")
+  if (!shell && !subagent) return
+  const ownership = shell && subagent ? "command execution and delegation" : shell ? "command execution" : "delegation"
+  const lines = [
+    `This session runs inside OpenCode, which owns ${ownership} here. OpenCode's tools are on its MCP server, whose name starts with \`opencode-\`.`,
+  ]
+  if (shell)
+    lines.push(
+      "- Run every shell command with OpenCode's `shell` tool. Pass `background: true` for anything that may take more than a minute; its result comes back to you as a new message, so end your turn instead of waiting for it.",
+    )
+  if (subagent) lines.push("- Delegate work with OpenCode's `subagent` tool.")
+  if (shell && subagent)
+    lines.push(
+      "- Don't use `run_command` or `invoke_subagent`. OpenCode can't show, stop or recover the work they start, and the user sees a session that looks stuck. If a `run_command` call is rejected, run the same command with OpenCode's `shell` tool.",
+    )
+  else if (shell)
+    lines.push(
+      "- Don't use `run_command`. OpenCode can't show, stop or recover the work it starts, and the user sees a session that looks stuck. If a `run_command` call is rejected, run the same command with OpenCode's `shell` tool.",
+    )
+  else
+    lines.push(
+      "- Don't use `invoke_subagent`. OpenCode can't show, stop or recover the work it starts, and the user sees a session that looks stuck.",
+    )
+  return lines.join("\n")
+}
+
 /**
  * Resolves the OpenCode host tools (configured external MCP servers and plugin tools) eligible to be
  * bridged into an ACP session. Built-in harness tools are excluded.
@@ -102,20 +138,30 @@ export function isServerName(name: string) {
 export const select = Effect.fn("AcpToolBridge.select")(function* (
   tools: Tool.Interface,
   policy: PermissionPolicy.Policy = PermissionPolicy.empty,
+  subagents?: string,
 ): Effect.fn.Return<Selection | undefined> {
   const registered = yield* tools.list()
   const hidden = new Set(registered.map((tool) => tool.id).filter(isExcludedTool))
-  const snapshot = yield* tools.snapshot(policy, { tools: { hidden }, foreground: true })
+  const snapshot = yield* tools.snapshot(policy, { tools: { hidden, direct: DIRECT_TOOL_NAMES }, foreground: true })
   const definitions = snapshot.definitions
-    .filter((item) => !isExcludedTool(item.name))
-    .map((item) =>
-      item.name === "execute" && snapshot.codeModeCatalog
-        ? new ToolDefinition({
-            ...item,
-            description: `${item.description}\n\n${CodeModeInstructions.render(CodeModeCatalog.summarize(snapshot.codeModeCatalog))}`,
-          })
-        : item,
-    )
+    .filter((item) => !isExcludedTool(item.name) && (item.name !== "subagent" || subagents !== undefined))
+    .map((item) => {
+      if (item.name === "execute" && snapshot.codeModeCatalog)
+        return new ToolDefinition({
+          ...item,
+          description: `${item.description}\n\n${CodeModeInstructions.render(CodeModeCatalog.summarize(snapshot.codeModeCatalog))}`,
+        })
+      if (item.name === "shell")
+        return new ToolDefinition({ ...item, description: `${item.description}\n\n${SHELL_NOTE}` })
+      if (item.name === "subagent")
+        return new ToolDefinition({
+          ...item,
+          description: [item.description, subagents, SUBAGENT_HANDOFF, SUBAGENT_NOTE]
+            .filter((part) => part !== undefined)
+            .join("\n\n"),
+        })
+      return item
+    })
   if (definitions.length === 0) return undefined
   const byName = new Map(definitions.map((item) => [item.name, item]))
   return {
@@ -130,16 +176,22 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
  * Starts a loopback Streamable HTTP MCP server bound to 127.0.0.1 with an ephemeral bearer token.
  * `node:http` is imported lazily so runtimes without a loopback listener (workerd) never evaluate it.
  */
-export async function start(selection: Selection): Promise<Instance> {
+export async function start(
+  selection: Selection,
+  toolMeta?: (name: string) => Record<string, unknown> | undefined,
+): Promise<Instance> {
   const { createServer } = await import("node:http")
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
   const expectedAuth = Buffer.from(`Bearer ${token}`)
   const name = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
-  const mcpTools = selection.definitions.map(toMcpTool)
-  let active: ActiveTurn | undefined
+  const mcpTools = selection.definitions.map((item) => toMcpTool(item, toolMeta))
+  let active: { readonly turn: ActiveTurn; readonly ended: AbortController } | undefined
+  let listed = false
 
   const server = createServer((request, response) => {
-    void handleRequest(request, response, expectedAuth, mcpTools, selection.byName, () => active)
+    void handleRequest(request, response, expectedAuth, mcpTools, selection.byName, () => active, () => {
+      listed = true
+    })
   })
 
   const port = await new Promise<number>((resolve, reject) => {
@@ -156,6 +208,7 @@ export async function start(selection: Selection): Promise<Instance> {
     fingerprint: selection.fingerprint,
     name,
     toolNames: new Set(selection.byName.keys()),
+    listed: () => listed,
     mcpServer: {
       type: "http",
       name,
@@ -163,13 +216,15 @@ export async function start(selection: Selection): Promise<Instance> {
       headers: [{ name: "Authorization", value: `Bearer ${token}` }],
     },
     bind: (turn) => {
-      active = turn
+      active = { turn, ended: new AbortController() }
     },
     unbind: () => {
+      active?.ended.abort(new Error("ACP prompt ended"))
       active = undefined
     },
     close: () =>
       (closing ??= new Promise<void>((resolve) => {
+        active?.ended.abort(new Error("ACP prompt ended"))
         active = undefined
         server.close(() => resolve())
         server.closeAllConnections()
@@ -190,13 +245,15 @@ function computeFingerprint(definitions: ReadonlyArray<ToolDefinition>) {
   return hash.digest("hex")
 }
 
-function toMcpTool(item: ToolDefinition) {
+function toMcpTool(item: ToolDefinition, toolMeta?: (name: string) => Record<string, unknown> | undefined) {
   const schema = isRecord(item.inputSchema) ? item.inputSchema : { type: "object", properties: {} }
   const inputSchema = schema.type === "object" ? schema : { type: "object", ...schema }
+  const meta = toolMeta?.(item.name)
   return {
     name: item.name,
     description: item.description,
     inputSchema,
+    ...(meta ? { _meta: meta } : {}),
   }
 }
 
@@ -236,7 +293,8 @@ async function handleRequest(
   expectedAuth: Buffer,
   mcpTools: ReadonlyArray<ReturnType<typeof toMcpTool>>,
   byName: ReadonlyMap<string, ToolDefinition>,
-  getActive: () => ActiveTurn | undefined,
+  getActive: () => { readonly turn: ActiveTurn; readonly ended: AbortController } | undefined,
+  onList: () => void,
 ) {
   const path = request.url?.split("?")[0]
   if (path !== "/mcp") {
@@ -313,6 +371,11 @@ async function handleRequest(
 
   if (parsed.method === "tools/list") {
     writeJson(response, 200, { jsonrpc: "2.0", id, result: { tools: mcpTools } })
+    if (
+      (typeof id === "string" || (typeof id === "number" && Number.isFinite(id))) &&
+      (parsed.params === undefined || isRecord(parsed.params))
+    )
+      onList()
     return
   }
 
@@ -326,8 +389,8 @@ async function handleRequest(
       })
       return
     }
-    const turn = getActive()
-    if (!turn || turn.signal.aborted) {
+    const active = getActive()
+    if (!active || active.turn.signal.aborted) {
       writeJson(response, 200, {
         jsonrpc: "2.0",
         id,
@@ -342,8 +405,8 @@ async function handleRequest(
     }
     response.once("close", onClose)
     try {
-      const callSignal = AbortSignal.any([turn.signal, disconnect.signal])
-      const result = await turn.execute(toolName, args, callSignal)
+      const callSignal = AbortSignal.any([active.turn.signal, active.ended.signal, disconnect.signal])
+      const result = await active.turn.execute(toolName, args, callSignal)
       writeJson(response, 200, {
         jsonrpc: "2.0",
         id,

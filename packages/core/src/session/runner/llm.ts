@@ -58,7 +58,8 @@ import { splitInput, transcript } from "../acp/history.js"
 import { AcpBackend } from "../acp/backend.js"
 import { backendOf } from "../acp/mapping.js"
 
-const ACP_INSTRUCTION_KEYS = new Set(["core/instructions", "core/reference-guidance", "core/agent"])
+const AGENT_INSTRUCTION_KEY = "core/agent"
+const ACP_INSTRUCTION_KEYS = new Set(["core/instructions", "core/reference-guidance", AGENT_INSTRUCTION_KEY])
 const isAcpInstructionKey = (key: string) => ACP_INSTRUCTION_KEYS.has(key) || key.startsWith("api/")
 
 const renderAcpSkills = (skills: ReadonlyArray<Skill.Info>) => {
@@ -321,17 +322,22 @@ const layer = Layer.effect(
                         })
                       : undefined
                   const deferred = { compact: false }
+                  let acpInput = false
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
                   const promoted = yield* inbox.promote(
                     sessionID,
                     entering && at._tag !== "Continue" ? promotable : "steer",
-                    autoCompact
-                      ? (items) => {
-                          if (!items.some((item) => item.type === "user")) return false
-                          deferred.compact = true
-                          return true
-                        }
-                      : undefined,
+                    (items) => {
+                      const eligible = items.some(
+                        (item) => item.type === "user" || (item.type === "synthetic" && item.wake === true),
+                      )
+                      if (autoCompact && eligible) {
+                        deferred.compact = true
+                        return true
+                      }
+                      acpInput ||= eligible
+                      return false
+                    },
                   )
                   if (deferred.compact && autoCompact && backend) {
                     const compacted = yield* acp.compact({
@@ -357,8 +363,8 @@ const layer = Layer.effect(
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined
                   if (model && backend) {
-                    // Forced recovery can settle an interrupted transcript, but only new user
-                    // input may dispatch an external agent that can have performed side effects.
+                    // Forced recovery can settle an interrupted transcript, but only newly promoted
+                    // eligible input may dispatch an external agent that can have performed side effects.
                     if (!promoted) {
                       if (at._tag !== "Continue") return DrainResult.Complete()
                       at = { _tag: "Fresh", forced: false }
@@ -366,8 +372,8 @@ const layer = Layer.effect(
                     }
                     const messages = transcript(yield* store.context(sessionID, "local"))
                     const batch = splitInput(messages, promoted)
-                    if (!batch?.current.some((message) => message.type === "user")) {
-                      // A background-only batch cannot dispatch ACP, but queued user input may follow.
+                    if (!batch || !acpInput) {
+                      // Context-only notices do not dispatch ACP, but queued user input may follow.
                       at = { _tag: "Fresh", forced: false }
                       return undefined
                     }
@@ -410,7 +416,8 @@ const layer = Layer.effect(
                         backend,
                         cwd: target.cwd,
                         onContextLimit: target.onContextLimit,
-                        instructions: acpInstructions,
+                        instructions: acpInstructions?.instructions,
+                        agentInstructions: acpInstructions?.agentInstructions,
                         agentSystem: selected.agent.info.system,
                         toolPolicy: Permission.Policy.fromRules(
                           selected.agent.info.permissions,
@@ -507,11 +514,17 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
     ) {
       const portable = selected.instructions.filter((source) => isAcpInstructionKey(source.key))
-      const rendered = Instructions.join(yield* InstructionState.renderCurrent(db, sessionID, portable))
+      const rendered = yield* InstructionState.renderCurrent(db, sessionID, portable)
+      // The active agent is sent on every turn, so it is kept apart from the project and skill preamble.
+      const agent = Instructions.join(rendered.filter((part) => part.key === AGENT_INSTRUCTION_KEY))
+      const project = Instructions.join(rendered.filter((part) => part.key !== AGENT_INSTRUCTION_KEY))
       const policy = Permission.Policy.fromRules(selected.agent.info.permissions, selected.session.permissions ?? [])
       const catalog = renderAcpSkills(Skill.available(yield* skills.list(), policy))
-      const combined = [rendered, catalog].filter((part): part is string => Boolean(part && part.trim())).join("\n\n")
-      return combined || undefined
+      const combined = [project, catalog].filter((part): part is string => Boolean(part && part.trim())).join("\n\n")
+      return {
+        instructions: combined || undefined,
+        agentInstructions: agent.trim() || undefined,
+      }
     })
 
     const prepareContext = Effect.fn("SessionRunner.prepareContext")(function* (sessionID: SessionSchema.ID) {

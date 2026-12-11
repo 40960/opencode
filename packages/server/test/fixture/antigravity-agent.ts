@@ -1,18 +1,70 @@
 // A stateful ACP peer. Its first session is also used by catalog discovery, without a prompt.
 // State lives in the working directory so a killed process can be resumed like a real agent.
 import { createInterface } from "node:readline"
+import { rename } from "node:fs/promises"
 import { join } from "node:path"
 
 const statePath = (id: string) => join(process.cwd(), `.acp-fixture-${id}.json`)
-const fresh = () => ({ sessionId: crypto.randomUUID(), transcript: [] as string[], invalid: false })
+const fresh = () => ({
+  sessionId: crypto.randomUUID(),
+  transcript: [] as string[],
+  mode: "default",
+  promptModes: [] as string[],
+  promptPids: [] as number[],
+  modeRequests: [] as string[],
+  invalid: false,
+  sessionMeta: undefined as unknown,
+  bridgeName: undefined as string | undefined,
+})
 let state = fresh()
-const writeState = () => Bun.write(statePath(state.sessionId), JSON.stringify(state))
+const availableModes = [
+  { id: "default", name: "Default" },
+  { id: "plan", name: "Plan" },
+]
+const modeTransport = () =>
+  Bun.file(".acp-fixture-mode")
+    .text()
+    .catch(() => "")
+// "stale" advertises both surfaces but acknowledges the mode it was not asked to keep.
+const advertisesModern = (transport: string) => transport === "config" || transport === "stale"
+const advertisesLegacy = (transport: string) => transport === "legacy" || transport === "stale"
+const modeOption = () => ({
+  id: "provider-mode",
+  category: "mode",
+  type: "select",
+  name: "Mode",
+  currentValue: state.mode,
+  options: availableModes.map(({ id, name }) => ({ value: id, name })),
+})
+const legacyModes = () => ({ currentModeId: state.mode, availableModes })
+const writeState = async () => {
+  const target = statePath(state.sessionId)
+  const temporary = `${target}.${crypto.randomUUID()}.tmp`
+  await Bun.write(temporary, JSON.stringify(state))
+  await rename(temporary, target)
+}
 
 let model = ""
 let reportedLimit: number | undefined
 let permission: string | number | undefined
 let bridge: { name: string; url: string; headers: { name: string; value: string }[] } | undefined
+const discoverBridge = async () => {
+  if (!bridge || (await Bun.file(".acp-fixture-no-discover").exists())) return
+  const response = await fetch(bridge.url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...Object.fromEntries(bridge.headers.map((item) => [item.name, item.value])),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  })
+  if (!response.ok) throw new Error("Bridge discovery failed")
+  await response.json()
+}
 let bridgeCall: { name: string; arguments: Record<string, unknown> } | undefined
+let bridgeStartMarker: string | undefined
+let bridgeHold = false
+let bridgeDrainProbe = false
 // Setup usage_update can be deferred so a test can prove the client does not attribute it to a turn.
 let pendingUsage: { size: number; when: "on-prompt" | "after-output" } | undefined
 const limitFor = (id: string) => (id.startsWith("new-model") ? 1_000_000 : 524_288)
@@ -36,6 +88,15 @@ const send = (message: object) => console.log(JSON.stringify({ jsonrpc: "2.0", .
 const reply = (id: string | number, result: object) => send({ id, result })
 const update = (update: object) => send({ method: "session/update", params: { sessionId: state.sessionId, update } })
 const text = (text: string) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+const callBridge = (server: NonNullable<typeof bridge>, params: NonNullable<typeof bridgeCall>) =>
+  fetch(server.url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...Object.fromEntries(server.headers.map((item) => [item.name, item.value])),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params }),
+  })
 
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line)
@@ -54,21 +115,32 @@ for await (const line of createInterface({ input: process.stdin })) {
       const call = bridgeCall
       bridgeCall = undefined
       if (accepted && bridge) {
-        const response = await fetch(bridge.url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...Object.fromEntries(bridge.headers.map((item) => [item.name, item.value])),
-          },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: call }),
-        })
-        text(`bridge:${accepted}:${JSON.stringify(await response.json())}`)
+        const pending = callBridge(bridge, call)
+        if (bridgeStartMarker) {
+          const marker = bridgeStartMarker
+          bridgeStartMarker = undefined
+          const deadline = Date.now() + 10_000
+          while (!(await Bun.file(marker).exists()) && Date.now() < deadline) await Bun.sleep(10)
+          if (!(await Bun.file(marker).exists())) throw new Error("Bridge command did not start")
+          void pending.catch(() => undefined)
+          if (bridgeHold) {
+            bridgeHold = false
+            continue
+          }
+        } else {
+          const response = await pending
+          text(`bridge:${accepted}:${JSON.stringify(await response.json())}`)
+        }
       } else text(`bridge:${accepted}`)
       update({
         sessionUpdate: "tool_call_update",
         toolCallId: permissionTool,
         status: accepted ? "completed" : "failed",
       })
+      if (bridgeDrainProbe) {
+        bridgeDrainProbe = false
+        text("drain-probe")
+      }
       reply(permission, { stopReason: "end_turn" })
       permission = undefined
       continue
@@ -95,16 +167,23 @@ for await (const line of createInterface({ input: process.stdin })) {
           mcpCapabilities: { http: !(await Bun.file(".acp-fixture-no-mcp").exists()) },
           promptCapabilities: { image: true },
           sessionCapabilities: { resume: {} },
+          ...((await Bun.file(".acp-fixture-system-prompt").exists())
+            ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
+            : {}),
         },
       })
       break
     case "session/new":
       bridge = request.params.mcpServers?.find((server: { name: string }) => /^opencode-[0-9a-f]{8}$/.test(server.name))
       state = fresh()
+      state.sessionMeta = request.params._meta
+      state.bridgeName = bridge?.name
       await writeState()
+      await discoverBridge()
       reply(request.id, {
         sessionId: state.sessionId,
         configOptions: [
+          ...(advertisesModern(await modeTransport()) ? [modeOption()] : []),
           {
             id: "model",
             type: "select",
@@ -139,6 +218,7 @@ for await (const line of createInterface({ input: process.stdin })) {
             { modelId: "new-model-low", name: "New Model (Low)" },
           ],
         },
+        ...(advertisesLegacy(await modeTransport()) ? { modes: legacyModes() } : {}),
       })
       reportedLimit = undefined
       emitLimit("gemini-one")
@@ -154,7 +234,41 @@ for await (const line of createInterface({ input: process.stdin })) {
         break
       }
       state = saved
-      reply(request.id, {})
+      state.sessionMeta = request.params._meta
+      state.bridgeName = bridge?.name
+      await writeState()
+      await discoverBridge()
+      const transport = await modeTransport()
+      if (transport === "config")
+        update({
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "mode-fixture", description: "Fixture command" }],
+        })
+      reply(request.id, {
+        ...(advertisesModern(transport) ? { configOptions: [modeOption()] } : {}),
+        ...(advertisesLegacy(transport) ? { modes: legacyModes() } : {}),
+      })
+      break
+    }
+    case "session/set_config_option":
+    case "session/set_mode": {
+      const modern = request.method === "session/set_config_option"
+      state.modeRequests.push(request.method)
+      const transport = await modeTransport()
+      const mode = modern ? request.params.value : request.params.modeId
+      if (
+        request.params.sessionId !== state.sessionId ||
+        (modern
+          ? !advertisesModern(transport) || request.params.configId !== modeOption().id
+          : !advertisesLegacy(transport)) ||
+        !availableModes.some((option) => option.id === mode)
+      ) {
+        send({ id: request.id, error: { code: -32602, message: "Invalid mode selection" } })
+        break
+      }
+      if (transport !== "stale") state.mode = mode
+      await writeState()
+      reply(request.id, modern ? { configOptions: [modeOption()] } : {})
       break
     }
     case "session/set_model":
@@ -180,6 +294,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "session/prompt": {
       const input = request.params.prompt.map((part: { text?: string }) => part.text).join("\n")
       state.transcript.push(input)
+      state.promptModes.push(state.mode)
+      state.promptPids.push(process.pid)
       await writeState()
       // Arrives after the prompt frame was written but before any output for the turn.
       flushPendingUsage("on-prompt")
@@ -252,6 +368,19 @@ for await (const line of createInterface({ input: process.stdin })) {
       )
         text("fixture received PNG")
       const current = request.params.prompt.at(-1)?.text ?? ""
+      if (current === "inspect bridged subagents" && bridge) {
+        const response = await fetch(bridge.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...Object.fromEntries(bridge.headers.map((item) => [item.name, item.value])),
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        })
+        text(`bridge-tools:${JSON.stringify(await response.json())}`)
+        reply(request.id, { stopReason: "end_turn" })
+        break
+      }
       if (current.startsWith("bridge case:")) {
         const test = JSON.parse(current.slice("bridge case:".length))
         const server = test.wrong
@@ -259,20 +388,33 @@ for await (const line of createInterface({ input: process.stdin })) {
             ? "opencode-00000001"
             : "opencode-00000000"
           : bridge?.name
-        bridgeCall = { name: test.tool, arguments: test.arguments ?? {} }
-        permission = request.id
+        const call = { name: test.tool, arguments: test.arguments ?? {} }
         permissionTool = `bridge-${crypto.randomUUID()}`
         const toolCall = {
           sessionUpdate: "tool_call",
           toolCallId: permissionTool,
-          name: "call_mcp_tool",
-          args: { ServerName: server, ToolName: test.tool, Arguments: bridgeCall.arguments },
-          rawInput: { ServerName: server, ToolName: test.tool, Arguments: bridgeCall.arguments },
+          name: test.direct ? `mcp_${server}_${test.tool}` : "call_mcp_tool",
+          args: { ServerName: server, ToolName: test.tool, Arguments: call.arguments },
+          rawInput: test.direct
+            ? { ...call.arguments, toolSummary: "fixture" }
+            : { ServerName: server, ToolName: test.tool, Arguments: call.arguments },
           status: "pending",
-          kind: "execute",
-          title: `MCP Tool ${test.tool}`,
+          kind: test.direct ? "other" : "execute",
+          title: test.direct ? `Run mcp_${server}_${test.tool}` : `MCP Tool ${test.tool}`,
         }
         update(toolCall)
+        if (test.unpaired === true && bridge) {
+          const result = await (await callBridge(bridge, call)).json()
+          update({ sessionUpdate: "tool_call_update", toolCallId: permissionTool, status: "completed" })
+          text(`bridge:unpaired:${JSON.stringify(result)}`)
+          reply(request.id, { stopReason: "end_turn" })
+          break
+        }
+        bridgeCall = call
+        bridgeStartMarker = test.startMarker
+        bridgeHold = test.hold === true
+        bridgeDrainProbe = test.drainProbe === true
+        permission = request.id
         send({
           id: "permission",
           method: "session/request_permission",
@@ -290,6 +432,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (input.includes("permission case:")) {
         // The request's tool call is the JSON after the marker, so a test can probe any permission mapping.
         const toolCall = JSON.parse(input.slice(input.lastIndexOf("permission case:") + "permission case:".length))
+        if (await Bun.file(".acp-fixture-hold-permission").exists()) {
+          await Bun.write(".acp-fixture-permission-waiting", "1")
+          while (await Bun.file(".acp-fixture-hold-permission").exists()) await Bun.sleep(10)
+        }
         permission = request.id
         permissionTool = toolCall.toolCallId
         send({

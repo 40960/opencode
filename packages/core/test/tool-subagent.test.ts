@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import { Context, Deferred, Effect, Exit, Fiber, Layer, Schema, Scope, Stream } from "effect"
 import { AIError, InvalidRequestError, LanguageModel, StreamEvent } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
@@ -52,6 +52,25 @@ const overrideModel = Model.Ref.make({
   variant: Model.VariantID.make("fast"),
 })
 const tokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+
+test("available subagents exclude primary, hidden and denied agents and sort the rest", () => {
+  const agent = (id: string) => Agent.Info.default(Agent.ID.make(id))
+  const selected = {
+    ...agent("build"),
+    permissions: [{ action: "subagent", resource: "denied", effect: "deny" as const }],
+  }
+  const entries = [
+    { ...agent("zeta"), mode: "subagent" as const },
+    { ...agent("denied"), mode: "subagent" as const },
+    { ...agent("hidden"), mode: "subagent" as const, hidden: true },
+    agent("primary"),
+    { ...agent("alpha"), mode: "all" as const, description: "Alpha." },
+  ]
+  expect(SubagentTool.availableSubagents(entries, selected)).toBe(
+    "Available subagents:\n- alpha: Alpha.\n- zeta: This subagent should only be called when explicitly requested.",
+  )
+  expect(SubagentTool.availableSubagents(entries.slice(1, 4), selected)).toBeUndefined()
+})
 
 const outputSessionID = (value: unknown) =>
   Schema.decodeUnknownSync(Schema.Struct({ sessionID: Session.ID }))(value).sessionID

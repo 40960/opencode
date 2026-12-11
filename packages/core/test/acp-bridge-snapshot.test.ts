@@ -13,6 +13,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Effect, Layer, Schema, Stream } from "effect"
 import { AcpToolBridge } from "../src/session/acp/bridge.js"
+import { ShellTool } from "../src/tool/plugin/shell.js"
 import { PermissionPolicy } from "../src/permission/policy.js"
 import { it } from "./lib/effect"
 
@@ -21,6 +22,43 @@ const toolNode = AppNodeBuilder.build(LayerNode.group([Tool.node, Bus.node]), [
 ]).pipe(Layer.provide(Layer.succeed(Flag.Overrides, "full_codemode")))
 
 describe("ACP bridge real tool snapshot", () => {
+  for (const flags of ["-full_codemode", "full_codemode"]) {
+    it.live(`keeps shell direct with background and timeout under flags ${flags || "off"}`, () =>
+      Effect.gen(function* () {
+        const tools = yield* Tool.Service
+        const flag = yield* Flag.Service
+        expect(flag.current().full_codemode.enabled).toBe(flags === "full_codemode")
+        yield* tools.transform((editor) => {
+          for (const name of ["shell", "subagent", "bash", "task"]) {
+            editor.add({
+              name,
+              options: name === "subagent" ? { codemode: false } : {},
+              description: name,
+              input: ShellTool.Input,
+              output: Schema.String,
+              execute: () => Effect.succeed({ output: "ok" }),
+            })
+          }
+        })
+        const selection = yield* AcpToolBridge.select(tools, undefined, "Available subagents:\n- runnable")
+        if (!selection) throw new Error("Expected bridge")
+        expect(selection.byName.has("shell")).toBe(true)
+        expect(selection.byName.has("bash")).toBe(false)
+        expect(selection.byName.has("task")).toBe(false)
+        const shell = selection.byName.get("shell")
+        expect(JSON.stringify(shell?.inputSchema)).toContain('"background"')
+        expect(JSON.stringify(shell?.inputSchema)).toContain('"timeout"')
+        expect(selection.byName.has("subagent")).toBe(true)
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          AppNodeBuilder.build(LayerNode.group([Tool.node, Bus.node, Flag.node]), [
+            Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+          ]).pipe(Layer.provide(Layer.succeed(Flag.Overrides, flags))),
+        ),
+      ),
+    )
+  }
   it.live("runs Code Mode in the foreground and respects the policy", () =>
     Effect.gen(function* () {
       const tools = yield* Tool.Service

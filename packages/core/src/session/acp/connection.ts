@@ -1,4 +1,4 @@
-import type { Client, McpServer } from "@agentclientprotocol/sdk"
+import type { Client, InitializeResponse, McpServer } from "@agentclientprotocol/sdk"
 import { execFile, spawn } from "node:child_process"
 import { Writable } from "node:stream"
 
@@ -14,6 +14,7 @@ export async function connect(
   resume?: { sessionId: string; legacy?: boolean },
   mcpServers?: readonly McpServer[],
   env?: NodeJS.ProcessEnv,
+  sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
 ) {
   const { ClientSideConnection, ndJsonStream } = await import("@agentclientprotocol/sdk")
   signal.throwIfAborted()
@@ -45,7 +46,8 @@ export async function connect(
     try {
       process.kill(-child.pid, "SIGKILL")
     } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "ESRCH")) throw error
+      // macOS can report EPERM for a group whose leader exited but has not yet been reaped.
+      if (!(error instanceof Error && "code" in error && (error.code === "ESRCH" || error.code === "EPERM"))) throw error
     }
   }
   let closing: Promise<void> | undefined
@@ -111,6 +113,7 @@ export async function connect(
   try {
     const initialized = await rpc(connection.initialize({ protocolVersion: 1, clientCapabilities: {} }))
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent does not support ACP protocol version 1")
+    const meta = sessionMeta?.(initialized)
     const mcpCaps = initialized.agentCapabilities?.mcpCapabilities
     const servers = (mcpServers ?? []).filter((server) => {
       if ("type" in server && server.type === "http") return mcpCaps?.http === true
@@ -121,14 +124,24 @@ export async function connect(
       ? {
           ...(await rpc(
             initialized.agentCapabilities?.sessionCapabilities?.resume
-              ? connection.resumeSession({ cwd, sessionId: resume.sessionId, mcpServers: servers })
+              ? connection.resumeSession({
+                  cwd,
+                  sessionId: resume.sessionId,
+                  mcpServers: servers,
+                  ...(meta ? { _meta: meta } : {}),
+                })
               : initialized.agentCapabilities?.loadSession
-                ? connection.loadSession({ cwd, sessionId: resume.sessionId, mcpServers: servers })
+                ? connection.loadSession({
+                    cwd,
+                    sessionId: resume.sessionId,
+                    mcpServers: servers,
+                    ...(meta ? { _meta: meta } : {}),
+                  })
                 : Promise.reject(new Error("ACP session cannot be restored: agent does not support resume or load")),
           )),
           sessionId: resume.sessionId,
         }
-      : await rpc(connection.newSession({ cwd, mcpServers: servers }))
+      : await rpc(connection.newSession({ cwd, mcpServers: servers, ...(meta ? { _meta: meta } : {}) }))
     signal.throwIfAborted()
     const sessionId = session.sessionId
     return {

@@ -109,6 +109,7 @@ export const make = (deps: Deps) => {
                 text: notice.text,
                 description: notice.description,
                 metadata: notice.metadata,
+                wake: true,
               }),
               delivery: "steer",
             },

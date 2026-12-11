@@ -35,7 +35,7 @@ import { SessionHistory } from "../history.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
-import { SessionInboxTable, SessionPartTable } from "../sql.js"
+import { SessionInboxTable, SessionMessageTable, SessionPartTable } from "../sql.js"
 import { ShellResult } from "../../shell/result.js"
 import { Tool } from "../../tool.js"
 import { ToolOutput } from "../../tool-output.js"
@@ -230,6 +230,7 @@ export const layer = (options?: Options) =>
       ) {
         const delivered = yield* (notice?.notices ?? sessions)
           .synthetic({
+            result: true,
             id: background.notificationID,
             sessionID: recovery.sessionID,
             ...restartMessage(background, recovery),
@@ -643,6 +644,7 @@ export const layer = (options?: Options) =>
       }): Effect.fn.Return<boolean> {
         const delivered = yield* input.notices
           .synthetic({
+            result: true,
             id: CodeModeJob.noticeID(input.call.runID),
             sessionID: input.sessionID,
             ...CodeModeJob.notice({ id: input.call.runID, status: "running" }),
@@ -858,6 +860,7 @@ export const layer = (options?: Options) =>
         sessionID: SessionSchema.ID,
         notices: Notices,
         reattached: ReadonlySet<string>,
+        pending: ReadonlyArray<Job.Background>,
       ) {
         const calls = (yield* SessionHistory.incompleteAssistants(db, sessionID)).flatMap((message) =>
           message.type === "assistant"
@@ -880,6 +883,41 @@ export const layer = (options?: Options) =>
               callID: call.part.id,
             })
             if (!info) return
+            const job = pending.find(
+              (item) =>
+                item.recovery.kind === "shell" &&
+                item.recovery.sessionID === sessionID &&
+                item.recovery.shellID === info.id,
+            )
+            // Acknowledging a completed job deletes its row, but its admitted or delivered notice remains durable.
+            const notice =
+              info.metadata.bridged === true && !job
+                ? (yield* db
+                    .select({ id: SessionInboxTable.id })
+                    .from(SessionInboxTable)
+                    .where(and(
+                      eq(SessionInboxTable.session_id, sessionID),
+                      eq(SessionInboxTable.type, "synthetic"),
+                      sql`json_extract(${SessionInboxTable.payload}, '$.metadata.source') = 'shell'`,
+                      sql`json_extract(${SessionInboxTable.payload}, '$.metadata.shellID') = ${info.id}`,
+                      sql`json_extract(${SessionInboxTable.payload}, '$.metadata.jobID') = ${info.id}`,
+                    ))
+                    .get()
+                    .pipe(Effect.orDie)) ??
+                  (yield* db
+                    .select({ id: SessionMessageTable.id })
+                    .from(SessionMessageTable)
+                    .where(and(
+                      eq(SessionMessageTable.session_id, sessionID),
+                      eq(SessionMessageTable.type, "synthetic"),
+                      sql`json_extract(${SessionMessageTable.data}, '$.metadata.source') = 'shell'`,
+                      sql`json_extract(${SessionMessageTable.data}, '$.metadata.shellID') = ${info.id}`,
+                      sql`json_extract(${SessionMessageTable.data}, '$.metadata.jobID') = ${info.id}`,
+                    ))
+                    .get()
+                    .pipe(Effect.orDie))
+                : undefined
+            if (info.metadata.bridged === true && !job && !notice) return
             const result = ShellTool.backgroundToolResult(info)
             if (!isReadonlyArrayNonEmpty(result.content)) return
             yield* bus.publish(SessionEvent.Tool.Success, {
@@ -893,6 +931,8 @@ export const layer = (options?: Options) =>
             // Backgrounded but stopped before the call was settled: its job row was already reattached (and, for a
             // command that already finished, may even be done).
             if (reattached.has(info.id)) return
+            if (job && job.status !== "running") return
+            if (notice) return
             yield* ShellTool.reattach({ shell, jobs, sessions: notices, sessionID, info })
           }),
           { discard: true },
@@ -1105,6 +1145,24 @@ export const layer = (options?: Options) =>
               (sessionID) => !active.has(sessionID) && !deadSessions.has(sessionID),
             ),
           )
+          const backgroundShells = new Set(
+            allPending.flatMap((item) => (item.recovery.kind === "shell" ? [item.recovery.shellID] : [])),
+          )
+          yield* Effect.forEach(
+            suspended,
+            Effect.fnUntraced(function* (sessionID) {
+              const shell = yield* shellOf(sessionID)
+              if (!shell) return
+              const orphaned = (yield* shell.list()).filter(
+                (info) =>
+                  info.metadata.sessionID === sessionID &&
+                  info.metadata.bridged === true &&
+                  !backgroundShells.has(info.id),
+              )
+              yield* Effect.forEach(orphaned, (info) => stopAndReleaseShell(shell, info.id), { discard: true })
+            }),
+            { discard: true },
+          )
           const state = { defer: true }
           const marked = yield* db
             .selectDistinct({ sessionID: SessionInboxTable.session_id })
@@ -1124,7 +1182,7 @@ export const layer = (options?: Options) =>
           // child cannot settle mid-sweep and wake its parent past that budget.
           const notices: Notices = {
             synthetic: (input) =>
-              sessions.synthetic({ ...input, resume: false }).pipe(
+              sessions.synthetic({ ...input, deferWake: true }).pipe(
                 Effect.tap(() => {
                   // A notice that asks for no wake stays in the inbox; a torn-down or worker session is not revived.
                   if (input.resume === false) return Effect.void
@@ -1311,7 +1369,7 @@ export const layer = (options?: Options) =>
             new Set([...suspended, ...settledCodeModeSessions]),
             (sessionID) =>
               Effect.suspend(() =>
-                suspended.has(sessionID) ? settleBackgroundedCalls(sessionID, notices, reattached) : Effect.void,
+                suspended.has(sessionID) ? settleBackgroundedCalls(sessionID, notices, reattached, pending) : Effect.void,
               ).pipe(
                 Effect.catch((error) =>
                   Effect.logWarning("failed to settle backgrounded shell calls", { sessionID, error }),

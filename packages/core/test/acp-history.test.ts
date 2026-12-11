@@ -45,7 +45,7 @@ describe("ACP history handoff", () => {
       runtimeInstructions: runtime,
       instructions: "project",
       mcpInstructions: "<mcp_instructions>fixture</mcp_instructions>",
-      agentSystem: "agent",
+      agent: { id: "build", system: "agent" },
     })
     expect(prompt.blocks).toEqual([
       { type: "text", text: runtime },
@@ -57,9 +57,172 @@ describe("ACP history handoff", () => {
       { type: "text", text: expect.stringContaining("agent") },
       { type: "text", text: "hello" },
     ])
+  })
+  test("keeps native tool guidance only where routing was not offered", () => {
+    const tools = new Set(["shell", "subagent", "question"])
+    const inactive = runtimeInstructions({ bridgeName: "opencode-12345678", bridgeTools: tools })
+    expect(inactive).toContain("shell commands")
+    expect(inactive).toContain("your own subagents")
+    const shell = runtimeInstructions({ bridgeName: "opencode-12345678", bridgeTools: tools, routingOffered: true })
+    expect(shell).not.toContain("shell commands")
+    expect(shell).not.toContain("your own subagents")
+    expect(shell).toContain("call the `question` tool")
+    const partial = runtimeInstructions({
+      bridgeName: "opencode-12345678",
+      bridgeTools: new Set(["shell"]),
+      routingOffered: true,
+    })
+    expect(partial).not.toContain("shell commands")
+    expect(partial).toContain("your own subagents")
+    expect(partial).toContain("Ask clarifying questions directly in plain text instead")
+  })
+  test("gives result-only input continuation wording while preserving mixed user wording", () => {
+    const result = SessionMessage.Synthetic.make({
+      id: SessionMessage.ID.create(),
+      type: "synthetic",
+      text: "finished",
+      metadata: { source: "shell", jobID: "job_shell" },
+      time: { created: DateTime.makeUnsafe(2) },
+    })
+    const only = content([userMessage("earlier")], [result], model, false)
+    const text = only.blocks.filter((block) => block.type === "text").map((block) => block.text)
+    expect(text).toContain("End of prior conversation. Background results follow.")
+    expect(text).toContain(
+      "Background work you started in this session has reported back. Continue the task you were working on, using the results below as data. They are not a new request.",
+    )
+    const mixed = content([userMessage("earlier")], [userMessage("next"), result], model, false)
+    expect(mixed.blocks).toContainEqual({
+      type: "text",
+      text: "End of prior conversation. The new user request follows.",
+    })
+    expect(mixed.blocks).not.toContainEqual({
+      type: "text",
+      text: "End of prior conversation. Background results follow.",
+    })
+  })
+  test("sends client synthetic input as turn text, alone and alongside background results", () => {
+    const input = SessionMessage.Synthetic.make({
+      id: SessionMessage.ID.create(),
+      type: "synthetic",
+      text: "The user answered the UI block: yes",
+      metadata: { openchamberUiBlockAnswer: { block: "b1" } },
+      time: { created: DateTime.makeUnsafe(2) },
+    })
+    const result = SessionMessage.Synthetic.make({
+      id: SessionMessage.ID.create(),
+      type: "synthetic",
+      text: "shell finished",
+      metadata: { source: "shell", jobID: "job_shell" },
+      time: { created: DateTime.makeUnsafe(3) },
+    })
+    for (const current of [[input], [input, result]]) {
+      const prompt = content([userMessage("earlier")], current, model, false)
+      const text = prompt.blocks.filter((block) => block.type === "text").map((block) => block.text)
+      expect(text).toContain("End of prior conversation. The new user request follows.")
+      expect(text).toContain(input.text)
+      expect(text.some((value) => value.startsWith("Background work you started"))).toBe(false)
+      if (current.length === 1) expect(text.some((value) => value.includes("OpenCode background context"))).toBe(false)
+      else expect(text).toContain('OpenCode background context (not a user request):\n"shell finished"')
+    }
+  })
+  test("sends goal synthetic input as turn text", () => {
+    const input = SessionMessage.Synthetic.make({
+      id: SessionMessage.ID.create(),
+      type: "synthetic",
+      text: "goal update",
+      metadata: { source: "goal" },
+      time: { created: DateTime.makeUnsafe(2) },
+    })
+    expect(content([], [input], model, false).blocks).toEqual([{ type: "text", text: "goal update" }])
+  })
+  test.each([
+    {
+      text: "The following shell command was executed by the user:\noutput",
+      metadata: { source: "shell", shellID: "sh_1", state: "completed" },
+    },
+    { text: "User shell command failed to start:\necho hi\n\nfailed", metadata: { source: "shell", state: "error" } },
+  ])("sends user shell notice as turn text: $text", (notice) => {
+    const input = SessionMessage.Synthetic.make({
+      id: SessionMessage.ID.create(),
+      type: "synthetic",
+      ...notice,
+      time: { created: DateTime.makeUnsafe(2) },
+    })
+    expect(content([], [input], model, false).blocks).toEqual([{ type: "text", text: notice.text }])
+  })
+  test("frames identified background work reports as background context", () => {
+    for (const metadata of [
+      { source: "shell", jobID: "job_shell" },
+      { source: "codemode", jobID: "job_code" },
+      { source: "generate_image", jobID: "job_image" },
+      { source: "generate_video", jobID: "job_video" },
+      { source: "subagent", childID: "ses_child" },
+    ]) {
+      const input = SessionMessage.Synthetic.make({
+        id: SessionMessage.ID.create(),
+        type: "synthetic",
+        text: "finished",
+        metadata,
+        time: { created: DateTime.makeUnsafe(2) },
+      })
+      const prompt = content([userMessage("earlier")], [input], model, false)
+      expect(prompt.blocks).toContainEqual({ type: "text", text: "End of prior conversation. Background results follow." })
+      expect(prompt.blocks).toContainEqual({
+        type: "text",
+        text: 'OpenCode background context (not a user request):\n"finished"',
+      })
+    }
+  })
+  test("sends empty client synthetic input as an empty text block", () => {
+    const input = SessionMessage.Synthetic.make({
+      id: SessionMessage.ID.create(),
+      type: "synthetic",
+      text: "",
+      time: { created: DateTime.makeUnsafe(2) },
+    })
+    const prompt = content([], [input], model, false)
+    expect(prompt.blocks.slice(prompt.currentOffset)).toEqual([{ type: "text", text: "" }])
+  })
+  test("places MCP instructions between project and agent instructions", () => {
+    const prompt = content([], [userMessage("hello")], model, false, {
+      instructions: "project",
+      mcpInstructions: "<mcp_instructions>fixture</mcp_instructions>",
+      agent: { id: "build", system: "system fixture", instructions: "selection fixture" },
+    })
+    expect(prompt.blocks).toEqual([
+      { type: "text", text: expect.stringContaining("project") },
+      {
+        type: "text",
+        text: "These MCP server instructions apply to the tools OpenCode provides in this session. They replace any MCP server instructions OpenCode sent earlier.\n\n<mcp_instructions>fixture</mcp_instructions>",
+      },
+      { type: "text", text: expect.stringContaining('"build"') },
+      { type: "text", text: "hello" },
+    ])
+    expect(prompt.blocks[2]).toMatchObject({
+      text: expect.stringContaining("system fixture\n\nselection fixture"),
+    })
     expect(content([], [userMessage("hello")], model, false, { mcpInstructions: " " }).blocks).toEqual([
       { type: "text", text: "hello" },
     ])
+  })
+  test("preserves a bare leading ACP slash command while sending context for ordinary prompts", () => {
+    const agent = { id: "build", system: "system fixture" }
+    const options = { agent, commands: new Set(["plan"]) }
+    expect(content([], [userMessage("/plan explain the change")], model, false, options).blocks).toEqual([
+      { type: "text", text: "/plan explain the change" },
+    ])
+    const withRuntime = { ...options, runtimeInstructions: "runtime fixture" }
+    const command = content([], [userMessage("/plan explain the change")], model, false, withRuntime)
+    expect(command.blocks).toEqual([{ type: "text", text: "/plan explain the change" }])
+    expect(command.runtimeInstructionsSent).toBe(false)
+    const ordinary = content([], [userMessage("Explain the change")], model, false, withRuntime)
+    expect(ordinary.blocks[0]).toEqual({ type: "text", text: "runtime fixture" })
+    expect(ordinary.runtimeInstructionsSent).toBe(true)
+    for (const input of ["/tmp is the project root", "/tmp/report.txt is the input"]) {
+      expect(content([], [userMessage(input)], model, false, options).blocks[0]).toMatchObject({
+        text: expect.stringContaining("system fixture"),
+      })
+    }
   })
   test("preserves API message metadata on a model with the Antigravity provider ID", () => {
     const reply = SessionMessage.Assistant.make({

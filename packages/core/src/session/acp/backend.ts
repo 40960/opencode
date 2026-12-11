@@ -2,9 +2,11 @@ export * as AcpBackend from "./backend.js"
 
 import type { Credential } from "@opencode/schema/credential"
 import type { Model } from "@opencode/schema/model"
+import type { InitializeResponse } from "@agentclientprotocol/sdk"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Option } from "effect"
 import type { connect } from "#acp-connection"
+import type { Agent } from "../../agent.js"
 import { Flag } from "../../flag.js"
 import { Integration } from "../../integration.js"
 import { antigravityBackend } from "../../plugin/provider/antigravity/backend.js"
@@ -14,6 +16,8 @@ import type { ToolAdapter } from "./tool.js"
 export type Peer = Omit<Awaited<ReturnType<typeof connect>>, "session" | "setConfig" | "extension"> & {
   readonly legacy?: boolean
   readonly select?: (id: string) => Promise<void>
+  // Only peers that can mirror the OpenCode agent's mode implement this.
+  readonly selectAgent?: (agent: Agent.ID) => Promise<void>
 }
 
 export type Account = {
@@ -34,6 +38,8 @@ export interface Descriptor {
   readonly flag?: Flag.Key
   readonly connect: (...args: Parameters<typeof connect>) => Promise<Peer>
   readonly loadTools: () => Promise<ToolAdapter>
+  readonly systemPromptMeta?: (initialized: InitializeResponse, text: string) => Record<string, unknown> | undefined
+  readonly bridgeToolMeta?: (name: string) => Record<string, unknown> | undefined
   readonly resolve: (available: readonly Model.Info[], model: Model.Ref, directory: string) => Target | undefined
   readonly resolveAccount?: (
     credential: { readonly id: string; readonly value: Credential.Value } | undefined,

@@ -19,6 +19,7 @@ export interface SyntheticSession<E = never> {
     readonly text: string
     readonly description?: string
     readonly metadata?: SessionSchema.Metadata
+    readonly result?: boolean
   }) => Effect.Effect<unknown, E>
 }
 
@@ -82,6 +83,7 @@ export const deliver = Effect.fnUntraced(function* <E>(
   const state = input.status === "completed" && recovery.outstanding?.length ? "running" : input.status
   const formatted = formatBody(body, recovery.childSessionID, recovery.outstanding)
   yield* sessions.synthetic({
+    result: true,
     ...(input.notificationID ? { id: input.notificationID } : {}),
     sessionID: recovery.parentSessionID,
     description: recovery.description,

@@ -85,6 +85,56 @@ const it = testEffect(
 )
 
 describe("SessionExecution lifecycle", () => {
+  it.effect("retains legacy marked report wake intent through restart promotion", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const inbox = yield* SessionInbox.Service
+      const bus = yield* Bus.Service
+      const sessionID = Session.ID.make("ses_legacy_restart_wake")
+      yield* seedSessions(database, [sessionID])
+      const marked = SessionMessage.ID.create()
+      const quiet = SessionMessage.ID.create()
+      const explicit = SessionMessage.ID.create()
+      for (const item of [
+        { id: marked, payload: { text: "marked report" } },
+        { id: quiet, payload: { text: "quiet notice" } },
+        { id: explicit, payload: { text: "explicit no wake", wake: false } },
+      ]) {
+        yield* inbox.admit({
+          id: item.id,
+          sessionID,
+          item: { type: "synthetic", delivery: "steer", payload: SessionInbox.SyntheticPayload.make(item.payload) },
+        })
+      }
+      yield* database.db
+        .update(SessionInboxTable)
+        .set({ wake_on_restart: true })
+        .where(eq(SessionInboxTable.id, marked))
+        .run()
+        .pipe(Effect.orDie)
+      yield* database.db
+        .update(SessionInboxTable)
+        .set({ wake_on_restart: true })
+        .where(eq(SessionInboxTable.id, explicit))
+        .run()
+        .pipe(Effect.orDie)
+      const observed: Array<{ id: string; wake?: boolean }> = []
+      const scope = yield* Scope.fork(yield* Effect.scope)
+      const context = yield* buildExecution(scope, ({ sessionID }) =>
+        SessionInbox.promote(database.db, bus, sessionID, "steer", (items) => {
+          observed.push(...items)
+          return false
+        }).pipe(Effect.asVoid),
+      )
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+      yield* Context.get(context, SessionExecution.Service).awaitIdle(sessionID)
+      expect(observed).toMatchObject([
+        { id: marked, wake: true },
+        { id: quiet, wake: false },
+        { id: explicit, wake: false },
+      ])
+    }),
+  )
   test("classifies success and typed failure terminals", () => {
     expect(SessionExecution.terminal(Exit.succeed(undefined))).toEqual({ type: "succeeded" })
     expect(
@@ -985,6 +1035,149 @@ describe("SessionRestart background recovery", () => {
     }),
   )
 
+  for (const backgrounded of [false, true])
+    it.live(`recovers a paired bridged ${backgrounded ? "background" : "foreground"} shell`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const store = yield* SessionStore.Service
+        const bus = yield* Bus.Service
+        const jobs = yield* Job.Service
+        const sessionID = Session.ID.make(`ses_paired_bridge_${backgrounded}`)
+        yield* seedSessions(database, [sessionID], { time_suspended: Date.now() })
+        const assistantMessageID = yield* seedShellCall(bus, sessionID, "paired-call")
+        const daemon = yield* daemonShells()
+        const info = yield* daemon.withShell("/project", (shell) =>
+          shell.create({
+            shell: "/bin/sh", command: "work", cwd: "/tmp", retain: true, waited: true,
+            metadata: { sessionID, callID: "paired-call", bridged: true },
+            toolCall: { sessionID, assistantMessageID, callID: "paired-call" },
+          }),
+        )
+        if (backgrounded)
+          yield* seedBackground(jobs, sessionID, [{ id: info.id, shellID: info.id, command: "work" }])
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const restarted = yield* Job.make.pipe(Effect.provideService(Scope.Scope, scope))
+        const shell = yield* daemon.openShell("/project").pipe(Effect.provideService(Scope.Scope, scope))
+        const context = yield* buildExecution(
+          scope,
+          ({ sessionID }) => SessionInbox.promote(database.db, bus, sessionID, "steer").pipe(Effect.asVoid),
+          undefined, restarted, shell,
+        )
+        yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+        const process = daemon.daemon.processes.find((item) => item.pipe?.metadata.id === info.id)
+        if (!process) throw new Error("No shell process")
+        if (backgrounded) {
+          expect(daemon.signals(process.id)).toEqual([])
+          expect((yield* restarted.get(info.id))?.status).toBe("running")
+          expect(yield* shellCallState(store, sessionID)).toMatchObject({ status: "completed" })
+          return
+        }
+        expect(daemon.signals(process.id)).toContain("SIGTERM")
+        expect(yield* shellCallState(store, sessionID)).not.toMatchObject({
+          status: "completed", metadata: { status: "running" },
+        })
+      }),
+    )
+
+  for (const notice of ["pending", "admitted", "delivered"] as const)
+  it.live(`settles a paired bridged shell whose job completed before restart (${notice})`, () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const bus = yield* Bus.Service
+      const jobs = yield* Job.Service
+      const sessions = yield* Session.Service
+      const sessionID = Session.ID.make("ses_paired_bridge_completed")
+      yield* seedSessions(database, [sessionID], { time_suspended: Date.now() })
+      const assistantMessageID = yield* seedShellCall(bus, sessionID, "paired-call")
+      const daemon = yield* daemonShells()
+      const info = yield* daemon.withShell("/project", (shell) =>
+        shell.create({
+          shell: "/bin/sh", command: "work", cwd: "/tmp", retain: true, waited: true,
+          metadata: { sessionID, callID: "paired-call", bridged: true, background: true },
+          toolCall: { sessionID, assistantMessageID, callID: "paired-call" },
+        }),
+      )
+      yield* seedBackground(jobs, sessionID, [{ id: info.id, shellID: info.id, command: "work" }])
+      yield* database.db.update(JobTable).set({ status: "completed", output: "finished" }).where(eq(JobTable.id, info.id)).run()
+      if (notice !== "pending") {
+        const background = (yield* jobs.pendingBackground)[0]
+        if (!background) throw new Error("No background job")
+        yield* sessions.synthetic({
+          id: background.notificationID, sessionID, text: "finished",
+          metadata: { source: "shell", shellID: info.id, jobID: info.id, state: "completed" }, resume: false,
+        })
+        yield* jobs.completeBackground(background.notificationID)
+        if (notice === "delivered") yield* SessionInbox.promote(database.db, bus, sessionID, "steer")
+      }
+      daemon.daemon.exit(1, 0)
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const restarted = yield* Job.make.pipe(Effect.provideService(Scope.Scope, scope))
+      const shell = yield* daemon.openShell("/project").pipe(Effect.provideService(Scope.Scope, scope))
+      const context = yield* buildExecution(
+        scope, ({ sessionID }) => SessionInbox.promote(database.db, bus, sessionID, "steer").pipe(Effect.asVoid),
+        undefined, restarted, shell,
+      )
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+      expect(yield* shellCallState(store, sessionID)).toMatchObject({ status: "completed", metadata: { status: "running" } })
+      expect(yield* restarted.get(info.id)).toBeUndefined()
+      expect((yield* SessionInbox.list(database.db, sessionID)).length + (yield* shellNotices(store, sessionID)).length).toBe(1)
+    }),
+  )
+
+  for (const flags of ["full_codemode", "-full_codemode"])
+    it.live(`stops orphaned bridge shells but preserves durable background shells on restart (${flags})`, () =>
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        const bus = yield* Bus.Service
+        const jobs = yield* Job.Service
+        const sessionID = Session.ID.make("ses_bridge_restart")
+        yield* seedSessions(database, [sessionID], { time_suspended: Date.now() })
+        const daemon = yield* daemonShells()
+        const [orphan, background] = yield* daemon.withShell("/project", (shell) =>
+          Effect.all([
+            shell.create({
+              shell: "/bin/sh",
+              command: "orphan",
+              cwd: "/tmp",
+              retain: true,
+              metadata: { sessionID, callID: "acp_bridge_orphan", bridged: true },
+            }),
+            shell.create({
+              shell: "/bin/sh",
+              command: "background",
+              cwd: "/tmp",
+              retain: true,
+              metadata: { sessionID, callID: "acp_bridge_background", bridged: true },
+            }),
+          ]),
+        )
+        yield* seedBackground(jobs, sessionID, [{ id: background.id, shellID: background.id, command: "background" }])
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const restarted = yield* Job.make.pipe(Effect.provideService(Scope.Scope, scope))
+        const shell = yield* daemon.openShell("/project").pipe(Effect.provideService(Scope.Scope, scope))
+        const context = yield* buildExecution(
+          scope,
+          ({ sessionID }) => SessionInbox.promote(database.db, bus, sessionID, "steer").pipe(Effect.asVoid),
+          undefined,
+          restarted,
+          shell,
+          undefined,
+          { flagOverrides: flags },
+        )
+        yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+        const processOf = (id: string) => daemon.daemon.processes.find((item) => item.pipe?.metadata.id === id)
+        const orphanProcess = processOf(orphan.id)
+        const backgroundProcess = processOf(background.id)
+        expect(orphanProcess && daemon.signals(orphanProcess.id)).toContain("SIGTERM")
+        expect(backgroundProcess && daemon.signals(backgroundProcess.id)).toEqual([])
+        expect((yield* restarted.get(background.id))?.status).toBe("running")
+      }),
+    )
+
   for (const exited of [false, true])
     it.live(
       `reattaches once a ${exited ? "finished" : "running"} shell a killed server backgrounded without settling its call`,
@@ -1776,7 +1969,11 @@ describe("SessionRestart background recovery", () => {
               shellFirst ? ["shell", "subagent"] : ["subagent", "shell"],
             )
 
-            const observed = yield* Deferred.make<{ attempts: number | undefined; notices: string[] }>()
+            const observed = yield* Deferred.make<{
+              attempts: number | undefined
+              notices: string[]
+              wake: boolean | undefined
+            }>()
             const release = yield* Deferred.make<void>()
             const parentWoken = yield* Deferred.make<void>()
             const drained: Session.ID[] = []
@@ -1788,6 +1985,7 @@ describe("SessionRestart background recovery", () => {
               ({ sessionID }) =>
                 Effect.gen(function* () {
                   drained.push(sessionID)
+                  const pending = yield* SessionInbox.list(database.db, sessionID)
                   yield* SessionInbox.promote(database.db, bus, sessionID, "steer")
                   if (sessionID === parent) {
                     yield* Deferred.succeed(parentWoken, undefined)
@@ -1795,6 +1993,7 @@ describe("SessionRestart background recovery", () => {
                   }
                   yield* Deferred.succeed(observed, {
                     attempts: yield* attempts(database, sessionID),
+                    wake: pending.find((item) => item.type === "synthetic")?.payload.wake,
                     notices: (yield* store.context(sessionID))
                       .filter((message) => message.type === "synthetic")
                       .map((message) => message.text),
@@ -1811,6 +2010,7 @@ describe("SessionRestart background recovery", () => {
             if (resumeAttempts < 2) {
               expect(yield* Deferred.await(observed)).toEqual({
                 attempts: 2,
+                wake: false,
                 notices: [
                   expect.stringContaining("The server restarted while you were working"),
                   expect.stringContaining("Command cancelled because the server restarted"),
@@ -2103,6 +2303,9 @@ describe("SessionRestart background recovery", () => {
       expect(yield* jobs.pendingBackground).toEqual([])
       yield* Context.get(context, SessionExecution.Service).awaitIdle(parent)
       expect(drained).toEqual([parent])
+      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
+        { type: "synthetic", payload: { wake: true } },
+      ])
     }),
   )
 
@@ -2702,8 +2905,12 @@ function buildExecution(
           ...sessions,
           synthetic: (input) =>
             sessions
-              .synthetic({ ...input, resume: false })
-              .pipe(Effect.tap(() => (input.resume === false ? Effect.void : execution.wake(input.sessionID)))),
+              .synthetic({ ...input, deferWake: true })
+              .pipe(
+                Effect.tap(() =>
+                  input.resume === false || input.deferWake ? Effect.void : execution.wake(input.sessionID),
+                ),
+              ),
         })
       }),
     )

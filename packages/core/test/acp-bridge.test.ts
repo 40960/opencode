@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test"
+import { fileURLToPath } from "node:url"
 import { ToolDefinition } from "@opencode/ai/effect"
 import { Effect } from "effect"
 import { PermissionPolicy } from "../src/permission/policy.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
+import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 import { AcpToolBridge } from "../src/session/acp/bridge.js"
+import { SubagentTool } from "../src/tool/plugin/subagent.js"
 import type { Tool } from "../src/tool.js"
+import { tmpdir } from "./fixture/tmpdir"
 
 function makeToolRegistry(entries: Array<{ id: string; description?: string; schema?: Record<string, unknown> }>) {
   const list = entries.map((entry) => ({
@@ -44,7 +48,11 @@ interface RpcResponse {
   readonly result?: {
     readonly protocolVersion?: string
     readonly serverInfo?: { readonly name: string }
-    readonly tools?: ReadonlyArray<{ readonly name: string; readonly description?: string }>
+    readonly tools?: ReadonlyArray<{
+      readonly name: string
+      readonly description?: string
+      readonly _meta?: Record<string, unknown>
+    }>
     readonly content?: ReadonlyArray<Record<string, unknown>>
     readonly isError?: boolean
   }
@@ -65,12 +73,99 @@ async function rpcJson(url: string, headers: Record<string, string>, body: unkno
 }
 
 describe("AcpToolBridge", () => {
+  test("routing instructions reflect available shell and subagent tools", () => {
+    const both = AcpToolBridge.routingInstructions(new Set(["shell", "subagent"]))
+    expect(both).toContain("command execution and delegation")
+    expect(both).toContain("OpenCode's `shell` tool")
+    expect(both).toContain("OpenCode's `subagent` tool")
+    expect(both).toContain("Don't use `run_command` or `invoke_subagent`.")
+    const shell = AcpToolBridge.routingInstructions(new Set(["shell"]))
+    expect(shell).toContain("owns command execution here")
+    expect(shell).toContain("Don't use `run_command`.")
+    expect(shell).not.toContain("`invoke_subagent`")
+    const subagent = AcpToolBridge.routingInstructions(new Set(["subagent"]))
+    expect(subagent).toContain("owns delegation here")
+    expect(subagent).toContain("Don't use `invoke_subagent`.")
+    expect(subagent).not.toContain("`run_command`")
+    expect(AcpToolBridge.routingInstructions(new Set(["other"]))).toBeUndefined()
+  })
+  test("advertises optional tool metadata", async () => {
+    const selection = await Effect.runPromise(
+      AcpToolBridge.select(makeToolRegistry([{ id: "shell" }, { id: "other" }])),
+    )
+    if (!selection) throw new Error("Expected selection")
+    for (const toolMeta of [undefined, antigravityBackend.bridgeToolMeta]) {
+      const bridge = await AcpToolBridge.start(selection, toolMeta)
+      try {
+        if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http")
+          throw new Error("Expected HTTP MCP server")
+        const header = bridge.mcpServer.headers[0]
+        const listed = await rpcJson(
+          bridge.mcpServer.url,
+          { [header.name]: header.value },
+          { jsonrpc: "2.0", id: 1, method: "tools/list" },
+        )
+        expect(listed.result?.tools?.find((tool) => tool.name === "shell")?._meta).toEqual(
+          toolMeta ? { "antigravity/alwaysLoad": true } : undefined,
+        )
+        expect(listed.result?.tools?.find((tool) => tool.name === "other")?._meta).toBeUndefined()
+      } finally {
+        await bridge.close()
+      }
+    }
+  })
+
+  test("Antigravity metadata follows advertised capabilities", () => {
+    const initialized = {
+      protocolVersion: 1,
+      agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
+    }
+    expect(antigravityBackend.systemPromptMeta?.(initialized, "prompt")).toEqual({
+      antigravity: { systemPrompt: { append: "prompt" } },
+    })
+    expect(antigravityBackend.systemPromptMeta?.({ protocolVersion: 1 }, "prompt")).toBeUndefined()
+    expect(
+      antigravityBackend.systemPromptMeta?.(
+        { protocolVersion: 1, agentCapabilities: { _meta: { antigravity: {} } } },
+        "prompt",
+      ),
+    ).toBeUndefined()
+    expect(antigravityBackend.bridgeToolMeta?.("shell")).toEqual({ "antigravity/alwaysLoad": true })
+    expect(antigravityBackend.bridgeToolMeta?.("subagent")).toEqual({ "antigravity/alwaysLoad": true })
+    expect(antigravityBackend.bridgeToolMeta?.("other")).toBeUndefined()
+  })
+  test.skipIf(process.platform === "win32")("ACP close tolerates EPERM from an exited process group", async () => {
+    await using tmp = await tmpdir()
+    await Bun.write(`${tmp.path}/.acp-fixed-session-id`, "fixture-session")
+    const connection = new URL("../src/session/acp/connection.ts", import.meta.url).href
+    const agent = fileURLToPath(new URL("../../server/test/fixture/acp-fixed-agent.ts", import.meta.url))
+    const program = `
+      import { connect } from ${JSON.stringify(connection)};
+      const peer = await connect(
+        [process.execPath, ${JSON.stringify(agent)}],
+        ${JSON.stringify(tmp.path)},
+        { sessionUpdate() {}, async requestPermission() { return { outcome: { outcome: "cancelled" } }; } },
+        new AbortController().signal,
+      );
+      const kill = process.kill.bind(process);
+      process.kill = (pid, signal) => {
+        const result = kill(pid, signal);
+        if (pid < 0) throw Object.assign(new Error("already exited"), { code: "EPERM" });
+        return result;
+      };
+      await peer.close();
+    `
+    const child = Bun.spawn([process.execPath, "--eval", program], { stdout: "pipe", stderr: "pipe" })
+    const stderr = await new Response(child.stderr).text()
+    expect({ code: await child.exited, stderr }).toEqual({ code: 0, stderr: "" })
+  })
+
   test("excludes OpenCode built-in harness tools and keeps MCP and plugin tools", () => {
     expect(AcpToolBridge.isExcludedTool("read")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("shell")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("shell")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("execute")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("question")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("subagent")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("subagent")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("generate_image")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("generate_video")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("opencode_session_search")).toBe(false)
@@ -90,6 +185,52 @@ describe("AcpToolBridge", () => {
     expect(AcpToolBridge.isExcludedTool("openchamber_workflow")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("github_list_issues")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("linear_create_issue")).toBe(false)
+  })
+
+  test("describes the available subagents and fingerprints their list", async () => {
+    const tools = makeToolRegistry([{ id: "shell" }, { id: "subagent" }])
+    const first = await Effect.runPromise(AcpToolBridge.select(tools, undefined, "Available subagents:\n- first"))
+    const second = await Effect.runPromise(AcpToolBridge.select(tools, undefined, "Available subagents:\n- second"))
+    const plain = await Effect.runPromise(AcpToolBridge.select(tools))
+    expect(first?.byName.get("shell")?.description).toEndWith(
+      "This is OpenCode's shell. A command run with `background: true` reports back to this session when it ends, and its report starts your next turn. Commands you run with your own tools don't report back to OpenCode.",
+    )
+    expect(first?.byName.get("subagent")?.description).toContain("Available subagents:\n- first")
+    expect(first?.byName.get("subagent")?.description).toEndWith(
+      "These are OpenCode's subagents. Each one reports back to this session when it finishes, and its report starts your next turn. Subagents you start with your own tools don't report back to OpenCode.",
+    )
+    expect(plain?.byName.has("subagent")).toBe(false)
+    expect(first?.byName.has("subagent")).toBe(true)
+    expect(first?.fingerprint).not.toBe(second?.fingerprint)
+  })
+
+  test("tools/list gives agy bounded subagent handoff guidance", async () => {
+    const selection = await Effect.runPromise(
+      AcpToolBridge.select(
+        makeToolRegistry([{ id: "shell" }, { id: "subagent", description: SubagentTool.description }]),
+        undefined,
+        "Available subagents:\n- coder",
+      ),
+    )
+    if (!selection) throw new Error("Expected selection")
+    const bridge = await AcpToolBridge.start(selection)
+    try {
+      if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http") throw new Error("Expected HTTP MCP server")
+      const header = bridge.mcpServer.headers[0]
+      const listed = await rpcJson(
+        bridge.mcpServer.url,
+        { [header.name]: header.value },
+        { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      )
+      const description = listed.result?.tools?.find((tool) => tool.name === "subagent")?.description ?? ""
+      expect(description).toContain("Available subagents:\n- coder")
+      expect(description).toContain("New child sessions start with fresh context")
+      expect(description).toContain("one bounded patch")
+      expect(description).toContain("NEEDS_SCOPE")
+      expect(description).toContain("reports back to this session")
+    } finally {
+      await bridge.close()
+    }
   })
 
   test("offers Code Mode with its catalog when execute is allowed", async () => {
@@ -223,7 +364,7 @@ describe("AcpToolBridge", () => {
   })
 
   test("select returns undefined when only built-ins exist and respects permission denies", async () => {
-    const builtinsOnly = makeToolRegistry([{ id: "read" }, { id: "shell" }, { id: "opencode_session_move" }])
+    const builtinsOnly = makeToolRegistry([{ id: "read" }, { id: "bash" }, { id: "opencode_session_move" }])
     const none = await Effect.runPromise(AcpToolBridge.select(builtinsOnly))
     expect(none).toBeUndefined()
 
@@ -277,6 +418,21 @@ describe("AcpToolBridge", () => {
 
     try {
       // Auth & method checks
+      expect(bridge.listed()).toBe(false)
+      expect((await rpc(url, {}, { jsonrpc: "2.0", id: 1, method: "tools/list" })).status).toBe(401)
+      expect(bridge.listed()).toBe(false)
+      for (const invalid of [
+        { id: {} },
+        { id: [] },
+        { id: true },
+        { id: null },
+        { id: 1, params: [] },
+        { id: 1, params: null },
+      ]) {
+        const response = await rpc(url, auth, { jsonrpc: "2.0", method: "tools/list", ...invalid })
+        expect(response.status).toBe(200)
+        expect(bridge.listed()).toBe(false)
+      }
       expect((await rpc(url, {}, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(401)
       expect((await rpc(url, { Authorization: "Bearer wrong" }, { jsonrpc: "2.0", id: 1, method: "ping" })).status).toBe(
         401,
@@ -308,6 +464,7 @@ describe("AcpToolBridge", () => {
 
       const listed = await rpcJson(url, auth, { jsonrpc: "2.0", id: 3, method: "tools/list" })
       expect(listed.result?.tools?.map((tool) => tool.name)).toEqual(["openchamber_render", "slow_tool"])
+      expect(bridge.listed()).toBe(true)
 
       // Calling while unbound returns isError
       const unbound = await rpcJson(url, auth, {
@@ -401,7 +558,65 @@ describe("AcpToolBridge", () => {
     }
   })
 
-  test("antigravityTools unwraps bridged opencode MCP calls without colliding with built-ins", () => {
+  test("unbind aborts calls accepted during the prompt", async () => {
+    const selection = await Effect.runPromise(AcpToolBridge.select(makeToolRegistry([{ id: "slow_tool" }])))
+    if (!selection) throw new Error("Expected selection")
+    const bridge = await AcpToolBridge.start(selection)
+    if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http") throw new Error("Expected HTTP bridge")
+    const header = bridge.mcpServer.headers[0]
+    const started = Promise.withResolvers<AbortSignal>()
+    bridge.bind({
+      signal: new AbortController().signal,
+      execute: async (_name, _args, signal) => {
+        started.resolve(signal)
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+        )
+      },
+    })
+    const pending = rpcJson(bridge.mcpServer.url, { [header.name]: header.value }, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "slow_tool", arguments: {} },
+    })
+    const signal = await started.promise
+    bridge.unbind()
+    expect(signal.aborted).toBe(true)
+    await pending
+    await bridge.close()
+  })
+
+  test("closing the bridge aborts an accepted call", async () => {
+    const selection = await Effect.runPromise(AcpToolBridge.select(makeToolRegistry([{ id: "slow_tool" }])))
+    if (!selection) throw new Error("Expected selection")
+    const bridge = await AcpToolBridge.start(selection)
+    if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http") throw new Error("Expected HTTP bridge")
+    const header = bridge.mcpServer.headers[0]
+    const started = Promise.withResolvers<AbortSignal>()
+    bridge.bind({
+      signal: new AbortController().signal,
+      execute: async (_name, _args, signal) => {
+        started.resolve(signal)
+        return new Promise((_resolve, reject) =>
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+        )
+      },
+    })
+    const pending = rpcJson(bridge.mcpServer.url, { [header.name]: header.value }, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "slow_tool", arguments: {} },
+    }).catch(() => undefined)
+    const signal = await started.promise
+    await bridge.close()
+    expect(signal.aborted).toBe(true)
+    expect(signal.reason).toEqual(new Error("ACP prompt ended"))
+    await pending
+  })
+
+  test("antigravityTools unwraps bridged opencode MCP calls", () => {
     const bridged = antigravityTools.normalize({
       toolCallId: "call-1",
       name: "call_mcp_tool",
@@ -443,6 +658,7 @@ describe("AcpToolBridge", () => {
         Arguments: { command: "ls" },
       },
     })
-    expect(builtinCollision.name).toBe("call_mcp_tool")
+    expect(builtinCollision.name).toBe("shell")
+    expect(builtinCollision.permission).toMatchObject({ action: "bridge" })
   })
 })

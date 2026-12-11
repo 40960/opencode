@@ -20,6 +20,9 @@ export const make = (
     metadata?: Record<string, unknown>
     delivery?: SessionInbox.Delivery
     resume?: boolean
+    /** Background result of work the session started; only results start an ACP turn on their own. */
+    result?: boolean
+    deferWake?: boolean
   }) {
     const sessionID = input.sessionID
     const get = store
@@ -38,12 +41,13 @@ export const make = (
             text: input.text,
             description: input.description,
             metadata: input.metadata,
+            wake: input.result === true && input.resume !== false,
           }),
         },
       })
       .pipe(
         Effect.catchTag("SessionInbox.LifecycleConflict", () => new SyntheticConflictError({ sessionID, inputID: id })),
       )
-    if (input.resume !== false && !(yield* get).revert) yield* wake(sessionID)
+    if (input.resume !== false && !input.deferWake && !(yield* get).revert) yield* wake(sessionID)
     return admitted
   }, Effect.uninterruptible)

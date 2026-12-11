@@ -175,6 +175,7 @@ const deliver = (input: {
     )
     yield* input
       .synthetic({
+        result: true,
         id: input.notificationID,
         sessionID: input.sessionID,
         ...message,

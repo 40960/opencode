@@ -373,7 +373,7 @@ export const projectAdmitted = Effect.fn("SessionInbox.projectAdmitted")(functio
 /**
  * Consume one pending row at promotion. The row's content feeds the projected
  * message insert inside the same event transaction; the deleted row is what
- * makes the table pending-only.
+ * makes the table pending-only. A crash before ACP dispatch can leave the consumed input undispatched.
  */
 export const projectDelivered = Effect.fn("SessionInbox.projectDelivered")(function* (
   db: DatabaseService,
@@ -489,6 +489,7 @@ export type Prompt = {
   readonly id: SessionMessage.ID
   readonly type: "user" | "synthetic"
   readonly delivery: Delivery
+  readonly wake?: boolean
 }
 
 /** A pending control the runner handles itself; only a move's payload is read. */
@@ -655,6 +656,7 @@ const pending = (db: DatabaseService, sessionID: SessionSchema.ID) =>
       type: SessionInboxTable.type,
       delivery: SessionInboxTable.delivery,
       payload: SessionInboxTable.payload,
+      wake_on_restart: SessionInboxTable.wake_on_restart,
     })
     .from(SessionInboxTable)
     .where(eq(SessionInboxTable.session_id, sessionID))
@@ -663,9 +665,16 @@ const pending = (db: DatabaseService, sessionID: SessionSchema.ID) =>
     .pipe(Effect.orDie, Effect.map(Array.map(promotion)))
 
 const promotion = (
-  row: Pick<typeof SessionInboxTable.$inferSelect, "id" | "type" | "delivery" | "payload">,
+  row: Pick<typeof SessionInboxTable.$inferSelect, "id" | "type" | "delivery" | "payload" | "wake_on_restart">,
 ): Promotion => {
   if (row.type === "move") return { id: row.id, type: "move", delivery: row.delivery, payload: decodeMove(row.payload) }
   if (row.type === "compaction") return { id: row.id, type: "compaction", delivery: row.delivery }
+  if (row.type === "synthetic")
+    return {
+      id: row.id,
+      type: row.type,
+      delivery: row.delivery,
+      wake: decodeSynthetic(row.payload).wake ?? row.wake_on_restart,
+    }
   return { id: row.id, type: row.type, delivery: row.delivery }
 }
