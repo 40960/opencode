@@ -254,6 +254,7 @@ export function runtimeInstructions(options: {
   const lines = [
     "<opencode_acp_runtime>",
     "You are running as an ACP backend inside an OpenCode session. The user is interacting through an OpenCode client (such as OpenCode TUI or OpenChamber), not the standalone agent CLI or IDE.",
+    "This replaces earlier OpenCode ACP runtime instructions, including which bridge tools to use.",
     "",
     `- Keep using your own built-in tools for local coding work (${nativeTools.join(", ")}).`,
     hasQuestion
@@ -317,8 +318,6 @@ export function content(
     current.some(background) &&
     !current.some((message) => message.type === "user" || (message.type === "synthetic" && !background(message)))
   const text = (value: string) => blocks.push({ type: "text", text: value })
-  const runtime = options?.runtimeInstructions?.trim()
-  if (runtime) text(runtime)
   const instructions = options?.instructions?.trim()
   if (instructions) {
     text(
@@ -364,8 +363,10 @@ export function content(
     blocks.length === 0 && first?.type === "user" && !first.skills?.some((skill) => skill.text !== undefined)
       ? /^\/([^\s/]+)(?:\s|$)/.exec(first.text.trimStart())?.[1]
       : undefined
-  if (options?.agent !== undefined && (leadingCommand === undefined || !options.commands?.has(leadingCommand)))
-    text(agentContext(options.agent))
+  const bareCommand = leadingCommand !== undefined && options?.commands?.has(leadingCommand)
+  const runtime = bareCommand ? undefined : options?.runtimeInstructions?.trim()
+  if (runtime) blocks.unshift({ type: "text", text: runtime })
+  if (!bareCommand && options?.agent !== undefined) text(agentContext(options.agent))
   // Per-turn agent context is framing, not the user's input, so it stays outside the current-input boundary.
   const currentOffset = blocks.length
   for (const message of current) {
@@ -415,5 +416,5 @@ export function content(
     }
     if (blocks.length > before) userMessageIDs.push(message.id)
   }
-  return { blocks, currentOffset, userMessageIDs }
+  return { blocks, currentOffset, userMessageIDs, runtimeInstructionsSent: Boolean(runtime) }
 }

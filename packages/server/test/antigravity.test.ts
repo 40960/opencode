@@ -30,6 +30,7 @@ import { SessionSchema } from "@opencode/core/session/schema"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { Permission } from "@opencode/schema/permission"
+import type { Form } from "@opencode/schema/form"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { mappingKey } from "@opencode/core/session/acp/mapping"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
@@ -245,6 +246,23 @@ test("switches providers through the session API and preserves ACP context", () 
             Bun.file(path.join(tmp.path, `.acp-fixture-${peerID}.json`)).json(),
           )
           expect(afterCommand.transcript.at(-1)).toBe("/mode-fixture test")
+
+          yield* call(`${modeRoot}/prompt`, { text: "before deferred refresh, exit after reply" })
+          yield* waitForMode()
+          yield* call(`${modeRoot}/prompt`, { text: "/mode-fixture after restart" })
+          yield* waitForMode()
+          const resumedCommand = yield* Effect.promise(() =>
+            Bun.file(path.join(tmp.path, `.acp-fixture-${peerID}.json`)).json(),
+          )
+          expect(resumedCommand.bridgeName).not.toBe(afterCommand.bridgeName)
+          expect(resumedCommand.transcript.at(-1)).toBe("/mode-fixture after restart")
+          yield* call(`${modeRoot}/prompt`, { text: "after deferred refresh" })
+          yield* waitForMode()
+          const refreshed = yield* Effect.promise(() =>
+            Bun.file(path.join(tmp.path, `.acp-fixture-${peerID}.json`)).json(),
+          )
+          expect(refreshed.transcript.at(-1)).toContain("<opencode_acp_runtime>")
+          expect(refreshed.transcript.at(-1)).toContain(resumedCommand.bridgeName)
         }
       }
       const peerOf = (items: SessionMessage.Info[]) => {
@@ -777,8 +795,8 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(bridgeReply).toContain("bridge:true:")
       expect(bridgeReply.slice(bridgeReply.lastIndexOf("bridge:true:"))).toContain("fixture-result")
       const invocations = () => Effect.promise(() => Bun.file(path.join(tmp.path, ".acp-mcp-calls")).text())
-      expect(yield* invocations()).toBe("called\n")
-      for (const test of [
+       expect(yield* invocations()).toBe("called\n")
+       for (const test of [
         { tool: "fixture_echo", wrong: true },
         { tool: "not_advertised" },
         { tool: "fixture_echo", wrong: true, direct: true },
@@ -787,8 +805,44 @@ test("switches providers through the session API and preserves ACP context", () 
         yield* call(`${guardedRoot}/prompt`, { text: `bridge case:${JSON.stringify(test)}` })
         expect(reply(yield* settled())).toEndWith("bridge:false")
         expect(yield* invocations()).toBe("called\n")
-        expect((yield* bridgeTranscript()).at(-1)).not.toContain("<mcp_instructions>")
-      }
+         expect((yield* bridgeTranscript()).at(-1)).not.toContain("<mcp_instructions>")
+       }
+
+      yield* call(`${guardedRoot}/prompt`, {
+        text: `bridge case:${JSON.stringify({
+          tool: "question",
+          unpaired: true,
+          arguments: {
+            questions: [
+              {
+                header: "Layout",
+                question: "Which layout?",
+                options: [
+                  { label: "A", description: "First layout" },
+                  { label: "B", description: "Second layout" },
+                ],
+              },
+            ],
+          },
+        })}`,
+      })
+      const nativeQuestion = yield* call<Form.Info[]>(`${guardedRoot}/form`).pipe(
+        Effect.flatMap((items) => (items[0] ? Effect.succeed(items[0]) : Effect.fail("waiting for bridged question"))),
+        Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+      )
+      expect(nativeQuestion.metadata).toMatchObject({
+        kind: "question",
+        tool: { id: expect.stringMatching(/^acp_bridge_/) },
+      })
+      yield* call(`${guardedRoot}/form/${nativeQuestion.id}/reply`, { answer: { q0: "B" } })
+      const questionReply = yield* settled()
+      const questionText = reply(questionReply)
+      expect(questionText.slice(questionText.lastIndexOf("bridge:unpaired:"))).toContain(
+        'User has answered your questions: \\"Which layout?\\"=\\"B\\".',
+      )
+      const questionEntry = questionReply.content.find((part) => part.type === "tool" && part.name === "question")
+      expect(questionEntry).toMatchObject({ state: { status: "completed" } })
+      expect(questionEntry).not.toHaveProperty("state.metadata.answers")
 
       const bridgeGuarded = yield* call<{ id: string }>("/api/session", {
         location: { directory: tmp.path },
@@ -1167,8 +1221,11 @@ test("switches providers through the session API and preserves ACP context", () 
         Effect.promise(() => Bun.file(path.join(tmp.path, `.acp-fixture-${migrationNative.sessionId}.json`)).json())
       const oldBridge = (yield* migrationState()).bridgeName as string
       expect(oldBridge).toMatch(/^opencode-[0-9a-f]{8}$/)
+      expect((yield* migrationTranscript()).at(-1)).toContain("<opencode_acp_runtime>")
+      expect((yield* migrationTranscript()).at(-1)).toContain(oldBridge)
       yield* migrationPrompt("after bridge again")
       expect((yield* migrationTranscript()).at(-1)).not.toContain("<mcp_instructions>")
+      expect((yield* migrationTranscript()).at(-1)).not.toContain("<opencode_acp_runtime>")
       const migrationNoDiscover = path.join(tmp.path, ".acp-fixture-no-discover")
       yield* Effect.promise(() => Bun.write(migrationNoDiscover, "1"))
       yield* call(migrationRoot, { permissions: [{ action: "shell", resource: "*", effect: "ask" }] }, "PATCH")
@@ -1176,6 +1233,11 @@ test("switches providers through the session API and preserves ACP context", () 
       expect((yield* migrationTranscript()).at(-1)).toContain("through `execute`")
       const replacementState = yield* migrationState()
       expect(replacementState.bridgeName).not.toBe(oldBridge)
+      const replacementPrompt = (yield* migrationTranscript()).at(-1)
+      expect(replacementPrompt).toContain("<opencode_acp_runtime>")
+      expect(replacementPrompt).toContain(replacementState.bridgeName)
+      expect(replacementPrompt).not.toContain(oldBridge)
+      expect(replacementPrompt).not.toContain("shell commands")
       expect(replacementState.sessionMeta.antigravity.systemPrompt.append).toContain("OpenCode's `shell` tool")
       const migrationShellCall = {
         toolCallId: "replacement-shell",
@@ -1197,6 +1259,7 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* migrationPrompt("inspect bridged subagents")
       yield* migrationPrompt("after Code Mode again")
       expect((yield* migrationTranscript()).at(-1)).not.toContain("<mcp_instructions>")
+      expect((yield* migrationTranscript()).at(-1)).not.toContain("<opencode_acp_runtime>")
       expect((yield* migrationState()).bridgeName).not.toBe(oldBridge)
       yield* migrationPrompt(`permission case:${JSON.stringify(migrationShellCall)}`)
       const migrationShell = (yield* migrationMessages()).findLast((item) => item.type === "assistant")

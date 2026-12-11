@@ -88,6 +88,15 @@ const send = (message: object) => console.log(JSON.stringify({ jsonrpc: "2.0", .
 const reply = (id: string | number, result: object) => send({ id, result })
 const update = (update: object) => send({ method: "session/update", params: { sessionId: state.sessionId, update } })
 const text = (text: string) => update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+const callBridge = (server: NonNullable<typeof bridge>, params: NonNullable<typeof bridgeCall>) =>
+  fetch(server.url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...Object.fromEntries(server.headers.map((item) => [item.name, item.value])),
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params }),
+  })
 
 for await (const line of createInterface({ input: process.stdin })) {
   const request = JSON.parse(line)
@@ -106,14 +115,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       const call = bridgeCall
       bridgeCall = undefined
       if (accepted && bridge) {
-        const pending = fetch(bridge.url, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...Object.fromEntries(bridge.headers.map((item) => [item.name, item.value])),
-          },
-          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: call }),
-        })
+        const pending = callBridge(bridge, call)
         if (bridgeStartMarker) {
           const marker = bridgeStartMarker
           bridgeStartMarker = undefined
@@ -386,25 +388,33 @@ for await (const line of createInterface({ input: process.stdin })) {
             ? "opencode-00000001"
             : "opencode-00000000"
           : bridge?.name
-        bridgeCall = { name: test.tool, arguments: test.arguments ?? {} }
-        bridgeStartMarker = test.startMarker
-        bridgeHold = test.hold === true
-        bridgeDrainProbe = test.drainProbe === true
-        permission = request.id
+        const call = { name: test.tool, arguments: test.arguments ?? {} }
         permissionTool = `bridge-${crypto.randomUUID()}`
         const toolCall = {
           sessionUpdate: "tool_call",
           toolCallId: permissionTool,
           name: test.direct ? `mcp_${server}_${test.tool}` : "call_mcp_tool",
-          args: { ServerName: server, ToolName: test.tool, Arguments: bridgeCall.arguments },
+          args: { ServerName: server, ToolName: test.tool, Arguments: call.arguments },
           rawInput: test.direct
-            ? { ...bridgeCall.arguments, toolSummary: "fixture" }
-            : { ServerName: server, ToolName: test.tool, Arguments: bridgeCall.arguments },
+            ? { ...call.arguments, toolSummary: "fixture" }
+            : { ServerName: server, ToolName: test.tool, Arguments: call.arguments },
           status: "pending",
           kind: test.direct ? "other" : "execute",
           title: test.direct ? `Run mcp_${server}_${test.tool}` : `MCP Tool ${test.tool}`,
         }
         update(toolCall)
+        if (test.unpaired === true && bridge) {
+          const result = await (await callBridge(bridge, call)).json()
+          update({ sessionUpdate: "tool_call_update", toolCallId: permissionTool, status: "completed" })
+          text(`bridge:unpaired:${JSON.stringify(result)}`)
+          reply(request.id, { stopReason: "end_turn" })
+          break
+        }
+        bridgeCall = call
+        bridgeStartMarker = test.startMarker
+        bridgeHold = test.hold === true
+        bridgeDrainProbe = test.drainProbe === true
+        permission = request.id
         send({
           id: "permission",
           method: "session/request_permission",

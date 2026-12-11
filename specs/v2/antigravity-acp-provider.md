@@ -162,9 +162,10 @@ tool calls while an interactive ACP prompt is active.
   returns before the agent reports the call finished is added to the entry, such
   as the `shellID` clients use to recognize a background command. When no
   approved entry matches uniquely, the call runs under its own ID and the entry
-  keeps the agent's report alone. Boot recovery does not settle a paired
-  foreground command as backgrounded; it stops it like any bridged foreground
-  command.
+  keeps the agent's report alone. An unpaired `question` still opens a form and
+  returns the answer to the caller over MCP. Its transcript entry does not show
+  the structured answers. Boot recovery does not settle a paired foreground
+  command as backgrounded; it stops it like any bridged foreground command.
 - The bridge follows OpenCode's Code Mode tool policy. When `execute` is
   available, it runs in the foreground in plain mode, with no direct filesystem
   or shell access. Denying `execute` exposes eligible tools directly instead.
@@ -172,6 +173,10 @@ tool calls while an interactive ACP prompt is active.
 - OpenCode passes along instructions for MCP servers whose tools the agent can
   reach through the bridge. A fresh session gets the current instructions; a
   resumed session gets an update when they change or are removed.
+- OpenCode refreshes its runtime instructions when the bridge name or effective
+  tool guidance changes. If an advertised slash command can be sent without
+  other framing, OpenCode sends it as entered and saves the update for the next
+  ordinary prompt.
 - The bridge also offers OpenCode's `shell`, always as a direct tool with
   `background` and `timeout`, and `subagent`, listing only agents with a model of
   their own, because a child that inherits the ACP model is refused. A background

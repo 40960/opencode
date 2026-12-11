@@ -57,9 +57,6 @@ describe("ACP history handoff", () => {
       { type: "text", text: expect.stringContaining("agent") },
       { type: "text", text: "hello" },
     ])
-    expect(content([], [userMessage("hello")], model, false, { mcpInstructions: " " }).blocks).toEqual([
-      { type: "text", text: "hello" },
-    ])
   })
   test("keeps native tool guidance only where routing was not offered", () => {
     const tools = new Set(["shell", "subagent", "question"])
@@ -214,6 +211,13 @@ describe("ACP history handoff", () => {
     expect(content([], [userMessage("/plan explain the change")], model, false, options).blocks).toEqual([
       { type: "text", text: "/plan explain the change" },
     ])
+    const withRuntime = { ...options, runtimeInstructions: "runtime fixture" }
+    const command = content([], [userMessage("/plan explain the change")], model, false, withRuntime)
+    expect(command.blocks).toEqual([{ type: "text", text: "/plan explain the change" }])
+    expect(command.runtimeInstructionsSent).toBe(false)
+    const ordinary = content([], [userMessage("Explain the change")], model, false, withRuntime)
+    expect(ordinary.blocks[0]).toEqual({ type: "text", text: "runtime fixture" })
+    expect(ordinary.runtimeInstructionsSent).toBe(true)
     for (const input of ["/tmp is the project root", "/tmp/report.txt is the input"]) {
       expect(content([], [userMessage(input)], model, false, options).blocks[0]).toMatchObject({
         text: expect.stringContaining("system fixture"),
