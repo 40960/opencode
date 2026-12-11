@@ -24,7 +24,7 @@ import { KV } from "../../kv.js"
 import { SessionStore } from "../store.js"
 import type { AcpBackend, Peer } from "./backend.js"
 import { orderedWrites } from "./writes.js"
-import { checkpoint, content, fingerprint } from "./history.js"
+import { checkpoint, content, fingerprint, runtimeInstructions } from "./history.js"
 import { Mapping, mappingKey } from "./mapping.js"
 import { cancelled, output } from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
@@ -432,6 +432,7 @@ export const make = Effect.gen(function* () {
                 const permissionLifetime = new AbortController()
                 const permissionSignal = AbortSignal.any([signal, permissionLifetime.signal])
                 const pendingPermissions = new Set<ReturnType<Client["requestPermission"]>>()
+                const bridgeMetadata = new Map<string, Array<Record<string, unknown>>>()
                 const turn = output(
                   tools,
                   (event) => enqueue(publisher.publish(event)),
@@ -473,13 +474,17 @@ export const make = Effect.gen(function* () {
                       enqueue(
                         publisher.failTool(id, { type: "tool.execution", message: result.text }, result.metadata),
                       ),
-                    complete: (id, name, result) =>
+                    complete: (id, name, result) => {
+                      const extra = bridgeMetadata.get(name)?.shift()
+                      const metadata =
+                        extra || result.metadata ? { ...(extra ?? {}), ...(result.metadata ?? {}) } : undefined
                       enqueue(
                         publisher.toolExecution(id, name, {
                           content: [{ type: "text", text: result.text }],
-                          ...(result.metadata ? { metadata: result.metadata } : {}),
+                          ...(metadata ? { metadata } : {}),
                         }),
-                      ),
+                      )
+                    },
                   },
                 )
                 selectedOwner.client.sessionUpdate = ({ sessionId, update }) => {
@@ -541,6 +546,14 @@ export const make = Effect.gen(function* () {
                             Effect.flatMap((outcome) =>
                               Option.isSome(toolOutput) ? toolOutput.value.truncate(outcome) : Effect.succeed(outcome),
                             ),
+                            Effect.tap((outcome) =>
+                              Effect.sync(() => {
+                                if (!outcome.metadata || outcome.metadata.error === true) return
+                                const queue = bridgeMetadata.get(name) ?? []
+                                queue.push(outcome.metadata)
+                                bridgeMetadata.set(name, queue)
+                              }),
+                            ),
                           ),
                         { signal: callSignal },
                       ),
@@ -559,6 +572,13 @@ export const make = Effect.gen(function* () {
                         : undefined
                   const prompt = content(input.prior.slice(offset), input.current, input.model, peer.image, {
                     backendID: input.backend.id,
+                    runtimeInstructions:
+                      offset === 0
+                        ? runtimeInstructions({
+                            bridgeName: offered ? selectedOwner.bridge?.name : undefined,
+                            bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
+                          })
+                        : undefined,
                     instructions: offset === 0 ? input.instructions : undefined,
                     mcpInstructions: sendMcp,
                     agentSystem: input.agentSystem,

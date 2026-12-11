@@ -36,13 +36,22 @@ const EXCLUDED_TOOL_NAMES = new Set([
   "todo",
   "todowrite",
   "todoread",
-  "question",
   "subagent",
   "task",
   "cancel",
   "classify",
   "image_generate",
+  "generate_image",
   "video_generate",
+  "generate_video",
+])
+
+// Safe server-level OpenCode tools allowed through the `opencode_` prefix filter.
+const ALLOWED_OPENCODE_TOOLS = new Set([
+  "opencode_session_search",
+  "opencode_session_read",
+  "opencode_session_rename",
+  "opencode_models",
 ])
 
 const EXCLUDED_TOOL_PREFIXES = ["opencode_", "session_", "artifact_", "automation_", "machine_", "browser_"]
@@ -77,6 +86,7 @@ export interface Instance {
 
 export function isExcludedTool(name: string) {
   const lower = name.toLowerCase()
+  if (ALLOWED_OPENCODE_TOOLS.has(lower)) return false
   if (EXCLUDED_TOOL_NAMES.has(lower)) return true
   return EXCLUDED_TOOL_PREFIXES.some((prefix) => lower.startsWith(prefix))
 }

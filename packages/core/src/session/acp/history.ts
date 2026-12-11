@@ -234,6 +234,35 @@ function historyEntry(
     .filter((rendered) => rendered.content.length)
 }
 
+export function runtimeInstructions(options: {
+  readonly bridgeName?: string
+  readonly bridgeTools?: ReadonlySet<string>
+}) {
+  const bridgeName = options.bridgeName
+  const hasQuestion = bridgeName !== undefined && options.bridgeTools?.has("question") === true
+  const lines = [
+    "<opencode_acp_runtime>",
+    "You are running as an ACP backend inside an OpenCode session. The user is interacting through an OpenCode client (such as OpenCode TUI or OpenChamber), not the standalone agent CLI or IDE.",
+    "",
+    "- Keep using your own built-in tools for local coding work (file read/write/edit, search, shell commands, web fetch/search, planning steps, and your own subagents).",
+    hasQuestion
+      ? `- Do not call your built-in \`ask_question\` tool: ACP v1 has no reply channel for it and it will fail. When you need to ask the user structured questions, call the \`question\` tool exposed by the \`${bridgeName}\` MCP server instead (unless host instructions specify another interactive tool such as \`openchamber_render\`).`
+      : "- Do not call your built-in `ask_question` tool: ACP v1 has no reply channel for it and it will fail. Ask clarifying questions directly in plain text instead (unless host instructions specify another interactive tool).",
+  ]
+  if (bridgeName) {
+    const examples = ["question", "execute"].filter((name) => options.bridgeTools?.has(name))
+    const exampleText = examples.length ? ` (such as ${examples.map((name) => `\`${name}\``).join(" or ")})` : ""
+    lines.push(
+      `- OpenCode host, plugin, and bridged MCP tools are exposed through the \`${bridgeName}\` MCP server. When OpenCode or client instructions refer to those tools${exampleText}, invoke them via \`${bridgeName}\`.`,
+    )
+  }
+  lines.push(
+    "- Do not recommend standalone agent CLI slash commands (such as `/goal`, `/plan`, `/compact`, `/swarm`, `/artifact`) or assume local agent artifact panels or live subagent streams are visible in the OpenCode UI.",
+    "</opencode_acp_runtime>",
+  )
+  return lines.join("\n")
+}
+
 export function content(
   history: readonly SessionMessage.Info[],
   current: readonly SessionMessage.Info[],
@@ -242,6 +271,7 @@ export function content(
   options?: {
     backendID?: string
     maxHistoryBytes?: number
+    runtimeInstructions?: string
     instructions?: string
     mcpInstructions?: string
     agentSystem?: string
@@ -250,6 +280,8 @@ export function content(
   const blocks: ContentBlock[] = []
   const userMessageIDs: string[] = []
   const text = (value: string) => blocks.push({ type: "text", text: value })
+  const runtime = options?.runtimeInstructions?.trim()
+  if (runtime) text(runtime)
   const instructions = options?.instructions?.trim()
   if (instructions) {
     text(

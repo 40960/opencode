@@ -5,7 +5,7 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { Skill } from "@opencode/schema/skill"
 import { SessionMessage } from "../src/session/message.js"
-import { checkpoint, content, fingerprint, splitInput } from "../src/session/acp/history.js"
+import { checkpoint, content, fingerprint, runtimeInstructions, splitInput } from "../src/session/acp/history.js"
 import { toLLMMessages } from "../src/session/runner/to-llm-message.js"
 
 const model = Model.Ref.make({ providerID: Provider.ID.antigravity, id: Model.ID.make("gemini-4-neon") })
@@ -20,13 +20,35 @@ function userMessage(text: string): SessionMessage.Info {
 }
 
 describe("ACP history handoff", () => {
-  test("places MCP instructions between project and agent instructions", () => {
+  test("places runtime instructions before project, MCP, and agent instructions", () => {
+    const runtime = runtimeInstructions({
+      bridgeName: "opencode-12345678",
+      bridgeTools: new Set(["question", "execute"]),
+    })
+    expect(runtime).toContain("Do not call your built-in `ask_question` tool")
+    expect(runtime).toContain("call the `question` tool exposed by the `opencode-12345678` MCP server")
+    expect(runtime).toContain("such as `question` or `execute`")
+
+    const noQuestion = runtimeInstructions({
+      bridgeName: "opencode-12345678",
+      bridgeTools: new Set(["execute"]),
+    })
+    expect(noQuestion).toContain("Ask clarifying questions directly in plain text instead")
+    expect(noQuestion).toContain("such as `execute`")
+    expect(noQuestion).not.toContain("call the `question` tool")
+
+    const noBridge = runtimeInstructions({})
+    expect(noBridge).toContain("Ask clarifying questions directly in plain text instead")
+    expect(noBridge).not.toContain("MCP server")
+
     const prompt = content([], [userMessage("hello")], model, false, {
+      runtimeInstructions: runtime,
       instructions: "project",
       mcpInstructions: "<mcp_instructions>fixture</mcp_instructions>",
       agentSystem: "agent",
     })
     expect(prompt.blocks).toEqual([
+      { type: "text", text: runtime },
       { type: "text", text: expect.stringContaining("project") },
       {
         type: "text",

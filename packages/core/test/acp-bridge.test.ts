@@ -69,9 +69,21 @@ describe("AcpToolBridge", () => {
     expect(AcpToolBridge.isExcludedTool("read")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("shell")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("execute")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("question")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("subagent")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("generate_image")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("generate_video")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("opencode_session_search")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("opencode_session_read")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("opencode_session_rename")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("opencode_models")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("opencode_session_move")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("opencode_session_interrupt")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("opencode_artifact_create")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("opencode_rename")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("session_search")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("automation_create")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("machine_copy")).toBe(true)
     expect(AcpToolBridge.isExcludedTool("browser_click")).toBe(true)
 
     expect(AcpToolBridge.isExcludedTool("openchamber_render")).toBe(false)
@@ -183,8 +195,35 @@ describe("AcpToolBridge", () => {
     expect(antigravityTools.format(tool.name, update, tool.input)).toEqual({ text: "done" })
   })
 
+  test("maps a bridged question call to a native question row", () => {
+    const questions = [
+      {
+        header: "Deploy",
+        question: "Deploy now?",
+        options: [{ label: "Yes", description: "Ship it" }],
+      },
+    ]
+    const update = {
+      toolCallId: "question",
+      name: "call_mcp_tool",
+      kind: "other" as const,
+      rawInput: { ServerName: "opencode-12345678", ToolName: "question", Arguments: { questions } },
+      status: "completed" as const,
+      rawOutput: 'User has answered your questions: "Deploy now?"="Yes".',
+    }
+    const tool = antigravityTools.normalize(update)
+    expect(tool).toEqual({
+      name: "question",
+      input: { questions },
+      permission: { action: "bridge", server: "opencode-12345678", tool: "question" },
+    })
+    expect(antigravityTools.format(tool.name, update, tool.input)).toEqual({
+      text: 'User has answered your questions: "Deploy now?"="Yes".',
+    })
+  })
+
   test("select returns undefined when only built-ins exist and respects permission denies", async () => {
-    const builtinsOnly = makeToolRegistry([{ id: "read" }, { id: "shell" }, { id: "opencode_models" }])
+    const builtinsOnly = makeToolRegistry([{ id: "read" }, { id: "shell" }, { id: "opencode_session_move" }])
     const none = await Effect.runPromise(AcpToolBridge.select(builtinsOnly))
     expect(none).toBeUndefined()
 
