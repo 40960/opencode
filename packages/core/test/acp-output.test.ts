@@ -169,6 +169,222 @@ describe("ACP output translation", () => {
     ])
   })
 
+  test("claims an auto-approved direct bridge call with toolSummary and merges metadata", () => {
+    const events: StreamEvent[] = []
+    const completed: Array<{ id: string; metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      (event) => events.push(event),
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (id, _name, result) => completed.push({ id, metadata: result.metadata }),
+      },
+    )
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "shell-auto",
+      name: `mcp_${bridgeServer}_shell`,
+      title: "Shell",
+      kind: "other",
+      status: "pending",
+      rawInput: { command: "echo ok", toolSummary: "Echo ok" },
+    })
+    const event = events.find((item) => item.type === "tool-call")
+    if (!event || event.type !== "tool-call") throw new Error("No tool call")
+    const id = turn.claimBridge(bridgeServer, "shell", { command: "echo ok", toolSummary: "Other summary" })
+    expect(id).toBe(event.id)
+    if (!id) throw new Error("No claimed ID")
+    turn.bridgeResult(id, { shellID: "sh_auto", status: "completed" })
+    turn.update({ sessionUpdate: "tool_call_update", toolCallId: "shell-auto", status: "completed" })
+    expect(completed).toEqual([
+      { id: event.id, metadata: expect.objectContaining({ shellID: "sh_auto", status: "completed" }) },
+    ])
+  })
+
+  test("claims an auto-approved bridge call only after rawInput arrives in a later update", () => {
+    const events: StreamEvent[] = []
+    const turn = output(antigravityTools, (event) => events.push(event), async () => true, () => {}, new AbortController().signal)
+    const args = { action: "render.page", parameters: { html: "<p>later</p>" } }
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "delayed-auto",
+      name: "call_mcp_tool",
+      title: "Render",
+      kind: "execute",
+      status: "pending",
+    })
+    expect(events.filter((item) => item.type === "tool-call")).toHaveLength(0)
+    expect(turn.claimBridge(bridgeServer, "openchamber_render", args)).toBeUndefined()
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "delayed-auto",
+      rawInput: { ServerName: bridgeServer, ToolName: "openchamber_render", Arguments: args },
+    })
+    const event = events.find((item) => item.type === "tool-call")
+    if (!event || event.type !== "tool-call") throw new Error("No tool call")
+    expect(turn.claimBridge(bridgeServer, "openchamber_render", args)).toBe(event.id)
+  })
+
+  test("handles sequential, concurrent distinct, and ambiguous auto-approved bridge calls", () => {
+    const events: StreamEvent[] = []
+    const turn = output(antigravityTools, (event) => events.push(event), async () => true, () => {}, new AbortController().signal)
+    const argsA = { command: "echo A" }
+    const argsB = { command: "echo B" }
+
+    // Concurrent distinct auto-approved calls each claim their exact entry.
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "auto-a",
+      name: `mcp_${bridgeServer}_shell`,
+      title: "Shell A",
+      kind: "other",
+      status: "pending",
+      rawInput: argsA,
+    })
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "auto-b",
+      name: `mcp_${bridgeServer}_shell`,
+      title: "Shell B",
+      kind: "other",
+      status: "pending",
+      rawInput: argsB,
+    })
+    const toolEvents = () => events.filter((item) => item.type === "tool-call")
+    const idA = turn.claimBridge(bridgeServer, "shell", argsA)
+    const idB = turn.claimBridge(bridgeServer, "shell", argsB)
+    expect(idA).toBe(toolEvents()[0]?.id)
+    expect(idB).toBe(toolEvents()[1]?.id)
+    expect(idA).not.toBe(idB)
+
+    // After auto-a settles, a sequential identical call claims the new entry.
+    turn.update({ sessionUpdate: "tool_call_update", toolCallId: "auto-a", status: "completed" })
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "auto-a-2",
+      name: `mcp_${bridgeServer}_shell`,
+      title: "Shell A again",
+      kind: "other",
+      status: "pending",
+      rawInput: argsA,
+    })
+    expect(turn.claimBridge(bridgeServer, "shell", argsA)).toBe(toolEvents()[2]?.id)
+
+    // Two unsettled identical auto-approved calls are ambiguous and refuse to claim.
+    for (const toolCallId of ["ambig-1", "ambig-2"]) {
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        name: `mcp_${bridgeServer}_shell`,
+        title: "Shell dup",
+        kind: "other",
+        status: "pending",
+        rawInput: { command: "echo dup" },
+      })
+    }
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "echo dup" })).toBeUndefined()
+  })
+
+  test("does not claim an auto-approved bridge call while permission is pending or after conflicting permission", async () => {
+    let release!: (allowed: boolean) => void
+    const gate = new Promise<boolean>((resolve) => {
+      release = resolve
+    })
+    const events: StreamEvent[] = []
+    const turn = output(
+      antigravityTools,
+      (event) => events.push(event),
+      () => gate,
+      () => {},
+      new AbortController().signal,
+    )
+    const call = {
+      sessionUpdate: "tool_call",
+      toolCallId: "pending-bridge",
+      name: `mcp_${bridgeServer}_shell`,
+      title: "Shell",
+      kind: "other",
+      status: "pending",
+      rawInput: { command: "echo pending" },
+    } as const
+    turn.update(call)
+    const permissionTask = approveBridge(turn, call)
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "echo pending" })).toBeUndefined()
+    release(true)
+    await permissionTask
+    const event = events.find((item) => item.type === "tool-call")
+    if (!event || event.type !== "tool-call") throw new Error("No tool call")
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "echo pending" })).toBe(event.id)
+
+    const conflictCall = {
+      sessionUpdate: "tool_call",
+      toolCallId: "conflict-bridge",
+      name: `mcp_${bridgeServer}_shell`,
+      title: "Shell",
+      kind: "other",
+      status: "pending",
+      rawInput: { command: "echo original" },
+    } as const
+    turn.update(conflictCall)
+    await approveBridge(turn, { ...conflictCall, rawInput: { command: "echo tampered" } })
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "echo original" })).toBeUndefined()
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "echo tampered" })).toBeUndefined()
+  })
+
+  test("keeps published wire shape for auto-approved wrapped calls after a later name update", () => {
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "wrapped-auto-update",
+      name: "call_mcp_tool",
+      title: "MCP",
+      kind: "execute",
+      status: "pending",
+      rawInput: { ServerName: bridgeServer, ToolName: "shell", Arguments: {} },
+    })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "wrapped-auto-update",
+      name: `mcp_${bridgeServer}_shell`,
+    })
+    expect(turn.claimBridge(bridgeServer, "shell", { toolSummary: "real argument" })).toBeUndefined()
+  })
+
+  test("merges bridged metadata when an auto-approved bridge call fails", () => {
+    const events: StreamEvent[] = []
+    const failed: Array<{ id: string; metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      (event) => events.push(event),
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        fail: (id, _name, result) => failed.push({ id, metadata: result.metadata }),
+      },
+    )
+    const args = { questions: [{ header: "H", question: "Q?", options: [{ label: "A", description: "A" }] }] }
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "failed-auto",
+      name: "call_mcp_tool",
+      title: "Question",
+      kind: "execute",
+      status: "pending",
+      rawInput: { ServerName: bridgeServer, ToolName: "question", Arguments: args },
+    })
+    const event = events.find((item) => item.type === "tool-call")
+    if (!event || event.type !== "tool-call") throw new Error("No tool call")
+    const id = turn.claimBridge(bridgeServer, "question", args)
+    expect(id).toBe(event.id)
+    if (!id) throw new Error("No claimed ID")
+    turn.bridgeResult(id, { cancelled: true })
+    turn.update({ sessionUpdate: "tool_call_update", toolCallId: "failed-auto", status: "failed" })
+    expect(failed).toEqual([{ id: event.id, metadata: expect.objectContaining({ cancelled: true }) }])
+  })
+
   test("claims only an approved exact call when permission is requested", async () => {
     const turn = output(antigravityTools, () => {}, async () => false, () => {}, new AbortController().signal)
     const deniedCall = {

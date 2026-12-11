@@ -96,6 +96,7 @@ export function output(
     claimed?: boolean
     bridgeApproved?: boolean
     bridgeMetadata?: Record<string, unknown>
+    publishedUpdate?: ToolCallUpdate
     update: ToolCallUpdate
     review?: { tool: Required<NormalizedTool>; rawInput: unknown; update: ToolCallUpdate }
     pending?: Promise<boolean>
@@ -139,7 +140,7 @@ export function output(
               (isRecord(entry.update.rawInput) && Object.keys(entry.update.rawInput).length === 0))) ||
           adapter.waitForInput?.(translated.name, translated.input) === true)
       if (!terminal && !request && incomplete) return entry
-      Object.assign(entry, translated, { published: true })
+      Object.assign(entry, translated, { published: true, publishedUpdate: entry.update })
       emit(StreamEvent.toolCall({ id: entry.id, name: entry.name, providerExecuted: true, input: entry.input }))
     } else if (!entry.review && !entry.permission) {
       // Keep approval targets locked once published, while allowing non-permission display fields
@@ -214,11 +215,12 @@ export function output(
         return (
           entry.published &&
           !entry.conflicting &&
+          !unsupported.has(entry.id) &&
           entry.permission?.action === "bridge" &&
           entry.permission.server === server &&
           entry.permission.tool === name &&
           (isDeepStrictEqual(entry.input, args) ||
-            adapter.bridgeArgumentsMatch?.(entry.update, entry.input, args) === true)
+            adapter.bridgeArgumentsMatch?.(entry.publishedUpdate ?? entry.update, entry.input, args) === true)
         )
       })
       if (matches.length !== 1) return

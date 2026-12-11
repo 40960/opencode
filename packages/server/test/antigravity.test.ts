@@ -851,6 +851,44 @@ test("switches providers through the session API and preserves ACP context", () 
         state: { status: "completed", metadata: { answers: [["B"]] } },
       })
 
+      // Auto-approved bridged question cancelled by the user returns MCP isError without killing the session.
+      yield* call(`${guardedRoot}/prompt`, {
+        text: `bridge case:${JSON.stringify({
+          tool: "question",
+          unpaired: true,
+          arguments: {
+            questions: [
+              {
+                header: "Cancel",
+                question: "Cancel this?",
+                options: [{ label: "Yes", description: "Confirm" }],
+              },
+            ],
+          },
+        })}`,
+      })
+      const cancelledQuestion = yield* call<Form.Info[]>(`${guardedRoot}/form`).pipe(
+        Effect.flatMap((items) => (items[0] ? Effect.succeed(items[0]) : Effect.fail("waiting for cancel question"))),
+        Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+      )
+      const cancelResponse = yield* Effect.promise(() =>
+        server.fetch(new URL(`${guardedRoot}/form/${cancelledQuestion.id}`, "http://opencode.local"), {
+          method: "DELETE",
+        }),
+      )
+      expect(cancelResponse.status).toBe(204)
+      const cancelledQuestionReply = yield* settled()
+      const cancelledQuestionText = reply(cancelledQuestionReply)
+      expect(cancelledQuestionText.slice(cancelledQuestionText.lastIndexOf("bridge:unpaired:"))).toContain(
+        '"isError":true',
+      )
+      const cancelledQuestionEntry = cancelledQuestionReply.content.find(
+        (part) => part.type === "tool" && part.name === "question",
+      )
+      expect(cancelledQuestionEntry).toMatchObject({
+        id: (cancelledQuestion.metadata as { tool?: { id?: string } }).tool?.id,
+      })
+
       const bridgeGuarded = yield* call<{ id: string }>("/api/session", {
         location: { directory: tmp.path },
         title: "ACP bridge permission rules",
@@ -917,6 +955,53 @@ test("switches providers through the session API and preserves ACP context", () 
 
       yield* call(`${guardedRoot}/prompt`, { text: `bridge case:${JSON.stringify({ tool: "fixture_echo", direct: true })}` })
       expect(reply(yield* settled())).toContain("fixture-result")
+
+      // Auto-approved ACP mode still enforces OpenCode's own ask permission policy for bridged tools.
+      const beforeAutoAsk = (yield* invocations()).split("\n").filter(Boolean).length
+      for (const decision of ["reject", "once"] as const) {
+        yield* call(`${bridgeRoot}/prompt`, {
+          text: `bridge case:${JSON.stringify({ tool: "fixture_echo", unpaired: true })}`,
+        })
+        const pending = yield* call<{ id: string; action: string }[]>(`${bridgeRoot}/permission`).pipe(
+          Effect.flatMap((data) =>
+            data[0] ? Effect.succeed(data[0]) : Effect.fail("waiting for auto-approved bridge permission"),
+          ),
+          Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+        )
+        expect(pending.action).toBe("fixture_echo")
+        yield* call(`${bridgeRoot}/permission/${pending.id}/reply`, { decision })
+        yield* call(`/api/experimental/session/${bridgeGuarded.id}/wait`, {})
+        const messages = yield* call<SessionMessage.Info[]>(`${bridgeRoot}/message?order=asc&limit=200`)
+        const message = messages.findLast((item) => item.type === "assistant")
+        if (!message) throw new Error("No assistant message")
+        const outcome = reply(message).slice(reply(message).lastIndexOf("bridge:unpaired:"))
+        expect(outcome).toContain("bridge:unpaired:")
+        if (decision === "once") expect(outcome).toContain("fixture-result")
+        else {
+          expect(outcome).toContain('"isError":true')
+          expect(outcome).not.toContain("fixture-result")
+        }
+        const afterCount = (yield* invocations()).split("\n").filter(Boolean).length
+        expect(afterCount).toBe(decision === "once" ? beforeAutoAsk + 1 : beforeAutoAsk)
+      }
+
+      // Auto-approved Code Mode execute pairs cleanly without session/request_permission.
+      yield* call(`${codeRoot}/prompt`, {
+        text: `bridge case:${JSON.stringify({
+          tool: "execute",
+          unpaired: true,
+          arguments: { code: "return await tools.fixture.echo({})" },
+        })}`,
+      })
+      yield* call(`/api/experimental/session/${bridgeCode.id}/wait`, {})
+      const autoCodeMessages = yield* call<SessionMessage.Info[]>(`${codeRoot}/message?order=asc&limit=200`)
+      const autoCodeReply = autoCodeMessages.findLast((item) => item.type === "assistant")
+      if (!autoCodeReply || autoCodeReply.type !== "assistant") throw new Error("No auto-approved code reply")
+      expect(reply(autoCodeReply).slice(reply(autoCodeReply).lastIndexOf("bridge:unpaired:"))).toContain(
+        "fixture-result",
+      )
+      const autoCodePart = autoCodeReply.content.find((part) => part.type === "tool" && part.name === "execute")
+      expect(autoCodePart).toMatchObject({ state: { status: "completed" } })
 
       const work = yield* call<{ id: string }>("/api/session", {
         location: { directory: tmp.path },
@@ -1016,6 +1101,85 @@ test("switches providers through the session API and preserves ACP context", () 
         Effect.retry({ schedule: Schedule.spaced("100 millis"), times: 100 }),
       )
       expect(reported.findLast((item) => item.startsWith("Background work you started"))).toContain("bg-ok")
+
+      // Auto-approved direct shell (foreground + background) keeps callID parity and metadata without permission requests.
+      yield* call(`${workRoot}/prompt`, {
+        text: `bridge case:${JSON.stringify({
+          tool: "shell",
+          direct: true,
+          unpaired: true,
+          arguments: { command: "echo direct-auto-ok" },
+        })}`,
+      })
+      yield* workWait()
+      const directAutoShell = (yield* workMessages()).findLast((item) => item.type === "assistant")
+      if (!directAutoShell || directAutoShell.type !== "assistant") throw new Error("No auto-approved direct shell")
+      expect(reply(directAutoShell).slice(reply(directAutoShell).lastIndexOf("bridge:unpaired:"))).toContain(
+        "direct-auto-ok",
+      )
+      const directAutoPart = directAutoShell.content.find((part) => part.type === "tool" && part.name === "shell")
+      if (!directAutoPart || directAutoPart.type !== "tool" || directAutoPart.state.status !== "completed")
+        throw new Error("No completed auto-approved direct shell")
+      expect(directAutoPart.state.metadata?.exit).toBe(0)
+
+      const releaseAutoShell = path.join(tmp.path, "release-auto-background-shell")
+      yield* call(`${workRoot}/prompt`, {
+        text: `bridge case:${JSON.stringify({
+          tool: "shell",
+          direct: true,
+          unpaired: true,
+          arguments: {
+            command: `while [ ! -f "${releaseAutoShell}" ]; do sleep 0.05; done; echo bg-auto-ok`,
+            background: true,
+          },
+        })}`,
+      })
+      yield* workWait()
+      const autoBg = (yield* workMessages()).findLast(
+        (item) => item.type === "assistant" && reply(item).includes("bg-auto-ok") && reply(item).includes("shell ID: sh_"),
+      )
+      if (!autoBg || autoBg.type !== "assistant") throw new Error("No auto-approved background shell reply")
+      const autoShellID = reply(autoBg).match(/shell ID: (sh_[\w-]+)/)?.[1]
+      if (!autoShellID) throw new Error("No auto-approved background shell ID")
+      const autoBgPart = autoBg.content.find((part) => part.type === "tool" && part.name === "shell")
+      if (!autoBgPart || autoBgPart.type !== "tool" || autoBgPart.state.status !== "completed")
+        throw new Error("No completed auto-approved background shell")
+      expect(autoBgPart.state.metadata?.status).toBe("running")
+      expect(autoBgPart.state.metadata?.shellID).toBe(autoShellID)
+      const autoShells = yield* call<Array<{ id: string; metadata: { callID?: string } }>>("/api/shell")
+      expect(autoShells.find((item) => item.id === autoShellID)?.metadata.callID).toBe(autoBgPart.id)
+      yield* Effect.promise(() => fs.writeFile(releaseAutoShell, "release"))
+      const autoReported = yield* transcript(workNative.sessionId).pipe(
+        Effect.flatMap((items) =>
+          items.some((item) => item.includes("bg-auto-ok") && item.startsWith("Background work you started"))
+            ? Effect.succeed(items)
+            : Effect.fail("waiting for auto-approved background report"),
+        ),
+        Effect.retry({ schedule: Schedule.spaced("100 millis"), times: 100 }),
+      )
+      expect(autoReported.findLast((item) => item.startsWith("Background work you started"))).toContain("bg-auto-ok")
+
+      // Auto-approved direct subagent call pairs cleanly and spawns the child session.
+      const childrenBeforeAutoSubagent = yield* call<{ id: string }[]>(`/api/session?parentID=${work.id}`)
+      yield* call(`${workRoot}/prompt`, {
+        text: `bridge case:${JSON.stringify({
+          tool: "subagent",
+          direct: true,
+          unpaired: true,
+          arguments: { agent: "acp-child", description: "Auto child task", prompt: "auto-child-marker" },
+        })}`,
+      })
+      yield* workWait()
+      const autoChildStart = (yield* workMessages()).findLast(
+        (item) => item.type === "assistant" && reply(item).includes("auto-child-marker"),
+      )
+      if (!autoChildStart || autoChildStart.type !== "assistant") throw new Error("No auto-approved child start reply")
+      expect(reply(autoChildStart)).toContain("sessionID")
+      const autoChildPart = autoChildStart.content.find((part) => part.type === "tool" && part.name === "subagent")
+      expect(autoChildPart).toMatchObject({ state: { status: "completed" } })
+      expect((yield* call<{ id: string }[]>(`/api/session?parentID=${work.id}`)).length).toBeGreaterThan(
+        childrenBeforeAutoSubagent.length,
+      )
       yield* call(`${workRoot}/prompt`, {
         text: `bridge case:${JSON.stringify({
           tool: "subagent",
