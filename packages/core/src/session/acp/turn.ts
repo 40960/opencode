@@ -3,7 +3,8 @@ export * as SessionAcpTurn from "./turn.js"
 import type { Client } from "@agentclientprotocol/sdk"
 import { Agent } from "../../agent.js"
 import { Money } from "@opencode/schema/money"
-import type { Model } from "@opencode/schema/model"
+import { Flag } from "../../flag.js"
+import { Model } from "../../model.js"
 import { Tool } from "../../tool.js"
 import { Cause, Clock, Effect, Exit, Option, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
@@ -22,7 +23,7 @@ import { createStreamEventPublisher } from "../runner/publish-stream-event.js"
 import type { SessionSchema } from "../schema.js"
 import { KV } from "../../kv.js"
 import { SessionStore } from "../store.js"
-import type { AcpBackend, Peer } from "./backend.js"
+import { AcpBackend, type Peer } from "./backend.js"
 import { orderedWrites } from "./writes.js"
 import { checkpoint, content, fingerprint, runtimeInstructions } from "./history.js"
 import { Mapping, mappingKey } from "./mapping.js"
@@ -168,6 +169,9 @@ export const make = Effect.gen(function* () {
   const kv = yield* KV.Service
   const toolRegistry = yield* Effect.serviceOption(Tool.Service)
   const agentRegistry = yield* Effect.serviceOption(Agent.Service)
+  const backends = yield* Effect.serviceOption(AcpBackend.Service)
+  const models = yield* Effect.serviceOption(Model.Service)
+  const flags = yield* Effect.serviceOption(Flag.Service)
   const mcpInstructionsService = yield* Effect.serviceOption(McpInstructions.Service)
   const toolOutput = yield* Effect.serviceOption(ToolOutput.Service)
   const location = yield* Location.Service
@@ -414,14 +418,21 @@ export const make = Effect.gen(function* () {
       input.account?.key,
     )
     const selected = Option.isSome(agentRegistry) ? yield* agentRegistry.value.resolve(input.agent) : undefined
-    // An agent without its own model inherits ACP, which cannot run in a child session.
-    const subagents =
+    // Child sessions cannot run ACP: exclude agents that inherit ACP or explicitly route to an ACP backend.
+    const eligibleSubagents =
       selected && Option.isSome(agentRegistry)
-        ? SubagentTool.availableSubagents(
-            (yield* agentRegistry.value.list()).filter((agent) => agent.model !== undefined),
-            selected,
-          )
+        ? yield* Effect.filter(yield* agentRegistry.value.list(), (agent) => {
+            if (agent.model === undefined) return Effect.succeed(false)
+            const model = agent.model
+            if (Option.isNone(backends)) return Effect.succeed(model.providerID !== input.backend.providerID)
+            return Effect.gen(function* () {
+              const info = Option.isSome(models) ? yield* models.value.get(model.providerID, model.id) : undefined
+              return !(yield* backends.value.has(model.providerID, flags, info?.package))
+            })
+          })
         : undefined
+    const subagents =
+      selected && eligibleSubagents ? SubagentTool.availableSubagents(eligibleSubagents, selected) : undefined
     const bridgeSelection = Option.isSome(toolRegistry)
       ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy, subagents)
       : undefined

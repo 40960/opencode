@@ -18,11 +18,13 @@ import { Model } from "@opencode/core/model"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Agent } from "@opencode/core/agent"
+import { Flag } from "@opencode/core/flag"
 import { Job } from "@opencode/core/job"
 import { JobTable } from "@opencode/core/job/sql"
 import { KV } from "@opencode/core/kv"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Session } from "@opencode/core/session"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -143,8 +145,10 @@ const subagentPluginSupervisor = makeLocationNode({
     }),
   ),
   deps: [
+    AcpBackend.node,
     Agent.node,
     Config.node,
+    Flag.node,
     Model.node,
     Permission.node,
     Session.node,
@@ -900,6 +904,163 @@ describe("SubagentTool", () => {
           expect(synthetic[0]?.text).toContain(childText)
           expect(yield* jobs.pendingBackground).toEqual([])
         }),
+      ),
+    ),
+  )
+
+  it.effect("rejects ACP models across create, override, inheritance, and continuation while allowing native overrides", () =>
+    Effect.scoped(
+      tmpdirScoped().pipe(
+        Effect.flatMap((dir) =>
+          Effect.gen(function* () {
+            const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+            const sessions = yield* Session.Service
+            const locations = yield* LocationServiceMap.Service
+            const acpModel = Model.Ref.make({
+              providerID: Provider.ID.antigravity,
+              id: Model.ID.make("gemini-acp"),
+            })
+            const nativeOverride = Model.Ref.make({
+              providerID: Provider.ID.antigravity,
+              id: Model.ID.make("native-override"),
+            })
+
+            const parent = yield* sessions.create({ location, model: parentModel })
+            yield* withSubagent(parent.location)
+            yield* Provider.Service.use((providers) =>
+              providers.transform((editor) => {
+                editor.update(Provider.ID.antigravity, (provider) => {
+                  provider.package = ""
+                })
+                editor.models.update(acpModel.providerID, acpModel.id, (model) => {
+                  model.package = ""
+                })
+                editor.models.update(nativeOverride.providerID, nativeOverride.id, (model) => {
+                  model.package = "@ai-sdk/openai-compatible"
+                })
+              }),
+            ).pipe(Effect.provide(locations.get(parent.location)))
+            yield* Agent.Service.use((agents) =>
+              agents.transform((editor) => {
+                editor.update(Agent.ID.make("acp-subagent"), (agent) => {
+                  agent.mode = "subagent"
+                  agent.model = acpModel
+                })
+                editor.update(Agent.ID.make("inherit-subagent"), (agent) => {
+                  agent.mode = "subagent"
+                  agent.model = undefined
+                })
+              }),
+            ).pipe(Effect.provide(locations.get(parent.location)))
+
+            const registry = yield* Tool.Service.pipe(Effect.provide(locations.get(parent.location)))
+            const invoke = (sessionID: Session.ID, id: string, input: Record<string, unknown>) =>
+              executeTool(registry, {
+                sessionID,
+                ...toolIdentity,
+                call: {
+                  type: "tool-call",
+                  id,
+                  name: SubagentTool.name,
+                  input,
+                },
+              })
+
+            // 1. Subagent configured with an ACP model is rejected before creating a child session.
+            const configured = yield* invoke(parent.id, "call-acp-configured", {
+              agent: "acp-subagent",
+              description: "acp configured",
+              prompt: "work",
+            })
+            expect(configured).toEqual({
+              status: "error",
+              error: {
+                type: "tool.execution",
+                message: expect.stringContaining("only available for top-level sessions"),
+              },
+            })
+            expect((yield* sessions.list({ parentID: parent.id })).data).toHaveLength(0)
+
+            // 2. Explicit ACP model override on create is rejected.
+            const overridden = yield* invoke(parent.id, "call-acp-override", {
+              agent: "reviewer",
+              description: "acp override",
+              prompt: "work",
+              model: `${acpModel.providerID}/${acpModel.id}`,
+            })
+            expect(overridden).toEqual({
+              status: "error",
+              error: {
+                type: "tool.execution",
+                message: expect.stringContaining("only available for top-level sessions"),
+              },
+            })
+            expect((yield* sessions.list({ parentID: parent.id })).data).toHaveLength(0)
+
+            // 3. Inherited ACP model from an ACP parent is rejected when agent.model is unset.
+            const acpParent = yield* sessions.create({ location, model: acpModel })
+            const inherited = yield* invoke(acpParent.id, "call-acp-inherited", {
+              agent: "inherit-subagent",
+              description: "acp inherited",
+              prompt: "work",
+            })
+            expect(inherited).toEqual({
+              status: "error",
+              error: {
+                type: "tool.execution",
+                message: expect.stringContaining("only available for top-level sessions"),
+              },
+            })
+            expect((yield* sessions.list({ parentID: acpParent.id })).data).toHaveLength(0)
+
+            // 4. Native model override under the same provider ID is allowed.
+            const allowed = yield* invoke(acpParent.id, "call-native-override", {
+              agent: "inherit-subagent",
+              description: "native override",
+              prompt: "work",
+              model: `${nativeOverride.providerID}/${nativeOverride.id}`,
+            })
+            expect(allowed.status).toBe("completed")
+            if (allowed.status !== "completed") return
+            const childID = outputSessionID(allowed.metadata)
+            const before = yield* sessions.get(childID)
+            expect(before.model).toMatchObject(nativeOverride)
+
+            // 5. Continuation switching to an ACP model override or ACP-configured agent is rejected without mutating the child.
+            const followOverride = yield* invoke(acpParent.id, "call-follow-override", {
+              agent: "inherit-subagent",
+              sessionID: childID,
+              description: "follow override",
+              prompt: "more",
+              model: `${acpModel.providerID}/${acpModel.id}`,
+            })
+            expect(followOverride).toEqual({
+              status: "error",
+              error: {
+                type: "tool.execution",
+                message: expect.stringContaining("only available for top-level sessions"),
+              },
+            })
+
+            const followSwitch = yield* invoke(acpParent.id, "call-follow-switch", {
+              agent: "acp-subagent",
+              sessionID: childID,
+              description: "follow switch",
+              prompt: "more",
+            })
+            expect(followSwitch).toEqual({
+              status: "error",
+              error: {
+                type: "tool.execution",
+                message: expect.stringContaining("only available for top-level sessions"),
+              },
+            })
+
+            const after = yield* sessions.get(childID)
+            expect(after.agent).toBe(before.agent)
+            expect(after.model).toEqual(before.model)
+          }),
+        ),
       ),
     ),
   )

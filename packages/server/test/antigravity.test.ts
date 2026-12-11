@@ -118,10 +118,15 @@ test("switches providers through the session API and preserves ACP context", () 
               "acp-custom": { mode: "primary", system: "ACP_CUSTOM_AGENT_BODY" },
               "acp-no-child": {
                 mode: "primary",
-                permissions: [{ action: "subagent", resource: "acp-child", effect: "deny" }],
+                permissions: [
+                  { action: "subagent", resource: "acp-child", effect: "deny" },
+                  { action: "subagent", resource: "acp-native-override", effect: "deny" },
+                ],
               },
               "acp-child": { mode: "subagent", model: "regular/ordinary" },
               "acp-inherited": { mode: "subagent" },
+              "acp-model": { mode: "subagent", model: "antigravity/gemini-one" },
+              "acp-native-override": { mode: "subagent", model: `${fixedAgent.providerID}/native-override` },
             },
             providers: {
               [fixedAgent.providerID]: {
@@ -924,7 +929,9 @@ test("switches providers through the session API and preserves ACP context", () 
       const listedSubagents = (yield* workMessages()).findLast((item) => item.type === "assistant")
       if (!listedSubagents) throw new Error("No bridged tool listing")
       expect(reply(listedSubagents)).toContain("- acp-child:")
+      expect(reply(listedSubagents)).toContain("- acp-native-override:")
       expect(reply(listedSubagents)).not.toContain("- acp-inherited:")
+      expect(reply(listedSubagents)).not.toContain("- acp-model:")
       const listedText = reply(listedSubagents)
       const listedTools = JSON.parse(listedText.slice(listedText.lastIndexOf("bridge-tools:") + "bridge-tools:".length))
         .result.tools as { name: string; _meta?: Record<string, unknown> }[]
@@ -1028,26 +1035,29 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(childReport.findLast((item) => item.startsWith("Background work you started"))).toContain(
         "ORDINARY_REPLY",
       )
+      const childrenBeforeRefusal = yield* call<{ id: string }[]>(`/api/session?parentID=${work.id}`)
       yield* call(`${workRoot}/prompt`, {
         text: `bridge case:${JSON.stringify({
           tool: "subagent",
           arguments: { agent: "acp-inherited", description: "Inherited ACP child", prompt: "test inherited model" },
         })}`,
       })
-      const refusedChild = yield* transcript(workNative.sessionId).pipe(
-        Effect.flatMap((items) =>
-          items.some(
-            (item) =>
-              item.startsWith("Background work you started") &&
-              item.includes("ACP is only available for enabled, local, top-level Sessions"),
-          )
-            ? Effect.succeed(items)
-            : Effect.fail("waiting for inherited ACP refusal"),
-        ),
-        Effect.retry({ schedule: Schedule.spaced("100 millis"), times: 100 }),
-      )
-      expect(refusedChild.findLast((item) => item.startsWith("Background work you started"))).toContain(
-        "ACP is only available for enabled, local, top-level Sessions",
+      yield* workWait()
+      const refusedInherited = (yield* workMessages()).findLast((item) => item.type === "assistant")
+      if (!refusedInherited) throw new Error("No inherited ACP refusal reply")
+      expect(reply(refusedInherited)).toContain("only available for top-level sessions")
+      yield* call(`${workRoot}/prompt`, {
+        text: `bridge case:${JSON.stringify({
+          tool: "subagent",
+          arguments: { agent: "acp-model", description: "Configured ACP child", prompt: "test configured model" },
+        })}`,
+      })
+      yield* workWait()
+      const refusedConfigured = (yield* workMessages()).findLast((item) => item.type === "assistant")
+      if (!refusedConfigured) throw new Error("No configured ACP refusal reply")
+      expect(reply(refusedConfigured)).toContain("only available for top-level sessions")
+      expect(yield* call<{ id: string }[]>(`/api/session?parentID=${work.id}`)).toHaveLength(
+        childrenBeforeRefusal.length,
       )
 
       for (const mode of ["allow", "once", "reject", "deny"] as const) {

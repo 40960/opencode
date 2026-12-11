@@ -3,13 +3,15 @@ export * as SubagentTool from "./subagent.js"
 import { ToolFailure } from "@opencode/ai/effect"
 import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
-import { Effect, Predicate, Schema } from "effect"
+import { Effect, Option, Predicate, Schema } from "effect"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
+import { Flag } from "../../flag.js"
 import { Job } from "../../job.js"
 import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
 import { Session } from "../../session.js"
+import { AcpBackend } from "../../session/acp/backend.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
 import { SubagentJob } from "../../session/subagent-job.js"
@@ -84,9 +86,16 @@ export const Plugin = {
     const config = yield* Config.Service
     const permission = yield* Permission.Service
     const models = yield* Model.Service
+    const backends = yield* AcpBackend.Service
+    const flags = yield* Flag.Service
     const subagents = yield* SubagentJob.Service
 
     const resolveModel = (input: string) => resolveModelRef(models, input)
+    const acpBackend = Effect.fnUntraced(function* (model: Model.Ref | undefined) {
+      if (model === undefined) return undefined
+      const info = yield* models.get(model.providerID, model.id)
+      return yield* backends.get(model.providerID, Option.some(flags), info?.package)
+    })
 
     yield* ctx.tool
       .transform((editor) =>
@@ -143,14 +152,21 @@ export const Plugin = {
                   message: `Session ${existing.id} is not a child of the current session`,
                 })
               const override = input.model === undefined ? undefined : yield* resolveModel(input.model)
+              const switched = existing !== undefined && existing.agent !== agent.id
+              const switchedModel = existing !== undefined ? (override ?? (switched ? agent.model : undefined)) : undefined
+              const effectiveModel =
+                existing === undefined ? (override ?? agent.model ?? parent.model) : (switchedModel ?? existing.model)
+              const backend = yield* acpBackend(effectiveModel)
+              if (backend !== undefined && effectiveModel !== undefined)
+                return yield* new ToolFailure({
+                  message: `Model ${effectiveModel.providerID}/${effectiveModel.id} uses ACP (${backend.name}), which is only available for top-level sessions`,
+                })
               // Continuing with a different agent switches the child, mirroring create semantics
               // where an explicit model wins over the agent's configured model, which wins over the inherited one.
               if (existing !== undefined) {
-                const switched = existing.agent !== agent.id
-                const model = override ?? (switched ? agent.model : undefined)
                 yield* Effect.all([
                   switched ? sessions.switchAgent({ sessionID: existing.id, agent: agent.id }) : Effect.void,
-                  model === undefined ? Effect.void : sessions.switchModel({ sessionID: existing.id, model }),
+                  switchedModel === undefined ? Effect.void : sessions.switchModel({ sessionID: existing.id, model: switchedModel }),
                 ]).pipe(
                   Effect.mapError(
                     (error) => new ToolFailure({ message: `Failed to switch subagent session: ${existing.id}`, error }),
@@ -233,7 +249,10 @@ export const Plugin = {
         if (!tool) return
         const selected = yield* agents.resolve(event.agent)
         if (!selected) return
-        const list = availableSubagents(yield* agents.list(), selected)
+        const eligible = yield* Effect.filter(yield* agents.list(), (agent) =>
+          acpBackend(agent.model).pipe(Effect.map((backend) => backend === undefined)),
+        )
+        const list = availableSubagents(eligible, selected)
         if (list === undefined) return
         tool.description = [tool.description, "", list].join("\n")
       })
