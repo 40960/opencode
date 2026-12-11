@@ -198,6 +198,31 @@ describe("ACP output translation", () => {
     expect(turn.claimBridge(bridgeServer, "shell", { toolSummary: "real argument" })).toBeUndefined()
   })
 
+  test("does not approve a wrapped call with malformed arguments as empty arguments", async () => {
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+    const call = {
+      sessionUpdate: "tool_call", toolCallId: "wrapped-malformed", name: "call_mcp_tool", title: "MCP",
+      kind: "execute", status: "pending",
+      rawInput: { ServerName: bridgeServer, ToolName: "shell", Arguments: "not-a-record" },
+    } as const
+    turn.update(call)
+    expect(antigravityTools.normalize(call).permission).toBeUndefined()
+    await approveBridge(turn, call)
+    expect(turn.claimBridge(bridgeServer, "shell", {})).toBeUndefined()
+  })
+
+  test("pairs a wrapped call with omitted arguments with empty arguments", async () => {
+    const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
+    const call = {
+      sessionUpdate: "tool_call", toolCallId: "wrapped-omitted", name: "call_mcp_tool", title: "MCP",
+      kind: "execute", status: "pending",
+      rawInput: { ServerName: bridgeServer, ToolName: "shell" },
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    expect(turn.claimBridge(bridgeServer, "shell", {})).toBeDefined()
+  })
+
   test("matches using the approved wire shape after a later name update", async () => {
     const turn = output(antigravityTools, () => {}, async () => true, () => {}, new AbortController().signal)
     const call = {

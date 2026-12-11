@@ -169,6 +169,13 @@ const toolsByKind: Readonly<Record<string, string>> = {
 
 const directBridgeName = /^mcp_(opencode-[0-9a-f]{8})_(.+)$/
 
+// agy adds its own toolSummary to direct MCP calls; it is display metadata, not an MCP argument.
+function withoutToolSummary(args: Record<string, unknown>) {
+  const { toolSummary, ...rest } = args
+  void toolSummary
+  return rest
+}
+
 function bridgeTarget(update: ToolCallUpdate) {
   if (!isRecord(update.rawInput)) return
   const raw = update.rawInput
@@ -176,9 +183,7 @@ function bridgeTarget(update: ToolCallUpdate) {
   if (direct) {
     const [, server, tool] = direct
     if (!AcpToolBridge.isServerName(server) || AcpToolBridge.isExcludedTool(tool)) return
-    const { toolSummary, ...args } = raw
-    void toolSummary
-    return { server, tool, args }
+    return { server, tool, args: withoutToolSummary(raw) }
   }
   if (update.name?.toLowerCase() !== "call_mcp_tool") return
   const alias = (...keys: string[]) => {
@@ -192,7 +197,10 @@ function bridgeTarget(update: ToolCallUpdate) {
   if (server.conflict || tool.conflict || args.conflict) return
   if (typeof server.value !== "string" || !AcpToolBridge.isServerName(server.value)) return
   if (typeof tool.value !== "string" || !tool.value || AcpToolBridge.isExcludedTool(tool.value)) return
-  return { server: server.value, tool: tool.value, args: isRecord(args.value) ? args.value : {} }
+  // Omitted arguments are empty; an explicit non-record value is malformed and must not match an empty call.
+  const wrapped = args.value
+  if (wrapped !== undefined && !isRecord(wrapped)) return
+  return { server: server.value, tool: tool.value, args: wrapped ?? {} }
 }
 
 // Mapped tools keep only the fields of OpenCode's own tool, so stored inputs and renderers match native calls.
@@ -512,9 +520,7 @@ function formatResultBody(
 export const antigravityTools: ToolAdapter = {
   bridgeArgumentsMatch(update, approved, args) {
     if (!directBridgeName.test(update.name ?? "")) return false
-    const { toolSummary, ...direct } = args
-    void toolSummary
-    return isDeepStrictEqual(approved, direct)
+    return isDeepStrictEqual(approved, withoutToolSummary(args))
   },
   fromSubagent: (update) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:call_/i.test(update.toolCallId),
   normalize(update, cwd) {
