@@ -69,6 +69,7 @@ export interface Selection {
   readonly snapshot: Tool.Snapshot
   readonly definitions: ReadonlyArray<ToolDefinition>
   readonly byName: ReadonlyMap<string, ToolDefinition>
+  readonly directNames: ReadonlySet<string>
   readonly fingerprint: string
 }
 
@@ -164,11 +165,23 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
     })
   if (definitions.length === 0) return undefined
   const byName = new Map(definitions.map((item) => [item.name, item]))
+  const registeredById = new Map(registered.map((tool) => [tool.id, tool]))
+  const directNames = new Set(
+    definitions
+      .filter(
+        (item) =>
+          DIRECT_TOOL_NAMES.has(item.name) ||
+          (item.name === "execute" && snapshot.codeModeCatalog !== undefined) ||
+          registeredById.get(item.name)?.options?.codemode === false,
+      )
+      .map((item) => item.name),
+  )
   return {
     snapshot,
     definitions,
     byName,
-    fingerprint: computeFingerprint(definitions),
+    directNames,
+    fingerprint: computeFingerprint(definitions, directNames),
   }
 })
 
@@ -178,13 +191,15 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
  */
 export async function start(
   selection: Selection,
-  toolMeta?: (name: string) => Record<string, unknown> | undefined,
+  toolMeta?: (name: string, info?: { readonly direct: boolean }) => Record<string, unknown> | undefined,
 ): Promise<Instance> {
   const { createServer } = await import("node:http")
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
   const expectedAuth = Buffer.from(`Bearer ${token}`)
   const name = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
-  const mcpTools = selection.definitions.map((item) => toMcpTool(item, toolMeta))
+  const mcpTools = selection.definitions.map((item) =>
+    toMcpTool(item, selection.directNames.has(item.name), toolMeta),
+  )
   let active: { readonly turn: ActiveTurn; readonly ended: AbortController } | undefined
   let listed = false
 
@@ -232,10 +247,12 @@ export async function start(
   }
 }
 
-function computeFingerprint(definitions: ReadonlyArray<ToolDefinition>) {
+function computeFingerprint(definitions: ReadonlyArray<ToolDefinition>, directNames: ReadonlySet<string>) {
   const hash = createHash("sha256")
   for (const item of definitions) {
     hash.update(item.name)
+    hash.update("\0")
+    hash.update(directNames.has(item.name) ? "1" : "0")
     hash.update("\0")
     hash.update(item.description)
     hash.update("\0")
@@ -245,10 +262,14 @@ function computeFingerprint(definitions: ReadonlyArray<ToolDefinition>) {
   return hash.digest("hex")
 }
 
-function toMcpTool(item: ToolDefinition, toolMeta?: (name: string) => Record<string, unknown> | undefined) {
+function toMcpTool(
+  item: ToolDefinition,
+  direct: boolean,
+  toolMeta?: (name: string, info?: { readonly direct: boolean }) => Record<string, unknown> | undefined,
+) {
   const schema = isRecord(item.inputSchema) ? item.inputSchema : { type: "object", properties: {} }
   const inputSchema = schema.type === "object" ? schema : { type: "object", ...schema }
-  const meta = toolMeta?.(item.name)
+  const meta = toolMeta?.(item.name, { direct })
   return {
     name: item.name,
     description: item.description,

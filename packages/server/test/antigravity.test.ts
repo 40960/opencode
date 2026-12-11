@@ -1024,9 +1024,18 @@ test("switches providers through the session API and preserves ACP context", () 
         .result.tools as { name: string; _meta?: Record<string, unknown> }[]
       expect(listedTools.find((tool) => tool.name === "shell")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(listedTools.find((tool) => tool.name === "subagent")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      expect(listedTools.find((tool) => tool.name === "question")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      expect(listedTools.find((tool) => tool.name === "execute")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(
         listedTools
-          .filter((item) => item.name !== "shell" && item.name !== "subagent" && item._meta !== undefined)
+          .filter(
+            (item) =>
+              item.name !== "shell" &&
+              item.name !== "subagent" &&
+              item.name !== "question" &&
+              item.name !== "execute" &&
+              item._meta !== undefined,
+          )
           .map((item) => item.name),
       ).toEqual([])
       const noChild = yield* call<{ id: string }>("/api/session", { location: { directory: tmp.path } })
@@ -1045,8 +1054,16 @@ test("switches providers through the session API and preserves ACP context", () 
         _meta?: Record<string, unknown>
       }[]
       expect(noChildListing.find((tool) => tool.name === "shell")?._meta).toEqual({ "antigravity/alwaysLoad": true })
-      expect(noChildListing.filter((item) => item.name !== "shell" && item._meta !== undefined).map((item) => item.name))
-        .toEqual([])
+      expect(noChildListing.find((tool) => tool.name === "question")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      expect(noChildListing.find((tool) => tool.name === "execute")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      expect(
+        noChildListing
+          .filter(
+            (item) =>
+              item.name !== "shell" && item.name !== "question" && item.name !== "execute" && item._meta !== undefined,
+          )
+          .map((item) => item.name),
+      ).toEqual([])
       yield* call(`${workRoot}/prompt`, {
         text: `bridge case:${JSON.stringify({ tool: "shell", arguments: { command: "echo fg-ok" } })}`,
       })

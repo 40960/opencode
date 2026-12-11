@@ -10,12 +10,21 @@ import { SubagentTool } from "../src/tool/plugin/subagent.js"
 import type { Tool } from "../src/tool.js"
 import { tmpdir } from "./fixture/tmpdir"
 
-function makeToolRegistry(entries: Array<{ id: string; description?: string; schema?: Record<string, unknown> }>) {
+function makeToolRegistry(
+  entries: Array<{
+    id: string
+    description?: string
+    schema?: Record<string, unknown>
+    options?: Tool.Info["options"]
+  }>,
+  snapshotOptions?: { codeModeCatalog?: Tool.Snapshot["codeModeCatalog"] },
+) {
   const list = entries.map((entry) => ({
     id: entry.id,
     name: entry.id,
     description: entry.description ?? `Tool ${entry.id}`,
     input: (entry.schema ?? { type: "object", properties: {} }) as never,
+    ...(entry.options ? { options: entry.options } : {}),
     execute: () => Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] }),
   }))
   const registry: Pick<Tool.Interface, "list" | "snapshot"> = {
@@ -34,6 +43,7 @@ function makeToolRegistry(entries: Array<{ id: string; description?: string; sch
             }),
         )
       return Effect.succeed({
+        ...(snapshotOptions?.codeModeCatalog ? { codeModeCatalog: snapshotOptions.codeModeCatalog } : {}),
         definitions,
         execute: () => Effect.succeed({ content: [{ type: "text" as const, text: "ok" }] }),
       })
@@ -91,7 +101,19 @@ describe("AcpToolBridge", () => {
   })
   test("advertises optional tool metadata", async () => {
     const selection = await Effect.runPromise(
-      AcpToolBridge.select(makeToolRegistry([{ id: "shell" }, { id: "other" }])),
+      AcpToolBridge.select(
+        makeToolRegistry(
+          [
+            { id: "shell" },
+            { id: "question", options: { codemode: false } },
+            { id: "custom_plugin", options: { codemode: false } },
+            { id: "execute" },
+            { id: "other" },
+            { id: "bulk_mcp", options: { codemode: true } },
+          ],
+          { codeModeCatalog: { tools: [] } },
+        ),
+      ),
     )
     if (!selection) throw new Error("Expected selection")
     for (const toolMeta of [undefined, antigravityBackend.bridgeToolMeta]) {
@@ -105,14 +127,33 @@ describe("AcpToolBridge", () => {
           { [header.name]: header.value },
           { jsonrpc: "2.0", id: 1, method: "tools/list" },
         )
-        expect(listed.result?.tools?.find((tool) => tool.name === "shell")?._meta).toEqual(
-          toolMeta ? { "antigravity/alwaysLoad": true } : undefined,
-        )
+        const expected = toolMeta ? { "antigravity/alwaysLoad": true } : undefined
+        expect(listed.result?.tools?.find((tool) => tool.name === "shell")?._meta).toEqual(expected)
+        expect(listed.result?.tools?.find((tool) => tool.name === "question")?._meta).toEqual(expected)
+        expect(listed.result?.tools?.find((tool) => tool.name === "custom_plugin")?._meta).toEqual(expected)
+        expect(listed.result?.tools?.find((tool) => tool.name === "execute")?._meta).toEqual(expected)
         expect(listed.result?.tools?.find((tool) => tool.name === "other")?._meta).toBeUndefined()
+        expect(listed.result?.tools?.find((tool) => tool.name === "bulk_mcp")?._meta).toBeUndefined()
       } finally {
         await bridge.close()
       }
     }
+    const flipped = await Effect.runPromise(
+      AcpToolBridge.select(
+        makeToolRegistry(
+          [
+            { id: "shell" },
+            { id: "question", options: { codemode: false } },
+            { id: "custom_plugin" },
+            { id: "execute" },
+            { id: "other" },
+            { id: "bulk_mcp", options: { codemode: true } },
+          ],
+          { codeModeCatalog: { tools: [] } },
+        ),
+      ),
+    )
+    expect(flipped?.fingerprint).not.toBe(selection.fingerprint)
   })
 
   test("Antigravity metadata follows advertised capabilities", () => {
@@ -132,6 +173,8 @@ describe("AcpToolBridge", () => {
     ).toBeUndefined()
     expect(antigravityBackend.bridgeToolMeta?.("shell")).toEqual({ "antigravity/alwaysLoad": true })
     expect(antigravityBackend.bridgeToolMeta?.("subagent")).toEqual({ "antigravity/alwaysLoad": true })
+    expect(antigravityBackend.bridgeToolMeta?.("other", { direct: true })).toEqual({ "antigravity/alwaysLoad": true })
+    expect(antigravityBackend.bridgeToolMeta?.("other", { direct: false })).toBeUndefined()
     expect(antigravityBackend.bridgeToolMeta?.("other")).toBeUndefined()
   })
   test.skipIf(process.platform === "win32")("ACP close tolerates EPERM from an exited process group", async () => {

@@ -36,8 +36,8 @@ export const antigravityBackend: AcpBackend.Descriptor = {
       return
     return { antigravity: { systemPrompt: { append: text } } }
   },
-  bridgeToolMeta(name) {
-    if (name === "shell" || name === "subagent") return { "antigravity/alwaysLoad": true }
+  bridgeToolMeta(name, info) {
+    if (info?.direct || name === "shell" || name === "subagent") return { "antigravity/alwaysLoad": true }
   },
   async loadTools() {
     const { antigravityTools } = await import("./tools.js")

@@ -39,7 +39,7 @@ export interface Descriptor {
   readonly connect: (...args: Parameters<typeof connect>) => Promise<Peer>
   readonly loadTools: () => Promise<ToolAdapter>
   readonly systemPromptMeta?: (initialized: InitializeResponse, text: string) => Record<string, unknown> | undefined
-  readonly bridgeToolMeta?: (name: string) => Record<string, unknown> | undefined
+  readonly bridgeToolMeta?: (name: string, info?: { readonly direct: boolean }) => Record<string, unknown> | undefined
   readonly resolve: (available: readonly Model.Info[], model: Model.Ref, directory: string) => Target | undefined
   readonly resolveAccount?: (
     credential: { readonly id: string; readonly value: Credential.Value } | undefined,
