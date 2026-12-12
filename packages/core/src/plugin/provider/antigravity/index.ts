@@ -11,7 +11,12 @@ import { ProviderRefresh } from "../refresh.js"
 import { connectAntigravity } from "./connection.js"
 import { which } from "../../../util/which.js"
 import { antigravityCommand } from "./command.js"
-import { catalog, hydrateContextLimit, registerContextLimitReloader } from "./models.js"
+import {
+  catalog,
+  effectiveContextLimit,
+  hydrateContextLimit,
+  registerContextLimitReloader,
+} from "./models.js"
 import {
   antigravityCredentialLabel,
   authorizeAntigravityLogin,
@@ -259,7 +264,13 @@ export const AntigravityPlugin = define({
           modelID: Model.ID.make(model.modelID),
           name: model.name,
           variants: model.variants,
-          limit: { context: verifiedLimits.get(model.id)?.size ?? probedLimits.get(model.id) ?? 0, output: 0 },
+          limit: {
+            context: effectiveContextLimit(
+              model.id,
+              verifiedLimits.get(model.id)?.size ?? probedLimits.get(model.id) ?? 0,
+            ),
+            output: 0,
+          },
           capabilities: { tools: false, input: discovered?.image ? ["text", "image"] : ["text"], output: ["text"] },
         })),
       })
