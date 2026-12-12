@@ -115,10 +115,13 @@ describe("Config-driven ACP provider trust boundaries and availability", () => {
       Effect.gen(function* () {
         const backends = yield* AcpBackend.Service
         return {
+          all: (yield* backends.list()).map((b) => b.id),
           localAcp: yield* backends.get(ProviderSchema.ID.make("local-acp")),
-          localHas: yield* backends.has(ProviderSchema.ID.make("local-acp")),
+          localById: yield* backends.getById("local-acp"),
           disabledGet: yield* backends.get(ProviderSchema.ID.make("disabled-acp")),
+          disabledById: yield* backends.getById("disabled-acp"),
           collidingBuiltin: yield* backends.get(ProviderSchema.ID.antigravity),
+          collidingById: yield* backends.getById("antigravity"),
         }
       }).pipe(
         Effect.provide(
@@ -127,17 +130,22 @@ describe("Config-driven ACP provider trust boundaries and availability", () => {
       ),
     )
 
+    expect(localResult.all).toEqual(["local-acp"])
     expect(localResult.localAcp?.id).toBe("local-acp")
-    expect(localResult.localHas).toBe(true)
+    expect(localResult.localById?.id).toBe("local-acp")
     expect(localResult.disabledGet).toBeUndefined()
+    expect(localResult.disabledById).toBeUndefined()
     // Built-in / configured ID collision must be rejected rather than silently picking one.
     expect(localResult.collidingBuiltin).toBeUndefined()
+    expect(localResult.collidingById).toBeUndefined()
 
     const nonLocalResult = await Effect.runPromise(
       Effect.gen(function* () {
         const backends = yield* AcpBackend.Service
         return {
+          all: yield* backends.list(),
           get: yield* backends.get(ProviderSchema.ID.make("local-acp")),
+          getById: yield* backends.getById("local-acp"),
           has: yield* backends.has(ProviderSchema.ID.make("local-acp")),
         }
       }).pipe(
@@ -148,6 +156,6 @@ describe("Config-driven ACP provider trust boundaries and availability", () => {
         ),
       ),
     )
-    expect(nonLocalResult).toEqual({ get: undefined, has: false })
+    expect(nonLocalResult).toEqual({ all: [], get: undefined, getById: undefined, has: false })
   })
 })

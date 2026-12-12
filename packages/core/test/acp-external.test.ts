@@ -1,0 +1,721 @@
+import { describe, expect, test } from "bun:test"
+import { AbsolutePath } from "@opencode/core/schema"
+import { Model as ModelSchema } from "@opencode/schema/model"
+import { Provider as ProviderSchema } from "@opencode/schema/provider"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { DateTime, Effect, Exit, Fiber, Layer } from "effect"
+import fs from "node:fs/promises"
+import path from "node:path"
+import { Agent } from "../src/agent.js"
+import { Bus } from "../src/bus.js"
+import { Config } from "../src/config.js"
+import { Database } from "../src/database/database.js"
+import { Document, Info as ConfigInfo } from "@opencode/schema/config"
+import { ConfigProvider } from "@opencode/schema/config/provider"
+import { AppNodeBuilder } from "../src/effect/app-node-builder.js"
+import { Environment } from "../src/environment/index.js"
+import { FileAccess } from "../src/file-access.js"
+import { Flag } from "../src/flag.js"
+import { KV } from "../src/kv.js"
+import { Location } from "../src/location.js"
+import { Model } from "../src/model.js"
+import { Permission } from "../src/permission.js"
+import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
+import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
+import { Provider } from "../src/provider.js"
+import { Session } from "../src/session.js"
+import { AcpBackend, type Peer } from "../src/session/acp/backend.js"
+import { canonicalPath, listSessions } from "../src/session/acp/connection.js"
+import { SessionAcpExternal } from "../src/session/acp/external.js"
+import { externalBindingKey, externalTargetKey, mappingKey } from "../src/session/acp/mapping.js"
+import { SessionAcpTurn } from "../src/session/acp/turn.js"
+import { SessionEvent } from "../src/session/event.js"
+import { SessionMessage } from "../src/session/message.js"
+import { SessionStore } from "../src/session/store.js"
+import { ShellSelect } from "../src/shell/select.js"
+import { Snapshot } from "../src/snapshot.js"
+import { tmpdirScoped } from "./fixture/tmpdir.js"
+import { testEffect } from "./lib/effect.js"
+
+const model = ModelSchema.Ref.make({ providerID: ProviderSchema.ID.antigravity, id: ModelSchema.ID.make("gemini-4-neon") })
+
+function userMessage(text: string): SessionMessage.Info {
+  return {
+    type: "user",
+    id: SessionMessage.ID.create(),
+    time: { created: DateTime.makeUnsafe(1) },
+    text,
+  }
+}
+
+async function writeFakeAcpListAgent(dir: string, options: { supportsList: boolean; pages?: unknown[] }) {
+  const script = path.join(dir, "fake-acp-list.mjs")
+  await fs.writeFile(
+    script,
+    `
+import readline from "node:readline";
+const supportsList = ${JSON.stringify(options.supportsList)};
+const pages = ${JSON.stringify(options.pages ?? [])};
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: supportsList ? { sessionCapabilities: { list: {} } } : {},
+      },
+    }) + "\\n");
+    return;
+  }
+  if (msg.method === "session/list") {
+    const cursor = msg.params?.cursor;
+    const index = cursor ? Number(cursor) : 0;
+    const page = pages[index] ?? { sessions: [] };
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: page,
+    }) + "\\n");
+  }
+});
+`,
+    { mode: 0o755 },
+  )
+  return script
+}
+
+describe("ACP native listSessions stdio transport", () => {
+  test("returns supportsList=false when agent does not advertise sessionCapabilities.list", async () => {
+    const dir = await fs.mkdtemp(path.join("/tmp", "acp-list-nolist-"))
+    try {
+      const script = await writeFakeAcpListAgent(dir, { supportsList: false })
+      const result = await listSessions([process.execPath, script], dir, AbortSignal.timeout(10_000))
+      expect(result).toEqual({ supportsList: false, sessions: [] })
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("filters sessions client-side by canonical cwd and skips empty filtered pages", async () => {
+    const dir = await fs.mkdtemp(path.join("/tmp", "acp-list-cwd-"))
+    const other = await fs.mkdtemp(path.join("/tmp", "acp-list-other-"))
+    try {
+      const script = await writeFakeAcpListAgent(dir, {
+        supportsList: true,
+        pages: [
+          {
+            sessions: [{ sessionId: "other-1", cwd: other, title: "Other project" }],
+            nextCursor: "1",
+          },
+          {
+            sessions: [
+              { sessionId: "other-2", cwd: other, title: "Still other" },
+              { sessionId: "match-1", cwd: dir, title: "Target session", updatedAt: "2026-12-12T00:00:00Z" },
+            ],
+            nextCursor: "2",
+          },
+        ],
+      })
+      const result = await listSessions([process.execPath, script], dir, AbortSignal.timeout(10_000))
+      expect(result).toEqual({
+        supportsList: true,
+        sessions: [
+          {
+            sessionId: "match-1",
+            cwd: dir,
+            title: "Target session",
+            updatedAt: "2026-12-12T00:00:00Z",
+          },
+        ],
+        nextCursor: "2",
+      })
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+      await fs.rm(other, { recursive: true, force: true })
+    }
+  })
+
+  test("clears nextCursor when an agent repeats the supplied cursor on a populated page", async () => {
+    const dir = await fs.mkdtemp(path.join("/tmp", "acp-list-cycle-"))
+    try {
+      const script = await writeFakeAcpListAgent(dir, {
+        supportsList: true,
+        pages: [
+          {
+            sessions: [{ sessionId: "match-0", cwd: dir, title: "Page 0" }],
+            nextCursor: "1",
+          },
+          {
+            sessions: [{ sessionId: "match-1", cwd: dir, title: "Page 1" }],
+            // Buggy agent repeats the cursor that was just requested ("1").
+            nextCursor: "1",
+          },
+        ],
+      })
+      const result = await listSessions([process.execPath, script], dir, AbortSignal.timeout(10_000), { cursor: "1" })
+      expect(result).toEqual({
+        supportsList: true,
+        sessions: [{ sessionId: "match-1", cwd: dir, title: "Page 1" }],
+      })
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("AcpBackend generic listing", () => {
+  test("lists enabled backends generically and respects flags", async () => {
+    const customBackend: AcpBackend.Descriptor = {
+      ...antigravityBackend,
+      id: "codex-acp",
+      name: "Codex ACP",
+      providerID: ProviderSchema.ID.make("codex-acp"),
+      flag: undefined,
+    }
+    const disabledFlags = Layer.succeed(
+      Flag.Service,
+      Flag.Service.of({
+        enabled: (key: string) => Effect.succeed(key !== "antigravity"),
+      } as never),
+    )
+    const providerLayer = Layer.succeed(
+      Provider.Service,
+      Provider.Service.of({
+        get: (id: ProviderSchema.ID) =>
+          Effect.succeed({
+            id,
+            name: String(id),
+            activation: "enabled",
+            package: "",
+          }),
+        available: () =>
+          Effect.succeed([
+            {
+              id: ProviderSchema.ID.make("codex-acp"),
+              name: "Codex ACP",
+              activation: "enabled",
+              package: "",
+            },
+            {
+              id: ProviderSchema.ID.make("config-acp"),
+              name: "Config ACP",
+              activation: "enabled",
+              package: "",
+            },
+          ]),
+      } as never),
+    )
+    const configLayer = Layer.succeed(
+      Config.Service,
+      Config.Service.of({
+        entries: () =>
+          Effect.succeed([
+            new Document({
+              type: "document",
+              info: new ConfigInfo({
+                providers: {
+                  "config-acp": new ConfigProvider.Info({
+                    name: "Config ACP",
+                    acp: { command: ["codex-acp"] },
+                  }),
+                },
+              }),
+            }),
+          ]),
+      } as never),
+    )
+    const enabled = await Effect.runPromise(
+      Effect.gen(function* () {
+        const backends = yield* AcpBackend.Service
+        const flags = yield* Effect.serviceOption(Flag.Service)
+        return {
+          all: (yield* backends.list(flags)).map((b) => b.id),
+          antigravity: yield* backends.getById(antigravityBackend.id, flags),
+          codex: yield* backends.getById("codex-acp", flags),
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            AcpBackend.layer([antigravityBackend, customBackend]).pipe(
+              Layer.provide(Layer.mergeAll(providerLayer, configLayer)),
+            ),
+            disabledFlags,
+          ),
+        ),
+      ),
+    )
+    expect(enabled.all).toEqual(["codex-acp", "config-acp"])
+    expect(enabled.antigravity).toBeUndefined()
+    expect(enabled.codex?.id).toBe("codex-acp")
+  })
+})
+
+describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
+  const it = testEffect(
+    AppNodeBuilder.build(
+      LayerNode.group([
+        AcpBackend.node,
+        Agent.node,
+        Bus.node,
+        KV.node,
+        Database.node,
+        Session.node,
+        SessionStore.node,
+        Snapshot.node,
+        Permission.node,
+        Environment.node,
+        FileAccess.node,
+        ShellSelect.node,
+        Location.node,
+      ]),
+      [Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") }))],
+    ),
+  )
+
+  it.live("lazily binds without spawning ACP, reopens idempotently, and strictly resumes without session/new fallback", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const kv = yield* KV.Service
+      const bus = yield* Bus.Service
+      const sessions = yield* Session.Service
+      const store = yield* SessionStore.Service
+
+      const connects: Array<{
+        sessionId: string
+        resume?: string
+        prompts: string[]
+        closed: boolean
+      }> = []
+      let failResumeWith: string | undefined = "thread_active_writer"
+
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        flag: undefined,
+        loadTools: async () => antigravityTools,
+        listSessions: async (_command, cwd) => ({
+          supportsList: true,
+          sessions: [{ sessionId: "ext-thread-42", cwd, title: "Existing external chat" }],
+        }),
+        connect: async (_command, _cwd, client, _signal, resume) => {
+          if (resume && failResumeWith) {
+            throw new Error(failResumeWith)
+          }
+          const record = {
+            sessionId: resume?.sessionId ?? "unexpected-new-session",
+            resume: resume?.sessionId,
+            prompts: [] as string[],
+            closed: false,
+          }
+          connects.push(record)
+          const closed = Promise.withResolvers<void>()
+          const peer: Peer = {
+            sessionId: record.sessionId,
+            mcpServers: [],
+            image: false,
+            legacy: false,
+            closed: closed.promise,
+            close: async () => {
+              record.closed = true
+              closed.resolve()
+            },
+            cancel: async () => {},
+            select: async () => {},
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.map((block) => (block.type === "text" ? block.text : "")).join("\n")
+              record.prompts.push(text)
+              await client.sessionUpdate({
+                sessionId: record.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `continued ${record.sessionId}` },
+                },
+              })
+              return { stopReason: "end_turn" }
+            },
+          }
+          return peer
+        },
+      }
+
+      const locationLayer = Layer.mergeAll(
+        Layer.succeed(Location.Service, {
+          directory: AbsolutePath.make(dir),
+          project: { id: "global", directory: AbsolutePath.make(dir) },
+        } as unknown as Location.Interface),
+        AcpBackend.layer([backend]),
+        Layer.succeed(
+          Model.Service,
+          Model.Service.of({
+            available: () => Effect.succeed([ModelSchema.Info.default(ProviderSchema.ID.antigravity, model.id)]),
+          } as never),
+        ),
+      )
+
+      const turn = yield* SessionAcpTurn.make.pipe(Effect.provide(locationLayer))
+
+      // 1. Listing uses the generic backend registry.
+      const listedBackends = yield* SessionAcpExternal.listBackends().pipe(Effect.provide(locationLayer))
+      expect(listedBackends).toEqual([
+        { id: backend.id, name: backend.name, providerID: backend.providerID },
+      ])
+      const listedSessions = yield* SessionAcpExternal.listExternalSessions({ backendID: backend.id }).pipe(
+        Effect.provide(locationLayer),
+      )
+      expect(listedSessions.supportsList).toBe(true)
+      expect(listedSessions.sessions.map((s) => s.sessionId)).toEqual(["ext-thread-42"])
+
+      // 2. Open binds lazily: zero connect() calls, default model set, metadata annotated.
+      const opened = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-thread-42",
+        title: "Existing external chat",
+      }).pipe(Effect.provide(locationLayer))
+      expect(opened.created).toBe(true)
+      expect(opened.session.title).toBe("Existing external chat")
+      expect(opened.session.model).toMatchObject({ providerID: model.providerID, id: model.id })
+      expect(opened.session.metadata).toEqual({
+        acpExternal: {
+          backendID: backend.id,
+          backendName: backend.name,
+          providerID: backend.providerID,
+          sessionId: "ext-thread-42",
+          cwd: canonicalPath(dir),
+        },
+      })
+      expect(connects).toHaveLength(0)
+
+      // 3. Reopening the same target concurrently and sequentially reuses the exact OpenCode session.
+      const concurrent = yield* Effect.all(
+        [
+          SessionAcpExternal.openExternalSession({ backendID: backend.id, sessionId: "ext-thread-concurrent" }),
+          SessionAcpExternal.openExternalSession({ backendID: backend.id, sessionId: "ext-thread-concurrent" }),
+          SessionAcpExternal.openExternalSession({ backendID: backend.id, sessionId: "ext-thread-concurrent" }),
+        ],
+        { concurrency: "unbounded" },
+      ).pipe(Effect.provide(locationLayer))
+      expect(concurrent.filter((r) => r.created)).toHaveLength(1)
+      expect(new Set(concurrent.map((r) => r.session.id)).size).toBe(1)
+
+      const reopened = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-thread-42",
+      }).pipe(Effect.provide(locationLayer))
+      expect(reopened.created).toBe(false)
+      expect(reopened.session.id).toBe(opened.session.id)
+
+      // 4. First turn while original writer holds the session: fails loudly and NEVER calls session/new.
+      const u1 = userMessage("hello while busy")
+      const busyResult = yield* turn
+        .run({
+          backend,
+          cwd: dir,
+          sessionID: opened.session.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          prior: [],
+          current: [u1],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(busyResult)).toBe(true)
+      expect(connects).toHaveLength(0)
+
+      // 5. After writer releases, retrying resumes ext-thread-42 cleanly.
+      failResumeWith = undefined
+      const u2 = userMessage("hello after release")
+      yield* turn.run({
+        backend,
+        cwd: dir,
+        sessionID: opened.session.id,
+        agent: Agent.ID.make("build"),
+        model,
+        modelID: "gemini-4-neon",
+        prior: [],
+        current: [u2],
+      })
+      expect(connects).toHaveLength(1)
+      expect(connects[0]!.resume).toBe("ext-thread-42")
+      expect(connects[0]!.sessionId).toBe("ext-thread-42")
+      expect(yield* kv.get(mappingKey(opened.session.id, backend.id))).toMatchObject({
+        sessionId: "ext-thread-42",
+      })
+      const a2 = (yield* store.context(opened.session.id, "local")).at(-1)!
+
+      // 6. Fresh turn runner (simulated peer drop / restart) + busy writer: STILL never falls back to session/new.
+      const freshTurn = yield* SessionAcpTurn.make.pipe(Effect.provide(locationLayer))
+      failResumeWith = "thread_active_writer_again"
+      const u3 = userMessage("turn 2 while busy again")
+      const turn2Busy = yield* freshTurn
+        .run({
+          backend,
+          cwd: dir,
+          sessionID: opened.session.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          prior: [u2, a2],
+          current: [u3],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(turn2Busy)).toBe(true)
+      expect(connects).toHaveLength(1)
+
+      // 6b. After that failed turn (checkpoint retired), the next turn resumes ext-thread-42 WITHOUT replaying prior local history.
+      failResumeWith = undefined
+      const u4 = userMessage("turn 3 after failure")
+      yield* freshTurn.run({
+        backend,
+        cwd: dir,
+        sessionID: opened.session.id,
+        agent: Agent.ID.make("build"),
+        model,
+        modelID: "gemini-4-neon",
+        prior: [u2, a2],
+        current: [u4],
+      })
+      expect(connects).toHaveLength(2)
+      expect(connects[1]!.resume).toBe("ext-thread-42")
+      expect(connects[1]!.prompts[0]).toContain("turn 3 after failure")
+      expect(connects[1]!.prompts[0]).not.toContain("hello after release")
+
+      // 7. Fails closed if cwd, account, or backend changes since attaching (never falls back to session/new).
+      const wrongCwd = yield* freshTurn
+        .run({
+          backend,
+          cwd: path.join(dir, "other"),
+          sessionID: opened.session.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          prior: [u2, a2],
+          current: [userMessage("wrong cwd")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(wrongCwd)).toBe(true)
+      expect(connects).toHaveLength(2)
+
+      const wrongAccount = yield* freshTurn
+        .run({
+          backend,
+          cwd: dir,
+          sessionID: opened.session.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          account: { key: "other-account" },
+          prior: [u2, a2],
+          current: [userMessage("wrong account")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(wrongAccount)).toBe(true)
+      expect(connects).toHaveLength(2)
+
+      const wrongBackend = yield* freshTurn
+        .run({
+          backend: { ...backend, id: "other-backend" },
+          cwd: dir,
+          sessionID: opened.session.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          prior: [u2, a2],
+          current: [userMessage("wrong backend")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(wrongBackend)).toBe(true)
+      expect(connects).toHaveLength(2)
+
+      // 7b. Missing/corrupted KV binding on an externally marked session fails closed (never falls back to session/new).
+      const savedBinding = yield* kv.get(externalBindingKey(opened.session.id))
+      yield* kv.remove(externalBindingKey(opened.session.id))
+      const missingBinding = yield* freshTurn
+        .run({
+          backend,
+          cwd: dir,
+          sessionID: opened.session.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          prior: [],
+          current: [userMessage("missing binding")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(missingBinding)).toBe(true)
+      expect(connects).toHaveLength(2)
+      yield* kv.set(externalBindingKey(opened.session.id), savedBinding!)
+
+      // 7c. Moving the session clears the reverse target index while keeping the forward binding fail-closed.
+      const targetKey = externalTargetKey(backend.id, canonicalPath(dir), "ext-thread-42")
+      yield* bus.publish(SessionEvent.Moved, {
+        sessionID: opened.session.id,
+        projectID: opened.session.projectID,
+        location: { directory: AbsolutePath.make(path.join(dir, "moved-elsewhere")) },
+      })
+      for (let attempt = 0; attempt < 50; attempt++) {
+        if ((yield* kv.get(targetKey)) === undefined) break
+        yield* Effect.sleep("5 millis")
+      }
+      expect(yield* kv.get(targetKey)).toBeUndefined()
+      expect(yield* kv.get(externalBindingKey(opened.session.id))).toBeDefined()
+      yield* kv.set(targetKey, opened.session.id)
+
+      // 8. Deleting the session removes BOTH kv entries before reopening creates a new OpenCode session.
+      expect(yield* kv.get(externalBindingKey(opened.session.id))).toBeDefined()
+      expect(yield* kv.get(targetKey)).toBe(opened.session.id)
+      yield* sessions.remove(opened.session.id)
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const b = yield* kv.get(externalBindingKey(opened.session.id))
+        const t = yield* kv.get(targetKey)
+        if (b === undefined && t === undefined) break
+        yield* Effect.sleep("5 millis")
+      }
+      expect(yield* kv.get(externalBindingKey(opened.session.id))).toBeUndefined()
+      expect(yield* kv.get(targetKey)).toBeUndefined()
+      const afterDelete = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-thread-42",
+      }).pipe(Effect.provide(locationLayer))
+      expect(afterDelete.created).toBe(true)
+      expect(afterDelete.session.id).not.toBe(opened.session.id)
+
+      // 9. Opening when backend has no ACP-routable model fails with BackendUnavailableError,
+      // AND releases the target lock so retrying the SAME target once models recover succeeds immediately.
+      const noModelsLayer = Layer.mergeAll(
+        Layer.succeed(Location.Service, {
+          directory: AbsolutePath.make(dir),
+          project: { id: "global", directory: AbsolutePath.make(dir) },
+        } as unknown as Location.Interface),
+        AcpBackend.layer([backend]),
+        Layer.succeed(
+          Model.Service,
+          Model.Service.of({
+            available: () => Effect.succeed([]),
+          } as never),
+        ),
+      )
+      const noModelResult = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-no-model",
+      }).pipe(Effect.provide(noModelsLayer), Effect.exit)
+      expect(Exit.isFailure(noModelResult)).toBe(true)
+
+      const recoveredSameTarget = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-no-model",
+      }).pipe(
+        Effect.provide(locationLayer),
+        Effect.timeout("2 seconds"),
+      )
+      expect(recoveredSameTarget.created).toBe(true)
+      expect(recoveredSameTarget.externalSessionId).toBe("ext-no-model")
+
+      // 10. Direct withTargetLock releases cleanly on typed failure, defect, and interrupted queued waiter.
+      const failExit = yield* SessionAcpExternal.withTargetLock("lock-test-key", Effect.fail("boom")).pipe(Effect.exit)
+      expect(Exit.isFailure(failExit)).toBe(true)
+      const defectExit = yield* SessionAcpExternal.withTargetLock("lock-test-key", Effect.die("crash")).pipe(Effect.exit)
+      expect(Exit.isFailure(defectExit)).toBe(true)
+      const afterFailures = yield* SessionAcpExternal.withTargetLock("lock-test-key", Effect.succeed("ok")).pipe(
+        Effect.timeout("1 second"),
+      )
+      expect(afterFailures).toBe("ok")
+
+      const gate = Promise.withResolvers<void>()
+      const holder = yield* SessionAcpExternal.withTargetLock(
+        "lock-queue-key",
+        Effect.promise(() => gate.promise),
+      ).pipe(Effect.forkChild)
+      yield* Effect.sleep("10 millis")
+      const cancelledWaiter = yield* SessionAcpExternal.withTargetLock("lock-queue-key", Effect.succeed("cancelled")).pipe(
+        Effect.forkChild,
+      )
+      yield* Effect.sleep("10 millis")
+      yield* Fiber.interrupt(cancelledWaiter)
+      gate.resolve()
+      yield* Fiber.join(holder)
+      const afterQueue = yield* SessionAcpExternal.withTargetLock("lock-queue-key", Effect.succeed("next")).pipe(
+        Effect.timeout("1 second"),
+      )
+      expect(afterQueue).toBe("next")
+
+      // 11. Independent children (subagents) and forks strip session-owned acpExternal metadata while keeping other metadata.
+      yield* sessions.setMetadata({
+        sessionID: afterDelete.session.id,
+        metadata: { ...(afterDelete.session.metadata ?? {}), policyTag: "keep-me" },
+      })
+      const child = yield* sessions.create({
+        parentID: afterDelete.session.id,
+        title: "Independent subagent child",
+      })
+      expect(child.metadata).toEqual({ policyTag: "keep-me" })
+
+      const codeModeChild = yield* sessions.create({
+        parentID: afterDelete.session.id,
+        title: "Code mode worker",
+        metadata: { ...(afterDelete.session.metadata ?? {}), policyTag: "keep-me", workerKind: "codemode" },
+      })
+      expect(codeModeChild.metadata).toEqual({ policyTag: "keep-me", workerKind: "codemode" })
+
+      // 12. Same-directory different-workspace binding is enforced at execution time (fails closed).
+      const wsLayer = Layer.mergeAll(
+        Layer.succeed(Location.Service, {
+          directory: AbsolutePath.make(dir),
+          workspaceID: "wrk_alpha" as never,
+          project: { id: "global", directory: AbsolutePath.make(dir) },
+        } as unknown as Location.Interface),
+        AcpBackend.layer([backend]),
+        Layer.succeed(
+          Model.Service,
+          Model.Service.of({
+            available: () => Effect.succeed([ModelSchema.Info.default(ProviderSchema.ID.antigravity, model.id)]),
+          } as never),
+        ),
+      )
+      const wsOpened = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-ws-thread",
+      }).pipe(Effect.provide(wsLayer))
+      expect(wsOpened.created).toBe(true)
+      // Simulate moving to another workspace sharing the exact same canonical directory.
+      const wsTurnOther = yield* SessionAcpTurn.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Layer.succeed(Location.Service, {
+              directory: AbsolutePath.make(dir),
+              workspaceID: "wrk_beta" as never,
+              project: { id: "global", directory: AbsolutePath.make(dir) },
+            } as unknown as Location.Interface),
+            AcpBackend.layer([backend]),
+          ),
+        ),
+      )
+      yield* bus.publish(SessionEvent.Moved, {
+        sessionID: wsOpened.session.id,
+        projectID: wsOpened.session.projectID,
+        location: { directory: AbsolutePath.make(dir), workspaceID: "wrk_beta" as never },
+      })
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const s = yield* sessions.get(wsOpened.session.id)
+        if (s.location.workspaceID === ("wrk_beta" as never)) break
+        yield* Effect.sleep("5 millis")
+      }
+      const wsMismatch = yield* wsTurnOther
+        .run({
+          backend,
+          cwd: dir,
+          sessionID: wsOpened.session.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          prior: [],
+          current: [userMessage("wrong workspace same dir")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(wsMismatch)).toBe(true)
+    }),
+  )
+})

@@ -1,22 +1,46 @@
 import type { Client, InitializeResponse, McpServer } from "@agentclientprotocol/sdk"
 import { execFile, spawn } from "node:child_process"
+import { realpathSync } from "node:fs"
+import path from "node:path"
 import { Writable } from "node:stream"
 
 export type Connect = typeof connect
+export type ListSessions = typeof listSessions
+
+export interface ExternalSessionSummary {
+  readonly sessionId: string
+  readonly cwd: string
+  readonly title?: string
+  readonly updatedAt?: string
+}
+
+export interface ListSessionsResult {
+  readonly supportsList: boolean
+  readonly sessions: readonly ExternalSessionSummary[]
+  readonly nextCursor?: string
+}
+
+const CLOSE_TIMEOUT_MS = 2_000
+const MAX_FILTERED_LIST_PAGES = 5
 
 export const supported = true
 
-const CLOSE_TIMEOUT_MS = 2_000
+export function canonicalPath(directory: string) {
+  const resolved = path.resolve(directory)
+  try {
+    return realpathSync(resolved)
+  } catch {
+    return resolved
+  }
+}
 
-export async function connect(
+async function openProcess(
   command: readonly [string, ...string[]],
   cwd: string,
   client: Client,
   signal: AbortSignal,
-  resume?: { sessionId: string; legacy?: boolean },
-  mcpServers?: readonly McpServer[],
   env?: NodeJS.ProcessEnv,
-  sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
+  onPromptWrite?: () => void,
 ) {
   const { ClientSideConnection, ndJsonStream } = await import("@agentclientprotocol/sdk")
   signal.throwIfAborted()
@@ -90,26 +114,116 @@ export async function connect(
   const stream = ndJsonStream(Writable.toWeb(child.stdin), stdout, {
     maxMessageBytes: 16 * 1024 * 1024,
   })
-  let promptWritten: (() => void) | undefined
-  // The prompt frame's write is what tells a turn that setup notifications can no longer be told
-  // apart from its own, so this marker must not depend on the opt-in trace.
   const connection = new ClientSideConnection(() => client, {
     ...stream,
     writable: new WritableStream({
       async write(message) {
-        const written =
-          message && "method" in message && message.method === "session/prompt" ? promptWritten : undefined
+        const notify =
+          message && "method" in message && message.method === "session/prompt" ? onPromptWrite : undefined
         const writer = stream.writable.getWriter()
         try {
           await writer.write(message)
         } finally {
           writer.releaseLock()
         }
-        written?.()
+        notify?.()
       },
     }),
   })
   const rpc = <T>(request: Promise<T>) => Promise.race([exited.promise, request])
+  return { connection, rpc, stop, close, reaped }
+}
+
+export async function listSessions(
+  command: readonly [string, ...string[]],
+  cwd: string,
+  signal: AbortSignal,
+  options?: {
+    readonly cursor?: string
+    readonly env?: NodeJS.ProcessEnv
+  },
+): Promise<ListSessionsResult> {
+  const client: Client = {
+    requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
+    sessionUpdate: async () => {},
+  }
+  const { connection, rpc, stop, close } = await openProcess(command, cwd, client, signal, options?.env)
+  const interrupt = () => stop()
+  signal.addEventListener("abort", interrupt, { once: true })
+  try {
+    const initialized = await rpc(connection.initialize({ protocolVersion: 1, clientCapabilities: {} }))
+    if (initialized.protocolVersion !== 1) throw new Error("ACP agent does not support ACP protocol version 1")
+    if (!initialized.agentCapabilities?.sessionCapabilities?.list) {
+      return { supportsList: false, sessions: [] }
+    }
+    const targetCwd = canonicalPath(cwd)
+    const sessions: ExternalSessionSummary[] = []
+    const seenCursors = new Set<string>()
+    let cursor = options?.cursor
+    let nextCursor: string | undefined
+    for (let page = 0; page < MAX_FILTERED_LIST_PAGES; page++) {
+      signal.throwIfAborted()
+      if (cursor !== undefined) {
+        if (seenCursors.has(cursor)) {
+          nextCursor = undefined
+          break
+        }
+        seenCursors.add(cursor)
+      }
+      const response = await rpc(connection.listSessions({ cwd, ...(cursor !== undefined ? { cursor } : {}) }))
+      for (const item of response.sessions) {
+        if (!item.sessionId || !item.cwd) continue
+        if (canonicalPath(item.cwd) !== targetCwd) continue
+        sessions.push({
+          sessionId: item.sessionId,
+          cwd: item.cwd,
+          ...(item.title ? { title: item.title } : {}),
+          ...(item.updatedAt ? { updatedAt: item.updatedAt } : {}),
+        })
+      }
+      nextCursor = response.nextCursor ?? undefined
+      if (nextCursor !== undefined && seenCursors.has(nextCursor)) {
+        nextCursor = undefined
+      }
+      if (sessions.length > 0 || !nextCursor) break
+      cursor = nextCursor
+    }
+    signal.throwIfAborted()
+    return {
+      supportsList: true,
+      sessions,
+      ...(nextCursor ? { nextCursor } : {}),
+    }
+  } catch (cause) {
+    if (signal.aborted) {
+      if (signal.reason instanceof Error && signal.reason.name === "TimeoutError")
+        throw new Error("ACP session listing timed out", { cause: signal.reason })
+      throw signal.reason
+    }
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    throw new Error(`ACP session listing failed: ${detail}`, { cause })
+  } finally {
+    signal.removeEventListener("abort", interrupt)
+    await close()
+  }
+}
+
+export async function connect(
+  command: readonly [string, ...string[]],
+  cwd: string,
+  client: Client,
+  signal: AbortSignal,
+  resume?: { sessionId: string; legacy?: boolean },
+  mcpServers?: readonly McpServer[],
+  env?: NodeJS.ProcessEnv,
+  sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
+) {
+  let promptWritten: (() => void) | undefined
+  // The prompt frame's write is what tells a turn that setup notifications can no longer be told
+  // apart from its own, so this marker must not depend on the opt-in trace.
+  const { connection, rpc, stop, close, reaped } = await openProcess(command, cwd, client, signal, env, () =>
+    promptWritten?.(),
+  )
   const interrupt = () => stop()
   signal.addEventListener("abort", interrupt, { once: true })
   try {

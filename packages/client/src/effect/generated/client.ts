@@ -12,6 +12,12 @@ import type {
   LocationGetInput,
   LocationGetOutput,
   LocationReloadOutput,
+  ExperimentalAcpBackendsInput,
+  ExperimentalAcpBackendsOutput,
+  ExperimentalAcpSessionsInput,
+  ExperimentalAcpSessionsOutput,
+  ExperimentalAcpOpenInput,
+  ExperimentalAcpOpenOutput,
   AgentListInput,
   AgentListOutput,
   AgentGetInput,
@@ -451,6 +457,34 @@ const EndpointLocationReload = (raw: RawClient["server.location"]) => () =>
 const adaptGroupLocation = (raw: RawClient["server.location"]) => ({
   get: EndpointLocationGet(raw),
   reload: EndpointLocationReload(raw),
+})
+
+const EndpointExperimentalAcpBackends = (raw: RawClient["server.acp"]) => (input?: ExperimentalAcpBackendsInput) =>
+  preserveEffect<ExperimentalAcpBackendsOutput>()(
+    raw["acp.backends"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
+  )
+
+const EndpointExperimentalAcpSessions = (raw: RawClient["server.acp"]) => (input: ExperimentalAcpSessionsInput) =>
+  preserveEffect<ExperimentalAcpSessionsOutput>()(
+    raw["acp.sessions"]({
+      params: { backend: input["backend"] },
+      query: { location: input["location"], cursor: input["cursor"] },
+    }).pipe(Effect.mapError(mapClientError)),
+  )
+
+const EndpointExperimentalAcpOpen = (raw: RawClient["server.acp"]) => (input: ExperimentalAcpOpenInput) =>
+  preserveEffect<ExperimentalAcpOpenOutput>()(
+    raw["acp.open"]({
+      params: { backend: input["backend"] },
+      query: { location: input["location"] },
+      payload: { sessionId: input["sessionId"], title: input["title"] },
+    }).pipe(Effect.mapError(mapClientError)),
+  )
+
+const adaptGroupExperimentalAcp = (raw: RawClient["server.acp"]) => ({
+  backends: EndpointExperimentalAcpBackends(raw),
+  sessions: EndpointExperimentalAcpSessions(raw),
+  open: EndpointExperimentalAcpOpen(raw),
 })
 
 const EndpointAgentList = (raw: RawClient["server.agent"]) => (input?: AgentListInput) =>
@@ -2461,11 +2495,9 @@ const adaptClient = (raw: RawClient) => {
   const client = {
     server: adaptGroupServer(raw["server.server"]),
     location: adaptGroupLocation(raw["server.location"]),
-    agent: adaptGroupAgent(raw["server.agent"]),
-    plugin: adaptGroupPlugin(raw["server.plugin"]),
-    session: adaptGroupSession(raw["server.session"]),
     experimental: {
       ...adaptGroupExperimental(raw["server.experimental"]),
+      acp: adaptGroupExperimentalAcp(raw["server.acp"]),
       session: adaptGroupExperimentalSession(raw["server.session"]),
       generate: adaptGroupExperimentalGenerate(raw["server.generate"]),
       voice: adaptGroupExperimentalVoice(raw["server.voice"]),
@@ -2477,6 +2509,9 @@ const adaptClient = (raw: RawClient) => {
       flag: adaptGroupExperimentalFlag(raw["server.flag"]),
       config: adaptGroupExperimentalConfig(raw["server.config"]),
     },
+    agent: adaptGroupAgent(raw["server.agent"]),
+    plugin: adaptGroupPlugin(raw["server.plugin"]),
+    session: adaptGroupSession(raw["server.session"]),
     message: adaptGroupMessage(raw["server.message"]),
     model: adaptGroupModel(raw["server.model"]),
     provider: adaptGroupProvider(raw["server.provider"]),

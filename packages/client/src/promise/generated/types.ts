@@ -17,9 +17,41 @@ export type AbsolutePath = string
 
 export type ProjectID = string
 
+export type ProviderID = string
+
+export type AcpExternalSession = { sessionId: string; cwd: string; title?: string; updatedAt?: string }
+
+export type SessionID = string
+
+export type SessionMessageID = string
+
 export type AgentID = string
 
-export type ProviderID = string
+export type MoneyUSD = number
+
+export type TokenUsageInfo = {
+  input: number
+  output: number
+  reasoning: number
+  cache: { read: number; write: number }
+}
+
+export type RelativePath = string
+
+export type SessionMetadata = { [x: string]: JsonValue }
+
+export type PermissionEffect = "allow" | "deny" | "ask"
+
+export type SnapshotID = string
+
+export type FileDiffInfo = {
+  file: string
+  patch: string
+  additions: number
+  deletions: number
+  status: "added" | "deleted" | "modified"
+  more?: true
+}
 
 export type ProviderCompaction = { type: "summary" } | { type: "native" }
 
@@ -35,8 +67,6 @@ export type ProviderTls = { cert: string; key: string; passphrase?: string }
 
 export type AgentColor = string
 
-export type PermissionEffect = "allow" | "deny" | "ask"
-
 export type PluginID = string
 
 export type PluginSource =
@@ -50,34 +80,6 @@ export type PluginFeatures = { server?: true; tui?: true; rpc?: true; gui?: true
 export type PluginState = { status: "active" } | { status: "failed"; error: string; ref?: string }
 
 export type PluginGuiBundle = { code: string; revision: string; options: { [x: string]: JsonValue } }
-
-export type SessionID = string
-
-export type SessionMessageID = string
-
-export type MoneyUSD = number
-
-export type TokenUsageInfo = {
-  input: number
-  output: number
-  reasoning: number
-  cache: { read: number; write: number }
-}
-
-export type RelativePath = string
-
-export type SessionMetadata = { [x: string]: JsonValue }
-
-export type SnapshotID = string
-
-export type FileDiffInfo = {
-  file: string
-  patch: string
-  additions: number
-  deletions: number
-  status: "added" | "deleted" | "modified"
-  more?: true
-}
 
 export type SessionsCursor = string
 
@@ -541,38 +543,15 @@ export type LocationPublicInfo = {
   project: { id: ProjectID; directory: AbsolutePath; canonical: AbsolutePath }
 }
 
+export type AcpBackendInfo = { id: string; name: string; providerID: ProviderID }
+
 export type ModelRef = { id: string; providerID: ProviderID; variant?: string }
 
-export type ProviderCache = { ttl?: ProviderCacheTTL; warming?: ProviderCacheWarming }
-
-export type ModelVariantSettings = { compaction?: ProviderCompaction; encoding?: ProviderEncoding } & {
-  [x: string]: any
-}
-
-export type ConfigModelVariantSettings = { compaction?: ProviderCompaction; encoding?: ProviderEncoding } & {
-  [x: string]: JsonValue | null
-}
-
-export type PermissionRule = { action: string; resource: string; effect: PermissionEffect }
-
-export type PluginInfo = { id?: PluginID; source: PluginSource; features: PluginFeatures; state: PluginState }
-
-export type AutomationTarget =
-  | { session: SessionID; subagent?: never; model?: never }
-  | { subagent: AgentID; session?: never; model?: string }
+export type AcpExternalSessionList = { supportsList: boolean; sessions: Array<AcpExternalSession>; nextCursor?: string }
 
 export type SessionForkBoundary =
   | { type: "before"; messageID: SessionMessageID }
   | { type: "through"; messageID: SessionMessageID }
-
-export type SessionMessageAgentSelected = {
-  id: SessionMessageID
-  metadata?: { [x: string]: JsonValue }
-  time: { created: number }
-  type: "agent-switched"
-  agent: AgentID
-  previous?: AgentID
-}
 
 export type SessionMessageSynthetic = {
   id: SessionMessageID
@@ -602,11 +581,26 @@ export type SessionMessageCompactionRunning = {
   summary: string
 }
 
+export type SessionMessageAgentSelected = {
+  id: SessionMessageID
+  metadata?: { [x: string]: JsonValue }
+  time: { created: number }
+  type: "agent-switched"
+  agent: AgentID
+  previous?: AgentID
+}
+
+export type AutomationTarget =
+  | { session: SessionID; subagent?: never; model?: never }
+  | { subagent: AgentID; session?: never; model?: string }
+
 export type UsageLimitsBudgetModel = { providerID: ProviderID; modelID: string; name: string; spent?: MoneyUSD }
 
 export type SessionGenerateResponse = { data: { text: string; tokens: TokenUsageInfo; cost: MoneyUSD } }
 
 export type FileSystemEntry = { path: RelativePath; type: "file" | "directory" }
+
+export type PermissionRule = { action: string; resource: string; effect: PermissionEffect }
 
 export type SessionRevert = {
   messageID: SessionMessageID
@@ -614,6 +608,18 @@ export type SessionRevert = {
   snapshot?: SnapshotID
   files?: Array<FileDiffInfo>
 }
+
+export type ProviderCache = { ttl?: ProviderCacheTTL; warming?: ProviderCacheWarming }
+
+export type ModelVariantSettings = { compaction?: ProviderCompaction; encoding?: ProviderEncoding } & {
+  [x: string]: any
+}
+
+export type ConfigModelVariantSettings = { compaction?: ProviderCompaction; encoding?: ProviderEncoding } & {
+  [x: string]: JsonValue | null
+}
+
+export type PluginInfo = { id?: PluginID; source: PluginSource; features: PluginFeatures; state: PluginState }
 
 export type GenerateImageOutput2 = { type: "image"; data: PromptBase64; mime: string; name?: string }
 
@@ -1382,6 +1388,25 @@ export type SessionContextUsageWindow = {
   model?: ModelRef
 }
 
+export type AutomationActionPrompt = { type: "prompt"; prompt: string; to: AutomationTarget }
+
+export type UsageLimitsBudget = {
+  id: string
+  limit: MoneyUSD
+  spent: MoneyUSD
+  scope: "each" | "combined"
+  per: "set" | "model"
+  coverage: "all" | "models"
+  models: Array<UsageLimitsBudgetModel>
+  vendors: Array<string>
+  inputPriceAtLeast?: MoneyUSDPerMillionTokens
+  picked: boolean
+  shared: boolean
+  resetsAt: number
+}
+
+export type PermissionRuleset = Array<PermissionRule>
+
 export type ProviderSettings = {
   timeout?: number | false
   headerTimeout?: number | false
@@ -1419,25 +1444,6 @@ export type ModelVariant = {
   settings?: ModelVariantSettings
   headers?: { [x: string]: string }
   body?: { [x: string]: any }
-}
-
-export type PermissionRuleset = Array<PermissionRule>
-
-export type AutomationActionPrompt = { type: "prompt"; prompt: string; to: AutomationTarget }
-
-export type UsageLimitsBudget = {
-  id: string
-  limit: MoneyUSD
-  spent: MoneyUSD
-  scope: "each" | "combined"
-  per: "set" | "model"
-  coverage: "all" | "models"
-  models: Array<UsageLimitsBudgetModel>
-  vendors: Array<string>
-  inputPriceAtLeast?: MoneyUSDPerMillionTokens
-  picked: boolean
-  shared: boolean
-  resetsAt: number
 }
 
 export type GenerateImageResult = {
@@ -2764,47 +2770,12 @@ export type SessionStatsInfo = {
   models: Array<SessionStatsModelUsage>
 }
 
-export type ProviderRequest = {
-  settings: ProviderSettings
-  headers: { [x: string]: string }
-  body: { [x: string]: any }
-}
+export type AutomationAction = AutomationActionPrompt | AutomationActionCode | AutomationActionShell
 
-export type ProviderInfo = {
-  id: ProviderID
-  canonical?: ProviderID
-  integrationID?: IntegrationID
-  name: string
-  activation: "auto" | "enabled" | "disabled"
-  package: string
-  compatibility?: ProviderCompatibility
-  settings?: ProviderSettings
-  headers?: { [x: string]: string }
-  body?: { [x: string]: any }
-  experimental?: { identity?: string }
-}
-
-export type ModelInfo = {
-  id: string
-  modelID: string
-  providerID: ProviderID
-  canonical?: ProviderID
-  type?: ModelType
-  family?: string
-  name: string
-  compatibility?: ModelCompatibility
-  package?: string
-  settings?: ModelSettings
-  headers?: { [x: string]: string }
-  body?: { [x: string]: any }
-  capabilities: ModelCapabilities
-  variants: Array<ModelVariant>
-  experimental?: { speed?: ModelSpeed; promotion?: ModelPromotion }
-  time: { released: number }
-  cost: Array<ModelCost>
-  status: "alpha" | "beta" | "deprecated" | "active"
-  enabled: boolean
-  limit: { context: number; input?: number; output: number }
+export type UsageLimitsInfo = {
+  workspace: { id: string; name?: string; usageURL: string }
+  go?: UsageLimitsGo
+  budgets: Array<UsageLimitsBudget>
 }
 
 export type SessionInfo = {
@@ -2857,6 +2828,26 @@ export type SessionPermissions = {
   durable: { aggregateID: string; seq: EventSeq; version: 1 }
   location?: LocationRef
   data: { sessionID: SessionID; permissions: PermissionRuleset }
+}
+
+export type ProviderRequest = {
+  settings: ProviderSettings
+  headers: { [x: string]: string }
+  body: { [x: string]: any }
+}
+
+export type ProviderInfo = {
+  id: ProviderID
+  canonical?: ProviderID
+  integrationID?: IntegrationID
+  name: string
+  activation: "auto" | "enabled" | "disabled"
+  package: string
+  compatibility?: ProviderCompatibility
+  settings?: ProviderSettings
+  headers?: { [x: string]: string }
+  body?: { [x: string]: any }
+  experimental?: { identity?: string }
 }
 
 export type ConfigEntry =
@@ -3123,12 +3114,27 @@ export type ConfigEntry =
     }
   | { type: "directory"; path: AbsolutePath }
 
-export type AutomationAction = AutomationActionPrompt | AutomationActionCode | AutomationActionShell
-
-export type UsageLimitsInfo = {
-  workspace: { id: string; name?: string; usageURL: string }
-  go?: UsageLimitsGo
-  budgets: Array<UsageLimitsBudget>
+export type ModelInfo = {
+  id: string
+  modelID: string
+  providerID: ProviderID
+  canonical?: ProviderID
+  type?: ModelType
+  family?: string
+  name: string
+  compatibility?: ModelCompatibility
+  package?: string
+  settings?: ModelSettings
+  headers?: { [x: string]: string }
+  body?: { [x: string]: any }
+  capabilities: ModelCapabilities
+  variants: Array<ModelVariant>
+  experimental?: { speed?: ModelSpeed; promotion?: ModelPromotion }
+  time: { released: number }
+  cost: Array<ModelCost>
+  status: "alpha" | "beta" | "deprecated" | "active"
+  enabled: boolean
+  limit: { context: number; input?: number; output: number }
 }
 
 export type GenerateImageResponse = { data: GenerateImageResult }
@@ -3233,26 +3239,6 @@ export type SpacePage = SpaceSnapshot | SpaceDelta
 
 export type PushInfo = { settings: PushSettings; devices: Array<PushDevice>; sessions: { [x: string]: PushBell } }
 
-export type AgentInfo = {
-  id: AgentID
-  name: string
-  model?: ModelRef
-  request: ProviderRequest
-  system?: string
-  instructions?: string | { selected: string; unselected: string }
-  description?: string
-  mode: "subagent" | "primary" | "all"
-  hidden: boolean
-  color?: AgentColor
-  steps?: number
-  permissions: PermissionRuleset
-}
-
-export type SessionsResponse = {
-  data: Array<SessionInfo>
-  cursor: { previous?: SessionsCursor | null; next?: SessionsCursor | null }
-}
-
 export type AutomationInfo = {
   id: AutomationID
   name: string
@@ -3272,6 +3258,33 @@ export type AutomationInfo = {
   running?: boolean
   state?: JsonValue
   time: { created: number; updated: number }
+}
+
+export type AcpOpenExternalResponse = {
+  session: SessionInfo
+  created: boolean
+  backendID: string
+  externalSessionId: string
+}
+
+export type SessionsResponse = {
+  data: Array<SessionInfo>
+  cursor: { previous?: SessionsCursor | null; next?: SessionsCursor | null }
+}
+
+export type AgentInfo = {
+  id: AgentID
+  name: string
+  model?: ModelRef
+  request: ProviderRequest
+  system?: string
+  instructions?: string | { selected: string; unselected: string }
+  description?: string
+  mode: "subagent" | "primary" | "all"
+  hidden: boolean
+  color?: AgentColor
+  steps?: number
+  permissions: PermissionRuleset
 }
 
 export type SessionInboxInfo = SessionInboxUser | SessionInboxSynthetic | SessionInboxCompaction | SessionInboxMove
@@ -3597,6 +3610,14 @@ export type ServiceUnavailableError = {
 export const isServiceUnavailableError = (value: unknown): value is ServiceUnavailableError =>
   typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ServiceUnavailableError"
 
+export type ProviderNotFoundError = {
+  readonly _tag: "ProviderNotFoundError"
+  readonly providerID: string
+  readonly message: string
+}
+export const isProviderNotFoundError = (value: unknown): value is ProviderNotFoundError =>
+  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ProviderNotFoundError"
+
 export type AgentNotFoundError = {
   readonly _tag: "AgentNotFoundError"
   readonly agentID: string
@@ -3717,14 +3738,6 @@ export const isInstructionEntryValueTooLargeError = (value: unknown): value is I
   value !== null &&
   "_tag" in value &&
   value["_tag"] === "InstructionEntryValueTooLargeError"
-
-export type ProviderNotFoundError = {
-  readonly _tag: "ProviderNotFoundError"
-  readonly providerID: string
-  readonly message: string
-}
-export const isProviderNotFoundError = (value: unknown): value is ProviderNotFoundError =>
-  typeof value === "object" && value !== null && "_tag" in value && value["_tag"] === "ProviderNotFoundError"
 
 export type ModelNotFoundError = {
   readonly _tag: "ModelNotFoundError"
@@ -3929,6 +3942,29 @@ export type LocationGetInput = { readonly location?: { readonly directory?: stri
 export type LocationGetOutput = LocationPublicInfo
 
 export type LocationReloadOutput = void
+
+export type ExperimentalAcpBackendsInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+}
+
+export type ExperimentalAcpBackendsOutput = { location: LocationPublicRef; data: Array<AcpBackendInfo> }
+
+export type ExperimentalAcpSessionsInput = {
+  readonly backend: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly cursor?: string | undefined
+}
+
+export type ExperimentalAcpSessionsOutput = { location: LocationPublicRef; data: AcpExternalSessionList }
+
+export type ExperimentalAcpOpenInput = {
+  readonly backend: string
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly sessionId: string
+  readonly title?: string | undefined
+}
+
+export type ExperimentalAcpOpenOutput = AcpOpenExternalResponse
 
 export type AgentListInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

@@ -9,6 +9,56 @@ export const Mapping = Schema.Struct({
 })
 export type Mapping = typeof Mapping.Type
 
+/**
+ * Persisted association between an OpenCode session and a pre-existing external ACP session.
+ * Unlike ordinary recovery checkpoints, an external binding strictly resumes its bound ID
+ * and never falls back to creating a replacement ACP session.
+ */
+export const ExternalBinding = Schema.Struct({
+  backendID: Schema.String,
+  providerID: Schema.String,
+  sessionId: Schema.String,
+  cwd: Schema.String,
+  workspaceID: Schema.optionalKey(Schema.String),
+  accountKey: Schema.optionalKey(Schema.String),
+  title: Schema.optionalKey(Schema.String),
+})
+export type ExternalBinding = typeof ExternalBinding.Type
+
+export const ExternalMetadata = Schema.Struct({
+  backendID: Schema.String,
+  backendName: Schema.optionalKey(Schema.String),
+  providerID: Schema.optionalKey(Schema.String),
+  sessionId: Schema.String,
+  cwd: Schema.optionalKey(Schema.String),
+  workspaceID: Schema.optionalKey(Schema.String),
+  accountKey: Schema.optionalKey(Schema.String),
+})
+export type ExternalMetadata = typeof ExternalMetadata.Type
+
+export const externalBindingKey = (sessionID: string) => `acp-external:${sessionID}`
+
+export const externalTargetKey = (
+  backendID: string,
+  cwd: string,
+  sessionId: string,
+  accountKey?: string,
+  workspaceID?: string,
+) =>
+  `acp-external-target:${JSON.stringify([backendID, cwd, sessionId, accountKey ?? "", workspaceID ?? ""])}`
+
+/**
+ * Strips session-owned `acpExternal` metadata when creating independent child or forked sessions,
+ * preserving unrelated host policy metadata without falsely marking children as externally attached.
+ */
+export function withoutExternalMetadata(
+  metadata: Record<string, Schema.Json> | undefined,
+): Record<string, Schema.Json> | undefined {
+  if (!metadata || !("acpExternal" in metadata)) return metadata
+  const { acpExternal: _, ...rest } = metadata
+  return Object.keys(rest).length > 0 ? rest : undefined
+}
+
 export const Checkpoint = Schema.Struct({
   sessionId: Schema.String,
   openCodeSessionID: Schema.String,
