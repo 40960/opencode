@@ -302,13 +302,26 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
    */
   const promote = Effect.fn("SessionInbox.promote")(
     (sessionID: SessionSchema.ID, scope: Promotable, defer?: (items: ReadonlyArray<Prompt>) => boolean) =>
-      serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, defer)),
+      serialized(
+        sessionID,
+        promoteUnlockedIDs(db, bus, sessionID, scope, defer).pipe(Effect.map((ids) => ids?.length)),
+      ),
+  )
+
+  const promoteIDs = Effect.fn("SessionInbox.promoteIDs")(
+    (
+      sessionID: SessionSchema.ID,
+      scope: Promotable,
+      defer?: (items: ReadonlyArray<Prompt>) => boolean,
+      commit?: (item: Prompt) => Effect.Effect<void>,
+    ) => serialized(sessionID, promoteUnlockedIDs(db, bus, sessionID, scope, defer, commit)),
   )
 
   return {
     list: (sessionID: SessionSchema.ID) => list(db, sessionID),
     serialized,
     promote,
+    promoteIDs,
     reconcile,
     admit,
     admitCompaction,
@@ -592,15 +605,20 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
   items: ReadonlyArray<Prompt>,
+  commit?: (item: Prompt) => Effect.Effect<void>,
 ) {
   yield* Effect.forEach(
     items,
     (item) =>
       bus
-        .publish(SessionEvent.InboxDelivered, {
-          sessionID,
-          inboxID: item.id,
-        })
+        .publish(
+          SessionEvent.InboxDelivered,
+          {
+            sessionID,
+            inboxID: item.id,
+          },
+          commit ? { commit: () => commit(item) } : undefined,
+        )
         .pipe(
           Effect.catchDefect((defect) =>
             defect instanceof LifecycleConflict
@@ -613,28 +631,29 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
         ),
     { discard: true },
   )
-  return items.length
+  return items.map((item) => item.id)
 })
 
-const promoteUnlocked = (
+const promoteUnlockedIDs = (
   db: DatabaseService,
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
   scope: Promotable,
   defer?: (items: ReadonlyArray<Prompt>) => boolean,
+  commit?: (item: Prompt) => Effect.Effect<void>,
 ) =>
   Effect.gen(function* () {
     const next = plan(yield* pending(db, sessionID), scope)
     if (next._tag === "Control") return undefined
-    if (next._tag !== "Promote") return 0
+    if (next._tag !== "Promote") return [] as ReadonlyArray<SessionMessage.ID>
     if (defer?.(next.items)) return undefined
-    const promoted = yield* publish(db, bus, sessionID, next.items)
+    const promoted = yield* publish(db, bus, sessionID, next.items, commit)
     if (next.items[0].delivery === "steer") return promoted
     // Admission does not take the inbox lock: steers admitted while the queued prompt was
     // published join it at this boundary.
     const joined = plan(yield* pending(db, sessionID), "steer")
     if (joined._tag !== "Promote" || defer?.(joined.items)) return promoted
-    return promoted + (yield* publish(db, bus, sessionID, joined.items))
+    return [...promoted, ...(yield* publish(db, bus, sessionID, joined.items, commit))]
   })
 
 /** The service's `promote`, for callers holding the database and bus. */
@@ -646,7 +665,10 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
   defer?: (items: ReadonlyArray<Prompt>) => boolean,
 ) {
   const inbox = yield* Service
-  return yield* inbox.serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, defer))
+  return yield* inbox.serialized(
+    sessionID,
+    promoteUnlockedIDs(db, bus, sessionID, scope, defer).pipe(Effect.map((ids) => ids?.length)),
+  )
 })
 
 const pending = (db: DatabaseService, sessionID: SessionSchema.ID) =>

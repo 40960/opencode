@@ -1,7 +1,7 @@
 export * as SessionRevert from "./revert.js"
 
-import { and, asc, eq, gt } from "drizzle-orm"
-import { Effect } from "effect"
+import { and, asc, eq, gt, inArray, lte } from "drizzle-orm"
+import { Effect, Schema } from "effect"
 import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
 import { Instance } from "../instance/service.js"
@@ -17,7 +17,15 @@ import { SessionMessageTable } from "./sql.js"
 interface BoundaryInput {
   readonly sessionID: SessionSchema.ID
   readonly messageID: SessionMessage.ID
+  readonly restoreFiles: boolean
 }
+
+const AcpFileBoundary = Schema.Struct({
+  ambiguous: Schema.Literal(true),
+  runStartMessageID: Schema.optional(Schema.String),
+  unattributedSteers: Schema.optional(Schema.Array(Schema.String)),
+})
+const decodeFileBoundary = Schema.decodeUnknownOption(AcpFileBoundary)
 
 export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
   session: SessionSchema.Info
@@ -31,9 +39,13 @@ export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
   const bus = yield* Bus.Service
 
   return yield* Effect.gen(function* () {
-    const next = yield* plan(database.db, { sessionID: input.session.id, messageID: input.messageID })
-    if (input.beforeRestore !== undefined) yield* input.beforeRestore
     const snapshot = yield* Snapshot.Service
+    const next = yield* plan(database.db, snapshot, {
+      sessionID: input.session.id,
+      messageID: input.messageID,
+      restoreFiles: input.files !== false,
+    })
+    if (input.beforeRestore !== undefined) yield* input.beforeRestore
     const original = input.session.revert?.snapshot ?? (yield* snapshot.capture())
     const restore = new Map<RelativePath, Snapshot.ID>()
     if (original) {
@@ -83,7 +95,11 @@ export const commit = Effect.fn("SessionRevert.commit")(function* (bus: Bus.Inte
   })
 })
 
-const plan = Effect.fn("SessionRevert.plan")(function* (db: Database.Interface["db"], input: BoundaryInput) {
+const plan = Effect.fn("SessionRevert.plan")(function* (
+  db: Database.Interface["db"],
+  snapshot: Snapshot.Interface,
+  input: BoundaryInput,
+) {
   const boundary = yield* db
     .select({ seq: SessionMessageTable.seq })
     .from(SessionMessageTable)
@@ -104,11 +120,105 @@ const plan = Effect.fn("SessionRevert.plan")(function* (db: Database.Interface["
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
+  const assistants = rows
+    .map((row) => SessionHistory.decodeMessageRowSync(row))
+    .filter((message): message is SessionMessage.Assistant => message.type === "assistant")
   const files = new Map<RelativePath, Snapshot.ID>()
-  for (const row of rows) {
-    const message = SessionHistory.decodeMessageRowSync(row)
-    if (message.type !== "assistant" || !message.snapshot?.start) continue
-    for (const file of message.snapshot.files ?? []) if (!files.has(file)) files.set(file, message.snapshot.start)
+  const overlappingRunStarts = new Set<string>()
+  for (const message of assistants) {
+    if (input.restoreFiles) {
+      for (const raw of [message.native?.acpFileBoundary, message.metadata?.acpFileBoundary]) {
+        const marker = decodeFileBoundary(raw)
+        if (marker._tag === "Some" && marker.value.runStartMessageID) {
+          overlappingRunStarts.add(marker.value.runStartMessageID)
+        }
+      }
+    }
+    if (!message.snapshot?.start) continue
+    if (message.snapshot.files !== undefined) {
+      for (const file of message.snapshot.files) if (!files.has(file)) files.set(file, message.snapshot.start)
+      continue
+    }
+    if (!input.restoreFiles) continue
+    // If both endpoints of THIS step are durably known, diff strictly within [start, end]
+    // (equal endpoints mean zero edits). Never infer ownership from a later turn or the live
+    // working tree, which could include unrelated manual edits; decline before touching disk.
+    if (message.snapshot.end !== undefined) {
+      if (message.snapshot.end === message.snapshot.start) continue
+      const bounded = yield* snapshot.files({ from: message.snapshot.start, to: message.snapshot.end })
+      for (const file of bounded) if (!files.has(file)) files.set(file, message.snapshot.start)
+      continue
+    }
+    return yield* new Snapshot.Error({
+      operation: "restore",
+      message:
+        "Cannot restore files across an interrupted or incomplete turn whose file boundary was not recorded; pass files: false",
+    })
+  }
+  if (input.restoreFiles) {
+    if (overlappingRunStarts.size > 0) {
+      const starts = yield* db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, input.sessionID),
+            inArray(SessionMessageTable.id, Array.from(overlappingRunStarts) as SessionMessage.ID[]),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie)
+      if (starts.some((row) => row.seq <= boundary.seq)) {
+        return yield* new Snapshot.Error({
+          operation: "restore",
+          message:
+            "Cannot restore files at this mid-turn steer boundary because filesystem writes overlapped with the active ACP turn; revert to an earlier turn or pass files: false",
+        })
+      }
+    }
+    const priorAssistants = yield* db
+      .select()
+      .from(SessionMessageTable)
+      .where(
+        and(
+          eq(SessionMessageTable.session_id, input.sessionID),
+          eq(SessionMessageTable.type, "assistant"),
+          lte(SessionMessageTable.seq, boundary.seq),
+        ),
+      )
+      .all()
+      .pipe(Effect.orDie)
+    const unattributed = new Set<string>()
+    for (const row of priorAssistants) {
+      const message = SessionHistory.decodeMessageRowSync(row)
+      if (message.type !== "assistant") continue
+      for (const raw of [message.native?.acpFileBoundary, message.metadata?.acpFileBoundary]) {
+        const marker = decodeFileBoundary(raw)
+        if (marker._tag === "Some" && marker.value.unattributedSteers) {
+          for (const id of marker.value.unattributedSteers) unattributed.add(id)
+        }
+      }
+    }
+    if (unattributed.size > 0) {
+      const matched = yield* db
+        .select({ seq: SessionMessageTable.seq })
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, input.sessionID),
+            inArray(SessionMessageTable.id, Array.from(unattributed) as SessionMessage.ID[]),
+          ),
+        )
+        .all()
+        .pipe(Effect.orDie)
+      if (matched.some((row) => row.seq >= boundary.seq)) {
+        return yield* new Snapshot.Error({
+          operation: "restore",
+          message:
+            "Cannot restore files at this mid-turn steer boundary because the steered ACP turn did not establish a separable file boundary; revert to an earlier turn or pass files: false",
+        })
+      }
+    }
   }
   return files
 })

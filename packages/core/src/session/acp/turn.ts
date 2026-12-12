@@ -1,12 +1,12 @@
 export * as SessionAcpTurn from "./turn.js"
 
-import type { Client } from "@agentclientprotocol/sdk"
+import type { Client, SessionUpdate } from "@agentclientprotocol/sdk"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { Money } from "@opencode/schema/money"
 import type { Model } from "@opencode/schema/model"
 import { Tool } from "../../tool.js"
-import { Cause, Clock, Effect, Exit, Option, Schema, Stream } from "effect"
+import { Cause, Clock, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
 import { TextBoundary } from "@opencode/util/text-boundary"
 import { Bus } from "../../bus.js"
@@ -20,14 +20,24 @@ import { SessionMessage } from "../message.js"
 import { contentFilterError } from "../to-session-error.js"
 import { SessionTitle } from "../title.js"
 import { createStreamEventPublisher } from "../runner/publish-stream-event.js"
+import type { RelativePath } from "../../schema.js"
 import type { SessionSchema } from "../schema.js"
 import { KV } from "../../kv.js"
 import { SessionStore } from "../store.js"
 import { SubagentDepth } from "../subagent-depth.js"
 import type { AcpBackend, Peer } from "./backend.js"
 import { orderedWrites } from "./writes.js"
-import { checkpoint, content, fingerprint, runtimeInstructions } from "./history.js"
-import { Mapping, mappingKey } from "./mapping.js"
+import { checkpoint, content, fingerprint, runtimeInstructions, transcript } from "./history.js"
+import {
+  clearDispatchingSteer,
+  clearPendingSteer,
+  loadSteerHandoff,
+  Mapping,
+  mappingKey,
+  markDispatchingSteer,
+  restorePendingSteer,
+  unsentSteerKey,
+} from "./mapping.js"
 import { cancelled, output } from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
 import { Location } from "../../location.js"
@@ -57,6 +67,26 @@ type Input = {
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
+  /** Consumes and returns the next eligible mid-turn steer batch when the session is still compatible. */
+  readonly steer?: (
+    getUsage: () => UsageSnapshot | undefined,
+    canDispatch: () => boolean,
+    onDelivered?: (id: SessionMessage.ID) => void,
+  ) => Effect.Effect<readonly SessionMessage.Info[] | undefined>
+  /** Re-checks session configuration and compaction occupancy before sending an already-promoted batch. */
+  readonly revalidateSteer?: (getUsage: () => UsageSnapshot | undefined) => Effect.Effect<boolean>
+  /** Synchronous occupancy ceiling check immediately before writing to the peer. */
+  readonly steerUsageAllowed?: (usage: UsageSnapshot | undefined) => boolean
+  /** Synchronous session-row config check immediately before writing to the peer. */
+  readonly steerConfigAllowed?: () => boolean
+  /** Atomically verifies committed session policy/state, transitions pending -> dispatching, and runs synchronous dispatch. */
+  readonly commitSteerDispatch?: (
+    steeredIDs: readonly SessionMessage.ID[],
+    getUsage: () => UsageSnapshot | undefined,
+    dispatchSync: () => "dispatched" | "retry" | "ineligible" | "aborted" | "settled-carry" | "settled-fail",
+  ) => Effect.Effect<"dispatched" | "retry" | "ineligible" | "aborted" | "settled-carry" | "settled-fail">
+  /** True when this turn is dispatching a previously carried unsent-steer batch stored in KV. */
+  readonly carriedUnsent?: boolean
 }
 
 type CompactInput = {
@@ -73,6 +103,29 @@ type CompactInput = {
 }
 
 type UsageSnapshot = { readonly used: number; readonly size: number }
+type PromptResponse = Awaited<ReturnType<Peer["prompt"]>>
+type PromptUsage = PromptResponse["usage"]
+
+function addUsage(a: PromptUsage, b: PromptUsage): PromptUsage {
+  if (!a) return b
+  if (!b) return a
+  const sum = (x: number | null | undefined, y: number | null | undefined) =>
+    x == null && y == null ? undefined : (x ?? 0) + (y ?? 0)
+  return {
+    totalTokens: a.totalTokens + b.totalTokens,
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    cachedReadTokens: sum(a.cachedReadTokens, b.cachedReadTokens),
+    cachedWriteTokens: sum(a.cachedWriteTokens, b.cachedWriteTokens),
+    thoughtTokens: sum(a.thoughtTokens, b.thoughtTokens),
+  }
+}
+
+function updateMessageId(update: SessionUpdate): string | undefined {
+  if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") return
+  const candidate = "messageId" in update ? update.messageId : undefined
+  return typeof candidate === "string" && candidate.length > 0 ? candidate : undefined
+}
 
 function contextTokens(usage: Awaited<ReturnType<Peer["prompt"]>>["usage"], snapshot: UsageSnapshot | undefined) {
   const output = Math.max(0, usage?.outputTokens ?? 0)
@@ -160,6 +213,10 @@ const invalidSession = (error: unknown) =>
   )
 
 class TitleChanged extends Schema.TaggedError<TitleChanged>()("SessionAcpTurn.TitleChanged", {}) {}
+class LateRefusalDuringEnd extends Schema.TaggedError<LateRefusalDuringEnd>()(
+  "SessionAcpTurn.LateRefusalDuringEnd",
+  {},
+) {}
 
 export const make = Effect.gen(function* () {
   const bus = yield* Bus.Service
@@ -177,22 +234,31 @@ export const make = Effect.gen(function* () {
   const self = LocationServiceMap.canonical(
     Location.Ref.make({ directory: location.directory, workspaceID: location.workspaceID }),
   )
-  const sessions = new Map<
-    string,
-    {
-      cwd: string
-      backendID: string
-      providerID: string
-      accountKey?: string
-      peer: Peer
-      client: Client
-      bridge?: AcpToolBridge.Instance
-      routingOffered: boolean
-      commands: () => ReadonlySet<string> | undefined
-      closed: boolean
-      idle?: ReturnType<typeof setTimeout>
+  type SessionOwner = {
+    cwd: string
+    backendID: string
+    providerID: string
+    accountKey?: string
+    peer: Peer
+    client: Client
+    bridge?: AcpToolBridge.Instance
+    routingOffered: boolean
+    commands: () => ReadonlySet<string> | undefined
+    closed: boolean
+    activeTurns: number
+    retireAfterTurn?: boolean
+    idle?: ReturnType<typeof setTimeout>
+  }
+  const sessions = new Map<string, SessionOwner>()
+  const invalidatedSessions = new Set<string>()
+  const invalidateSession = (peerSessionId: string) => {
+    if (invalidatedSessions.has(peerSessionId)) return
+    invalidatedSessions.add(peerSessionId)
+    if (invalidatedSessions.size > 512) {
+      const oldest = invalidatedSessions.values().next().value
+      if (oldest !== undefined) invalidatedSessions.delete(oldest)
     }
-  >()
+  }
   const remove = async (id: string, owner = sessions.get(id)) => {
     if (!owner) return
     owner.closed = true
@@ -213,12 +279,20 @@ export const make = Effect.gen(function* () {
     agent?: Agent.ID
   }) => {
     const { sessionID, backend, cwd, modelID, account, saved, signal, bridgeSelection, matchBridge, agent } = options
+    const isCheckpointValid = () => saved !== undefined && !invalidatedSessions.has(saved.value.sessionId)
     let owner = sessions.get(sessionID)
-    if (owner && (owner.closed || owner.backendID !== backend.id || owner.accountKey !== account?.key)) {
+    if (
+      owner &&
+      (owner.closed ||
+        owner.retireAfterTurn ||
+        invalidatedSessions.has(owner.peer.sessionId) ||
+        owner.backendID !== backend.id ||
+        owner.accountKey !== account?.key)
+    ) {
       await remove(sessionID, owner)
       owner = undefined
     }
-    if (owner && (!saved || owner.cwd !== cwd || owner.peer.sessionId !== saved.value.sessionId)) {
+    if (owner && (!isCheckpointValid() || owner.cwd !== cwd || owner.peer.sessionId !== saved!.value.sessionId)) {
       await remove(sessionID, owner)
       owner = undefined
     }
@@ -268,7 +342,7 @@ export const make = Effect.gen(function* () {
         throw error
       }
       const routingOffered = metadataSent && !!bridge && peer.mcpServers.includes(bridge.name)
-      const entry = {
+      const entry: SessionOwner = {
         cwd,
         backendID: backend.id,
         providerID: backend.providerID,
@@ -279,6 +353,7 @@ export const make = Effect.gen(function* () {
         routingOffered,
         commands: () => advertisedCommands?.sessionId === peer.sessionId ? advertisedCommands.names : undefined,
         closed: false,
+        activeTurns: 0,
       }
       sessions.set(sessionID, entry)
       void peer.closed
@@ -289,7 +364,7 @@ export const make = Effect.gen(function* () {
         .catch(() => {})
       return entry
     }
-    let offset = saved?.offset ?? 0
+    let offset = isCheckpointValid() ? saved!.offset : 0
     const rebuild = () => {
       signal.throwIfAborted()
       // Restoration has not sent a prompt or enabled tools, so rebuilding is safe.
@@ -297,10 +372,15 @@ export const make = Effect.gen(function* () {
       return open()
     }
     const restorePeer = async () => {
+      if (!isCheckpointValid()) return rebuild()
       let restored: Awaited<ReturnType<typeof open>>
       try {
         restored = await open(saved?.value)
       } catch {
+        return rebuild()
+      }
+      if (!isCheckpointValid() || restored.retireAfterTurn || invalidatedSessions.has(restored.peer.sessionId)) {
+        await remove(sessionID, restored)
         return rebuild()
       }
       // A checkpoint from a mode-capable session cannot continue on a peer that lost its mode selector.
@@ -352,26 +432,57 @@ export const make = Effect.gen(function* () {
         await bounded(peer, () => selectAgent(agent), `Timed out selecting ACP agent ${agent}`)
       }
     }
-    if (!owner) owner = saved ? await restorePeer() : await open()
+    const invalidatedOwner = (candidate: NonNullable<typeof owner>) =>
+      candidate.retireAfterTurn === true ||
+      invalidatedSessions.has(candidate.peer.sessionId) ||
+      (offset > 0 && !isCheckpointValid())
+    if (!owner) owner = isCheckpointValid() ? await restorePeer() : await rebuild()
     clearTimeout(owner.idle)
     try {
       await configure(owner.peer)
-    } catch (error) {
-      if (!offset || !invalidSession(error) || signal.aborted) throw error
-      // The saved ACP session may have outlived this process. Reconnect first, and only
-      // rebuild from OpenCode history when the peer no longer knows the session.
-      await remove(sessionID, owner)
-      owner = await restorePeer()
-      try {
-        await configure(owner.peer)
-      } catch (again) {
-        if (!offset || !invalidSession(again) || signal.aborted) throw again
+      if (invalidatedOwner(owner)) {
         await remove(sessionID, owner)
-        owner = await open()
-        offset = 0
+        owner = await rebuild()
         await configure(owner.peer)
       }
+    } catch (error) {
+      if (signal.aborted) throw error
+      if (invalidatedOwner(owner)) {
+        // The reused peer's checkpoint was invalidated during setup (for example by a late
+        // refusal from a prior steered RPC). Rebuild fresh from history without session/resume.
+        await remove(sessionID, owner)
+        owner = await rebuild()
+        await configure(owner.peer)
+      } else {
+        if (!offset || !invalidSession(error)) throw error
+        // The saved ACP session may have outlived this process. Reconnect first, and only
+        // rebuild from OpenCode history when the peer no longer knows the session.
+        await remove(sessionID, owner)
+        owner = await restorePeer()
+        try {
+          await configure(owner.peer)
+          if (invalidatedOwner(owner)) {
+            await remove(sessionID, owner)
+            owner = await rebuild()
+            await configure(owner.peer)
+          }
+        } catch (again) {
+          if (signal.aborted) throw again
+          if (invalidatedOwner(owner)) {
+            await remove(sessionID, owner)
+            owner = await rebuild()
+            await configure(owner.peer)
+          } else {
+            if (!offset || !invalidSession(again)) throw again
+            await remove(sessionID, owner)
+            owner = await rebuild()
+            await configure(owner.peer)
+          }
+        }
+      }
     }
+    clearTimeout(owner.idle)
+    owner.activeTurns += 1
     return { owner, offset }
   }
   yield* Effect.addFinalizer(() => Effect.promise(() => Promise.all([...sessions.keys()].map((id) => remove(id)))))
@@ -394,18 +505,10 @@ export const make = Effect.gen(function* () {
     Effect.forkScoped({ startImmediately: true }),
   )
   const run = Effect.fn("SessionAcpTurn.run")(function* (input: Input) {
-    const assistantMessageID = SessionMessage.ID.create()
-    const started = yield* Clock.currentTimeMillis
-    const start = yield* snapshots.capture()
-    const publisher = createStreamEventPublisher(bus, {
-      ...input,
-      assistantMessageID,
-      started,
-      metadataKey: input.backend.providerID,
-      assistantMetadata: { acpBackend: input.backend.id },
-      pendingSnapshot: Effect.succeed(start),
-      fragmentScope: yield* Effect.scope,
-    })
+    const fragmentScope = yield* Effect.scope
+    const initialAssistantMessageID = SessionMessage.ID.create()
+    const initialStarted = yield* Clock.currentTimeMillis
+    const initialStart = yield* snapshots.capture()
     const key = mappingKey(input.sessionID, input.backend.id)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
     const saved = checkpoint(
@@ -440,13 +543,89 @@ export const make = Effect.gen(function* () {
         : undefined
     const context = yield* Effect.context<never>()
     const runEffect = Effect.runPromiseWith(context)
+    const makePublisher = (
+      assistantMessageID: SessionMessage.ID,
+      started: number,
+      startSnapshot: Snapshot.ID | undefined,
+      extraMetadata?: Record<string, unknown>,
+    ) =>
+      createStreamEventPublisher(bus, {
+        ...input,
+        assistantMessageID,
+        started,
+        metadataKey: input.backend.providerID,
+        assistantMetadata: { acpBackend: input.backend.id, ...extraMetadata },
+        pendingSnapshot: Effect.succeed(startSnapshot),
+        fragmentScope,
+      })
+    type Segment = {
+      readonly assistantMessageID: SessionMessage.ID
+      readonly started: number
+      readonly startSnapshot: Snapshot.ID | undefined
+      readonly publisher: ReturnType<typeof createStreamEventPublisher>
+      output?: ReturnType<typeof output>
+      readonly activeBridgeCalls: Set<string>
+      readonly outstandingRpcs: Set<number>
+      activityVersion: number
+      produced: boolean
+      ended: boolean
+      usageFinalized: boolean
+      terminalPublished: boolean
+      provisionalTerminal: boolean
+      refused: boolean
+      hasLateOutput: boolean
+      lastMessageId?: string
+      usageUpdate?: UsageSnapshot
+      rpcUsage?: PromptUsage
+      ambiguousRunStartMessageID?: SessionMessage.ID
+      deferredClose?: {
+        readonly boundarySnapshot: Snapshot.ID | undefined
+        readonly prevFiles: readonly RelativePath[] | undefined
+        readonly finish?: "stop" | "length" | "content-filter"
+        readonly rawFinish?: string
+      }
+      finalHash?: string
+    }
+    type ExpectedEntry =
+      | { readonly id: string; readonly hash: string }
+      | { readonly id: string; readonly segment: Segment }
+    const initialSegment: Segment = {
+      assistantMessageID: initialAssistantMessageID,
+      started: initialStarted,
+      startSnapshot: initialStart,
+      publisher: makePublisher(initialAssistantMessageID, initialStarted, initialStart),
+      activeBridgeCalls: new Set(),
+      outstandingRpcs: new Set([1]),
+      activityVersion: 0,
+      produced: false,
+      ended: false,
+      usageFinalized: false,
+      terminalPublished: false,
+      provisionalTerminal: false,
+      refused: false,
+      hasLateOutput: false,
+    }
+    let currentSegment: Segment = initialSegment
+    const openSegments: Segment[] = [initialSegment]
+    let unsentSteer: readonly SessionMessage.Info[] | undefined
+    const dispatchedSteerIDs: SessionMessage.ID[] = []
+    let steeredThisRunOuter = false
+    let steeredSinceSegmentStartOuter = false
+    const steeredIDsSinceLastRolloverOuter: string[] = []
+    const unsentKey = unsentSteerKey(input.sessionID)
+    const currentInputIDsList = input.current.map((message) => message.id)
+    const expectedEntries: ExpectedEntry[] = [
+      ...input.prior.map((message) => ({ id: message.id, hash: fingerprint([message]) })),
+      ...input.current.map((message) => ({ id: message.id, hash: fingerprint([message]) })),
+      { id: initialAssistantMessageID, segment: initialSegment },
+    ]
     const trace =
       process.env.OPENCODE_ACP_TRACE === "1"
         ? (stage: string, metadata?: Record<string, unknown>) =>
             Effect.runSyncWith(context)(
               Effect.logInfo("ACP prompt trace", {
                 sessionID: traceID(input.sessionID),
-                assistantMessageID,
+                assistantMessageID: currentSegment.assistantMessageID,
                 stage,
                 ...metadata,
               }),
@@ -454,21 +633,44 @@ export const make = Effect.gen(function* () {
         : undefined
     const writes = orderedWrites()
     const enqueue = (effect: Effect.Effect<unknown>) => writes.enqueue(() => runEffect(effect))
+    const drainWrites = async () => {
+      while (true) {
+        const pending = writes.drain()
+        await pending
+        if (writes.drain() === pending) return
+      }
+    }
+    const snapshotDiff = (from: Snapshot.ID | undefined, to: Snapshot.ID | undefined) =>
+      Effect.gen(function* () {
+        if (!from || !to) return undefined
+        if (from === to) return []
+        return yield* snapshots.files({ from, to }).pipe(Effect.orElseSucceed(() => undefined))
+      })
     let task:
       | Promise<{
           peer: Peer
-          response: Awaited<ReturnType<Peer["prompt"]>>
+          owner: SessionOwner
+          effectivePrior: readonly SessionMessage.Info[]
+          response: PromptResponse
+          usage: PromptUsage
           usageUpdate?: UsageSnapshot
+          segmentUsageUpdate?: UsageSnapshot
           mcpInstructions?: string
           runtimeInstructions?: string
+          steeredThisRun: boolean
+          steeredSinceSegmentStart: boolean
+          orderReconcilable: boolean
+          steeredIDsSinceLastRollover: readonly string[]
         }>
       | undefined
-    let produced = false
 
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         // Write before dispatch: a crash after this point never triggers an automatic ACP prompt.
-        yield* publisher.startAssistant()
+        // For carried unsent batches, retire their pending KV handoff atomically with Step.Started.
+        yield* initialSegment.publisher.startAssistant(
+          input.carriedUnsent ? () => clearPendingSteer(kv, unsentKey, currentInputIDsList) : undefined,
+        )
         // Only retire a valid checkpoint when we are actually going to dispatch.
         if (!input.unavailable) {
           // A crash after sending the prompt may leave the peer ahead of OpenCode. Retire the
@@ -497,85 +699,537 @@ export const make = Effect.gen(function* () {
                   matchBridge: true,
                   agent: input.agent,
                 })
+                let unlistenCommitted: (() => void) | undefined
+                let unlistenConfig: Effect.Effect<void> | undefined
+                try {
                 const peer = selectedOwner.peer
                 const reported = new Set<string>()
-                let usageUpdate: UsageSnapshot | undefined
+                let latestUsageUpdate: UsageSnapshot | undefined
+                const getLatestUsage = () => latestUsageUpdate
                 let dispatched = false
                 const permissionLifetime = new AbortController()
                 const permissionSignal = AbortSignal.any([signal, permissionLifetime.signal])
-                const pendingPermissions = new Set<ReturnType<Client["requestPermission"]>>()
-                const turn = output(
-                  tools,
-                  (event) => enqueue(publisher.publish(event)),
-                  async (request, tool, id, signal) => {
-                    await writes.drain()
-                    if (request.action === "bridge")
-                      return (
-                        selectedOwner.bridge?.name === request.server &&
-                        selectedOwner.peer.mcpServers.includes(request.server) &&
-                        selectedOwner.bridge.toolNames.has(request.tool)
-                      )
-                    if (
-                      request.action === "shell" &&
-                      selectedOwner.routingOffered &&
-                      selectedOwner.bridge?.toolNames.has("shell") &&
-                      selectedOwner.bridge.listed() &&
-                      tools.fromSubagent?.(tool) !== true
+                const steerLifetime = new AbortController()
+                const steerSignal = AbortSignal.any([signal, steerLifetime.signal])
+                const pendingPermissions = new Set<Promise<void>>()
+                const permissionFenceWaiters = new Set<() => void>()
+                const toolOwner = new Map<string, Segment>()
+                const messageIdOwner = new Map<string, Segment>()
+                type RpcRecord = {
+                  readonly seq: number
+                  owner: Segment | undefined
+                  settled: boolean
+                  written: boolean
+                  usage?: PromptUsage
+                  refused?: boolean
+                }
+                const rpcRecords = new Map<number, RpcRecord>([
+                  [1, { seq: 1, owner: initialSegment, settled: false, written: true }],
+                ])
+                const unclaimedSteerRpcs: number[] = []
+                let steeredThisRun = false
+                let steeredSinceSegmentStart = false
+                let preSteerMessageId: string | undefined
+                let sawPreSteerTool = false
+                let segmentOverlappedSteer = false
+                const unwrittenSteerIDs: SessionMessage.ID[] = []
+                let orderReconcilable = true
+                const steeredIDsSinceLastRollover: SessionMessage.ID[] = []
+                let segmentPreSteerSnapshot: Snapshot.ID | undefined
+                let rpcSeq = 1
+                let acceptingSteers = peer.steer !== undefined && input.steer !== undefined
+                let activeSteer: Promise<void> | undefined
+                let configStale = false
+                const configMutatingTypes = new Set<string>([
+                  SessionEvent.AgentSelected.type,
+                  SessionEvent.ModelSelected.type,
+                  SessionEvent.Permissions.type,
+                  SessionEvent.Moved.type,
+                  SessionEvent.Deleted.type,
+                  SessionEvent.RevertEvent.Staged.type,
+                  Credential.Event.Switched.type,
+                ])
+                const markConfigStale = (event: { readonly type: string; readonly data: unknown }) => {
+                  if (!configMutatingTypes.has(event.type)) return
+                  if (
+                    event.type === Credential.Event.Switched.type ||
+                    (event.data as { readonly sessionID?: string }).sessionID === input.sessionID
+                  ) {
+                    configStale = true
+                  }
+                }
+                unlistenCommitted = acceptingSteers ? bus.onCommitted(markConfigStale) : undefined
+                unlistenConfig = acceptingSteers
+                  ? await runEffect(
+                      bus.listen((event) => {
+                        markConfigStale(event)
+                        return Effect.void
+                      }),
                     )
-                      return false
-                    return runEffect(
-                      authorize(
-                        request,
-                        tool,
-                        input.backend.id,
-                        {
-                          sessionID: input.sessionID,
-                          agent: input.agent,
-                          messageID: assistantMessageID,
-                          id: Tool.CallID.make(id),
-                        },
-                        input.cwd,
+                  : undefined
+                let steering = false
+                let steerQueued = false
+                let turnSettled = false
+                let settledCurrent:
+                  | { readonly ok: true; readonly response: PromptResponse }
+                  | { readonly ok: false; readonly error: unknown }
+                  | undefined
+                const turnDone = Promise.withResolvers<PromptResponse>()
+
+                const attachOutput = (segment: Segment) => {
+                  const segmentOutput = output(
+                    tools,
+                    (event) => enqueue(segment.publisher.publish(event)),
+                    async (request, tool, id, askSignal) => {
+                      await drainWrites()
+                      if (request.action === "bridge")
+                        return (
+                          selectedOwner.bridge?.name === request.server &&
+                          selectedOwner.peer.mcpServers.includes(request.server) &&
+                          selectedOwner.bridge.toolNames.has(request.tool)
+                        )
+                      if (
+                        request.action === "shell" &&
+                        selectedOwner.routingOffered &&
+                        selectedOwner.bridge?.toolNames.has("shell") &&
+                        selectedOwner.bridge.listed() &&
+                        tools.fromSubagent?.(tool) !== true
+                      )
+                        return false
+                      return runEffect(
+                        authorize(
+                          request,
+                          tool,
+                          input.backend.id,
+                          {
+                            sessionID: input.sessionID,
+                            agent: input.agent,
+                            messageID: segment.assistantMessageID,
+                            id: Tool.CallID.make(id),
+                          },
+                          input.cwd,
+                        ),
+                        { signal: askSignal },
+                      ).catch(() => false)
+                    },
+                    (id, update, toolInput) =>
+                      enqueue(
+                        segment.publisher.progress(id, {
+                          title: update.title ?? null,
+                          acpStatus: update.status ?? null,
+                          ...(toolInput && Object.keys(toolInput).length > 0 ? { acpInput: toolInput } : {}),
+                        }),
                       ),
-                      { signal },
-                    ).catch(() => false)
-                  },
-                  (id, update, toolInput) =>
-                    enqueue(
-                      publisher.progress(id, {
-                        title: update.title ?? null,
-                        acpStatus: update.status ?? null,
-                        ...(toolInput && Object.keys(toolInput).length > 0 ? { acpInput: toolInput } : {}),
+                    signal,
+                    {
+                      cwd: input.cwd,
+                      permissionSignal,
+                      fail: (id, _name, result) =>
+                        enqueue(
+                          segment.publisher.failTool(id, { type: "tool.execution", message: result.text }, result.metadata),
+                        ),
+                      complete: (id, name, result) => {
+                        enqueue(
+                          segment.publisher.toolExecution(id, name, {
+                            content: [{ type: "text", text: result.text }],
+                            ...(result.metadata ? { metadata: result.metadata } : {}),
+                          }),
+                        )
+                      },
+                    },
+                  )
+                  segment.output = segmentOutput
+                  return segmentOutput
+                }
+                attachOutput(initialSegment)
+
+                const hasOtherPendingPermissions = (ignore?: Promise<void>) => {
+                  if (!ignore) return pendingPermissions.size > 0
+                  for (const pending of pendingPermissions) {
+                    if (pending !== ignore) return true
+                  }
+                  return false
+                }
+
+                const segmentBusy = (segment: Segment, ignorePermission?: Promise<void>) =>
+                  segment.output?.hasUnsettledTools() === true ||
+                  segment.activeBridgeCalls.size > 0 ||
+                  hasOtherPendingPermissions(ignorePermission) ||
+                  (!ignorePermission && peer.permissionPending?.() === true)
+
+                const notifySteerWaiters = () => {
+                  for (const notify of [...permissionFenceWaiters]) notify()
+                  permissionFenceWaiters.clear()
+                }
+
+                const notifyPermissionFence = () => {
+                  if (pendingPermissions.size === 0 && peer.permissionPending?.() !== true) {
+                    notifySteerWaiters()
+                  }
+                }
+
+                const waitPermissionFence = () => {
+                  if (
+                    (pendingPermissions.size === 0 && peer.permissionPending?.() !== true) ||
+                    readSettled() !== undefined ||
+                    turnSettled ||
+                    signal.aborted
+                  )
+                    return Promise.resolve()
+                  return new Promise<void>((resolve) => {
+                    const done = () => {
+                      permissionFenceWaiters.delete(done)
+                      signal.removeEventListener("abort", done)
+                      resolve()
+                    }
+                    permissionFenceWaiters.add(done)
+                    signal.addEventListener("abort", done, { once: true })
+                    void peer.closed.then(done, done)
+                    if (
+                      (pendingPermissions.size === 0 && peer.permissionPending?.() !== true) ||
+                      readSettled() !== undefined ||
+                      turnSettled ||
+                      signal.aborted
+                    )
+                      done()
+                  })
+                }
+
+                const armSteerAttribution = (steeredIDs: readonly SessionMessage.ID[]) => {
+                  for (const id of steeredIDs) {
+                    steeredIDsSinceLastRollover.push(id)
+                    steeredIDsSinceLastRolloverOuter.push(id)
+                  }
+                  if (!steeredSinceSegmentStart) {
+                    steeredSinceSegmentStart = true
+                    steeredSinceSegmentStartOuter = true
+                    preSteerMessageId = currentSegment.lastMessageId
+                    const hasActiveWork =
+                      currentSegment.output?.hasUnsettledTools() === true ||
+                      currentSegment.activeBridgeCalls.size > 0
+                    sawPreSteerTool = hasActiveWork
+                    if (hasActiveWork) segmentOverlappedSteer = true
+                  }
+                }
+
+                const finalizeSegment = (
+                  seg: Segment,
+                  boundarySnapshot: Snapshot.ID | undefined,
+                  prevFiles: readonly RelativePath[] | undefined,
+                  finish?: "stop" | "length" | "content-filter",
+                  rawFinish?: string,
+                ) =>
+                  Effect.uninterruptible(
+                    Effect.gen(function* () {
+                      if (seg.usageFinalized) return
+                      // Finalize usage synchronously BEFORE publishing Step.Ended/Step.Failed so any RPC
+                      // settling during terminal listeners routes cleanly to UsageRecorded.
+                      const segUsage = seg.rpcUsage
+                      seg.rpcUsage = undefined
+                      seg.usageFinalized = true
+                      seg.deferredClose = undefined
+                      const resolvedFinish = finish ?? (seg.refused ? "content-filter" : "stop")
+                      const resolvedRawFinish = rawFinish ?? (seg.refused ? "refusal" : "end_turn")
+                      const segHasPendingRpc = seg.outstandingRpcs.size > 0
+                      const useOccupancyFallback =
+                        seg === initialSegment && !segHasPendingRpc && !segUsage && seg.usageUpdate != null
+                      const segTokens = segUsage
+                        ? contextTokens(segUsage, seg.usageUpdate)
+                        : useOccupancyFallback
+                          ? contextTokens(undefined, seg.usageUpdate)
+                          : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+                      const segNative = {
+                        acpBackend: input.backend.id,
+                        usageReported: segUsage != null || useOccupancyFallback,
+                        ...(seg.ambiguousRunStartMessageID
+                          ? {
+                              acpFileBoundary: {
+                                ambiguous: true as const,
+                                runStartMessageID: seg.ambiguousRunStartMessageID,
+                              },
+                            }
+                          : {}),
+                      }
+                      const publishSegRefusal = () =>
+                        Effect.gen(function* () {
+                          seg.refused = true
+                          seg.provisionalTerminal = false
+                          const error = contentFilterError(`${input.backend.name} refused the response`, undefined)
+                          yield* seg.publisher.failAssistant(error)
+                          yield* bus.publish(
+                            SessionEvent.Step.Failed,
+                            {
+                              sessionID: input.sessionID,
+                              assistantMessageID: seg.assistantMessageID,
+                              error,
+                              finish: "content-filter",
+                              rawFinish: rawFinish ?? "refusal",
+                              native: segNative,
+                              cost: Money.USD.zero,
+                              tokens: segTokens,
+                              snapshot: boundarySnapshot,
+                              files: prevFiles,
+                            },
+                            {
+                              commit: () =>
+                                Effect.sync(() => {
+                                  seg.terminalPublished = true
+                                }),
+                            },
+                          )
+                        })
+                      if (resolvedFinish === "content-filter") {
+                        yield* publishSegRefusal()
+                      } else {
+                        const endedOrRefused = yield* bus
+                          .publish(
+                            SessionEvent.Step.Ended,
+                            {
+                              sessionID: input.sessionID,
+                              assistantMessageID: seg.assistantMessageID,
+                              finish: resolvedFinish,
+                              rawFinish: resolvedRawFinish,
+                              native: segNative,
+                              cost: Money.USD.zero,
+                              tokens: segTokens,
+                              snapshot: boundarySnapshot,
+                              files: prevFiles,
+                            },
+                            {
+                              commit: () =>
+                                Effect.gen(function* () {
+                                  if (seg.refused) return yield* new LateRefusalDuringEnd()
+                                  seg.terminalPublished = true
+                                  if (seg.outstandingRpcs.size > 0) seg.provisionalTerminal = true
+                                }),
+                            },
+                          )
+                          .pipe(
+                            Effect.as("ended" as const),
+                            Effect.catchTag("SessionAcpTurn.LateRefusalDuringEnd", () => Effect.succeed("refused" as const)),
+                          )
+                        if (endedOrRefused === "refused") {
+                          yield* publishSegRefusal()
+                        }
+                      }
+                      seg.ended = true
+                      const recordedSeg = (yield* store.message(seg.assistantMessageID))?.message
+                      if (recordedSeg) seg.finalHash = fingerprint([recordedSeg])
+                    }),
+                  )
+
+                const rollover = async (
+                  finish?: "stop" | "length" | "content-filter",
+                  rawFinish?: string,
+                  snapshotOverride?: Snapshot.ID,
+                  arrivedUnwrittenIDs: readonly SessionMessage.ID[] = [],
+                  arrivedWrittenSeqs?: ReadonlySet<number>,
+                ) => {
+                  const prev = currentSegment
+                  const activeUnwrittenIDs =
+                    arrivedUnwrittenIDs.length > 0 ? arrivedUnwrittenIDs : [...unwrittenSteerIDs]
+                  if (activeUnwrittenIDs.length > 0) orderReconcilable = false
+                  const ambiguousBoundary = segmentOverlappedSteer
+                  const nextRunStartID: SessionMessage.ID | undefined = ambiguousBoundary
+                    ? initialAssistantMessageID
+                    : activeUnwrittenIDs[0]
+                  const boundaryOverride = ambiguousBoundary ? undefined : (snapshotOverride ?? segmentPreSteerSnapshot)
+                  segmentPreSteerSnapshot = undefined
+                  segmentOverlappedSteer = false
+                  prev.output?.end()
+                  await drainWrites()
+                  const clearDispatchingIDs = [...steeredIDsSinceLastRollover]
+                  const nextSegment = await runEffect(
+                    Effect.uninterruptible(
+                      Effect.gen(function* () {
+                        yield* prev.publisher.flush()
+                        if (prev.produced) yield* prev.publisher.streamed()
+                        const boundarySnapshot = boundaryOverride ?? (yield* snapshots.capture())
+                        const nextStartSnapshot = ambiguousBoundary ? initialStart : boundarySnapshot
+                        const prevFiles = yield* snapshotDiff(prev.startSnapshot, boundarySnapshot)
+                        // prev owns only its own originating RPC(s); steered RPCs stay unclaimed until
+                        // claimed by their incoming segment so held steers never bill A1.
+                        const prevHasPendingRpc = prev.outstandingRpcs.size > 0
+                        if (prevHasPendingRpc) {
+                          // Keep prev's terminal open until its own RPC settles so late P1 usage or
+                          // refusal lands directly on prev (A1) without poisoning A2 or double-counting.
+                          prev.deferredClose = { boundarySnapshot, prevFiles, finish, rawFinish }
+                          prev.ended = true
+                        } else {
+                          yield* finalizeSegment(prev, boundarySnapshot, prevFiles, finish, rawFinish)
+                        }
+                        const nextID = SessionMessage.ID.create()
+                        const nextStarted = yield* Clock.currentTimeMillis
+                        const prevDeferredSnap =
+                          prevHasPendingRpc && boundarySnapshot
+                            ? {
+                                $acpPrevSnapshot: {
+                                  assistantMessageID: prev.assistantMessageID,
+                                  end: boundarySnapshot,
+                                  ...(prevFiles !== undefined ? { files: [...prevFiles] } : {}),
+                                },
+                              }
+                            : undefined
+                        const nextMetadata =
+                          nextRunStartID || prevDeferredSnap
+                            ? {
+                                ...(nextRunStartID
+                                  ? {
+                                      acpFileBoundary: {
+                                        ambiguous: true as const,
+                                        runStartMessageID: nextRunStartID,
+                                      },
+                                    }
+                                  : {}),
+                                ...prevDeferredSnap,
+                              }
+                            : undefined
+                        const created: Segment = {
+                          assistantMessageID: nextID,
+                          started: nextStarted,
+                          startSnapshot: nextStartSnapshot,
+                          publisher: makePublisher(nextID, nextStarted, nextStartSnapshot, nextMetadata),
+                          activeBridgeCalls: new Set(),
+                          outstandingRpcs: new Set(),
+                          activityVersion: 0,
+                          produced: false,
+                          ended: false,
+                          usageFinalized: false,
+                          terminalPublished: false,
+                          provisionalTerminal: false,
+                          refused: false,
+                          hasLateOutput: false,
+                          ambiguousRunStartMessageID: nextRunStartID,
+                        }
+                        // Claim only steered RPCs that were ALREADY written when the triggering frame
+                        // arrived (not RPCs whose write callback fired while rollover awaited async work).
+                        const remainingUnclaimed: number[] = []
+                        for (const seq of unclaimedSteerRpcs) {
+                          const claimed = rpcRecords.get(seq)
+                          const wasWrittenAtArrival = arrivedWrittenSeqs
+                            ? arrivedWrittenSeqs.has(seq)
+                            : claimed?.written === true
+                          if (!claimed || !wasWrittenAtArrival) {
+                            remainingUnclaimed.push(seq)
+                            continue
+                          }
+                          claimed.owner = created
+                          if (!claimed.settled) created.outstandingRpcs.add(seq)
+                          if (claimed.usage) {
+                            created.rpcUsage = addUsage(created.rpcUsage, claimed.usage)
+                            claimed.usage = undefined
+                          }
+                          if (claimed.refused) created.refused = true
+                        }
+                        unclaimedSteerRpcs.length = 0
+                        unclaimedSteerRpcs.push(...remainingUnclaimed)
+                        expectedEntries.push({ id: nextID, segment: created })
+                        yield* created.publisher.startAssistant(
+                          clearDispatchingIDs.length > 0
+                            ? () => clearDispatchingSteer(kv, unsentKey, clearDispatchingIDs)
+                            : undefined,
+                        )
+                        return created
                       }),
                     ),
-                  permissionSignal,
-                  {
-                    cwd: input.cwd,
-                    fail: (id, _name, result) =>
-                      enqueue(
-                        publisher.failTool(id, { type: "tool.execution", message: result.text }, result.metadata),
-                      ),
-                    complete: (id, name, result) => {
-                      enqueue(
-                        publisher.toolExecution(id, name, {
-                          content: [{ type: "text", text: result.text }],
-                          ...(result.metadata ? { metadata: result.metadata } : {}),
-                        }),
-                      )
-                    },
-                  },
-                )
-                selectedOwner.client.sessionUpdate = ({ sessionId, update }) => {
-                  if (sessionId !== peer.sessionId) return
+                  )
+                  attachOutput(nextSegment)
+                  openSegments.push(nextSegment)
+                  currentSegment = nextSegment
+                  steeredSinceSegmentStart = false
+                  steeredSinceSegmentStartOuter = false
+                  preSteerMessageId = undefined
+                  sawPreSteerTool = false
+                  steeredIDsSinceLastRollover.length = 0
+                  steeredIDsSinceLastRolloverOuter.length = 0
+                }
+
+                const hasMeaningfulChunkText = (update: SessionUpdate) =>
+                  (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
+                  update.content.type === "text" &&
+                  update.content.text.length > 0
+
+                const shouldRolloverForUpdate = (update: SessionUpdate) => {
+                  if (!steeredSinceSegmentStart || segmentBusy(currentSegment)) return false
+                  if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+                    if (toolOwner.has(update.toolCallId)) return false
+                    return update.sessionUpdate === "tool_call" && sawPreSteerTool
+                  }
+                  if (!hasMeaningfulChunkText(update)) return false
+                  const msgId = updateMessageId(update)
+                  if (!msgId) return false
+                  // Never split chunks sharing an already-observed messageId across segments.
+                  if (messageIdOwner.has(msgId)) return false
+                  if (preSteerMessageId !== undefined) return msgId !== preSteerMessageId
+                  if (sawPreSteerTool) return true
+                  // First non-empty tagged chunk seen after an early steer still belongs to the pre-steer step.
+                  preSteerMessageId = msgId
+                  return false
+                }
+
+                let eventChain = Promise.resolve()
+                const runSerialized = <T>(fn: () => Promise<T> | T): Promise<T> => {
+                  const next = eventChain.then(fn, fn)
+                  eventChain = next.then(
+                    () => {},
+                    () => {},
+                  )
+                  return next
+                }
+
+                const snapshotWrittenUnclaimed = () =>
+                  new Set(unclaimedSteerRpcs.filter((seq) => rpcRecords.get(seq)?.written === true))
+
+                const applyUpdate = async (
+                  update: SessionUpdate,
+                  arrivedUnwrittenIDs: readonly SessionMessage.ID[],
+                  arrivedWrittenSeqs: ReadonlySet<number>,
+                ) => {
+                  if (signal.aborted) return
                   const kind = update.sessionUpdate
                   if (kind === "usage_update") {
                     // ACP attaches no model or request to usage_update, so a setup or resume
                     // notification that trails the prompt write cannot be told apart from this
                     // turn's own occupancy. Accept one only once the agent produced this turn.
-                    if (!dispatched || !produced) return
-                    usageUpdate = { used: update.used, size: update.size }
+                    if (!dispatched || !openSegments.some((segment) => segment.produced)) return
+                    const snapshot = { used: update.used, size: update.size }
+                    latestUsageUpdate = snapshot
+                    if (currentSegment.produced) currentSegment.usageUpdate = snapshot
                     return
                   }
-                  if (dispatched && turnOutput.has(kind)) produced = true
+                  if (shouldRolloverForUpdate(update))
+                    await rollover(undefined, undefined, undefined, arrivedUnwrittenIDs, arrivedWrittenSeqs)
+                  let target = currentSegment
+                  if (kind === "tool_call" || kind === "tool_call_update") {
+                    const existing = toolOwner.get(update.toolCallId)
+                    if (existing) target = existing
+                    else toolOwner.set(update.toolCallId, target)
+                    const unsettled = update.status !== "completed" && update.status !== "failed"
+                    if (steeredSinceSegmentStart && target === currentSegment && unsettled) {
+                      sawPreSteerTool = true
+                      segmentOverlappedSteer = true
+                    }
+                  }
+                  const msgId = updateMessageId(update)
+                  if (msgId && hasMeaningfulChunkText(update)) {
+                    const pinned = messageIdOwner.get(msgId)
+                    if (pinned) {
+                      if (pinned.ended) {
+                        // A late chunk bearing an already-closed segment's messageId cannot be reconciled
+                        // for cursor reuse; retain it once on its original owner without assigning it to A2.
+                        orderReconcilable = false
+                        pinned.hasLateOutput = true
+                        pinned.output?.update(update)
+                        return
+                      }
+                      target = pinned
+                    } else {
+                      messageIdOwner.set(msgId, target)
+                    }
+                    target.lastMessageId = msgId
+                  }
+                  if (dispatched && turnOutput.has(kind)) target.produced = true
+                  target.activityVersion += 1
                   if (
                     trace &&
                     !reported.has(kind) &&
@@ -587,53 +1241,614 @@ export const make = Effect.gen(function* () {
                     reported.add(kind)
                     trace("peer.update", { kind })
                   }
-                  turn.update(update)
+                  target.output?.update(update)
                 }
+
+                selectedOwner.client.sessionUpdate = ({ sessionId, update }) => {
+                  if (sessionId !== peer.sessionId) return
+                  // Decide ordering and RPC ownership from frame arrival, not deferred eventChain/projection speed.
+                  const arrivedUnwrittenIDs = [...unwrittenSteerIDs]
+                  const arrivedWrittenSeqs = snapshotWrittenUnclaimed()
+                  void runSerialized(() => applyUpdate(update, arrivedUnwrittenIDs, arrivedWrittenSeqs)).catch((cause) =>
+                    writes.enqueue(() => Promise.reject(cause)),
+                  )
+                }
+
+                let scheduleSteer = () => {}
                 selectedOwner.client.requestPermission = (request) => {
                   if (request.sessionId !== peer.sessionId) return cancelled()
-                  if (dispatched) produced = true
-                  if (trace && !reported.has("permission")) {
-                    reported.add("permission")
-                    trace("peer.permission")
-                  }
-                  const pending = turn.permission(request)
-                  pendingPermissions.add(pending)
-                  return pending.finally(() => pendingPermissions.delete(pending))
+                  const arrivedUnwrittenIDs = [...unwrittenSteerIDs]
+                  const arrivedWrittenSeqs = snapshotWrittenUnclaimed()
+                  let resolvePending!: () => void
+                  const marker = new Promise<void>((resolve) => {
+                    resolvePending = resolve
+                  })
+                  pendingPermissions.add(marker)
+                  return (async () => {
+                    try {
+                      // Serialize only segment ownership assignment on eventChain, never the human approval wait,
+                      // so concurrent tool_call_update frames can still validate and cancel stale permissions.
+                      const target = await runSerialized(async () => {
+                        if (signal.aborted || permissionSignal.aborted) return undefined
+                        let owner = toolOwner.get(request.toolCall.toolCallId)
+                        if (!owner) {
+                          if (
+                            steeredSinceSegmentStart &&
+                            sawPreSteerTool &&
+                            !segmentBusy(currentSegment, marker)
+                          ) {
+                            await rollover(undefined, undefined, undefined, arrivedUnwrittenIDs, arrivedWrittenSeqs)
+                          }
+                          owner = currentSegment
+                          toolOwner.set(request.toolCall.toolCallId, owner)
+                        }
+                        if (dispatched) owner.produced = true
+                        owner.activityVersion += 1
+                        if (trace && !reported.has("permission")) {
+                          reported.add("permission")
+                          trace("peer.permission")
+                        }
+                        return owner
+                      })
+                      if (!target || signal.aborted || permissionSignal.aborted) return cancelled()
+                      return await target.output!.permission(request)
+                    } finally {
+                      pendingPermissions.delete(marker)
+                      resolvePending()
+                      notifyPermissionFence()
+                      if (!peer.onPermissionDrained && pendingPermissions.size === 0) scheduleSteer()
+                    }
+                  })()
                 }
+                const stopPermissionFence = peer.onPermissionDrained?.(() => {
+                  notifyPermissionFence()
+                  scheduleSteer()
+                })
                 const stopListening = cancelOnAbort(peer, signal)
                 if (selectedOwner.bridge && bridgeSelection) {
                   const bridge = selectedOwner.bridge
                   selectedOwner.bridge.bind({
                     signal,
                     execute: async (name, args, callSignal) => {
-                      const claimed = turn.claimBridge(bridge.name, name, args)
-                      const outcome = await runEffect(
-                        bridgeSelection.snapshot
-                          .execute({
-                            sessionID: input.sessionID,
-                            agent: input.agent,
-                            messageID: assistantMessageID,
-                            bridged: true,
-                            call: {
-                              type: "tool-call",
-                              id: Tool.CallID.make(claimed ?? `acp_bridge_${crypto.randomUUID()}`),
-                              name,
-                              input: args,
-                            },
-                            definitions: bridgeSelection.byName,
-                          })
-                          .pipe(
-                            Effect.flatMap((outcome) =>
-                              Option.isSome(toolOutput) ? toolOutput.value.truncate(outcome) : Effect.succeed(outcome),
+                      const arrivedUnwrittenIDs = [...unwrittenSteerIDs]
+                      const arrivedWrittenSeqs = snapshotWrittenUnclaimed()
+                      const { owner, claimed, callID } = await runSerialized(async () => {
+                        let matchedOwner: Segment | undefined
+                        let matchedClaim: string | undefined
+                        for (const segment of openSegments) {
+                          if (segment.ended) continue
+                          const match = segment.output?.claimBridge(bridge.name, name, args)
+                          if (match) {
+                            matchedOwner = segment
+                            matchedClaim = match
+                            break
+                          }
+                        }
+                        if (!matchedOwner) {
+                          if (steeredSinceSegmentStart && sawPreSteerTool && !segmentBusy(currentSegment)) {
+                            await rollover(undefined, undefined, undefined, arrivedUnwrittenIDs, arrivedWrittenSeqs)
+                          }
+                          matchedOwner = currentSegment
+                        }
+                        const id = Tool.CallID.make(matchedClaim ?? `acp_bridge_${crypto.randomUUID()}`)
+                        matchedOwner.activeBridgeCalls.add(id)
+                        if (steeredSinceSegmentStart && matchedOwner === currentSegment) {
+                          sawPreSteerTool = true
+                          segmentOverlappedSteer = true
+                        }
+                        if (dispatched) matchedOwner.produced = true
+                        matchedOwner.activityVersion += 1
+                        return { owner: matchedOwner, claimed: matchedClaim, callID: id }
+                      })
+                      try {
+                        const outcome = await runEffect(
+                          bridgeSelection.snapshot
+                            .execute({
+                              sessionID: input.sessionID,
+                              agent: input.agent,
+                              messageID: owner.assistantMessageID,
+                              bridged: true,
+                              call: {
+                                type: "tool-call",
+                                id: callID,
+                                name,
+                                input: args,
+                              },
+                              definitions: bridgeSelection.byName,
+                            })
+                            .pipe(
+                              Effect.flatMap((outcome) =>
+                                Option.isSome(toolOutput) ? toolOutput.value.truncate(outcome) : Effect.succeed(outcome),
+                              ),
                             ),
-                          ),
-                        { signal: callSignal },
-                      )
-                      if (claimed) turn.bridgeResult(claimed, outcome.metadata)
-                      return outcome
+                          { signal: callSignal },
+                        )
+                        if (claimed) owner.output?.bridgeResult(claimed, outcome.metadata)
+                        return outcome
+                      } finally {
+                        owner.activeBridgeCalls.delete(callID)
+                      }
                     },
                   })
                 }
+
+                const finishTurn = (outcome: NonNullable<typeof settledCurrent>) => {
+                  if (turnSettled) return
+                  turnSettled = true
+                  acceptingSteers = false
+                  steerLifetime.abort()
+                  notifySteerWaiters()
+                  if (outcome.ok) turnDone.resolve(outcome.response)
+                  else turnDone.reject(outcome.error)
+                }
+
+                const watchRpc = (seq: number, promise: Promise<PromptResponse>) => {
+                  promise.then(
+                    (response) => {
+                      const record = rpcRecords.get(seq)
+                      if (record) record.settled = true
+                      const owner = record?.owner
+                      owner?.outstandingRpcs.delete(seq)
+                      if (seq !== rpcSeq) {
+                        if (owner) {
+                          if (response.usage) {
+                            if (!owner.usageFinalized) {
+                              owner.rpcUsage = addUsage(owner.rpcUsage, response.usage)
+                            } else {
+                              // Late RPC usage delta arriving during or after its segment's Step.Ended is
+                              // recorded as run-wide session usage rather than misattributed or dropped.
+                              enqueue(
+                                bus.publish(SessionEvent.UsageRecorded, {
+                                  sessionID: input.sessionID,
+                                  source: "generate",
+                                  cost: Money.USD.zero,
+                                  tokens: contextTokens(response.usage, owner.usageUpdate),
+                                }),
+                              )
+                            }
+                          }
+                          if (response.stopReason === "refusal") {
+                            orderReconcilable = false
+                            invalidateSession(peer.sessionId)
+                            selectedOwner.retireAfterTurn = true
+                            if (!owner.terminalPublished) {
+                              owner.refused = true
+                            } else if (owner.provisionalTerminal && !owner.refused) {
+                              owner.refused = true
+                              owner.provisionalTerminal = false
+                              const error = contentFilterError(`${input.backend.name} refused the response`, undefined)
+                              enqueue(
+                                Effect.gen(function* () {
+                                  yield* bus.publish(
+                                    SessionEvent.Step.Failed,
+                                    {
+                                      sessionID: input.sessionID,
+                                      assistantMessageID: owner.assistantMessageID,
+                                      error,
+                                      finish: "content-filter",
+                                      rawFinish: "refusal",
+                                      native: { acpBackend: input.backend.id, acpLateRefusal: true },
+                                    },
+                                    {
+                                      commit: () =>
+                                        Effect.gen(function* () {
+                                          const currentMapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
+                                          if (
+                                            Option.isSome(currentMapping) &&
+                                            currentMapping.value.sessionId === peer.sessionId
+                                          ) {
+                                            yield* kv.set(key, { sessionId: "", cursor: "" })
+                                          }
+                                        }),
+                                    },
+                                  )
+                                  if (selectedOwner.activeTurns === 0) {
+                                    yield* Effect.promise(() => remove(input.sessionID, selectedOwner))
+                                  }
+                                }),
+                              )
+                            }
+                          } else if (response.stopReason === "cancelled" && !signal.aborted) {
+                            finishTurn({ ok: false, error: new Error("ACP agent cancelled the turn") })
+                          }
+                          if (owner.deferredClose && owner.outstandingRpcs.size === 0 && !owner.usageFinalized) {
+                            const deferred = owner.deferredClose
+                            enqueue(
+                              finalizeSegment(
+                                owner,
+                                deferred.boundarySnapshot,
+                                deferred.prevFiles,
+                                deferred.finish,
+                                deferred.rawFinish,
+                              ),
+                            )
+                          }
+                        } else if (record) {
+                          // Steered RPC settled before its segment rolled over: keep usage and refusal on
+                          // the RPC record so its incoming segment (never A1) inherits them.
+                          if (response.usage) record.usage = addUsage(record.usage, response.usage)
+                          if (response.stopReason === "refusal") {
+                            record.refused = true
+                            orderReconcilable = false
+                            invalidateSession(peer.sessionId)
+                            selectedOwner.retireAfterTurn = true
+                          } else if (response.stopReason === "cancelled" && !signal.aborted) {
+                            finishTurn({ ok: false, error: new Error("ACP agent cancelled the turn") })
+                          }
+                        }
+                        return
+                      }
+                      if (steering) {
+                        settledCurrent = { ok: true, response }
+                        notifySteerWaiters()
+                        return
+                      }
+                      finishTurn({ ok: true, response })
+                    },
+                    (error) => {
+                      const record = rpcRecords.get(seq)
+                      if (record) record.settled = true
+                      record?.owner?.outstandingRpcs.delete(seq)
+                      if (seq !== rpcSeq) {
+                        finishTurn({ ok: false, error })
+                        return
+                      }
+                      if (steering) {
+                        settledCurrent = { ok: false, error }
+                        notifySteerWaiters()
+                        return
+                      }
+                      finishTurn({ ok: false, error })
+                    },
+                  )
+                }
+
+                const readSettled = (): typeof settledCurrent => settledCurrent
+                const releaseSteering = () => {
+                  steering = false
+                  const pending = readSettled()
+                  if (pending) {
+                    settledCurrent = undefined
+                    finishTurn(pending)
+                    return true
+                  }
+                  return false
+                }
+                const canDispatchSteer = () =>
+                  acceptingSteers &&
+                  !turnSettled &&
+                  !signal.aborted &&
+                  dispatched &&
+                  pendingPermissions.size === 0 &&
+                  peer.permissionPending?.() !== true &&
+                  readSettled() === undefined
+
+                const runSteer = async () => {
+                  if (steering) {
+                    steerQueued = true
+                    return
+                  }
+                  while (canDispatchSteer() && peer.steer && input.steer) {
+                    steerQueued = false
+                    steering = true
+                    const batchUnwrittenIDs: SessionMessage.ID[] = []
+                    const trackUnwritten = (id: SessionMessage.ID) => {
+                      if (!batchUnwrittenIDs.includes(id)) {
+                        batchUnwrittenIDs.push(id)
+                        unwrittenSteerIDs.push(id)
+                      }
+                    }
+                    const releaseUnwritten = () => {
+                      if (batchUnwrittenIDs.length === 0) return
+                      for (const id of batchUnwrittenIDs) {
+                        const idx = unwrittenSteerIDs.indexOf(id)
+                        if (idx >= 0) unwrittenSteerIDs.splice(idx, 1)
+                      }
+                      batchUnwrittenIDs.length = 0
+                    }
+                    try {
+                      const steered = await runEffect(
+                        input.steer(getLatestUsage, canDispatchSteer, (id) => trackUnwritten(id)),
+                        { signal: steerSignal },
+                      ).catch(() => undefined)
+                      if (!steered || steered.length === 0) {
+                        releaseUnwritten()
+                        if (releaseSteering()) return
+                        if (steerQueued) continue
+                        return
+                      }
+                      // Unconditionally recheck live eligibility (permissions, config, policy, and
+                      // occupancy) and capture a fresh pre-write snapshot owned by currentSegment.
+                      const steeredIDs = steered.map((message) => message.id)
+                      let candidateSnapshot: Snapshot.ID | undefined = segmentPreSteerSnapshot
+                      let candidateSnapshotOwner: Segment | undefined = candidateSnapshot ? currentSegment : undefined
+                      let candidateSnapshotActivity = candidateSnapshotOwner ? candidateSnapshotOwner.activityVersion : -1
+                      let snapshotRetries = 0
+                      let nextRpc: Promise<PromptResponse> | undefined
+                      let nextWritten: Promise<void> | undefined
+                      while (true) {
+                        if (pendingPermissions.size > 0 || peer.permissionPending?.() === true) {
+                          // Invalidate any pre-permission snapshot because A1's approved tool may edit
+                          // files and complete before P2 is written.
+                          candidateSnapshot = undefined
+                          candidateSnapshotOwner = undefined
+                          candidateSnapshotActivity = -1
+                          await waitPermissionFence()
+                        }
+                        const outcomeBeforeReval = readSettled()
+                        if (signal.aborted || turnSettled || outcomeBeforeReval) {
+                          releaseUnwritten()
+                          unsentSteer = steered
+                          steering = false
+                          settledCurrent = undefined
+                          finishTurn(outcomeBeforeReval ?? { ok: false, error: signal.reason })
+                          return
+                        }
+                        if (input.revalidateSteer) {
+                          const stillValid = await runEffect(input.revalidateSteer(getLatestUsage), {
+                            signal: steerSignal,
+                          }).catch(() => false)
+                          const outcomeAfterReval = readSettled()
+                          if (signal.aborted || turnSettled || outcomeAfterReval) {
+                            releaseUnwritten()
+                            unsentSteer = steered
+                            steering = false
+                            settledCurrent = undefined
+                            finishTurn(outcomeAfterReval ?? { ok: false, error: signal.reason })
+                            return
+                          }
+                          if (!stillValid) {
+                            releaseUnwritten()
+                            unsentSteer = steered
+                            acceptingSteers = false
+                            releaseSteering()
+                            return
+                          }
+                        }
+                        // Capture a fresh pre-write snapshot owned by the current segment and activity version.
+                        if (
+                          !segmentOverlappedSteer &&
+                          (!candidateSnapshot ||
+                            candidateSnapshotOwner !== currentSegment ||
+                            candidateSnapshotOwner.activityVersion !== candidateSnapshotActivity)
+                        ) {
+                          candidateSnapshot = undefined
+                          candidateSnapshotOwner = undefined
+                          candidateSnapshotActivity = -1
+                          if (!signal.aborted && !turnSettled) {
+                            const snapOwner = currentSegment
+                            const snapActivity = snapOwner.activityVersion
+                            const captured = await runEffect(snapshots.capture(), { signal: steerSignal }).catch(
+                              () => undefined,
+                            )
+                            if (
+                              captured &&
+                              snapOwner === currentSegment &&
+                              snapOwner.activityVersion === snapActivity
+                            ) {
+                              candidateSnapshot = captured
+                              candidateSnapshotOwner = snapOwner
+                              candidateSnapshotActivity = snapActivity
+                            }
+                          }
+                        }
+                        // Pre-check before touching KV so obvious aborts/fences/policy changes exit cleanly.
+                        const preCommitOutcome = readSettled()
+                        if (signal.aborted || turnSettled || preCommitOutcome) {
+                          releaseUnwritten()
+                          unsentSteer = steered
+                          steering = false
+                          settledCurrent = undefined
+                          finishTurn(preCommitOutcome ?? { ok: false, error: signal.reason })
+                          return
+                        }
+                        if (pendingPermissions.size > 0 || peer.permissionPending?.() === true) {
+                          candidateSnapshot = undefined
+                          candidateSnapshotOwner = undefined
+                          candidateSnapshotActivity = -1
+                          continue
+                        }
+                        if (
+                          configStale ||
+                          (input.steerUsageAllowed && !input.steerUsageAllowed(getLatestUsage())) ||
+                          (input.steerConfigAllowed && !input.steerConfigAllowed())
+                        ) {
+                          releaseUnwritten()
+                          unsentSteer = steered
+                          acceptingSteers = false
+                          releaseSteering()
+                          return
+                        }
+                        const dispatchSync = ():
+                          | "dispatched"
+                          | "retry"
+                          | "ineligible"
+                          | "aborted"
+                          | "settled-carry"
+                          | "settled-fail" => {
+                          if (signal.aborted || turnSettled) return "aborted"
+                          const finalOutcome = readSettled()
+                          if (finalOutcome) {
+                            return finalOutcome.ok &&
+                              finalOutcome.response.stopReason !== "refusal" &&
+                              finalOutcome.response.stopReason !== "cancelled"
+                              ? "settled-carry"
+                              : "settled-fail"
+                          }
+                          if (pendingPermissions.size > 0 || peer.permissionPending?.() === true) return "retry"
+                          if (
+                            configStale ||
+                            (input.steerUsageAllowed && !input.steerUsageAllowed(getLatestUsage())) ||
+                            (input.steerConfigAllowed && !input.steerConfigAllowed())
+                          )
+                            return "ineligible"
+                          if (
+                            !segmentOverlappedSteer &&
+                            (!candidateSnapshot ||
+                              candidateSnapshotOwner !== currentSegment ||
+                              candidateSnapshotOwner.activityVersion !== candidateSnapshotActivity)
+                          ) {
+                            if (snapshotRetries < 3) {
+                              snapshotRetries += 1
+                              return "retry"
+                            }
+                            segmentOverlappedSteer = true
+                          }
+                          const steerPrompt = content([], steered, input.model, peer.image, {
+                            backendID: input.backend.id,
+                            agent: { id: input.agent, instructions: input.agentInstructions, system: input.agentSystem },
+                            commands: selectedOwner.commands(),
+                          })
+                          if (trace) {
+                            trace("prompt.steer", {
+                              messageIDs: steerPrompt.userMessageIDs.map(traceID),
+                              currentTextBlocks: steerPrompt.blocks.filter((part) => part.type === "text").length,
+                            })
+                          }
+                          if (!segmentOverlappedSteer && candidateSnapshot && candidateSnapshotOwner === currentSegment) {
+                            segmentPreSteerSnapshot ??= candidateSnapshot
+                          }
+                          for (const message of steered) {
+                            expectedEntries.push({ id: message.id, hash: fingerprint([message]) })
+                          }
+                          for (const id of steeredIDs) dispatchedSteerIDs.push(id)
+                          steeredThisRun = true
+                          steeredThisRunOuter = true
+                          if (
+                            currentSegment.output?.hasUnsettledTools() === true ||
+                            currentSegment.activeBridgeCalls.size > 0
+                          ) {
+                            segmentOverlappedSteer = true
+                          }
+                          for (const id of steeredIDs) trackUnwritten(id)
+                          const written = Promise.withResolvers<void>()
+                          const nextSeq = ++rpcSeq
+                          const record: RpcRecord = {
+                            seq: nextSeq,
+                            owner: undefined,
+                            settled: false,
+                            written: false,
+                          }
+                          rpcRecords.set(nextSeq, record)
+                          unclaimedSteerRpcs.push(nextSeq)
+                          nextRpc = peer.steer!(steerPrompt.blocks, () => {
+                            record.written = true
+                            releaseUnwritten()
+                            void runSerialized(() => {
+                              armSteerAttribution(steeredIDs)
+                            })
+                            written.resolve()
+                            trace?.("prompt.steer.written")
+                          })
+                          nextWritten = written.promise
+                          watchRpc(nextSeq, nextRpc)
+                          return "dispatched"
+                        }
+                        const commitEffect = input.commitSteerDispatch
+                          ? input.commitSteerDispatch(steeredIDs, getLatestUsage, dispatchSync)
+                          : Effect.uninterruptible(
+                              Effect.gen(function* () {
+                                yield* markDispatchingSteer(kv, unsentKey, steeredIDs, {
+                                  agent: input.agent,
+                                  model: input.model,
+                                  backendID: input.backend.id,
+                                })
+                                const outcome = yield* Effect.sync(dispatchSync)
+                                if (outcome !== "dispatched") {
+                                  yield* db
+                                    .transaction(() => restorePendingSteer(kv, unsentKey, steeredIDs), {
+                                      behavior: "immediate",
+                                    })
+                                    .pipe(Effect.ignore)
+                                }
+                                return outcome
+                              }),
+                            )
+                        const dispatchOutcome = await runEffect(commitEffect)
+                        if (dispatchOutcome === "dispatched") break
+                        if (dispatchOutcome === "retry") {
+                          candidateSnapshot = undefined
+                          candidateSnapshotOwner = undefined
+                          candidateSnapshotActivity = -1
+                          continue
+                        }
+                        if (dispatchOutcome === "ineligible") {
+                          releaseUnwritten()
+                          unsentSteer = steered
+                          acceptingSteers = false
+                          releaseSteering()
+                          return
+                        }
+                        // aborted | settled-carry | settled-fail
+                        releaseUnwritten()
+                        unsentSteer = steered
+                        const finalOutcome = readSettled()
+                        steering = false
+                        settledCurrent = undefined
+                        finishTurn(finalOutcome ?? { ok: false, error: signal.reason })
+                        return
+                      }
+                      if (nextRpc && nextWritten) {
+                        await Promise.race([
+                          nextWritten,
+                          nextRpc.then(
+                            () => {},
+                            () => {},
+                          ),
+                          new Promise<void>((resolve) =>
+                            steerSignal.addEventListener("abort", () => resolve(), { once: true }),
+                          ),
+                        ])
+                      }
+                      if (releaseSteering()) return
+                    } catch (error) {
+                      releaseUnwritten()
+                      steering = false
+                      finishTurn({ ok: false, error })
+                      return
+                    }
+                    if (!steerQueued) return
+                  }
+                }
+
+                scheduleSteer = () => {
+                  if (!acceptingSteers || turnSettled || signal.aborted) return
+                  if (steering) {
+                    steerQueued = true
+                    return
+                  }
+                  const run = runSteer().finally(() => {
+                    if (activeSteer === run) activeSteer = undefined
+                  })
+                  activeSteer = run
+                }
+
+                const steerSubFiber =
+                  acceptingSteers
+                    ? await runEffect(
+                        bus
+                          .subscribe([
+                            SessionEvent.InboxEnqueued,
+                            SessionEvent.InboxDeliveryChanged,
+                            SessionEvent.InboxCancelled,
+                          ])
+                          .pipe(
+                            Stream.runForEach((event) =>
+                              event.data.sessionID === input.sessionID
+                                ? Effect.sync(() => scheduleSteer())
+                                : Effect.void,
+                            ),
+                            Effect.forkIn(fragmentScope, { startImmediately: true }),
+                          ),
+                      )
+                    : undefined
+
+                const onAbortTurn = () => {
+                  acceptingSteers = false
+                  finishTurn({ ok: false, error: signal.reason })
+                }
+                signal.addEventListener("abort", onAbortTurn, { once: true })
+
                 try {
                   signal.throwIfAborted()
                   const offered = selectedOwner.bridge && peer.mcpServers.includes(selectedOwner.bridge.name)
@@ -653,7 +1868,27 @@ export const make = Effect.gen(function* () {
                   })
                   const runtimeHash = fingerprint([runtime])
                   const priorRuntimeHash = offset === 0 ? undefined : saved?.value.runtimeInstructions
-                  const prompt = content(input.prior.slice(offset), input.current, input.model, peer.image, {
+                  let effectivePrior = input.prior
+                  if (offset === 0 && input.prior.length > 0 && input.current.length > 0) {
+                    const latest = transcript(await runEffect(store.context(input.sessionID, "local")))
+                    const currentStart = latest.findIndex((message) => message.id === input.current[0]!.id)
+                    if (currentStart >= 0) {
+                      const refreshed = latest.slice(0, currentStart)
+                      if (
+                        refreshed.length === input.prior.length &&
+                        refreshed.every((message, index) => message.id === input.prior[index]!.id)
+                      ) {
+                        effectivePrior = refreshed
+                        for (let index = 0; index < refreshed.length; index++) {
+                          expectedEntries[index] = {
+                            id: refreshed[index]!.id,
+                            hash: fingerprint([refreshed[index]!]),
+                          }
+                        }
+                      }
+                    }
+                  }
+                  const prompt = content(effectivePrior.slice(offset), input.current, input.model, peer.image, {
                     backendID: input.backend.id,
                     runtimeInstructions: runtimeHash !== priorRuntimeHash ? runtime : undefined,
                     instructions: offset === 0 ? input.instructions : undefined,
@@ -670,39 +1905,125 @@ export const make = Effect.gen(function* () {
                       imageBlocks: current.filter((part) => part.type === "image").length,
                     })
                   }
-                  const response = await peer
-                    .prompt(prompt.blocks, () => {
-                      dispatched = true
-                      trace?.("prompt.written")
-                    })
-                    .finally(() => selectedOwner.bridge?.unbind())
+                  const initialRpc = peer.prompt(prompt.blocks, () => {
+                    dispatched = true
+                    trace?.("prompt.written")
+                    scheduleSteer()
+                  })
+                  watchRpc(rpcSeq, initialRpc)
+                  const response = await turnDone.promise
                   trace?.("peer.response", {
                     stopReason: stopReasons.has(response.stopReason) ? response.stopReason : "unknown",
                     usageReported: response.usage != null,
                   })
-                  signal.throwIfAborted()
-                  if (response.stopReason === "cancelled") throw new Error("ACP agent cancelled the turn")
-                  turn.end()
-                  await writes.drain()
-                  return {
-                    peer,
-                    response,
-                    usageUpdate,
-                    mcpInstructions: recordedMcp,
-                    runtimeInstructions: prompt.runtimeInstructionsSent ? runtimeHash : priorRuntimeHash,
-                  }
-                } finally {
-                  stopListening()
+                  // Stop steers, unbind the MCP bridge, and cancel dangling permissions immediately
+                  // at final RPC settlement — before draining slow projection writes.
+                  acceptingSteers = false
+                  steerLifetime.abort()
                   selectedOwner.bridge?.unbind()
+                  permissionLifetime.abort()
                   selectedOwner.client.requestPermission = cancelled
                   selectedOwner.client.sessionUpdate = () => {}
-                  turn.end()
-                  permissionLifetime.abort()
+                  signal.throwIfAborted()
+                  if (response.stopReason === "cancelled") throw new Error("ACP agent cancelled the turn")
                   await Promise.allSettled(pendingPermissions)
-                  selectedOwner.idle = setTimeout(
-                    () => void remove(input.sessionID, selectedOwner).catch(() => {}),
-                    IDLE_MS,
-                  ).unref()
+                  await eventChain
+                  // Attach any remaining unclaimed steered RPCs (coalesced or untagged) to the final segment.
+                  while (unclaimedSteerRpcs.length > 0) {
+                    const seq = unclaimedSteerRpcs.shift()!
+                    const record = rpcRecords.get(seq)
+                    if (!record) continue
+                    record.owner = currentSegment
+                    if (!record.settled) currentSegment.outstandingRpcs.add(seq)
+                    if (seq !== rpcSeq) {
+                      if (record.usage) {
+                        currentSegment.rpcUsage = addUsage(currentSegment.rpcUsage, record.usage)
+                        record.usage = undefined
+                      }
+                      if (record.refused) currentSegment.refused = true
+                    }
+                  }
+                  for (const segment of openSegments) {
+                    if (segment.hasLateOutput) segment.output?.end()
+                    if (segment !== currentSegment && segment.deferredClose && !segment.usageFinalized) {
+                      const deferred = segment.deferredClose
+                      enqueue(
+                        finalizeSegment(
+                          segment,
+                          deferred.boundarySnapshot,
+                          deferred.prevFiles,
+                          deferred.finish,
+                          deferred.rawFinish,
+                        ),
+                      )
+                    }
+                  }
+                  currentSegment.output?.end()
+                  await drainWrites()
+                  const finalUsage = addUsage(currentSegment.rpcUsage, response.usage)
+                  currentSegment.rpcUsage = undefined
+                  currentSegment.usageFinalized = true
+                  return {
+                    peer,
+                    owner: selectedOwner,
+                    effectivePrior,
+                    response,
+                    usage: finalUsage,
+                    usageUpdate: latestUsageUpdate,
+                    segmentUsageUpdate: currentSegment.usageUpdate,
+                    mcpInstructions: recordedMcp,
+                    runtimeInstructions: prompt.runtimeInstructionsSent ? runtimeHash : priorRuntimeHash,
+                    steeredThisRun,
+                    steeredSinceSegmentStart,
+                    orderReconcilable,
+                    steeredIDsSinceLastRollover: [...steeredIDsSinceLastRollover],
+                  }
+                } finally {
+                  acceptingSteers = false
+                  turnSettled = true
+                  steerLifetime.abort()
+                  notifySteerWaiters()
+                  if (activeSteer) await activeSteer.catch(() => {})
+                  signal.removeEventListener("abort", onAbortTurn)
+                  stopPermissionFence?.()
+                  if (steerSubFiber) await runEffect(Fiber.interrupt(steerSubFiber)).catch(() => {})
+                  stopListening()
+                  selectedOwner.bridge?.unbind()
+                  permissionLifetime.abort()
+                  selectedOwner.client.requestPermission = cancelled
+                  selectedOwner.client.sessionUpdate = () => {}
+                  for (const notify of [...permissionFenceWaiters]) notify()
+                  permissionFenceWaiters.clear()
+                  await Promise.allSettled(pendingPermissions)
+                  await eventChain.catch(() => {})
+                  for (const segment of openSegments) {
+                    if (!segment.ended) segment.output?.end()
+                    if (segment !== currentSegment && segment.deferredClose && !segment.usageFinalized) {
+                      const deferred = segment.deferredClose
+                      enqueue(
+                        finalizeSegment(
+                          segment,
+                          deferred.boundarySnapshot,
+                          deferred.prevFiles,
+                          deferred.finish,
+                          deferred.rawFinish,
+                        ),
+                      )
+                    }
+                  }
+                }
+                } finally {
+                  unlistenCommitted?.()
+                  if (unlistenConfig) await runEffect(unlistenConfig).catch(() => {})
+                  selectedOwner.activeTurns = Math.max(0, selectedOwner.activeTurns - 1)
+                  if (selectedOwner.activeTurns === 0 && selectedOwner.retireAfterTurn) {
+                    void remove(input.sessionID, selectedOwner).catch(() => {})
+                  } else if (selectedOwner.activeTurns === 0 && !selectedOwner.closed) {
+                    selectedOwner.idle = setTimeout(
+                      () => void remove(input.sessionID, selectedOwner).catch(() => {}),
+                      IDLE_MS,
+                    ).unref()
+                  }
                 }
               })()
               return task.catch((cause) => {
@@ -718,103 +2039,331 @@ export const make = Effect.gen(function* () {
           yield* Effect.promise(async () => {
             await task?.catch(() => {})
             await remove(input.sessionID)
-            await writes.drain().catch(() => {})
+            await drainWrites().catch(() => {})
           })
         }
-        yield* publisher.flush()
-        if (Exit.isSuccess(result) || produced) yield* publisher.streamed()
+        for (const segment of openSegments) {
+          if (segment.hasLateOutput) yield* segment.publisher.flush()
+        }
+        yield* currentSegment.publisher.flush()
+        if (Exit.isSuccess(result) || currentSegment.produced) yield* currentSegment.publisher.streamed()
         const end = yield* snapshots.capture()
-        const files =
-          start && end
-            ? start === end
-              ? []
-              : yield* snapshots.files({ from: start, to: end }).pipe(Effect.orElseSucceed(() => undefined))
-            : undefined
+        const files = yield* snapshotDiff(currentSegment.startSnapshot, end)
+        const persistedHandoff = yield* loadSteerHandoff(kv, unsentKey)
+        const currentInputIDs = new Set(currentInputIDsList)
+        const filteredPersisted = persistedHandoff.pending.filter((id) => !currentInputIDs.has(id))
+        const resolvedUnsentIDs =
+          unsentSteer && unsentSteer.length > 0
+            ? unsentSteer.map((message) => message.id)
+            : filteredPersisted.length > 0
+              ? filteredPersisted
+              : undefined
+        const clearDispatchedCommit =
+          dispatchedSteerIDs.length > 0 ? () => clearDispatchingSteer(kv, unsentKey, dispatchedSteerIDs) : undefined
+        const clearHandoffCommit = (clearPending: boolean) => {
+          const hasDispatched = dispatchedSteerIDs.length > 0
+          const hasPending = clearPending && resolvedUnsentIDs !== undefined && resolvedUnsentIDs.length > 0
+          if (!hasDispatched && !hasPending) return undefined
+          return () =>
+            Effect.gen(function* () {
+              if (hasDispatched) yield* clearDispatchingSteer(kv, unsentKey, dispatchedSteerIDs)
+              if (hasPending) yield* clearPendingSteer(kv, unsentKey, resolvedUnsentIDs)
+            })
+        }
+        const unsentFailureEvents = (aborted: boolean, detail: string) =>
+          Effect.gen(function* () {
+            if (!resolvedUnsentIDs || resolvedUnsentIDs.length === 0) return [] as const
+            const unsentID = SessionMessage.ID.create()
+            const unsentStarted = yield* Clock.currentTimeMillis
+            const unsentError = aborted
+              ? ({ type: "aborted", message: detail } as const)
+              : ({ type: "unknown", message: detail } as const)
+            return [
+              [
+                SessionEvent.Step.Started,
+                {
+                  sessionID: input.sessionID,
+                  agent: input.agent,
+                  model: input.model,
+                  assistantMessageID: unsentID,
+                  snapshot: end,
+                  started: unsentStarted,
+                },
+                { metadata: { acpBackend: input.backend.id } },
+              ] as const,
+              [
+                SessionEvent.Step.Failed,
+                {
+                  sessionID: input.sessionID,
+                  assistantMessageID: unsentID,
+                  error: unsentError,
+                  native: { acpBackend: input.backend.id },
+                  snapshot: end,
+                  files: [],
+                },
+                { commit: () => clearPendingSteer(kv, unsentKey, resolvedUnsentIDs) },
+              ] as const,
+            ] as const
+          })
+        const combineFileBoundary = (unattributed: readonly string[]) => {
+          const hasUnattributed = unattributed.length > 0
+          const runStartID = currentSegment.ambiguousRunStartMessageID
+          if (!hasUnattributed && !runStartID) return undefined
+          return {
+            ambiguous: true as const,
+            ...(runStartID ? { runStartMessageID: runStartID } : {}),
+            ...(hasUnattributed ? { unattributedSteers: [...unattributed] } : {}),
+          }
+        }
+        const failureFileBoundary = combineFileBoundary(
+          steeredThisRunOuter && steeredSinceSegmentStartOuter ? steeredIDsSinceLastRolloverOuter : [],
+        )
         if (Exit.isFailure(result)) {
           const aborted = Exit.hasInterrupts(result)
           const error = aborted
             ? ({ type: "aborted", message: "ACP turn interrupted" } as const)
             : ({ type: "unknown", message: `${input.backend.name}: ${causeMessage(result.cause)}` } as const)
-          yield* publisher.failUnsettledTools(error)
-          yield* publisher.failAssistant(error)
-          yield* publisher.publishStepFailure({ native: { acpBackend: input.backend.id }, snapshot: end, files })
+          const unsentDetail = aborted
+            ? "Mid-turn steer was not sent because the turn was interrupted"
+            : `Mid-turn steer was not sent because the active ACP turn failed: ${error.message}`
+          if (!currentSegment.ended) {
+            yield* currentSegment.publisher.failUnsettledTools(error)
+            yield* currentSegment.publisher.failAssistant(error)
+          }
+          const unsentEvents = yield* unsentFailureEvents(aborted, unsentDetail)
+          const primaryEvent = !currentSegment.ended
+            ? ([
+                SessionEvent.Step.Failed,
+                {
+                  sessionID: input.sessionID,
+                  assistantMessageID: currentSegment.assistantMessageID,
+                  error,
+                  native: {
+                    acpBackend: input.backend.id,
+                    ...(failureFileBoundary ? { acpFileBoundary: failureFileBoundary } : {}),
+                  },
+                  snapshot: end,
+                  files,
+                },
+                clearDispatchedCommit ? { commit: clearDispatchedCommit } : undefined,
+              ] as const)
+            : undefined
+          // Commit the active turn's failure and any unsent steer disposition + KV retirement atomically.
+          if (primaryEvent && unsentEvents.length === 2) {
+            yield* bus.publishAll([primaryEvent, unsentEvents[0], unsentEvents[1]])
+          } else if (primaryEvent) {
+            yield* bus.publishAll([primaryEvent])
+          } else if (unsentEvents.length === 2) {
+            const combined = clearHandoffCommit(true)
+            yield* bus.publishAll([
+              unsentEvents[0],
+              [unsentEvents[1][0], unsentEvents[1][1], combined ? { commit: combined } : unsentEvents[1][2]],
+            ])
+          } else if (clearDispatchedCommit) {
+            yield* clearDispatchedCommit()
+          }
           if (aborted) return yield* Effect.interrupt
           return yield* new StepFailedError({ error })
         }
         const {
           peer,
+          owner: completedOwner,
+          effectivePrior,
           response,
+          usage,
           usageUpdate,
+          segmentUsageUpdate,
           mcpInstructions: recordedMcp,
           runtimeInstructions: recordedRuntime,
+          steeredThisRun: didSteer,
+          steeredSinceSegmentStart: finalSteeredWithoutRollover,
+          orderReconcilable: finalOrderReconcilable,
+          steeredIDsSinceLastRollover: unattributedSteers,
         } = result.value
-        yield* publisher.failUnsettledTools({
+        yield* currentSegment.publisher.failUnsettledTools({
           type: "tool.result-missing",
           message: "ACP tool returned no terminal update",
         })
         if (usageUpdate && usageUpdate.size > 0 && input.onContextLimit) yield* input.onContextLimit(usageUpdate.size)
-        const usage = response.usage
-        const tokens = contextTokens(usage, usageUpdate)
-        if (response.stopReason === "refusal") {
-          yield* Effect.promise(() => remove(input.sessionID))
-          const error = contentFilterError(`${input.backend.name} refused the response`, undefined)
-          yield* publisher.failAssistant(error)
-          yield* bus.publish(SessionEvent.Step.Failed, {
-            sessionID: input.sessionID,
-            assistantMessageID,
-            error,
-            finish: "content-filter",
-            rawFinish: response.stopReason,
-            native: {
-              acpBackend: input.backend.id,
-              usageReported: usage != null || usageUpdate != null,
-            },
-            cost: Money.USD.zero,
-            tokens,
-            snapshot: end,
-            files,
+        // Fall back to cumulative occupancy ONLY on the initial segment once ALL RPCs targeting it
+        // have settled without reporting usage; never double-count occupancy against a pending late RPC.
+        const useFinalOccupancyFallback =
+          currentSegment === initialSegment &&
+          currentSegment.outstandingRpcs.size === 0 &&
+          !usage &&
+          segmentUsageUpdate != null
+        const tokens = usage
+          ? contextTokens(usage, segmentUsageUpdate)
+          : useFinalOccupancyFallback
+            ? contextTokens(undefined, segmentUsageUpdate)
+            : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+        const fileBoundary = combineFileBoundary(
+          didSteer && finalSteeredWithoutRollover ? unattributedSteers : [],
+        )
+        const publishFinalRefusal = () =>
+          Effect.gen(function* () {
+            currentSegment.refused = true
+            currentSegment.provisionalTerminal = false
+            invalidateSession(peer.sessionId)
+            completedOwner.retireAfterTurn = true
+            if (completedOwner.activeTurns === 0) {
+              yield* Effect.promise(() => remove(input.sessionID, completedOwner))
+            }
+            const error = contentFilterError(`${input.backend.name} refused the response`, undefined)
+            yield* currentSegment.publisher.failAssistant(error)
+            const refusalEvent = [
+              SessionEvent.Step.Failed,
+              {
+                sessionID: input.sessionID,
+                assistantMessageID: currentSegment.assistantMessageID,
+                error,
+                finish: "content-filter" as const,
+                rawFinish: response.stopReason === "refusal" ? response.stopReason : "refusal",
+                native: {
+                  acpBackend: input.backend.id,
+                  usageReported: usage != null || useFinalOccupancyFallback,
+                  ...(fileBoundary ? { acpFileBoundary: fileBoundary } : {}),
+                },
+                cost: Money.USD.zero,
+                tokens,
+                snapshot: end,
+                files,
+              },
+              {
+                commit: () =>
+                  Effect.gen(function* () {
+                    if (clearDispatchedCommit) yield* clearDispatchedCommit()
+                    currentSegment.terminalPublished = true
+                  }),
+              },
+            ] as const
+            const unsentEvents = yield* unsentFailureEvents(
+              false,
+              `Mid-turn steer was not sent because ${input.backend.name} refused the response`,
+            )
+            // Commit P1's refusal, U2's explicit "not sent" disposition, and KV retirement in one transaction.
+            if (unsentEvents.length === 2) {
+              yield* bus.publishAll([refusalEvent, unsentEvents[0], unsentEvents[1]])
+            } else {
+              yield* bus.publishAll([refusalEvent])
+            }
+            return yield* new StepFailedError({ error })
           })
-          return yield* new StepFailedError({ error })
+        if (response.stopReason === "refusal" || currentSegment.refused) {
+          return yield* publishFinalRefusal()
         }
-        yield* kv.set(key, {
-          sessionId: peer.sessionId,
-          cursor: assistantMessageID,
-          ...(input.account?.key ? { accountKey: input.account.key } : {}),
-        })
-        const recorded = (yield* store.message(assistantMessageID))?.message
-        yield* bus.publish(SessionEvent.Step.Ended, {
-          sessionID: input.sessionID,
-          assistantMessageID,
-          finish: response.stopReason === "end_turn" ? "stop" : "length",
-          rawFinish: response.stopReason,
-          native: {
-            acpBackend: input.backend.id,
-            acp:
-              recorded?.type === "assistant"
-                ? {
-                    sessionId: peer.sessionId,
-                    openCodeSessionID: input.sessionID,
-                    legacy: peer.legacy ?? false,
-                    cwd: input.cwd,
-                    cursor: assistantMessageID,
-                    prefix: fingerprint([...input.prior, ...input.current]),
-                    reply: fingerprint(recorded.content),
-                    ...(recordedMcp === undefined ? {} : { mcpInstructions: recordedMcp }),
-                    ...(recordedRuntime === undefined ? {} : { runtimeInstructions: recordedRuntime }),
-                    ...(input.account?.key ? { accountKey: input.account.key } : {}),
-                    agentMode: peer.selectAgent !== undefined,
-                    ...(usageUpdate ? { contextSize: usageUpdate.size, contextUsed: usageUpdate.used } : {}),
+        let recorded: SessionMessage.Info | undefined
+        let checkpointPrefix: string | undefined
+        if (didSteer) {
+          const unsentIDs = new Set(resolvedUnsentIDs ?? [])
+          const settledMessages = transcript(yield* store.context(input.sessionID, "local")).filter(
+            (message) => !unsentIDs.has(message.id),
+          )
+          const settledLast = settledMessages.at(-1)
+          const prefixMessages = settledMessages.slice(0, -1)
+          const expectedPrefix = expectedEntries.slice(0, -1)
+          const matchesExpectedPrefix =
+            finalOrderReconcilable &&
+            !finalSteeredWithoutRollover &&
+            settledLast?.type === "assistant" &&
+            settledLast.id === currentSegment.assistantMessageID &&
+            expectedEntries.at(-1)?.id === currentSegment.assistantMessageID &&
+            prefixMessages.length === expectedPrefix.length &&
+            expectedPrefix.every((entry, index) => {
+              const actual = prefixMessages[index]
+              if (!actual || actual.id !== entry.id) return false
+              const expectedHash = "hash" in entry ? entry.hash : entry.segment.finalHash
+              return expectedHash !== undefined && fingerprint([actual]) === expectedHash
+            })
+          if (matchesExpectedPrefix && settledLast?.type === "assistant") {
+            recorded = settledLast
+            checkpointPrefix = fingerprint(prefixMessages)
+          }
+        } else {
+          recorded = (yield* store.message(currentSegment.assistantMessageID))?.message
+          checkpointPrefix = fingerprint([...effectivePrior, ...input.current])
+        }
+        if (currentSegment.refused) {
+          return yield* publishFinalRefusal()
+        }
+        const canCheckpoint =
+          !completedOwner.retireAfterTurn &&
+          !invalidatedSessions.has(peer.sessionId) &&
+          recorded?.type === "assistant" &&
+          checkpointPrefix !== undefined
+        const endedOrRefused = yield* bus
+          .publish(
+            SessionEvent.Step.Ended,
+            {
+              sessionID: input.sessionID,
+              assistantMessageID: currentSegment.assistantMessageID,
+              finish: response.stopReason === "end_turn" ? "stop" : "length",
+              rawFinish: response.stopReason,
+              native: {
+                acpBackend: input.backend.id,
+                ...(fileBoundary ? { acpFileBoundary: fileBoundary } : {}),
+                acp:
+                  canCheckpoint && recorded?.type === "assistant" && checkpointPrefix !== undefined
+                    ? {
+                        sessionId: peer.sessionId,
+                        openCodeSessionID: input.sessionID,
+                        legacy: peer.legacy ?? false,
+                        cwd: input.cwd,
+                        cursor: currentSegment.assistantMessageID,
+                        prefix: checkpointPrefix,
+                        reply: fingerprint(recorded.content),
+                        ...(recordedMcp === undefined ? {} : { mcpInstructions: recordedMcp }),
+                        ...(recordedRuntime === undefined ? {} : { runtimeInstructions: recordedRuntime }),
+                        ...(input.account?.key ? { accountKey: input.account.key } : {}),
+                        agentMode: peer.selectAgent !== undefined,
+                        ...(usageUpdate ? { contextSize: usageUpdate.size, contextUsed: usageUpdate.used } : {}),
+                      }
+                    : usageUpdate
+                      ? { contextSize: usageUpdate.size, contextUsed: usageUpdate.used }
+                      : undefined,
+                // The existing terminal schema requires accounting counters. A peer that reports no
+                // usage contributes nothing to accounting; the native marker distinguishes unknown.
+                usageReported: usage != null || useFinalOccupancyFallback,
+              },
+              cost: Money.USD.zero,
+              tokens,
+              snapshot: end,
+              files,
+            },
+            {
+              commit: () =>
+                Effect.gen(function* () {
+                  if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
+                  if (canCheckpoint && !completedOwner.retireAfterTurn && !invalidatedSessions.has(peer.sessionId)) {
+                    yield* kv.set(key, {
+                      sessionId: peer.sessionId,
+                      cursor: currentSegment.assistantMessageID,
+                      ...(input.account?.key ? { accountKey: input.account.key } : {}),
+                    })
                   }
-                : undefined,
-            // The existing terminal schema requires accounting counters. A peer that reports no
-            // usage contributes nothing to accounting; the native marker distinguishes unknown.
-            usageReported: usage != null || usageUpdate != null,
-          },
-          cost: Money.USD.zero,
-          tokens,
-          snapshot: end,
-          files,
-        })
+                  if (clearDispatchedCommit) yield* clearDispatchedCommit()
+                  if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
+                  if (canCheckpoint && (completedOwner.retireAfterTurn || invalidatedSessions.has(peer.sessionId))) {
+                    yield* kv.set(key, { sessionId: "", cursor: "" })
+                    if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
+                  }
+                  currentSegment.terminalPublished = true
+                  if (currentSegment.outstandingRpcs.size > 0) currentSegment.provisionalTerminal = true
+                }),
+            },
+          )
+          .pipe(
+            Effect.as("ended" as const),
+            Effect.catchTag("SessionAcpTurn.LateRefusalDuringEnd", () => Effect.succeed("refused" as const)),
+          )
+        if (endedOrRefused === "refused") {
+          return yield* publishFinalRefusal()
+        }
+        if (!canCheckpoint && didSteer) {
+          if (completedOwner.activeTurns > 0) completedOwner.retireAfterTurn = true
+          else yield* Effect.promise(() => remove(input.sessionID, completedOwner))
+        }
+        return resolvedUnsentIDs && resolvedUnsentIDs.length > 0 ? { unsentSteer: resolvedUnsentIDs } : undefined
       }),
     )
   }, Effect.scoped)
@@ -882,23 +2431,24 @@ export const make = Effect.gen(function* () {
                   saved,
                   signal,
                 })
-                const peer = owner.peer
-                let summary = ""
-                owner.client.requestPermission = cancelled
-                owner.client.sessionUpdate = ({ sessionId, update }) => {
-                  if (signal.aborted || sessionId !== peer.sessionId) return
-                  if (update.sessionUpdate !== "agent_message_chunk") return
-                  if (update.content.type !== "text" || !update.content.text) return
-                  summary += update.content.text
-                  enqueue(
-                    bus.publish(SessionEvent.Compaction.Delta, {
-                      sessionID: input.sessionID,
-                      text: update.content.text,
-                    }),
-                  )
-                }
-                const stopListening = cancelOnAbort(peer, signal)
+                let stopListening: (() => void) | undefined
                 try {
+                  const peer = owner.peer
+                  let summary = ""
+                  owner.client.requestPermission = cancelled
+                  owner.client.sessionUpdate = ({ sessionId, update }) => {
+                    if (signal.aborted || sessionId !== peer.sessionId) return
+                    if (update.sessionUpdate !== "agent_message_chunk") return
+                    if (update.content.type !== "text" || !update.content.text) return
+                    summary += update.content.text
+                    enqueue(
+                      bus.publish(SessionEvent.Compaction.Delta, {
+                        sessionID: input.sessionID,
+                        text: update.content.text,
+                      }),
+                    )
+                  }
+                  stopListening = cancelOnAbort(peer, signal)
                   signal.throwIfAborted()
                   const priorBlocks = content(history.slice(offset), [], input.model, false, {
                     backendID: input.backend.id,
@@ -916,8 +2466,9 @@ export const make = Effect.gen(function* () {
                   if (error) throw new Error(error)
                   return { text: summary.trim(), response }
                 } finally {
-                  stopListening()
+                  stopListening?.()
                   owner.client.sessionUpdate = () => {}
+                  owner.activeTurns = Math.max(0, owner.activeTurns - 1)
                 }
               })()
               return task.catch((cause) => {

@@ -256,6 +256,77 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
           // Split parents' envelopes carry no content, so only unsplit parents' inline media moves here.
           data: media ? yield* SessionBlob.externalizeRow(db, row.data) : row.data,
         }
+        if (row.type === "assistant") {
+          const rawNative =
+            "native" in copy.data && copy.data.native && typeof copy.data.native === "object"
+              ? (copy.data.native as Record<string, unknown>)
+              : undefined
+          const rawMeta =
+            "metadata" in copy.data && copy.data.metadata && typeof copy.data.metadata === "object"
+              ? (copy.data.metadata as Record<string, unknown>)
+              : undefined
+          const hasNativeBoundary = Boolean(
+            rawNative && "acpFileBoundary" in rawNative && rawNative.acpFileBoundary && typeof rawNative.acpFileBoundary === "object",
+          )
+          const hasMetaBoundary = Boolean(
+            rawMeta && "acpFileBoundary" in rawMeta && rawMeta.acpFileBoundary && typeof rawMeta.acpFileBoundary === "object",
+          )
+          if (hasNativeBoundary || hasMetaBoundary) {
+            const remapID = (id: unknown) =>
+              Schema.is(SessionMessage.ID)(id)
+                ? db
+                    .select({ seq: SessionMessageTable.seq })
+                    .from(SessionMessageTable)
+                    .where(and(eq(SessionMessageTable.session_id, event.data.parentID), eq(SessionMessageTable.id, id)))
+                    .get()
+                    .pipe(
+                      Effect.map((found) => (found ? forkedID(found.seq) : undefined)),
+                      Effect.orDie,
+                    )
+                : Effect.succeed(undefined)
+            const remapBoundary = (raw: unknown) =>
+              Effect.gen(function* () {
+                const boundary = raw as {
+                  readonly ambiguous?: unknown
+                  readonly runStartMessageID?: unknown
+                  readonly unattributedSteers?: unknown
+                }
+                const remappedStart = yield* remapID(boundary.runStartMessageID)
+                const remappedSteers = Array.isArray(boundary.unattributedSteers)
+                  ? (yield* Effect.forEach(boundary.unattributedSteers, (id) => remapID(id))).filter(
+                      (id): id is SessionMessage.ID => id !== undefined,
+                    )
+                  : undefined
+                return {
+                  ...boundary,
+                  ...(remappedStart !== undefined ? { runStartMessageID: remappedStart } : {}),
+                  ...(remappedSteers !== undefined ? { unattributedSteers: remappedSteers } : {}),
+                }
+              })
+            const nextNative =
+              hasNativeBoundary && rawNative
+                ? {
+                    ...rawNative,
+                    acpFileBoundary: yield* remapBoundary(rawNative.acpFileBoundary),
+                  }
+                : undefined
+            const nextMeta =
+              hasMetaBoundary && rawMeta
+                ? {
+                    ...rawMeta,
+                    acpFileBoundary: yield* remapBoundary(rawMeta.acpFileBoundary),
+                  }
+                : undefined
+            return {
+              ...copy,
+              data: {
+                ...copy.data,
+                ...(nextNative !== undefined ? { native: nextNative } : {}),
+                ...(nextMeta !== undefined ? { metadata: nextMeta } : {}),
+              },
+            }
+          }
+        }
         // A fork owns neither the original session's subagents nor its background jobs, and a summary
         // references the first message it kept, which the fork copied under a new ID.
         if (row.type !== "compaction" || !row.data.metadata) return copy

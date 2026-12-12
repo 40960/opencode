@@ -43,24 +43,39 @@ export const read = Effect.fn("SessionCwd.read")(function* (db: Database.Interfa
   return readStored(row?.metadata).cwd
 })
 
+const revisions = new Map<string, number>()
+
+export const revision = (sessionID: string) => revisions.get(sessionID) ?? 0
+
 export const write = Effect.fn("SessionCwd.write")(function* (
   db: Database.Interface["db"],
   sessionID: SessionSchema.ID,
   cwd: Environment.Place | undefined,
 ) {
-  const row = yield* db
-    .select({ metadata: SessionTable.metadata })
-    .from(SessionTable)
-    .where(eq(SessionTable.id, sessionID))
-    .get()
-    .pipe(Effect.orDie)
-  if (!row) return
-  const existing = readStored(row.metadata)
-  if (existing.cwd?.absolute === cwd?.absolute && existing.cwd?.environment.id === cwd?.environment.id) return
   yield* db
-    .update(SessionTable)
-    .set({ metadata: writeStored(row.metadata, cwd) })
-    .where(eq(SessionTable.id, sessionID))
-    .run()
+    .transaction(
+      () =>
+        Effect.gen(function* () {
+          const row = yield* db
+            .select({ metadata: SessionTable.metadata })
+            .from(SessionTable)
+            .where(eq(SessionTable.id, sessionID))
+            .get()
+            .pipe(Effect.orDie)
+          if (!row) return
+          const existing = readStored(row.metadata)
+          if (existing.cwd?.absolute === cwd?.absolute && existing.cwd?.environment.id === cwd?.environment.id) return
+          yield* db
+            .update(SessionTable)
+            .set({ metadata: writeStored(row.metadata, cwd) })
+            .where(eq(SessionTable.id, sessionID))
+            .run()
+            .pipe(Effect.orDie)
+          // Advance the conservative in-process revision fence inside the write transaction before
+          // SQLite commits so no reader can observe the updated cwd ahead of the revision bump.
+          revisions.set(sessionID, (revisions.get(sessionID) ?? 0) + 1)
+        }),
+      { behavior: "immediate" },
+    )
     .pipe(Effect.orDie)
 })
