@@ -15,6 +15,7 @@ import { useLocal } from "../context/local"
 import { createDebouncedSignal } from "../util/signal"
 import { useToast } from "../ui/toast"
 import { DialogSessionRename } from "./dialog-session-rename"
+import { DialogExternalSessionList } from "./dialog-external-session-list"
 import { Spinner } from "./spinner"
 import { errorMessage } from "../util/error"
 import { useSessionTabs } from "../context/session-tabs"
@@ -49,6 +50,28 @@ export function DialogSessionList() {
     (route.data.type === "session" ? data.session.get(route.data.sessionID)?.location : undefined) ??
     activeLocation.ref ??
     data.location.default()
+
+  const [externalBackends] = createResource(
+    () => pickerLocation(),
+    async (location) => {
+      try {
+        const result = await client.api.experimental.acp.backends({ location })
+        return { backends: result.data, failed: false }
+      } catch (error) {
+        const status =
+          typeof error === "object" && error !== null && "status" in error
+            ? (error as { status?: unknown }).status
+            : undefined
+        // Hide the shortcut on servers without the endpoint (404); allow opening the picker
+        // on transient failures so the user can see the error and retry with Ctrl+R.
+        return { backends: [], failed: status !== 404 && !/404|not found/i.test(errorMessage(error)) }
+      }
+    },
+  )
+  const showExternalShortcut = createMemo(() => {
+    const info = externalBackends()
+    return Boolean(info && (info.backends.length > 0 || info.failed))
+  })
 
   const [searchResults, { mutate: setSearchResults }] = createResource(
     () => ({
@@ -254,6 +277,26 @@ export function DialogSessionList() {
             }).catch(() => {})
           },
         },
+        ...(showExternalShortcut()
+          ? [
+              {
+                bind: "ctrl+e",
+                title: "Show external ACP sessions",
+                group: "Dialog",
+                run: () => {
+                  const info = externalBackends()
+                  if (!info || (!info.backends.length && !info.failed)) return
+                  dialog.replace(() => (
+                    <DialogExternalSessionList
+                      backends={info.backends.length > 0 ? info.backends : undefined}
+                      location={pickerLocation()}
+                      onBack={() => dialog.replace(() => <DialogSessionList />)}
+                    />
+                  ))
+                },
+              },
+            ]
+          : []),
       ]}
       emptyView={
         <box paddingLeft={DIALOG_LIST_INSET} paddingRight={DIALOG_LIST_INSET}>
@@ -322,6 +365,9 @@ export function DialogSessionList() {
       ]}
       footerHints={[
         ...(newDesigns() ? [] : quickSwitchFooterHints()),
+        ...(showExternalShortcut()
+          ? [{ title: "external", label: "ctrl+e", side: "right" as const }]
+          : []),
         { title: allProjects() ? "current directory" : "all projects", label: "ctrl+a", side: "right" },
       ]}
     />
