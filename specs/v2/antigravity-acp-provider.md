@@ -338,8 +338,10 @@ live in opencode's database, so an opencode restart can restore the same ACP ses
 
 - One reusable ACP turn peer per OpenCode session, owned by a backend. Different
   sessions run independently; catalog discovery and title generation use separate peers.
-- The process is closed after 10 idle minutes and after a turn failure or interrupt; the
-  next turn restores or rebuilds as above.
+- The process is closed after 10 idle minutes and after a turn failure or interrupt; finished
+  subagent sessions (`parentID` set) with no outstanding background work retire their idle peer
+  immediately while keeping the saved checkpoint for the normal restoration path (resume when
+  advertised, otherwise load or rebuild). The next turn restores or rebuilds as above.
 - Each connection or model-selection attempt has a 60 second cap, including on retry.
   Compaction has a 15 minute total cap; interactive turns have
   no wall-clock cap (bounded by user cancellation and child-process exit).

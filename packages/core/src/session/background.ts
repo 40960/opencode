@@ -83,6 +83,22 @@ export const outstanding = Effect.fnUntraced(function* (
   return items
 })
 
+/** Whether any unacknowledged background job row belongs to a Session or one of its descendants. */
+export const hasPending = Effect.fnUntraced(function* (
+  jobs: Pick<Job.Interface, "pendingBackground">,
+  store: Lookup,
+  sessionID: SessionSchema.ID,
+) {
+  const pending = yield* jobs.pendingBackground
+  if (pending.length === 0) return false
+  const parents = new Map<SessionSchema.ID, SessionSchema.ID | null>()
+  for (const item of pending) {
+    const owner = item.recovery.kind === "subagent" ? item.recovery.parentSessionID : item.recovery.sessionID
+    if (yield* descends(store, parents, owner, sessionID)) return true
+  }
+  return false
+})
+
 /** Active and unconsumed background jobs matching the requested Session, kind, status, and descendant scope. */
 export const list = Effect.fn("SessionBackground.list")(function* (
   jobs: Pick<Job.Interface, "backgroundJobs">,
