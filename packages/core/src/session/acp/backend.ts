@@ -9,6 +9,7 @@ import type { connect } from "#acp-connection"
 import type { Agent } from "../../agent.js"
 import { Flag } from "../../flag.js"
 import { Integration } from "../../integration.js"
+import type { PermissionPolicy } from "../../permission/policy.js"
 import { antigravityBackend } from "../../plugin/provider/antigravity/backend.js"
 import { Provider } from "../../provider.js"
 import type { ToolAdapter } from "./tool.js"
@@ -17,7 +18,7 @@ export type Peer = Omit<Awaited<ReturnType<typeof connect>>, "session" | "setCon
   readonly legacy?: boolean
   readonly select?: (id: string) => Promise<void>
   // Only peers that can mirror the OpenCode agent's mode implement this.
-  readonly selectAgent?: (agent: Agent.ID) => Promise<void>
+  readonly selectAgent?: (agent: Agent.ID, policy?: PermissionPolicy.Policy) => Promise<void>
 }
 
 export type Account = {
