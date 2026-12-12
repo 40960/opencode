@@ -124,7 +124,8 @@ The plugin skips registration where opencode cannot start local processes
   go out when the ACP conversation starts or is rebuilt. A bare leading slash
   command that agy advertised keeps its original prompt blocks.
 - When agy offers both `plan` and `default`, OpenCode selects `plan` for its Plan
-  agent and `default` for Build and custom agents. It uses agy's advertised mode
+  agent and agents whose effective permission policy denies all edits, and
+  `default` otherwise. It uses agy's advertised mode
   config option, or the legacy mode method when only legacy modes support both
   values. The current OpenCode selection applies before user prompts and background
   results, including after resume. OpenCode still evaluates permissions with its

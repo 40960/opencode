@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import { Effect, Layer } from "effect"
+import { Agent } from "../src/agent.js"
+import { PermissionPolicy } from "../src/permission/policy.js"
 import { Provider } from "../src/provider.js"
 import { Model } from "@opencode/schema/model"
 import { AcpBackend } from "../src/session/acp/backend.js"
 import { generateTitle } from "../src/session/acp/title.js"
 import { antigravityBackend, antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
+import { antigravityNativeMode } from "../src/plugin/provider/antigravity/connection.js"
 import { antigravityRoute } from "../src/plugin/provider/antigravity/models.js"
 import { it } from "./lib/effect.js"
 
@@ -85,6 +88,22 @@ describe("AcpBackend provider ownership", () => {
     expect(antigravityOutputError("⚠ Login required for the new onboarding flow")).toBeUndefined()
     expect(antigravityOutputError("Fix quota reached handling in ACP")).toBeUndefined()
     expect(antigravityOutputError("⚠ Individual quota reached.\nAdditional summary details.")).toBeUndefined()
+  })
+
+  test("maps plan and edit-denied agents to native plan mode and writable policies to default", () => {
+    const denyAllEdits = PermissionPolicy.fromRules([{ action: "edit", resource: "*", effect: "deny" }])
+    const allowOneEdit = PermissionPolicy.fromRules([
+      { action: "edit", resource: "*", effect: "deny" },
+      { action: "edit", resource: "allowed.txt", effect: "allow" },
+    ])
+    const askEdits = PermissionPolicy.fromRules([{ action: "edit", resource: "*", effect: "ask" }])
+
+    expect(antigravityNativeMode(Agent.ID.make("plan"))).toBe("plan")
+    expect(antigravityNativeMode(Agent.ID.make("plan"), allowOneEdit)).toBe("plan")
+    expect(antigravityNativeMode(Agent.ID.make("build"))).toBe("default")
+    expect(antigravityNativeMode(Agent.ID.make("reviewer"), denyAllEdits)).toBe("plan")
+    expect(antigravityNativeMode(Agent.ID.make("reviewer"), allowOneEdit)).toBe("default")
+    expect(antigravityNativeMode(Agent.ID.make("reviewer"), askEdits)).toBe("default")
   })
 
   it.effect("ignores Antigravity quota banners during ACP title generation", () =>

@@ -116,6 +116,10 @@ test("switches providers through the session API and preserves ACP context", () 
             },
             agents: {
               "acp-custom": { mode: "primary", system: "ACP_CUSTOM_AGENT_BODY" },
+              "acp-readonly": {
+                mode: "primary",
+                permissions: [{ action: "edit", resource: "*", effect: "deny" }],
+              },
               "acp-no-child": {
                 mode: "primary",
                 permissions: [{ action: "subagent", resource: "*", effect: "deny" }],
@@ -178,21 +182,27 @@ test("switches providers through the session API and preserves ACP context", () 
         ),
         Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
       )
-      expect(
-        models
-          .filter((model) => model.providerID === "antigravity")
-          .map((model) => String(model.id))
-          .sort(),
-      ).toEqual(["gemini-4-neon", "gemini-4-neon-xhigh", "gemini-one", "gemini-two", "gemini-unavailable", "new-model"])
-      const neon = models.find((model) => model.id === "gemini-4-neon")
+      const antigravityModels = models.filter((model) => model.providerID === "antigravity")
+      expect(antigravityModels.map((model) => String(model.id)).sort()).toEqual([
+        "gemini-4-neon",
+        "gemini-4-neon-xhigh",
+        "gemini-one",
+        "gemini-two",
+        "gemini-unavailable",
+        "new-model",
+      ])
+      const neon = antigravityModels.find((model) => model.id === "gemini-4-neon")
       expect(neon).toMatchObject({ modelID: "gemini-4-neon-high", variants: [{ id: "low" }, { id: "high" }], cost: [] })
       expect(neon?.limit).toEqual({ context: 524288, output: 0 })
-      expect(models.find((model) => model.id === "new-model")).toMatchObject({
+      expect(antigravityModels.find((model) => model.id === "new-model")).toMatchObject({
         modelID: "new-model-high",
         variants: [{ id: "low" }, { id: "high" }],
         limit: { context: 1000000, output: 0 },
       })
-      expect(models.find((model) => model.id === "gemini-unavailable")?.limit).toEqual({ context: 0, output: 0 })
+      expect(antigravityModels.find((model) => model.id === "gemini-unavailable")?.limit).toEqual({
+        context: 0,
+        output: 0,
+      })
       expect(yield* call("/api/provider")).toEqual(
         expect.arrayContaining([expect.objectContaining({ id: "antigravity" })]),
       )
@@ -265,6 +275,20 @@ test("switches providers through the session API and preserves ACP context", () 
           )
           expect(refreshed.transcript.at(-1)).toContain("<opencode_acp_runtime>")
           expect(refreshed.transcript.at(-1)).toContain(resumedCommand.bridgeName)
+
+          // A non-Plan agent whose effective policy denies all edits enters native Plan mode
+          // and transitions back to Default when switched to a writable agent on the same peer.
+          yield* call(`${modeRoot}/agent`, { agent: "acp-readonly" })
+          yield* call(`${modeRoot}/prompt`, { text: "read-only policy enters plan" })
+          yield* waitForMode()
+          yield* call(`${modeRoot}/agent`, { agent: "build" })
+          yield* call(`${modeRoot}/prompt`, { text: "writable agent returns to default" })
+          yield* waitForMode()
+          const afterReadOnly = yield* Effect.promise(() =>
+            Bun.file(path.join(tmp.path, `.acp-fixture-${peerID}.json`)).json(),
+          )
+          expect(afterReadOnly.promptModes.slice(-2)).toEqual(["plan", "default"])
+          expect(afterReadOnly.promptPids.at(-1)).toBe(afterReadOnly.promptPids.at(-2))
         }
       }
       const peerOf = (items: SessionMessage.Info[]) => {
@@ -281,6 +305,23 @@ test("switches providers through the session API and preserves ACP context", () 
       }
       const readPeer = (id: string | undefined) =>
         Effect.promise(() => Bun.file(path.join(tmp.path, `.acp-fixture-${id}.json`)).json())
+
+      // A session override allowing edits on a reachable path keeps a read-only agent in Default mode.
+      yield* Effect.promise(() => Bun.write(modeFixture, "config"))
+      const partialWriteSession = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP partial-write policy mode",
+        agent: "acp-readonly",
+        permissions: [{ action: "edit", resource: "allowed.txt", effect: "allow" }],
+        model: { providerID: "antigravity", id: "gemini-one" },
+      })
+      yield* call(`/api/session/${partialWriteSession.id}/prompt`, { text: "path allow keeps default mode" })
+      yield* call(`/api/experimental/session/${partialWriteSession.id}/wait`, {})
+      const partialWritePeer = peerOf(
+        yield* call<SessionMessage.Info[]>(`/api/session/${partialWriteSession.id}/message?order=asc&limit=10`),
+      )
+      expect(typeof partialWritePeer).toBe("string")
+      expect((yield* readPeer(partialWritePeer)).promptModes).toEqual(["default"])
 
       // A checkpoint saved with Plan selected must not resume into a peer that lost its mode selector.
       yield* Effect.promise(() => Bun.write(modeFixture, "config"))
