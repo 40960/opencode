@@ -177,28 +177,64 @@ export const make = Effect.gen(function* () {
   const self = LocationServiceMap.canonical(
     Location.Ref.make({ directory: location.directory, workspaceID: location.workspaceID }),
   )
-  const sessions = new Map<
-    string,
-    {
-      cwd: string
-      backendID: string
-      providerID: string
-      accountKey?: string
-      peer: Peer
-      client: Client
-      bridge?: AcpToolBridge.Instance
-      routingOffered: boolean
-      commands: () => ReadonlySet<string> | undefined
-      closed: boolean
-      idle?: ReturnType<typeof setTimeout>
+  type SessionOwner = {
+    cwd: string
+    backendID: string
+    providerID: string
+    accountKey?: string
+    peer: Peer
+    client: Client
+    bridge?: AcpToolBridge.Instance
+    routingOffered: boolean
+    commands: () => ReadonlySet<string> | undefined
+    closed: boolean
+    closing?: Promise<void>
+    retiring?: boolean
+    idle?: ReturnType<typeof setTimeout>
+  }
+  const sessions = new Map<SessionSchema.ID, SessionOwner>()
+  const active = new Map<SessionSchema.ID, number>()
+  const armIdle = (id: SessionSchema.ID, owner: SessionOwner, delay = IDLE_MS) => {
+    clearTimeout(owner.idle)
+    owner.idle = undefined
+    owner.retiring = delay === 0
+    if (owner.closed) return
+    owner.idle = setTimeout(() => void remove(id, owner).catch(() => {}), delay).unref()
+  }
+  const acquireActive = (sessionID: SessionSchema.ID) => {
+    active.set(sessionID, (active.get(sessionID) ?? 0) + 1)
+    const owner = sessions.get(sessionID)
+    if (owner) {
+      clearTimeout(owner.idle)
+      owner.idle = undefined
+      owner.retiring = false
     }
-  >()
-  const remove = async (id: string, owner = sessions.get(id)) => {
+  }
+  const releaseActive = (sessionID: SessionSchema.ID) => {
+    const remaining = (active.get(sessionID) ?? 1) - 1
+    if (remaining > 0) {
+      active.set(sessionID, remaining)
+      return
+    }
+    active.delete(sessionID)
+    const owner = sessions.get(sessionID)
+    if (owner && !owner.closed && owner.idle === undefined) armIdle(sessionID, owner)
+  }
+  const withActive = <A, E, R>(sessionID: SessionSchema.ID, effect: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => acquireActive(sessionID)),
+      () => effect,
+      () => Effect.sync(() => releaseActive(sessionID)),
+    )
+  const remove = async (id: SessionSchema.ID, owner = sessions.get(id)) => {
     if (!owner) return
     owner.closed = true
     clearTimeout(owner.idle)
-    await Promise.allSettled([owner.peer.close(), owner.bridge?.close()])
-    if (sessions.get(id) === owner) sessions.delete(id)
+    owner.idle = undefined
+    owner.closing ??= Promise.allSettled([owner.peer.close(), owner.bridge?.close()]).then(() => {
+      if (sessions.get(id) === owner) sessions.delete(id)
+    })
+    await owner.closing
   }
   const preparePeer = async (options: {
     sessionID: SessionSchema.ID
@@ -354,6 +390,8 @@ export const make = Effect.gen(function* () {
     }
     if (!owner) owner = saved ? await restorePeer() : await open()
     clearTimeout(owner.idle)
+    owner.idle = undefined
+    owner.retiring = false
     try {
       await configure(owner.peer)
     } catch (error) {
@@ -699,10 +737,7 @@ export const make = Effect.gen(function* () {
                   turn.end()
                   permissionLifetime.abort()
                   await Promise.allSettled(pendingPermissions)
-                  selectedOwner.idle = setTimeout(
-                    () => void remove(input.sessionID, selectedOwner).catch(() => {}),
-                    IDLE_MS,
-                  ).unref()
+                  armIdle(input.sessionID, selectedOwner)
                 }
               })()
               return task.catch((cause) => {
@@ -817,7 +852,7 @@ export const make = Effect.gen(function* () {
         })
       }),
     )
-  }, Effect.scoped)
+  }, (effect, input) => withActive(input.sessionID, Effect.scoped(effect)))
 
   const compact = Effect.fn("SessionAcpTurn.compact")(function* (input: CompactInput) {
     const key = mappingKey(input.sessionID, input.backend.id)
@@ -989,7 +1024,29 @@ export const make = Effect.gen(function* () {
         return { status: "completed" as const }
       }),
     )
-  }, Effect.scoped)
+  }, (effect, input) => withActive(input.sessionID, Effect.scoped(effect)))
+
+  const hasPeer = (sessionID: SessionSchema.ID) => {
+    const owner = sessions.get(sessionID)
+    return owner !== undefined && !owner.closed
+  }
+
+  const idlePeers = () => {
+    const result: SessionSchema.ID[] = []
+    for (const [id, owner] of sessions) {
+      if (owner.closed || owner.retiring || (active.get(id) ?? 0) > 0) continue
+      result.push(id)
+    }
+    return result
+  }
+
+  const retire = Effect.fn("SessionAcpTurn.retire")(function* (sessionID: SessionSchema.ID) {
+    if ((active.get(sessionID) ?? 0) > 0) return
+    const owner = sessions.get(sessionID)
+    if (!owner || owner.closed || owner.retiring) return
+    // Runs as the idle timer, so the caller does not wait for process exit and a new request cancels it.
+    armIdle(sessionID, owner, 0)
+  })
 
   const title = Effect.fn("SessionAcpTurn.title")(function* (input: TitleInput) {
     const generated = yield* generateTitle(input)
@@ -1011,5 +1068,5 @@ export const make = Effect.gen(function* () {
       )
   })
 
-  return { run, compact, title }
+  return { run, compact, title, hasPeer, idlePeers, retire }
 })

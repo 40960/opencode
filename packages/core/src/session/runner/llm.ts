@@ -2,7 +2,7 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import { Cause, Effect, Exit, FiberMap, Layer, Option, Schema } from "effect"
+import { Cause, Effect, Exit, FiberMap, Layer, Option, Schema, Stream } from "effect"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -36,7 +36,7 @@ import { SessionTitle } from "../title.js"
 import { MediaLimit } from "../media-limit.js"
 import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
-import { DrainResult, reach, Service, type Interface, type Position } from "./index.js"
+import { DrainResult, ExecutionIdle, reach, Service, type Interface, type Position } from "./index.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { aiClient } from "../../effect/app-node-platform.js"
@@ -161,9 +161,35 @@ const layer = Layer.effect(
         ...(backend === undefined ? {} : { native: { acpBackend: backend } }),
       })
 
+    let activeExecutions: Effect.Effect<ReadonlySet<SessionSchema.ID>> | undefined
+
+    const retireIdleSubagentAcp = Effect.fnUntraced(function* (
+      sessionID: SessionSchema.ID,
+      options?: { readonly ignoreSelfActive?: boolean },
+    ) {
+      if (!acp.hasPeer(sessionID)) return
+      const active = activeExecutions ? yield* activeExecutions : undefined
+      if (!options?.ignoreSelfActive && active?.has(sessionID)) return
+      const session = yield* store.get(sessionID).pipe(Effect.orElseSucceed(() => undefined))
+      if (!session?.parentID) return
+      const background = yield* SessionBackground.outstanding(jobs, store, sessionID, active)
+      if (background.length > 0) return
+      if (yield* SessionBackground.hasPending(jobs, store, sessionID)) return
+      yield* acp.retire(sessionID)
+    })
+
+    // Recheck idle ACP subagent peers when background work or a descendant execution finishes without waking them.
+    yield* bus.subscribe([Job.BackgroundSettled, ExecutionIdle]).pipe(
+      Stream.runForEach(() =>
+        Effect.forEach(acp.idlePeers(), (sessionID) => retireIdleSubagentAcp(sessionID), { discard: true }),
+      ),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+
     // Each drain is one turn and starts its own trace, whatever fiber woke it.
     const drain = Effect.fn("SessionRunner.drain", { root: true })(function* (input: DrainInput) {
       const sessionID = input.sessionID
+      if (input.active) activeExecutions = input.active
       const promotable = input.promotable ?? "input"
       let at: Position = input.at ?? { _tag: "Fresh", forced: false }
       // The step allowance. `at` carries it for a handoff: a mid-turn reset to step 1 always runs
@@ -812,7 +838,15 @@ const layer = Layer.effect(
     })
 
     return Service.of({
-      drain: (input) => drain(input).pipe(Effect.annotateSpans("session.id", input.sessionID)),
+      drain: (input) =>
+        drain(input).pipe(
+          Effect.onExit((exit) =>
+            Exit.isSuccess(exit) && exit.value._tag !== "Complete"
+              ? Effect.void
+              : retireIdleSubagentAcp(input.sessionID, { ignoreSelfActive: true }),
+          ),
+          Effect.annotateSpans("session.id", input.sessionID),
+        ),
     })
   }),
 )
