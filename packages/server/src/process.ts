@@ -3,6 +3,7 @@ export * as ServerProcess from "./process"
 import { NodeHttpServer } from "@effect/platform-node"
 import { BrowserTunnelGateway } from "@opencode/core/experimental/browser-tunnel"
 import { Bus } from "@opencode/core/bus"
+import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Automation } from "@opencode/core/automation"
 import { SessionSearchBuild } from "@opencode/core/session/search-build"
@@ -110,8 +111,10 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
 
   const parentScope = yield* Scope.Scope
   const applicationScope = yield* Scope.fork(parentScope)
+  let beginExecutionShutdown: Effect.Effect<void> = Effect.void
   yield* Effect.addFinalizer(() =>
-    status.beginStopping.pipe(
+    beginExecutionShutdown.pipe(
+      Effect.andThen(status.beginStopping),
       Effect.andThen(Ref.set(application, Option.none())),
       Effect.andThen(Effect.sync(() => bound.server.closeAllConnections())),
     ),
@@ -130,6 +133,7 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
+    beginExecutionShutdown = Context.get(context, SessionExecution.Service).beginShutdown ?? Effect.void
     if (lifecycle) {
       yield* installRestartContinuity(Context.get(context, SessionRestart.Service)).pipe(
         Effect.provideService(Scope.Scope, applicationScope),

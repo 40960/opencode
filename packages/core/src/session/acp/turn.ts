@@ -27,7 +27,7 @@ import { SubagentDepth } from "../subagent-depth.js"
 import type { AcpBackend, Peer } from "./backend.js"
 import { orderedWrites } from "./writes.js"
 import { checkpoint, content, fingerprint, runtimeInstructions } from "./history.js"
-import { Mapping, mappingKey } from "./mapping.js"
+import { Mapping, mappingKey, pendingKey } from "./mapping.js"
 import { cancelled, output } from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
 import { Location } from "../../location.js"
@@ -57,6 +57,7 @@ type Input = {
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
+  readonly interruption?: () => "user" | "shutdown" | undefined
 }
 
 type CompactInput = {
@@ -193,6 +194,7 @@ export const make = Effect.gen(function* () {
       idle?: ReturnType<typeof setTimeout>
     }
   >()
+  let closing = false
   const remove = async (id: string, owner = sessions.get(id)) => {
     if (!owner) return
     owner.closed = true
@@ -374,7 +376,10 @@ export const make = Effect.gen(function* () {
     }
     return { owner, offset }
   }
-  yield* Effect.addFinalizer(() => Effect.promise(() => Promise.all([...sessions.keys()].map((id) => remove(id)))))
+  yield* Effect.addFinalizer(() => {
+    closing = true
+    return Effect.promise(() => Promise.all([...sessions.keys()].map((id) => remove(id))))
+  })
   yield* bus.subscribe([SessionEvent.Deleted, SessionEvent.Moved]).pipe(
     Stream.runForEach((event) => {
       if (event.type === "session.moved") {
@@ -407,6 +412,7 @@ export const make = Effect.gen(function* () {
       fragmentScope: yield* Effect.scope,
     })
     const key = mappingKey(input.sessionID, input.backend.id)
+    const pending = pendingKey(input.sessionID)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
     const saved = checkpoint(
       input.prior,
@@ -464,17 +470,10 @@ export const make = Effect.gen(function* () {
         }>
       | undefined
     let produced = false
+    let assistantStarted = false
 
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
-        // Write before dispatch: a crash after this point never triggers an automatic ACP prompt.
-        yield* publisher.startAssistant()
-        // Only retire a valid checkpoint when we are actually going to dispatch.
-        if (!input.unavailable) {
-          // A crash after sending the prompt may leave the peer ahead of OpenCode. Retire the
-          // previous cursor before dispatch and replace it only when this response is recorded.
-          yield* kv.set(key, { sessionId: "", cursor: "" })
-        }
         const result = yield* restore(
           Effect.tryPromise({
             try: (interrupt) => {
@@ -498,6 +497,46 @@ export const make = Effect.gen(function* () {
                   agent: input.agent,
                 })
                 const peer = selectedOwner.peer
+                const offered = selectedOwner.bridge && peer.mcpServers.includes(selectedOwner.bridge.name)
+                const current = offered ? mcpInstructions : undefined
+                const recordedMcp = current === undefined ? undefined : fingerprint([current])
+                const sendMcp =
+                  current !== undefined && (offset === 0 || saved?.value.mcpInstructions !== recordedMcp)
+                    ? current
+                    : current === undefined && offset > 0 && saved?.value.mcpInstructions !== undefined
+                      ? McpInstructions.REMOVED
+                      : undefined
+                const runtime = runtimeInstructions({
+                  bridgeName: offered ? selectedOwner.bridge?.name : undefined,
+                  bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
+                  routingOffered: selectedOwner.routingOffered,
+                  subagentLimitReached,
+                })
+                const runtimeHash = fingerprint([runtime])
+                const priorRuntimeHash = offset === 0 ? undefined : saved?.value.runtimeInstructions
+                const prompt = content(input.prior.slice(offset), input.current, input.model, peer.image, {
+                  backendID: input.backend.id,
+                  runtimeInstructions: runtimeHash !== priorRuntimeHash ? runtime : undefined,
+                  instructions: offset === 0 ? input.instructions : undefined,
+                  mcpInstructions: sendMcp,
+                  agent: { id: input.agent, instructions: input.agentInstructions, system: input.agentSystem },
+                  commands: selectedOwner.commands(),
+                })
+                signal.throwIfAborted()
+                // Write the durable assistant marker, retire the previous checkpoint, and clear the
+                // pending-input marker right before dispatch: a shutdown or crash before this cutoff
+                // leaves the prior checkpoint and pending marker intact for safe boot recovery, while
+                // any failure after this cutoff never auto-replays an external agent turn.
+                await runEffect(
+                  Effect.uninterruptible(
+                    Effect.gen(function* () {
+                      yield* publisher.startAssistant()
+                      yield* kv.set(key, { sessionId: "", cursor: "" })
+                      yield* kv.remove(pending)
+                    }),
+                  ),
+                )
+                assistantStarted = true
                 const reported = new Set<string>()
                 let usageUpdate: UsageSnapshot | undefined
                 let dispatched = false
@@ -636,31 +675,6 @@ export const make = Effect.gen(function* () {
                 }
                 try {
                   signal.throwIfAborted()
-                  const offered = selectedOwner.bridge && peer.mcpServers.includes(selectedOwner.bridge.name)
-                  const current = offered ? mcpInstructions : undefined
-                  const recordedMcp = current === undefined ? undefined : fingerprint([current])
-                  const sendMcp =
-                    current !== undefined && (offset === 0 || saved?.value.mcpInstructions !== recordedMcp)
-                      ? current
-                      : current === undefined && offset > 0 && saved?.value.mcpInstructions !== undefined
-                        ? McpInstructions.REMOVED
-                        : undefined
-                  const runtime = runtimeInstructions({
-                    bridgeName: offered ? selectedOwner.bridge?.name : undefined,
-                    bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
-                    routingOffered: selectedOwner.routingOffered,
-                    subagentLimitReached,
-                  })
-                  const runtimeHash = fingerprint([runtime])
-                  const priorRuntimeHash = offset === 0 ? undefined : saved?.value.runtimeInstructions
-                  const prompt = content(input.prior.slice(offset), input.current, input.model, peer.image, {
-                    backendID: input.backend.id,
-                    runtimeInstructions: runtimeHash !== priorRuntimeHash ? runtime : undefined,
-                    instructions: offset === 0 ? input.instructions : undefined,
-                    mcpInstructions: sendMcp,
-                    agent: { id: input.agent, instructions: input.agentInstructions, system: input.agentSystem },
-                    commands: selectedOwner.commands(),
-                  })
                   if (trace) {
                     const current = prompt.blocks.slice(prompt.currentOffset)
                     trace("prompt.assembled", {
@@ -713,13 +727,23 @@ export const make = Effect.gen(function* () {
             catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
           }),
         ).pipe(Effect.exit)
+        const shuttingDown =
+          closing ||
+          input.interruption?.() === "shutdown" ||
+          (Exit.hasInterrupts(result) && input.interruption?.() !== "user")
+        const aborted = Exit.hasInterrupts(result) || shuttingDown
         if (Exit.isFailure(result)) {
-          trace?.(Exit.hasInterrupts(result) ? "interrupted" : "failed")
+          trace?.(aborted ? "interrupted" : "failed")
           yield* Effect.promise(async () => {
             await task?.catch(() => {})
             await remove(input.sessionID)
             await writes.drain().catch(() => {})
           })
+        }
+        if (Exit.isFailure(result) && shuttingDown && !assistantStarted) {
+          // Server shutdown arrived before the prompt was written to the peer: leave no failed
+          // assistant message and keep the claim/checkpoint so startup recovery can dispatch it.
+          return yield* Effect.interrupt
         }
         yield* publisher.flush()
         if (Exit.isSuccess(result) || produced) yield* publisher.streamed()
@@ -731,7 +755,10 @@ export const make = Effect.gen(function* () {
               : yield* snapshots.files({ from: start, to: end }).pipe(Effect.orElseSucceed(() => undefined))
             : undefined
         if (Exit.isFailure(result)) {
-          const aborted = Exit.hasInterrupts(result)
+          if (!assistantStarted) {
+            yield* publisher.startAssistant()
+            yield* kv.remove(pending)
+          }
           const error = aborted
             ? ({ type: "aborted", message: "ACP turn interrupted" } as const)
             : ({ type: "unknown", message: `${input.backend.name}: ${causeMessage(result.cause)}` } as const)

@@ -25,13 +25,14 @@ import { SessionInbox } from "../inbox.js"
 import { SessionBackground } from "../background.js"
 import { Job } from "../../job.js"
 import { KV } from "../../kv.js"
+import { KVTable } from "../../kv/sql.js"
 import { SessionHistory } from "../history.js"
 import { SessionModelRequest } from "../model-request.js"
 import { SessionModelTransport } from "../model-transport.js"
 import { SessionMessage } from "../message.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
-import { SessionMessageTable } from "../sql.js"
+import { SessionInboxTable, SessionMessageTable } from "../sql.js"
 import { SessionTitle } from "../title.js"
 import { MediaLimit } from "../media-limit.js"
 import { ThinkingSignature } from "../thinking-signature.js"
@@ -54,9 +55,9 @@ import { Permission } from "../../permission.js"
 import { Instructions } from "../../instructions/index.js"
 import { Skill } from "../../skill.js"
 import { SessionAcpTurn } from "../acp/turn.js"
-import { splitInput, transcript } from "../acp/history.js"
+import { pendingBatch, splitInput, transcript } from "../acp/history.js"
 import { AcpBackend } from "../acp/backend.js"
-import { backendOf } from "../acp/mapping.js"
+import { backendOf, PendingInput, pendingKey } from "../acp/mapping.js"
 
 const AGENT_INSTRUCTION_KEY = "core/agent"
 const ACP_INSTRUCTION_KEYS = new Set(["core/instructions", "core/reference-guidance", AGENT_INSTRUCTION_KEY])
@@ -136,6 +137,7 @@ const layer = Layer.effect(
     const plugins = yield* Plugin.Service
     const hooks = yield* PluginHooks.Service
     const jobs = yield* Job.Service
+    const kv = yield* KV.Service
     const title = yield* SessionTitle.Service
     const steps = yield* SessionStep.make
     const acp = yield* SessionAcpTurn.make
@@ -170,6 +172,7 @@ const layer = Layer.effect(
       // that step, which records the next position, before the next handoff can happen.
       let step = at._tag === "Continue" ? at.step : 1
       let entering = true
+      let deferredCompaction = false
       if (at._tag === "Fresh" && !at.forced) {
         const pending = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
         if (pending._tag === "Empty" || pending._tag === "Parked") return DrainResult.Complete()
@@ -186,18 +189,56 @@ const layer = Layer.effect(
                 yield* restore(modelTransport.close(sessionID))
                 return DrainResult.Reloaded({ at })
               }
+              const pendingStorageKey = pendingKey(sessionID)
+              const hasInFlightPending = (priorMessages: readonly SessionMessage.Info[], raw: PendingInput) =>
+                Effect.gen(function* () {
+                  if (pendingBatch(priorMessages, raw)) return true
+                  // A partial mixed-batch crash can leave firstID in messages while eligibleID is still in inbox.
+                  if (!raw.eligibleID || !pendingBatch(priorMessages, { firstID: raw.firstID })) return false
+                  const queued = yield* db
+                    .select({ id: SessionInboxTable.id })
+                    .from(SessionInboxTable)
+                    .where(
+                      and(
+                        eq(SessionInboxTable.session_id, sessionID),
+                        eq(SessionInboxTable.id, SessionMessage.ID.make(raw.eligibleID)),
+                      ),
+                    )
+                    .get()
+                    .pipe(Effect.orDie)
+                  return queued !== undefined
+                })
+              const activePendingAcp = Effect.gen(function* () {
+                const raw = yield* kv.get(pendingStorageKey)
+                if (!Schema.is(PendingInput)(raw)) return undefined
+                const session = yield* store.get(sessionID)
+                if (!session?.model || !(yield* acpBackend(session.model))) return undefined
+                const priorMessages = transcript(yield* store.context(sessionID, "local"))
+                if (yield* hasInFlightPending(priorMessages, raw)) return raw
+                yield* kv.remove(pendingStorageKey)
+                return undefined
+              })
               // Location entry and idle boundaries allow queued controls, not necessarily queued prompts.
               const pending = yield* inbox.serialized(
                 sessionID,
                 Effect.gen(function* () {
-                  const next = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
+                  const deferCompaction = (yield* activePendingAcp) !== undefined
+                  const boundaryReach = reach(at, entering, promotable)
+                  if (deferCompaction) {
+                    const rawNext = yield* SessionInbox.boundary(db, sessionID, boundaryReach)
+                    if (rawNext._tag === "Control" && rawNext.item.type === "compaction") deferredCompaction = true
+                  }
+                  // Use the same compaction-deferral rule as inbox.promote so a steered move behind
+                  // a deferred compaction is consumed here instead of looping between boundaries.
+                  const next = yield* SessionInbox.boundary(db, sessionID, boundaryReach, { deferCompaction })
                   if (next._tag !== "Control") return next
                   const item = next.item
-                  if (item.type === "compaction")
+                  if (item.type === "compaction") {
                     yield* bus.publishAll([
                       [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
                       [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: item.id }],
                     ])
+                  }
                   if (item.type === "move")
                     yield* restore(
                       Effect.gen(function* () {
@@ -292,7 +333,11 @@ const layer = Layer.effect(
                 if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }
                 continue
               }
-              if ((at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) && pending._tag !== "Promote") {
+              if (
+                (at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) &&
+                pending._tag !== "Promote" &&
+                !(yield* activePendingAcp)
+              ) {
                 // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
                 if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete()
                 // The Session would go idle; a plugin may admit input to keep this execution working.
@@ -311,8 +356,20 @@ const layer = Layer.effect(
                   const selected = yield* prepareContext(sessionID)
                   const model = selected.session.model
                   const backend = yield* acpBackend(model)
+                  const savedPendingRaw = model && backend ? yield* kv.get(pendingStorageKey) : undefined
+                  let savedPending = Schema.is(PendingInput)(savedPendingRaw) ? savedPendingRaw : undefined
+                  let hasPendingRecovery = false
+                  if (model && backend && savedPending) {
+                    const priorMessages = transcript(yield* store.context(sessionID, "local"))
+                    if (yield* hasInFlightPending(priorMessages, savedPending)) {
+                      hasPendingRecovery = true
+                    } else {
+                      yield* kv.remove(pendingStorageKey)
+                      savedPending = undefined
+                    }
+                  }
                   const autoCompact =
-                    model && backend
+                    model && backend && !hasPendingRecovery
                       ? yield* Effect.gen(function* () {
                           const priorMessages = transcript(yield* store.context(sessionID, "local"))
                           if (!shouldAutoCompactAcp(priorMessages, backend.id, compaction.autoCeiling)) return
@@ -323,7 +380,68 @@ const layer = Layer.effect(
                       : undefined
                   const deferred = { compact: false }
                   let acpInput = false
+                  let pendingTransferred = false
+                  const recordPending =
+                    model && backend
+                      ? (item: SessionInbox.Prompt, batch: ReadonlyArray<SessionInbox.Prompt>) => {
+                          const eligible = batch.find(
+                            (entry) => entry.type === "user" || (entry.type === "synthetic" && entry.wake === true),
+                          )
+                          if (!eligible) return Effect.void
+                          const firstID = batch[0]?.id ?? item.id
+                          const nextValue = { firstID, eligibleID: eligible.id }
+                          // Persist recovery intent inside the InboxDelivered transaction:
+                          // - keep an existing marker when it belongs to this same eligible item
+                          //   (completing a partial mixed batch) or its eligible item already committed;
+                          // - atomically transfer the marker to this delivery if the old eligible item
+                          //   was requeued or cancelled before committing.
+                          return Effect.gen(function* () {
+                            const existingRow = yield* db
+                              .select({ value: KVTable.value })
+                              .from(KVTable)
+                              .where(eq(KVTable.key, pendingStorageKey))
+                              .get()
+                              .pipe(Effect.orDie)
+                            const existing = Schema.is(PendingInput)(existingRow?.value)
+                              ? existingRow.value
+                              : undefined
+                            if (existing) {
+                              if (existing.eligibleID === eligible.id) return
+                              if (existing.eligibleID !== undefined) {
+                                const committed = yield* db
+                                  .select({ id: SessionMessageTable.id })
+                                  .from(SessionMessageTable)
+                                  .where(
+                                    and(
+                                      eq(SessionMessageTable.session_id, sessionID),
+                                      eq(SessionMessageTable.id, SessionMessage.ID.make(existing.eligibleID)),
+                                    ),
+                                  )
+                                  .get()
+                                  .pipe(Effect.orDie)
+                                if (committed) return
+                              }
+                              yield* db
+                                .update(KVTable)
+                                .set({ value: nextValue, time_updated: Date.now() })
+                                .where(eq(KVTable.key, pendingStorageKey))
+                                .run()
+                                .pipe(Effect.orDie)
+                              pendingTransferred = true
+                              return
+                            }
+                            yield* db
+                              .insert(KVTable)
+                              .values({ key: pendingStorageKey, value: nextValue })
+                              .run()
+                              .pipe(Effect.orDie)
+                          })
+                        }
+                      : undefined
                   // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
+                  // When an ACP turn (including a partially committed mixed batch) is recovering, defer
+                  // compaction controls during promotion so any surviving waking item promotes alongside
+                  // its leading context while a steered move still takes precedence and hands off first.
                   const promoted = yield* inbox.promote(
                     sessionID,
                     entering && at._tag !== "Continue" ? promotable : "steer",
@@ -338,7 +456,13 @@ const layer = Layer.effect(
                       acpInput ||= eligible
                       return false
                     },
+                    recordPending,
+                    hasPendingRecovery ? { deferCompaction: true } : undefined,
                   )
+                  if (hasPendingRecovery && promoted !== undefined && !deferredCompaction) {
+                    const waiting = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
+                    if (waiting._tag === "Control" && waiting.item.type === "compaction") deferredCompaction = true
+                  }
                   if (deferred.compact && autoCompact && backend) {
                     const compacted = yield* acp.compact({
                       sessionID,
@@ -363,17 +487,21 @@ const layer = Layer.effect(
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined
                   if (model && backend) {
-                    // Forced recovery can settle an interrupted transcript, but only newly promoted
-                    // eligible input may dispatch an external agent that can have performed side effects.
-                    if (!promoted) {
-                      if (at._tag !== "Continue") return DrainResult.Complete()
-                      at = { _tag: "Fresh", forced: false }
-                      return undefined
-                    }
                     const messages = transcript(yield* store.context(sessionID, "local"))
-                    const batch = splitInput(messages, promoted)
-                    if (!batch || !acpInput) {
-                      // Context-only notices do not dispatch ACP, but queued user input may follow.
+                    const recovered = !pendingTransferred && savedPending ? pendingBatch(messages, savedPending) : undefined
+                    if (!pendingTransferred && savedPending && !recovered) {
+                      if (!(yield* hasInFlightPending(messages, savedPending))) {
+                        yield* kv.remove(pendingStorageKey)
+                      }
+                    }
+                    // Forced recovery can settle an interrupted transcript, but only newly promoted
+                    // eligible input—or an eligible batch whose turn died before writing its durable
+                    // assistant marker—may dispatch an external agent that can have performed side effects.
+                    const batch = recovered ?? (promoted > 0 && acpInput ? splitInput(messages, promoted) : undefined)
+                    if (!batch) {
+                      if (!promoted && at._tag !== "Continue") return DrainResult.Complete()
+                      // Context-only notices and settled recovery drains do not dispatch ACP,
+                      // but queued user input may follow.
                       at = { _tag: "Fresh", forced: false }
                       return undefined
                     }
@@ -382,7 +510,7 @@ const layer = Layer.effect(
                       ? undefined
                       : yield* loadAcpInstructions(selected, sessionID)
                     if (
-                      promoted > 0 &&
+                      (promoted > 0 || batch.current.length > 0) &&
                       !selected.session.parentID &&
                       SessionTitle.isUntitled(selected.session) &&
                       !target.unavailable
@@ -425,6 +553,7 @@ const layer = Layer.effect(
                         ),
                         ...batch,
                         unavailable: target.unavailable,
+                        interruption: input.interruption,
                       },
                     }
                   }
@@ -442,20 +571,29 @@ const layer = Layer.effect(
         ),
       )
 
-      while (true) {
-        const next = yield* advanceToStep()
-        if (next._tag === "Acp") {
-          yield* acp.run(next.input).pipe(Effect.provideService(Environment.CurrentWorkingDirectory, next.activeCwd))
-          at = { _tag: "BetweenTurns" }
+      return yield* Effect.gen(function* () {
+        while (true) {
+          deferredCompaction = false
+          const next = yield* advanceToStep()
+          if (next._tag === "Acp") {
+            yield* acp.run(next.input).pipe(Effect.provideService(Environment.CurrentWorkingDirectory, next.activeCwd))
+            at = { _tag: "BetweenTurns" }
+            entering = false
+            continue
+          }
+          if (next._tag !== "Ready") return next
+          const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason)
+          step++
+          at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
           entering = false
-          continue
         }
-        if (next._tag !== "Ready") return next
-        const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason)
-        step++
-        at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
-        entering = false
-      }
+      }).pipe(
+        Effect.onError((cause) =>
+          deferredCompaction && !Cause.hasInterruptsOnly(cause) && input.wakeControl
+            ? input.wakeControl
+            : Effect.void,
+        ),
+      )
     })
 
     const acpBackend = Effect.fnUntraced(function* (model: Model.Ref | undefined) {

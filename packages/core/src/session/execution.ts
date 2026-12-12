@@ -44,6 +44,8 @@ export interface Interface {
       readonly resume?: boolean
     },
   ) => Effect.Effect<boolean>
+  /** Marks process teardown in progress before child resources close so in-flight turns settle as shutdown interruptions. */
+  readonly beginShutdown?: Effect.Effect<void>
   /** Resolves once this process owns no active execution for the Session. Returns immediately when idle and never starts work. */
   readonly awaitIdle: (sessionID: SessionSchema.ID) => Effect.Effect<void>
 }
@@ -108,6 +110,12 @@ export const layer = Layer.effect(
     })
     // Why a Session's execution is being interrupted, read from the coordinator once it exists.
     let interruption: (sessionID: SessionSchema.ID) => InterruptReason | undefined = () => undefined
+    let shuttingDown = false
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        shuttingDown = true
+      }),
+    )
     // Stops a running execution as a user's stop, retiring its doorbells without resuming steering.
     const stop = (sessionID: SessionSchema.ID, reason: InterruptReason) =>
       db
@@ -131,8 +139,11 @@ export const layer = Layer.effect(
           sessionID,
           at,
           promotable,
-          interruption: () => interruption(sessionID),
+          interruption: () => (shuttingDown ? "shutdown" : interruption(sessionID)),
           stopReason: (reason) => stop(sessionID, reason),
+          wakeControl: Effect.suspend(() =>
+            holder.coordinator ? holder.coordinator.wake(sessionID, "steer") : Effect.void,
+          ),
         }),
       ).pipe(
         Effect.provideServiceEffect(CodeModeJob.Current, background),
@@ -217,6 +228,9 @@ export const layer = Layer.effect(
         }),
       resume: coordinator.run,
       wake: coordinator.wake,
+      beginShutdown: Effect.sync(() => {
+        shuttingDown = true
+      }),
       awaitIdle: coordinator.awaitIdle,
     })
   }),
@@ -251,6 +265,7 @@ export const noopLayer = Layer.succeed(
     resume: () => Effect.void,
     wake: () => Effect.void,
     interrupt: () => Effect.succeed(false),
+    beginShutdown: Effect.void,
     awaitIdle: () => Effect.void,
   }),
 )

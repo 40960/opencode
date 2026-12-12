@@ -9,6 +9,12 @@ export const Mapping = Schema.Struct({
 })
 export type Mapping = typeof Mapping.Type
 
+export const PendingInput = Schema.Struct({
+  firstID: Schema.String,
+  eligibleID: Schema.optionalKey(Schema.String),
+})
+export type PendingInput = typeof PendingInput.Type
+
 export const Checkpoint = Schema.Struct({
   sessionId: Schema.String,
   openCodeSessionID: Schema.String,
@@ -37,3 +43,6 @@ export const legacyMappingKey = (sessionID: string) => `${Provider.ID.antigravit
 // Kept outside the transcript so rewinding cannot make an older checkpoint current.
 export const mappingKey = (sessionID: string, backend: string) =>
   backend === Provider.ID.antigravity ? legacyMappingKey(sessionID) : `${mappingPrefix(sessionID)}${backend}`
+
+// Uses the same prefix so deleting a session removes any pending ACP recovery marker automatically.
+export const pendingKey = (sessionID: string) => `${mappingPrefix(sessionID)}$pending`
