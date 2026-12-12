@@ -85,8 +85,9 @@ export function output(
   ask: Ask,
   progress: (id: string, update: ToolCallUpdate, input?: Record<string, unknown>) => void,
   signal: AbortSignal,
-  options?: { cwd?: string; complete?: Complete; fail?: Complete },
+  options?: { cwd?: string; complete?: Complete; fail?: Complete; permissionSignal?: AbortSignal },
 ) {
+  const permSignal = options?.permissionSignal ?? signal
   type Entry = NormalizedTool & {
     id: string
     settled: boolean
@@ -271,7 +272,7 @@ export function output(
       emit(type === "text" ? StreamEvent.textDelta(delta) : StreamEvent.reasoningDelta(delta))
     },
     async permission(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
-      if (signal.aborted) return cancelled()
+      if (permSignal.aborted) return cancelled()
       const choices = request.options
       // OpenCode owns persistent permission rules; never hand "always" decisions back to the agent.
       const allow = choices.find((option) => option.kind === "allow_once")
@@ -312,11 +313,11 @@ export function output(
       entry.review = { tool: approved, rawInput, update: entry.update }
       entry.input = approved.input
       entry.permission = approved.permission
-      const pending = (entry.pending ??= ask(approved.permission, entry.update, entry.id, signal))
+      const pending = (entry.pending ??= ask(approved.permission, entry.update, entry.id, permSignal))
       const allowed = await pending.finally(() => {
         if (entry.pending === pending) entry.pending = undefined
       })
-      if (signal.aborted) return cancelled()
+      if (permSignal.aborted) return cancelled()
       if (!allowed) return denied()
       if (entry.settled) return cancelled()
       const current = adapter.normalize(entry.update, options?.cwd)
@@ -326,6 +327,15 @@ export function output(
       }
       if (approved.permission.action === "bridge") entry.bridgeApproved = true
       return { outcome: { outcome: "selected" as const, optionId: allow.optionId } }
+    },
+    hasUnsettledTools() {
+      for (const entry of tools.values()) {
+        if (!entry.settled) return true
+      }
+      return false
+    },
+    ownsTool(toolCallId: string) {
+      return tools.has(toolCallId)
     },
     end() {
       endActive()

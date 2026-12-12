@@ -395,8 +395,22 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   in plugin storage so restarts keep it until updated again.
 - Background precomputed compaction is not run for ACP turns; automatic compaction
   runs at the turn boundary once `usage_update` reaches the configured ceiling.
-- Mid-turn steering is queued until the active ACP prompt finishes (or is cancelled
-  by the user), because ACP v1 has no mid-turn steer RPC.
+- Generic ACP v1 has no standard mid-turn steer RPC, so non-steering ACP backends queue
+  mid-turn input until the active prompt finishes or is cancelled. Verified Antigravity
+  (`Antigravity ACP Server` `>= 1.5.29`, or an explicit `_meta.antigravity.midTurnSteer`
+  capability) supports an opt-in backend exception: when a user submits a
+  `delivery: "steer"` prompt while an Antigravity turn is running, no permission response
+  is pending on the wire, and the session's model, agent, permission policy, cwd, and
+  auto-compaction eligibility still match, OpenCode durably consumes the exact steered
+  batch and forwards a concurrent `session/prompt` without cancelling in-flight tools.
+  Waking synthetics alone (such as background shell or subagent results), queued prompts,
+  and controls (`compaction` / `move`) stay on the turn-boundary path. When `agy acp` emits
+  attributable post-steer output (a non-empty chunk with a new step `messageId` or a
+  post-tool step after all pre-steer tools and bridged calls settle), OpenCode rolls over
+  to a fresh assistant message after the promoted steer and updates the resume checkpoint;
+  if attribution is ambiguous or no post-steer output arrives, OpenCode keeps all output,
+  preserves latest context occupancy for compaction, and leaves the resume cursor invalid
+  so the next turn rebuilds cleanly from OpenCode history.
 - ACP elicitation (`clientCapabilities.elicitation`) is not advertised yet; on
   `agy acp` 1.5.24, `ask_question` falls back to plain chat text, and any unmapped
   permission requests fail closed (`cancelled`).

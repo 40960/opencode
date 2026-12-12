@@ -197,6 +197,12 @@ export interface Interface {
   }) => Stream.Stream<LogItem>
   /** @deprecated Use `subscribe()` and consume the returned stream. */
   readonly listen: (listener: Subscriber) => Effect.Effect<Unsubscribe>
+  /**
+   * Conservative synchronous observer invoked inside a durable event's write transaction
+   * immediately before SQLite commits (and before async listeners run), so in-process
+   * dispatch fences always observe pending mutations before changed rows become visible.
+   */
+  readonly onCommitted: (listener: (event: Event.Payload) => void) => () => void
   /** Registers a projector run inside each event's commit; the returned effect unregisters it. */
   readonly project: <D extends Event.Definition>(definition: D, projector: Subscriber<D>) => Effect.Effect<Unsubscribe>
   readonly replay: (
@@ -235,6 +241,16 @@ export function configured(options?: Options) {
         }
         const projectors = new Map<string, Subscriber[]>()
         const listeners = new Array<Subscriber>()
+        const committedListeners = new Set<(event: Event.Payload) => void>()
+        const notifyCommitted = (event: Event.Payload) => {
+          for (const listener of [...committedListeners]) {
+            try {
+              listener(event)
+            } catch {
+              // Synchronous commit observers must never fail an already-committed durable event.
+            }
+          }
+        }
         const durableLocks = KeyedMutex.makeUnsafe<string>()
         const { db } = yield* Database.Service
         const logReadPageSize = options?.logReadPageSize ?? 512
@@ -454,6 +470,9 @@ export function configured(options?: Options) {
                             ])
                             .run()
                             .pipe(Effect.orDie)
+                        // Fire synchronous observers before SQLite commits so no reader can observe
+                        // the committed row ahead of an in-process dispatch invalidation fence.
+                        notifyCommitted(committed)
                         return { aggregateID, seq, event: committed, route }
                       }),
                     { behavior: "immediate" },
@@ -656,6 +675,7 @@ export function configured(options?: Options) {
                             .run()
                             .pipe(Effect.orDie)
                           if (persist) yield* db.insert(EventTable).values(rows).run().pipe(Effect.orDie)
+                          for (const event of queued) notifyCommitted(event)
                           return { events: queued, route }
                         }),
                       { behavior: "immediate" },
@@ -924,12 +944,20 @@ export function configured(options?: Options) {
             })
           })
 
+        const onCommitted = (listener: (event: Event.Payload) => void) => {
+          committedListeners.add(listener)
+          return () => {
+            committedListeners.delete(listener)
+          }
+        }
+
         return Service.of({
           publish,
           publishAll,
           subscribe,
           log,
           listen,
+          onCommitted,
           project,
           replay,
           remove,

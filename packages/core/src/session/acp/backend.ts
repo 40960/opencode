@@ -13,11 +13,18 @@ import { antigravityBackend } from "../../plugin/provider/antigravity/backend.js
 import { Provider } from "../../provider.js"
 import type { ToolAdapter } from "./tool.js"
 
-export type Peer = Omit<Awaited<ReturnType<typeof connect>>, "session" | "setConfig" | "extension"> & {
+export type Peer = Omit<
+  Awaited<ReturnType<typeof connect>>,
+  "session" | "agentInfo" | "agentCapabilities" | "setConfig" | "extension" | "permissionPending" | "onPermissionDrained"
+> & {
   readonly legacy?: boolean
   readonly select?: (id: string) => Promise<void>
   // Only peers that can mirror the OpenCode agent's mode implement this.
   readonly selectAgent?: (agent: Agent.ID) => Promise<void>
+  // Only peers that accept a concurrent `session/prompt` to redirect an active turn implement this.
+  readonly steer?: Awaited<ReturnType<typeof connect>>["prompt"]
+  readonly permissionPending?: () => boolean
+  readonly onPermissionDrained?: (listener: () => void) => () => void
 }
 
 export type Account = {

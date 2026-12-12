@@ -2,7 +2,8 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import { Cause, Effect, Exit, FiberMap, Layer, Option, Schema } from "effect"
+import { Cause, Clock, Effect, Exit, FiberMap, Layer, Option, Schema } from "effect"
+import { isDeepStrictEqual } from "node:util"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
 import { CodeModeAgents } from "../../codemode/agents.js"
@@ -56,7 +57,17 @@ import { Skill } from "../../skill.js"
 import { SessionAcpTurn } from "../acp/turn.js"
 import { splitInput, transcript } from "../acp/history.js"
 import { AcpBackend } from "../acp/backend.js"
-import { backendOf } from "../acp/mapping.js"
+import {
+  addPendingSteer,
+  backendOf,
+  clearDispatchingSteer,
+  clearPendingSteer,
+  loadSteerHandoff,
+  markDispatchingSteer,
+  restorePendingSteer,
+  type SteerDispatchMeta,
+  unsentSteerKey,
+} from "../acp/mapping.js"
 
 const AGENT_INSTRUCTION_KEY = "core/agent"
 const ACP_INSTRUCTION_KEYS = new Set(["core/instructions", "core/reference-guidance", AGENT_INSTRUCTION_KEY])
@@ -138,6 +149,7 @@ const layer = Layer.effect(
     const plugins = yield* Plugin.Service
     const hooks = yield* PluginHooks.Service
     const jobs = yield* Job.Service
+    const kv = yield* KV.Service
     const title = yield* SessionTitle.Service
     const steps = yield* SessionStep.make
     const acp = yield* SessionAcpTurn.make
@@ -172,13 +184,66 @@ const layer = Layer.effect(
       // that step, which records the next position, before the next handoff can happen.
       let step = at._tag === "Continue" ? at.step : 1
       let entering = true
-      if (at._tag === "Fresh" && !at.forced) {
+      const unsentKey = unsentSteerKey(sessionID)
+      const appendUnsentInTx = (id: SessionMessage.ID) => addPendingSteer(kv, unsentKey, [id])
+      const initialHandoff = yield* loadSteerHandoff(kv, unsentKey)
+      let carriedInputIDs: readonly SessionMessage.ID[] | undefined =
+        initialHandoff.pending.length > 0 ? initialHandoff.pending : undefined
+      if (!carriedInputIDs?.length && initialHandoff.dispatching.length === 0 && at._tag === "Fresh" && !at.forced) {
         const pending = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
         if (pending._tag === "Empty" || pending._tag === "Parked") return DrainResult.Complete()
       }
       yield* plugins.awaitActivation
       yield* settleStaleCompactions(sessionID)
       yield* settleStaleToolCalls(sessionID)
+      const recoveredHandoff = yield* loadSteerHandoff(kv, unsentKey)
+      if (recoveredHandoff.dispatching.length > 0) {
+        // The previous process died across the DB-to-wire dispatch boundary for a mid-turn steer.
+        // Never auto-replay an uncertain send; atomically record an explicit disposition and retire it.
+        const currentSession = yield* store.get(sessionID).pipe(Effect.orElseSucceed(() => undefined))
+        const dispatchAgent = recoveredHandoff.meta?.agent ?? currentSession?.agent ?? Agent.defaultID
+        const dispatchModel =
+          recoveredHandoff.meta?.model ??
+          currentSession?.model ??
+          (yield* store.lastModel(sessionID).pipe(Effect.orElseSucceed(() => undefined)))
+        if (dispatchModel) {
+          const assistantMessageID = SessionMessage.ID.create()
+          const started = yield* Clock.currentTimeMillis
+          const backendID = recoveredHandoff.meta?.backendID
+          const error = {
+            type: "aborted" as const,
+            message: "Mid-turn steer dispatch was interrupted before confirmation; it was not automatically replayed",
+          }
+          yield* Effect.uninterruptible(
+            bus.publishAll([
+              [
+                SessionEvent.Step.Started,
+                {
+                  sessionID,
+                  agent: dispatchAgent,
+                  model: dispatchModel,
+                  assistantMessageID,
+                  started,
+                },
+                backendID === undefined ? undefined : { metadata: { acpBackend: backendID } },
+              ],
+              [
+                SessionEvent.Step.Failed,
+                {
+                  sessionID,
+                  assistantMessageID,
+                  error,
+                  ...(backendID === undefined ? {} : { native: { acpBackend: backendID } }),
+                },
+                { commit: () => clearDispatchingSteer(kv, unsentKey, recoveredHandoff.dispatching) },
+              ],
+            ]),
+          )
+        } else {
+          yield* Effect.uninterruptible(clearDispatchingSteer(kv, unsentKey, recoveredHandoff.dispatching))
+        }
+      }
+      carriedInputIDs = recoveredHandoff.pending.length > 0 ? recoveredHandoff.pending : undefined
 
       const advanceToStep = Effect.fn("SessionRunner.advanceToStep")(() =>
         Effect.uninterruptibleMask((restore) =>
@@ -235,7 +300,10 @@ const layer = Layer.effect(
                     const backend = yield* acpBackend(model)
                     if (model && backend) {
                       const target = yield* resolveAcp(selected, sessionID, model, backend, "compaction")
-                      const history = transcript(yield* store.context(sessionID, "local"))
+                      const carriedSet = new Set(carriedInputIDs ?? [])
+                      const history = transcript(yield* store.context(sessionID, "local")).filter(
+                        (message) => !carriedSet.has(message.id),
+                      )
                       return yield* acp.compact({
                         sessionID,
                         model: target.model,
@@ -253,8 +321,13 @@ const layer = Layer.effect(
                       kind: "compaction",
                       agent: selected.agent.id,
                     })
+                    const carriedSet = new Set(carriedInputIDs ?? [])
                     // Preview updates without admitting them after the already-delivered compaction marker.
-                    const history = yield* SessionHistory.preview(db, sessionID, selected.instructions, resolved.ref)
+                    const preview = yield* SessionHistory.preview(db, sessionID, selected.instructions, resolved.ref)
+                    const history = {
+                      ...preview,
+                      messages: preview.messages.filter((message) => !carriedSet.has(message.id)),
+                    }
                     const result = yield* compaction.compact({
                       reason: "manual",
                       inputID,
@@ -294,7 +367,11 @@ const layer = Layer.effect(
                 if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }
                 continue
               }
-              if ((at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) && pending._tag !== "Promote") {
+              if (
+                !carriedInputIDs?.length &&
+                (at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) &&
+                pending._tag !== "Promote"
+              ) {
                 // Control-only drains such as a manual compaction never ran the model, so they skip the hook.
                 if (pending._tag === "Parked" || at._tag !== "BetweenTurns") return DrainResult.Complete()
                 // The Session would go idle; a plugin may admit input to keep this execution working.
@@ -313,16 +390,30 @@ const layer = Layer.effect(
                   const selected = yield* prepareContext(sessionID)
                   const model = selected.session.model
                   const backend = yield* acpBackend(model)
+                  const acpConfiguredLimit = (
+                    activeBackend: AcpBackend.Descriptor,
+                    activeModel: Model.Ref,
+                    directory: string,
+                  ) =>
+                    Effect.gen(function* () {
+                      const catalog = (yield* models.all()).filter((info) => !info.package)
+                      const matched = activeBackend.resolve(catalog, activeModel, directory)
+                      const limit =
+                        matched?.limit ??
+                        catalog.find(
+                          (info) => info.providerID === activeModel.providerID && info.id === activeModel.id,
+                        )?.limit
+                      return limit ? SessionCompaction.inputWindow(limit) : 0
+                    })
                   const autoCompact =
                     model && backend
                       ? yield* Effect.gen(function* () {
                           const priorMessages = transcript(yield* store.context(sessionID, "local"))
-                          const catalog = (yield* models.all()).filter((info) => !info.package)
-                          const matched = backend.resolve(catalog, model, selected.session.location.directory)
-                          const limit =
-                            matched?.limit ??
-                            catalog.find((info) => info.providerID === model.providerID && info.id === model.id)?.limit
-                          const configuredLimit = limit ? SessionCompaction.inputWindow(limit) : 0
+                          const configuredLimit = yield* acpConfiguredLimit(
+                            backend,
+                            model,
+                            selected.session.location.directory,
+                          )
                           if (
                             !shouldAutoCompactAcp(
                               priorMessages,
@@ -339,23 +430,47 @@ const layer = Layer.effect(
                       : undefined
                   const deferred = { compact: false }
                   let acpInput = false
-                  // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
-                  const promoted = yield* inbox.promote(
-                    sessionID,
-                    entering && at._tag !== "Continue" ? promotable : "steer",
-                    (items) => {
-                      const eligible = items.some(
-                        (item) => item.type === "user" || (item.type === "synthetic" && item.wake === true),
+                  let promoted = 0
+                  let carriedBatchIDs: readonly SessionMessage.ID[] | undefined
+                  if (carriedInputIDs?.length) {
+                    if (autoCompact) {
+                      deferred.compact = true
+                    } else {
+                      // Join any additional steers admitted before this boundary and append their IDs
+                      // atomically to the KV handoff record inside each InboxDelivered transaction.
+                      const joined = yield* inbox.promoteIDs(sessionID, "steer", undefined, (item) =>
+                        appendUnsentInTx(item.id),
                       )
-                      if (autoCompact && eligible) {
-                        deferred.compact = true
-                        return true
-                      }
-                      acpInput ||= eligible
-                      return false
-                    },
-                  )
+                      if (joined === undefined) return undefined
+                      const persistedPending = (yield* loadSteerHandoff(kv, unsentKey)).pending
+                      carriedBatchIDs =
+                        persistedPending.length > 0 ? persistedPending : [...carriedInputIDs, ...joined]
+                      promoted = carriedBatchIDs.length
+                      acpInput = true
+                    }
+                  } else {
+                    // Delivery re-plans after preparation; only a fresh turn's entry may take a queued prompt.
+                    const count = yield* inbox.promote(
+                      sessionID,
+                      entering && at._tag !== "Continue" ? promotable : "steer",
+                      (items) => {
+                        const eligible = items.some(
+                          (item) => item.type === "user" || (item.type === "synthetic" && item.wake === true),
+                        )
+                        if (autoCompact && eligible) {
+                          deferred.compact = true
+                          return true
+                        }
+                        acpInput ||= eligible
+                        return false
+                      },
+                    )
+                    // A control admitted during context preparation owns this boundary.
+                    if (count === undefined && !deferred.compact) return undefined
+                    promoted = count ?? 0
+                  }
                   if (deferred.compact && autoCompact && backend) {
+                    const carriedSet = new Set(carriedInputIDs ?? [])
                     const compacted = yield* acp.compact({
                       sessionID,
                       model: autoCompact.target.model,
@@ -363,9 +478,10 @@ const layer = Layer.effect(
                       modelID: autoCompact.target.modelID,
                       account: autoCompact.target.account,
                       cwd: autoCompact.target.cwd,
-                      history: promoted
+                      history: (promoted
                         ? transcript(yield* store.context(sessionID, "local"))
-                        : autoCompact.priorMessages,
+                        : autoCompact.priorMessages
+                      ).filter((message) => !carriedSet.has(message.id)),
                       reason: "auto",
                       unavailable: autoCompact.target.unavailable,
                     })
@@ -376,8 +492,12 @@ const layer = Layer.effect(
                     // Re-enter the outer loop so lifecycle closure, controls, and model changes are re-checked.
                     return undefined
                   }
-                  // A control admitted during context preparation owns this boundary.
-                  if (promoted === undefined) return undefined
+                  const hydrateByIDs = (ids: readonly SessionMessage.ID[]) =>
+                    Effect.forEach(ids, (id) =>
+                      store.message(id).pipe(Effect.map((found) => found?.message)),
+                    ).pipe(
+                      Effect.map((items) => items.filter((item): item is SessionMessage.Info => item !== undefined)),
+                    )
                   if (model && backend) {
                     // Forced recovery can settle an interrupted transcript, but only newly promoted
                     // eligible input may dispatch an external agent that can have performed side effects.
@@ -387,8 +507,19 @@ const layer = Layer.effect(
                       return undefined
                     }
                     const messages = transcript(yield* store.context(sessionID, "local"))
-                    const batch = splitInput(messages, promoted)
+                    const batch = carriedBatchIDs
+                      ? yield* Effect.gen(function* () {
+                          const carriedSet = new Set(carriedBatchIDs)
+                          const current = yield* hydrateByIDs(carriedBatchIDs)
+                          if (current.length === 0) return undefined
+                          return { prior: messages.filter((message) => !carriedSet.has(message.id)), current }
+                        })
+                      : splitInput(messages, promoted)
                     if (!batch || !acpInput) {
+                      if (carriedBatchIDs) {
+                        carriedInputIDs = undefined
+                        yield* Effect.uninterruptible(clearPendingSteer(kv, unsentKey, carriedBatchIDs))
+                      }
                       // Context-only notices do not dispatch ACP, but queued user input may follow.
                       at = { _tag: "Fresh", forced: false }
                       return undefined
@@ -397,6 +528,7 @@ const layer = Layer.effect(
                     const acpInstructions = target.unavailable
                       ? undefined
                       : yield* loadAcpInstructions(selected, sessionID)
+                    if (carriedBatchIDs) carriedInputIDs = undefined
                     if (
                       promoted > 0 &&
                       !selected.session.parentID &&
@@ -420,6 +552,208 @@ const layer = Layer.effect(
                         )
                       }
                     }
+                    const toolPolicy = Permission.Policy.fromRules(
+                      selected.agent.info.permissions,
+                      selected.session.permissions ?? [],
+                    )
+                    const matchesSteerConfig = (candidate: SessionContext.Selection) => {
+                      if (candidate.session.revert) return false
+                      if (candidate.agent.id !== selected.agent.id) return false
+                      if (candidate.session.location.directory !== selected.session.location.directory) return false
+                      const candidateModel = candidate.session.model
+                      if (
+                        !candidateModel ||
+                        candidateModel.providerID !== model.providerID ||
+                        candidateModel.id !== model.id ||
+                        candidateModel.variant !== model.variant
+                      )
+                        return false
+                      const candidatePolicy = Permission.Policy.fromRules(
+                        candidate.agent.info.permissions,
+                        candidate.session.permissions ?? [],
+                      )
+                      return isDeepStrictEqual(candidatePolicy, toolPolicy)
+                    }
+                    const checkSteerEligible = (
+                      getUsage: () => { readonly used: number; readonly size: number } | undefined,
+                    ) =>
+                      Effect.gen(function* () {
+                        if (lifecycle.isClosed()) return undefined
+                        const currentSelected = yield* prepareContext(sessionID)
+                        if (!matchesSteerConfig(currentSelected)) return undefined
+                        const currentModel = currentSelected.session.model!
+                        const currentTarget = yield* resolveAcp(
+                          currentSelected,
+                          sessionID,
+                          currentModel,
+                          backend,
+                          "primary",
+                        )
+                        if (
+                          currentTarget.unavailable ||
+                          currentTarget.modelID !== target.modelID ||
+                          currentTarget.cwd !== target.cwd ||
+                          currentTarget.account?.key !== target.account?.key
+                        )
+                          return undefined
+                        const configuredLimit = yield* acpConfiguredLimit(
+                          backend,
+                          currentModel,
+                          currentSelected.session.location.directory,
+                        )
+                        const overCeiling = () => {
+                          const liveUsage = getUsage()
+                          if (!liveUsage || liveUsage.size <= 0) return false
+                          const contextSize =
+                            configuredLimit > 0 ? Math.min(configuredLimit, liveUsage.size) : liveUsage.size
+                          const ceiling = compaction.autoCeiling(contextSize)
+                          return ceiling !== undefined && liveUsage.used >= ceiling
+                        }
+                        if (overCeiling()) return undefined
+                        const priorMessages = transcript(yield* store.context(sessionID, "local"))
+                        if (
+                          shouldAutoCompactAcp(priorMessages, backend.id, compaction.autoCeiling, configuredLimit)
+                        )
+                          return undefined
+                        if (lifecycle.isClosed() || overCeiling()) return undefined
+                        const latestSelected = yield* context.select(sessionID)
+                        if (!matchesSteerConfig(latestSelected)) return undefined
+                        return { overCeiling }
+                      })
+                    const initialConfiguredLimit = yield* acpConfiguredLimit(
+                      backend,
+                      model,
+                      selected.session.location.directory,
+                    )
+                    const steerUsageAllowed = (
+                      liveUsage: { readonly used: number; readonly size: number } | undefined,
+                    ) => {
+                      if (!liveUsage || liveUsage.size <= 0) return true
+                      const contextSize =
+                        initialConfiguredLimit > 0
+                          ? Math.min(initialConfiguredLimit, liveUsage.size)
+                          : liveUsage.size
+                      const ceiling = compaction.autoCeiling(contextSize)
+                      return ceiling === undefined || liveUsage.used < ceiling
+                    }
+                    const matchesCommittedSession = (currentSession: SessionSchema.Info | undefined) => {
+                      if (!currentSession || currentSession.revert) return false
+                      if (currentSession.agent !== selected.session.agent) return false
+                      if (currentSession.location.directory !== selected.session.location.directory) return false
+                      const candidateModel = currentSession.model
+                      if (
+                        !candidateModel ||
+                        candidateModel.providerID !== model.providerID ||
+                        candidateModel.id !== model.id ||
+                        candidateModel.variant !== model.variant
+                      )
+                        return false
+                      const candidatePolicy = Permission.Policy.fromRules(
+                        selected.agent.info.permissions,
+                        currentSession.permissions ?? [],
+                      )
+                      return isDeepStrictEqual(candidatePolicy, toolPolicy)
+                    }
+                    const steerConfigAllowed = () => !lifecycle.isClosed()
+                    const commitSteerDispatch = target.unavailable
+                      ? undefined
+                      : (
+                          steeredIDs: readonly SessionMessage.ID[],
+                          getUsage: () => { readonly used: number; readonly size: number } | undefined,
+                          dispatchSync: () =>
+                            | "dispatched"
+                            | "retry"
+                            | "ineligible"
+                            | "aborted"
+                            | "settled-carry"
+                            | "settled-fail",
+                        ) =>
+                          Effect.uninterruptible(
+                            Effect.gen(function* () {
+                              const currentAccount = yield* backends
+                                .account(backend)
+                                .pipe(Effect.orElseSucceed(() => undefined))
+                              if (currentAccount?.key !== target.account?.key) return "ineligible" as const
+                              const dispatchMeta: SteerDispatchMeta = {
+                                agent: selected.agent.id,
+                                model: target.model,
+                                backendID: backend.id,
+                              }
+                              // Read committed SessionTable state and effective cwd and transition
+                              // pending -> dispatching in one immediate SQLite transaction so dispatch
+                              // observes committed policy and cwd regardless of bus listener ordering.
+                              const committed = yield* db
+                                .transaction(
+                                  () =>
+                                    Effect.gen(function* () {
+                                      if (lifecycle.isClosed() || !steerUsageAllowed(getUsage())) return undefined
+                                      const currentSession = yield* store.get(sessionID)
+                                      if (!matchesCommittedSession(currentSession)) return undefined
+                                      const activeCwd = yield* cwd.current(sessionID)
+                                      if (activeCwd && !activeCwd.environment.local) return undefined
+                                      const effectiveCwd = activeCwd?.absolute ?? currentSession!.location.directory
+                                      if (effectiveCwd !== target.cwd) return undefined
+                                      const cwdRev = SessionCwd.revision(sessionID)
+                                      yield* markDispatchingSteer(kv, unsentKey, steeredIDs, dispatchMeta)
+                                      return { cwdRev }
+                                    }),
+                                  { behavior: "immediate" },
+                                )
+                                .pipe(Effect.catch(() => Effect.succeed(undefined)))
+                              if (!committed) return "ineligible" as const
+                              // Zero awaits between SQLite commit and the synchronous wire dispatch check.
+                              const outcome = yield* Effect.sync(() => {
+                                if (SessionCwd.revision(sessionID) !== committed.cwdRev) return "ineligible" as const
+                                return dispatchSync()
+                              })
+                              if (outcome === "dispatched") return "dispatched" as const
+                              yield* db
+                                .transaction(() => restorePendingSteer(kv, unsentKey, steeredIDs), {
+                                  behavior: "immediate",
+                                })
+                                .pipe(Effect.ignore)
+                              return outcome
+                            }),
+                          )
+                    const steer = target.unavailable
+                      ? undefined
+                      : (
+                          getUsage: () => { readonly used: number; readonly size: number } | undefined,
+                          canDispatch: () => boolean,
+                          onDelivered?: (id: SessionMessage.ID) => void,
+                        ) =>
+                          Effect.gen(function* () {
+                            if (lifecycle.isClosed() || !canDispatch()) return
+                            const checked = yield* checkSteerEligible(getUsage)
+                            if (!checked || !canDispatch()) return
+                            // Commit KV unsent-steer ownership atomically inside each InboxDelivered
+                            // SQLite transaction so SIGKILL or interrupt never leaves a gap.
+                            const promotedIDs = yield* Effect.uninterruptible(
+                              inbox.promoteIDs(
+                                sessionID,
+                                "steer",
+                                (items) =>
+                                  lifecycle.isClosed() ||
+                                  !canDispatch() ||
+                                  checked.overCeiling() ||
+                                  !items.some((item) => item.type === "user"),
+                                (item) =>
+                                  appendUnsentInTx(item.id).pipe(
+                                    Effect.tap(() => Effect.sync(() => onDelivered?.(item.id))),
+                                  ),
+                              ),
+                            )
+                            if (!promotedIDs || promotedIDs.length === 0) return
+                            const delivered = yield* hydrateByIDs(promotedIDs)
+                            return delivered.length > 0 ? delivered : undefined
+                          }).pipe(Effect.catch(() => Effect.succeed(undefined)))
+                    const revalidateSteer = target.unavailable
+                      ? undefined
+                      : (getUsage: () => { readonly used: number; readonly size: number } | undefined) =>
+                          checkSteerEligible(getUsage).pipe(
+                            Effect.map((checked) => checked !== undefined),
+                            Effect.catch(() => Effect.succeed(false)),
+                          )
                     return {
                       _tag: "Acp" as const,
                       activeCwd: target.active,
@@ -435,10 +769,13 @@ const layer = Layer.effect(
                         instructions: acpInstructions?.instructions,
                         agentInstructions: acpInstructions?.agentInstructions,
                         agentSystem: selected.agent.info.system,
-                        toolPolicy: Permission.Policy.fromRules(
-                          selected.agent.info.permissions,
-                          selected.session.permissions ?? [],
-                        ),
+                        toolPolicy,
+                        steer,
+                        revalidateSteer,
+                        steerUsageAllowed,
+                        steerConfigAllowed,
+                        commitSteerDispatch,
+                        carriedUnsent: Boolean(carriedBatchIDs),
                         ...batch,
                         unavailable: target.unavailable,
                       },
@@ -449,7 +786,19 @@ const layer = Layer.effect(
                       onlyIfMissing: true,
                     })
                   if (promoted > 0) step = 1
-                  return { _tag: "Ready" as const, context: yield* loadContext(selected) }
+                  const loaded = yield* loadContext(selected)
+                  if (carriedBatchIDs) {
+                    const carried = yield* hydrateByIDs(carriedBatchIDs)
+                    const carriedSet = new Set(carriedBatchIDs)
+                    const base = loaded.messages.filter((message) => !carriedSet.has(message.id))
+                    carriedInputIDs = undefined
+                    return {
+                      _tag: "Ready" as const,
+                      context: { ...loaded, messages: [...base, ...carried] },
+                      carriedBatchIDs,
+                    }
+                  }
+                  return { _tag: "Ready" as const, context: loaded, carriedBatchIDs: undefined }
                 }),
               )
               if (ready) return ready
@@ -461,12 +810,17 @@ const layer = Layer.effect(
       while (true) {
         const next = yield* advanceToStep()
         if (next._tag === "Acp") {
-          yield* acp.run(next.input).pipe(Effect.provideService(Environment.CurrentWorkingDirectory, next.activeCwd))
+          const outcome = yield* acp
+            .run(next.input)
+            .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, next.activeCwd))
+          if (outcome?.unsentSteer?.length) carriedInputIDs = outcome.unsentSteer
           at = { _tag: "BetweenTurns" }
           entering = false
           continue
         }
         if (next._tag !== "Ready") return next
+        if (next.carriedBatchIDs?.length)
+          yield* Effect.uninterruptible(clearPendingSteer(kv, unsentKey, next.carriedBatchIDs))
         const continuing = yield* runStep(next.context, step, input.interruption, input.stopReason)
         step++
         at = continuing ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }

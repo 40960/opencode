@@ -19,6 +19,36 @@ const PLAN_MODE = "plan"
 const DEFAULT_MODE = "default"
 const nativeMode = (agent: Agent.ID) => (agent === "plan" ? PLAN_MODE : DEFAULT_MODE)
 const offersBothModes = (modes: readonly string[]) => modes.includes(PLAN_MODE) && modes.includes(DEFAULT_MODE)
+const MIN_STEER_VERSION = [1, 5, 29] as const
+
+function versionAtLeast(version: string | undefined, min: readonly [number, number, number]) {
+  if (!version) return false
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$/.exec(version.trim())
+  if (!match) return false
+  const parsed = [Number(match[1]), Number(match[2]), Number(match[3])] as const
+  for (let i = 0; i < 3; i++) {
+    if (parsed[i] !== min[i]) return parsed[i] > min[i]
+  }
+  return true
+}
+
+function supportsMidTurnSteer(
+  agentInfo: { readonly name?: string | null; readonly version?: string | null } | null | undefined,
+  agentCapabilities: { readonly _meta?: Record<string, unknown> | null } | null | undefined,
+) {
+  const antigravityMeta = agentCapabilities?._meta?.antigravity
+  if (
+    antigravityMeta &&
+    typeof antigravityMeta === "object" &&
+    "midTurnSteer" in antigravityMeta &&
+    typeof antigravityMeta.midTurnSteer === "boolean"
+  ) {
+    return antigravityMeta.midTurnSteer
+  }
+  return (
+    agentInfo?.name === "Antigravity ACP Server" && versionAtLeast(agentInfo.version ?? undefined, MIN_STEER_VERSION)
+  )
+}
 
 function choices(option: SessionConfigOption | undefined) {
   if (option?.type !== "select") return []
@@ -60,6 +90,8 @@ export async function connectAntigravity(...args: Parameters<typeof connect>) {
       ...peer,
       models,
       legacy,
+      // Verified agy acp builds (>= 1.5.29, or explicit capability) accept a concurrent session/prompt to steer.
+      ...(supportsMidTurnSteer(peer.agentInfo, peer.agentCapabilities) ? { steer: peer.prompt } : {}),
       ...(configMode || legacyMode
         ? {
             selectAgent: async (agent: Agent.ID) => {
