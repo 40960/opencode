@@ -13,6 +13,7 @@ import { Model } from "../../model.js"
 import { Provider } from "../../provider.js"
 import { Variant } from "../../variant.js"
 import { ConfigIntegration } from "../integration.js"
+import { isTrustedLocalConfig } from "../local-acp.js"
 import { ConfigEntryObserver } from "./entry-observer.js"
 
 // Integration transforms run before local config. Keep their original ACP discovery for
@@ -38,9 +39,10 @@ export const Plugin = define({
     // ConfigIdentityPlugin), so it gets no key method of its own, and no entry when it has no integration of its own.
     const identity = (item: ConfigProvider.Info) => (flags.current().identities.enabled ? item.identity : undefined)
     yield* ctx.integration.transform((integrations) => {
-      for (const [id, provider] of configuredProviders(loaded.entries)) {
+      for (const [id, provider, local] of configuredProviders(loaded.entries)) {
         const integrationID = id
         if (identity(provider) && !integrations.get(integrationID)) continue
+        if (local && provider.acp && provider.env === undefined) continue
         if (!integrations.get(integrationID)) {
           integrations.method.update({
             integrationID,
@@ -78,9 +80,9 @@ export const Plugin = define({
       const antigravity = providers.get(Provider.ID.antigravity)?.provider
       const integrationCatalog = antigravity && integrationDiscovery.get(antigravity)
       const discovered = new Set<string>(discoveredAcpModels(providers).map((model) => model.id))
-      for (const [id, item] of configured) {
+      for (const [id, item, local] of configured) {
         const providerID = id
-        const { current, source, changed } = overlayProvider(providers, providerID, item)
+        const { current, source, changed } = overlayProvider(providers, providerID, item, undefined, local)
         if (providerID === Provider.ID.antigravity && current?.provider.package === "" && integrationCatalog) {
           for (const model of integrationCatalog) {
             if (current.models.has(model.id)) continue
@@ -122,6 +124,12 @@ export const Plugin = define({
               providers.models.update(providerID, id, (model) => {
                 delete model.settings?.baseURL
               })
+        if (local && item.acp !== undefined && Object.keys(item.models ?? {}).length === 0 && !providers.get(providerID)?.models.size) {
+          providers.models.update(providerID, "default", (model) => {
+            model.name = item.name || providerID
+            model.capabilities = { tools: false, input: ["text"], output: ["text"] }
+          })
+        }
         next.set(item, { providerID, models: definitions })
       }
       // Use the final provider route. An intermediate API override may be undone
@@ -196,7 +204,10 @@ export const Plugin = define({
 function configuredProviders(entries: readonly Entry[]) {
   return entries
     .filter((entry): entry is Document => entry.type === "document" && !(entry instanceof ConfigIntegration.Document))
-    .flatMap((file) => Object.entries(file.info.providers ?? {}))
+    .flatMap((file) => {
+      const local = isTrustedLocalConfig(file)
+      return Object.entries(file.info.providers ?? {}).map(([id, provider]) => [id, provider, local] as const)
+    })
 }
 
 /**
@@ -253,6 +264,7 @@ function overlayProvider(
   providerID: string,
   item: ConfigProvider.Info,
   integrationID?: ConfigIntegration.Document["integrationID"],
+  allowLocalAcp = false,
 ) {
   const current = providers.get(providerID)
   const source = providers.get(item.canonical ?? current?.provider.canonical ?? providerID)
@@ -268,6 +280,9 @@ function overlayProvider(
     if (item.canonical !== undefined) provider.canonical = item.canonical
     if (item.name) provider.name = item.name
     if (item.package !== undefined) provider.package = item.package
+    if (allowLocalAcp && !integrationID && item.acp !== undefined && item.package === undefined) {
+      provider.package = ""
+    }
     if (item.compatibility !== undefined) provider.compatibility = { ...provider.compatibility, ...item.compatibility }
     if (item.settings !== undefined) provider.settings = Provider.mergeOverlay(provider.settings, item.settings)
     if (item.headers !== undefined) provider.headers = Provider.mergeHeaders(provider.headers, item.headers)

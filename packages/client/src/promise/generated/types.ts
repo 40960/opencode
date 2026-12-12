@@ -516,6 +516,8 @@ export type ConfigCompactionPercent = string
 
 export type ConfigWorktree = { directory: string }
 
+export type ConfigProviderAcp = { command: [string, ...Array<string>]; env?: { [x: string]: string } }
+
 export type ConfigModelReasoning =
   | { supported: false }
   | { supported: true; toggle?: boolean; effort?: Array<string>; budget?: { min?: number; max?: number } }
@@ -3004,6 +3006,7 @@ export type ConfigEntry =
             name?: string
             env?: Array<string>
             package?: string
+            acp?: ConfigProviderAcp
             compatibility?: ProviderCompatibility
             settings?: ConfigProviderSettings
             headers?: { [x: string]: string }
