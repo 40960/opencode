@@ -211,8 +211,21 @@ export const make = Effect.gen(function* () {
     bridgeSelection?: AcpToolBridge.Selection
     matchBridge?: boolean
     agent?: Agent.ID
+    toolPolicy?: PermissionPolicy.Policy
   }) => {
-    const { sessionID, backend, cwd, modelID, account, saved, signal, bridgeSelection, matchBridge, agent } = options
+    const {
+      sessionID,
+      backend,
+      cwd,
+      modelID,
+      account,
+      saved,
+      signal,
+      bridgeSelection,
+      matchBridge,
+      agent,
+      toolPolicy,
+    } = options
     let owner = sessions.get(sessionID)
     if (owner && (owner.closed || owner.backendID !== backend.id || owner.accountKey !== account?.key)) {
       await remove(sessionID, owner)
@@ -349,7 +362,7 @@ export const make = Effect.gen(function* () {
       // Peers without mode support keep the OpenCode agent instructions; only a peer that offers the hook is synchronized.
       if (agent !== undefined && peer.selectAgent) {
         const selectAgent = peer.selectAgent
-        await bounded(peer, () => selectAgent(agent), `Timed out selecting ACP agent ${agent}`)
+        await bounded(peer, () => selectAgent(agent, toolPolicy), `Timed out selecting ACP agent ${agent}`)
       }
     }
     if (!owner) owner = saved ? await restorePeer() : await open()
@@ -496,6 +509,7 @@ export const make = Effect.gen(function* () {
                   bridgeSelection,
                   matchBridge: true,
                   agent: input.agent,
+                  toolPolicy: input.toolPolicy,
                 })
                 const peer = selectedOwner.peer
                 const reported = new Set<string>()
