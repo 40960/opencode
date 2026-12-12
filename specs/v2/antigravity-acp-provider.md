@@ -106,8 +106,13 @@ The plugin skips registration where opencode cannot start local processes
   These include a background shell's completion, a Code Mode, image or video job's notice, a
   subagent's report, restart recovery's job notice, and synthetic input posted through the HTTP API.
   Other synthetic notices and recovery drains that have no newly promoted
-  eligible input settle without calling the agent, so a crashed or failed turn is never re-run
-  automatically. Only results of background work the session started are framed as background
+  eligible input settle without calling the agent, so a turn that already committed its
+  durable assistant marker before dispatch is never re-run automatically. When a server
+  shutdown or crash stops a turn before that marker is committed, the previous checkpoint and
+  pending input marker stay intact and startup recovery dispatches that undispatched batch
+  (together with any newly promoted steers) once on restart. During server shutdown,
+  a peer exit (such as `SIGKILL`) settles as an interruption rather than a fatal error so
+  `SessionExecution` preserves the recovery claim. Only results of background work the session started are framed as background
   results: a shell command's, a Code Mode, image or video job's, or a subagent's report, including
   restart recovery's notices about them. Their producers mark them with `metadata.source` and the
   `jobID` or `childID` of the work they report on. A batch of those alone opens with a note that

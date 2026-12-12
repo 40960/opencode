@@ -301,8 +301,13 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
    * Only the "input" scope may fall through to one queued input.
    */
   const promote = Effect.fn("SessionInbox.promote")(
-    (sessionID: SessionSchema.ID, scope: Promotable, defer?: (items: ReadonlyArray<Prompt>) => boolean) =>
-      serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, defer)),
+    (
+      sessionID: SessionSchema.ID,
+      scope: Promotable,
+      defer?: (items: ReadonlyArray<Prompt>) => boolean,
+      onCommit?: (item: Prompt, batch: ReadonlyArray<Prompt>) => Effect.Effect<void>,
+      options?: { readonly deferCompaction?: boolean },
+    ) => serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, defer, onCommit, options)),
   )
 
   return {
@@ -521,8 +526,13 @@ export type Boundary =
  * prompts up to the first steered control. With no steers, the queue head goes alone, if the
  * reach allows its kind.
  */
-export function plan(pending: ReadonlyArray<Promotion>, reach: Reach): Boundary {
-  const steers = pending.filter((item) => item.delivery === "steer")
+export function plan(
+  pending: ReadonlyArray<Promotion>,
+  reach: Reach,
+  options?: { readonly deferCompaction?: boolean },
+): Boundary {
+  const items = options?.deferCompaction ? pending.filter((item) => item.type !== "compaction") : pending
+  const steers = items.filter((item) => item.delivery === "steer")
   const prompts = Array.takeWhile(steers, isPrompt)
   const control = steers.find(isControl)
   // A move changes the context's Location: never pull compaction across it. Within that boundary,
@@ -530,7 +540,7 @@ export function plan(pending: ReadonlyArray<Promotion>, reach: Reach): Boundary 
   // not inside its summary.
   if (control && (prompts.length === 0 || control.type === "compaction")) return { _tag: "Control", item: control }
   if (Array.isReadonlyArrayNonEmpty(prompts)) return { _tag: "Promote", items: prompts }
-  const queued = pending.find((item) => item.delivery === "queue")
+  const queued = items.find((item) => item.delivery === "queue")
   if (!queued) return { _tag: "Empty" }
   if (isPrompt(queued)) return reach === "input" ? { _tag: "Promote", items: [queued] } : { _tag: "Parked" }
   return reach === "steer" ? { _tag: "Parked" } : { _tag: "Control", item: queued }
@@ -558,8 +568,9 @@ export const boundary = Effect.fn("SessionInbox.boundary")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   reach: Reach,
+  options?: { readonly deferCompaction?: boolean },
 ) {
-  return plan(yield* pending(db, sessionID), reach)
+  return plan(yield* pending(db, sessionID), reach, options)
 })
 
 /** Which pending rows count: "input" means any item in either delivery mode. */
@@ -592,15 +603,21 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
   items: ReadonlyArray<Prompt>,
+  onCommit?: (item: Prompt, batch: ReadonlyArray<Prompt>) => Effect.Effect<void>,
 ) {
   yield* Effect.forEach(
     items,
-    (item) =>
-      bus
-        .publish(SessionEvent.InboxDelivered, {
-          sessionID,
-          inboxID: item.id,
-        })
+    (item) => {
+      const commit = onCommit?.(item, items)
+      return bus
+        .publish(
+          SessionEvent.InboxDelivered,
+          {
+            sessionID,
+            inboxID: item.id,
+          },
+          commit ? { commit: () => commit } : undefined,
+        )
         .pipe(
           Effect.catchDefect((defect) =>
             defect instanceof LifecycleConflict
@@ -610,7 +627,8 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
                 )
               : Effect.die(defect),
           ),
-        ),
+        )
+    },
     { discard: true },
   )
   return items.length
@@ -622,19 +640,21 @@ const promoteUnlocked = (
   sessionID: SessionSchema.ID,
   scope: Promotable,
   defer?: (items: ReadonlyArray<Prompt>) => boolean,
+  onCommit?: (item: Prompt, batch: ReadonlyArray<Prompt>) => Effect.Effect<void>,
+  options?: { readonly deferCompaction?: boolean },
 ) =>
   Effect.gen(function* () {
-    const next = plan(yield* pending(db, sessionID), scope)
+    const next = plan(yield* pending(db, sessionID), scope, options)
     if (next._tag === "Control") return undefined
     if (next._tag !== "Promote") return 0
     if (defer?.(next.items)) return undefined
-    const promoted = yield* publish(db, bus, sessionID, next.items)
+    const promoted = yield* publish(db, bus, sessionID, next.items, onCommit)
     if (next.items[0].delivery === "steer") return promoted
     // Admission does not take the inbox lock: steers admitted while the queued prompt was
     // published join it at this boundary.
-    const joined = plan(yield* pending(db, sessionID), "steer")
+    const joined = plan(yield* pending(db, sessionID), "steer", options)
     if (joined._tag !== "Promote" || defer?.(joined.items)) return promoted
-    return promoted + (yield* publish(db, bus, sessionID, joined.items))
+    return promoted + (yield* publish(db, bus, sessionID, joined.items, onCommit))
   })
 
 /** The service's `promote`, for callers holding the database and bus. */
@@ -644,9 +664,11 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
   sessionID: SessionSchema.ID,
   scope: Promotable,
   defer?: (items: ReadonlyArray<Prompt>) => boolean,
+  onCommit?: (item: Prompt, batch: ReadonlyArray<Prompt>) => Effect.Effect<void>,
+  options?: { readonly deferCompaction?: boolean },
 ) {
   const inbox = yield* Service
-  return yield* inbox.serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, defer))
+  return yield* inbox.serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, defer, onCommit, options))
 })
 
 const pending = (db: DatabaseService, sessionID: SessionSchema.ID) =>

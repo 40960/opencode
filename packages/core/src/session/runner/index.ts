@@ -57,6 +57,8 @@ export interface Interface {
     readonly interruption?: () => "user" | "shutdown" | undefined
     /** Records that the drain is about to stop itself deliberately, e.g. because the user declined a tool call. */
     readonly stopReason?: (reason: "user") => Effect.Effect<void>
+    /** Rings a steer wake when a failed turn deferred a waiting control that still needs to settle. */
+    readonly wakeControl?: Effect.Effect<void>
   }) => Effect.Effect<DrainResult, RunError>
 }
 
