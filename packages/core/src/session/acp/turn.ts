@@ -284,9 +284,9 @@ export const make = Effect.gen(function* () {
         `Saved ACP checkpoint ${options.saved.value.sessionId} conflicts with bound external session ${binding.value.sessionId}`,
       )
     }
-    if (typeof options.targetOwner === "string" && options.targetOwner !== options.sessionID) {
+    if (options.targetOwner !== options.sessionID) {
       throw new Error(
-        `External ${options.backend.name} session ${binding.value.sessionId} is now attached to another OpenCode session`,
+        `External ${options.backend.name} session ${binding.value.sessionId} is no longer owned by this OpenCode session`,
       )
     }
     return binding.value

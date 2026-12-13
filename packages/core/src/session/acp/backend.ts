@@ -1,5 +1,6 @@
 export * as AcpBackend from "./backend.js"
 
+import { createHash } from "node:crypto"
 import type { ConfigProvider } from "@opencode/schema/config/provider"
 import type { Credential } from "@opencode/schema/credential"
 import type { Model } from "@opencode/schema/model"
@@ -71,11 +72,22 @@ export interface Interface {
   readonly account: (backend: Descriptor) => Effect.Effect<Account | undefined>
 }
 
+function configuredProfileKey(providerID: Provider.ID, acp: ConfigProvider.Acp): string {
+  const sortedEnv = acp.env
+    ? Object.entries(acp.env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    : []
+  return `config:${createHash("sha256")
+    .update(JSON.stringify([providerID, acp.command, sortedEnv]))
+    .digest("hex")
+    .slice(0, 32)}`
+}
+
 function configuredDescriptor(
   provider: Provider.Info | undefined,
   acp: ConfigProvider.Acp | undefined,
 ): Descriptor | undefined {
   if (!provider || !acp || provider.package !== "" || provider.activation === "disabled") return undefined
+  const profileKey = configuredProfileKey(provider.id, acp)
   const mergeEnv = (env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined => {
     if (!acp.env) return env
     return { ...(env ?? process.env), ...acp.env }
@@ -85,6 +97,7 @@ function configuredDescriptor(
     name: provider.name,
     providerID: provider.id,
     command: acp.command,
+    resolveAccount: () => ({ key: profileKey }),
     connect: async (command, cwd, client, signal, resume, mcpServers, env, sessionMeta) => {
       const peer = await connect(command, cwd, client, signal, resume, mcpServers, mergeEnv(env), sessionMeta)
       const modelOption = peer.session.configOptions?.find((entry) => entry.category === "model")

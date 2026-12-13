@@ -555,10 +555,10 @@ const layer = Layer.effect(
           binding.value.workspaceID,
         ),
       )
-      if (typeof targetOwner === "string" && targetOwner !== session.id) {
+      if (targetOwner !== session.id) {
         return {
           isExternal: true as const,
-          error: `External ACP session ${binding.value.sessionId} is now attached to another OpenCode session`,
+          error: `External ACP session ${binding.value.sessionId} is no longer owned by this OpenCode session`,
         }
       }
       const boundBackend = yield* backends.getById(binding.value.backendID, Option.some(flags))

@@ -19819,6 +19819,9 @@
           },
           "nextCursor": {
             "type": "string"
+          },
+          "accountContext": {
+            "type": "string"
           }
         },
         "required": ["supportsList", "sessions"],
@@ -19831,6 +19834,9 @@
             "type": "string"
           },
           "title": {
+            "type": "string"
+          },
+          "accountContext": {
             "type": "string"
           }
         },

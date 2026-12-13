@@ -62,10 +62,17 @@ export function DialogSessionList() {
           typeof error === "object" && error !== null && "status" in error
             ? (error as { status?: unknown }).status
             : undefined
-        // Hide the shortcut on servers without the endpoint (404); allow opening the picker
-        // on transient failures so the user can see the error and retry with Ctrl+R.
-        const isNotFound = typeof status === "number" ? status === 404 : /\b404\b/.test(errorMessage(error))
-        return { backends: [], failed: !isNotFound }
+        const reason =
+          typeof error === "object" && error !== null && "reason" in error
+            ? (error as { reason?: unknown }).reason
+            : undefined
+        // Hide the shortcut on servers without the endpoint (404 or empty-body 404 UnsupportedContentType);
+        // allow opening the picker on transient failures so the user can see the error and retry with Ctrl+R.
+        const isUnsupported =
+          (typeof status === "number" && status === 404) ||
+          reason === "UnsupportedContentType" ||
+          /\b404\b/.test(errorMessage(error))
+        return { backends: [], failed: !isUnsupported }
       }
     },
   )

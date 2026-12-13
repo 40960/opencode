@@ -802,6 +802,22 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
         .pipe(Effect.exit)
       expect(Exit.isFailure(displacedRun)).toBe(true)
 
+      // Deleting the replacement leaves reverse ownership absent; the displaced original MUST still fail closed!
+      yield* sessions.remove(rtReplacement.session.id)
+      const displacedAfterDeleteRun = yield* turn
+        .run({
+          backend,
+          cwd: dir,
+          sessionID: rtOpened.session.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          prior: [],
+          current: [userMessage("displaced writer after replacement deleted")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(displacedAfterDeleteRun)).toBe(true)
+
       // 14. Account context from listExternalSessions rejects stale opens after account switch,
       // AND preserves leading/trailing whitespace in opaque listed session IDs.
       let activeAccountKey = "acct-alpha"
@@ -864,6 +880,106 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
         Effect.timeout("1 second"),
       )
       expect(discovered.map((b) => b.id)).toEqual([backend.id])
+
+      // 16. Configured providers.<id>.acp profile changes (e.g., acp.env.CODEX_HOME A -> B) change accountContext and binding identity.
+      const fakeProfileAgent = yield* Effect.promise(() =>
+        writeFakeAcpListAgent(dir, {
+          supportsList: true,
+          pages: [{ sessions: [{ sessionId: "shared-profile-id", cwd: dir, title: "Shared ID" }] }],
+        }),
+      )
+      const makeProfileLayer = (codexHome: string) => {
+        const providerID = ProviderSchema.ID.make("codex-profile")
+        const providerInfo = {
+          id: providerID,
+          name: "Codex Profile",
+          package: "",
+          activation: "enabled",
+          source: "config",
+          env: [],
+          options: {},
+        }
+        const configLayer = Layer.succeed(
+          Config.Service,
+          Config.Service.of({
+            entries: () =>
+              Effect.succeed([
+                Document.make({
+                  type: "document",
+                  path: AbsolutePath.make(path.join(dir, "opencode.json")),
+                  info: ConfigInfo.make({
+                    providers: {
+                      [providerID]: ConfigProvider.Info.make({
+                        name: "Codex Profile",
+                        acp: {
+                          command: ["node", fakeProfileAgent],
+                          env: { CODEX_HOME: codexHome },
+                        },
+                      }),
+                    },
+                  }),
+                }),
+              ]),
+          } as never),
+        )
+        const providerLayer = Layer.succeed(
+          Provider.Service,
+          Provider.Service.of({
+            available: () => Effect.succeed([providerInfo]),
+            get: (id: string) => Effect.succeed(id === providerID ? providerInfo : undefined),
+          } as never),
+        )
+        const modelLayer = Layer.succeed(
+          Model.Service,
+          Model.Service.of({
+            available: () => Effect.succeed([ModelSchema.Info.default(providerID, ModelSchema.ID.make("default"))]),
+          } as never),
+        )
+        const envLayer = Layer.succeed(Environment.Service, Environment.Service.of({ local: true } as never))
+        return AcpBackend.layer([]).pipe(
+          Layer.provideMerge(Layer.mergeAll(configLayer, providerLayer, envLayer)),
+          Layer.merge(modelLayer),
+          Layer.merge(
+            Layer.succeed(Location.Service, {
+              directory: AbsolutePath.make(dir),
+              project: { id: "global", directory: AbsolutePath.make(dir) },
+            } as unknown as Location.Interface),
+          ),
+        )
+      }
+
+      const profileALayer = makeProfileLayer(path.join(dir, "profile-a"))
+      const profileBLayer = makeProfileLayer(path.join(dir, "profile-b"))
+      const listA = yield* SessionAcpExternal.listExternalSessions({ backendID: "codex-profile" }).pipe(
+        Effect.provide(profileALayer),
+      )
+      const listB = yield* SessionAcpExternal.listExternalSessions({ backendID: "codex-profile" }).pipe(
+        Effect.provide(profileBLayer),
+      )
+      expect(listA.accountContext).toBeDefined()
+      expect(listB.accountContext).toBeDefined()
+      expect(listA.accountContext).not.toBe(listB.accountContext)
+
+      const openedProfileA = yield* SessionAcpExternal.openExternalSession({
+        backendID: "codex-profile",
+        sessionId: "shared-profile-id",
+        accountContext: listA.accountContext,
+      }).pipe(Effect.provide(profileALayer))
+      // Stale listA.accountContext must be rejected after switching CODEX_HOME to profile B!
+      const staleProfileOpen = yield* SessionAcpExternal.openExternalSession({
+        backendID: "codex-profile",
+        sessionId: "shared-profile-id",
+        accountContext: listA.accountContext,
+      }).pipe(Effect.provide(profileBLayer), Effect.exit)
+      expect(Exit.isFailure(staleProfileOpen)).toBe(true)
+      // Opening with profile B's fresh accountContext binds a distinct wrapper rather than colliding with profile A.
+      const openedProfileB = yield* SessionAcpExternal.openExternalSession({
+        backendID: "codex-profile",
+        sessionId: "shared-profile-id",
+        accountContext: listB.accountContext,
+      }).pipe(Effect.provide(profileBLayer))
+      expect(openedProfileB.created).toBe(true)
+      expect(openedProfileB.session.id).not.toBe(openedProfileA.session.id)
     }),
   )
 })
