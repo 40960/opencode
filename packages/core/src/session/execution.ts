@@ -133,6 +133,7 @@ export const layer = Layer.effect(
           promotable,
           interruption: () => interruption(sessionID),
           stopReason: (reason) => stop(sessionID, reason),
+          active: coordinator.active,
         }),
       ).pipe(
         Effect.provideServiceEffect(CodeModeJob.Current, background),
@@ -190,6 +191,7 @@ export const layer = Layer.effect(
             )
           }),
         ),
+      idle: (sessionID) => bus.publish(SessionRunner.ExecutionIdle, { sessionID }, { global: true }).pipe(Effect.asVoid),
     })
     holder.coordinator = coordinator
 
