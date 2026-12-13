@@ -12,11 +12,10 @@ import { KVTable } from "../../kv/sql.js"
 import { Location } from "../../location.js"
 import { LocationServiceMap } from "../../location-service-map.js"
 import { Model } from "../../model.js"
-import { Plugin } from "../../plugin/service.js"
 import { Session } from "../../session.js"
 import { SessionSchema } from "../schema.js"
 import { AcpBackend } from "./backend.js"
-import { ExternalBinding, externalBindingKey, externalTargetKey } from "./mapping.js"
+import { accountContextToken, ExternalBinding, externalBindingKey, externalTargetKey } from "./mapping.js"
 
 const LIST_TIMEOUT_MS = 15_000
 
@@ -116,6 +115,11 @@ export class InvalidSessionIdError extends Schema.TaggedError<InvalidSessionIdEr
   { message: Schema.String },
 ) {}
 
+export class AccountContextMismatchError extends Schema.TaggedError<AccountContextMismatchError>()(
+  "SessionAcpExternal.AccountContextMismatchError",
+  { backendID: Schema.String, message: Schema.String },
+) {}
+
 export class ListFailedError extends Schema.TaggedError<ListFailedError>()(
   "SessionAcpExternal.ListFailedError",
   { backendID: Schema.String, message: Schema.String },
@@ -126,8 +130,6 @@ function shortSessionId(sessionId: string) {
 }
 
 export const listBackends = Effect.fn("SessionAcpExternal.listBackends")(function* () {
-  const plugins = yield* Effect.serviceOption(Plugin.Service)
-  if (Option.isSome(plugins)) yield* plugins.value.awaitActivation
   const backends = yield* AcpBackend.Service
   const flags = yield* Effect.serviceOption(Flag.Service)
   const enabled = yield* backends.list(flags)
@@ -144,8 +146,6 @@ export const listExternalSessions = Effect.fn("SessionAcpExternal.listExternalSe
   readonly backendID: string
   readonly cursor?: string
 }) {
-  const plugins = yield* Effect.serviceOption(Plugin.Service)
-  if (Option.isSome(plugins)) yield* plugins.value.awaitActivation
   const backends = yield* AcpBackend.Service
   const flags = yield* Effect.serviceOption(Flag.Service)
   const location = yield* Location.Service
@@ -153,7 +153,7 @@ export const listExternalSessions = Effect.fn("SessionAcpExternal.listExternalSe
   if (!backend) return yield* new BackendNotFoundError({ backendID: input.backendID })
   const account = yield* backends.account(backend)
   const list = backend.listSessions ?? listSessions
-  return yield* Effect.tryPromise({
+  const result = yield* Effect.tryPromise({
     try: (signal) =>
       list(backend.command, location.directory, AbortSignal.any([signal, AbortSignal.timeout(LIST_TIMEOUT_MS)]), {
         ...(input.cursor ? { cursor: input.cursor } : {}),
@@ -165,19 +165,22 @@ export const listExternalSessions = Effect.fn("SessionAcpExternal.listExternalSe
         message: cause instanceof Error ? cause.message : String(cause),
       }),
   })
+  return {
+    ...result,
+    accountContext: accountContextToken(backend.id, account?.key),
+  }
 })
 
 export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSession")(function* (input: {
   readonly backendID: string
   readonly sessionId: string
   readonly title?: string
+  readonly accountContext?: string
 }) {
-  const sessionId = input.sessionId.trim()
-  if (!sessionId) {
+  const sessionId = input.sessionId
+  if (!sessionId.trim()) {
     return yield* new InvalidSessionIdError({ message: "External session ID cannot be empty" })
   }
-  const plugins = yield* Effect.serviceOption(Plugin.Service)
-  if (Option.isSome(plugins)) yield* plugins.value.awaitActivation
   const backends = yield* AcpBackend.Service
   const flags = yield* Effect.serviceOption(Flag.Service)
   const kv = yield* KV.Service
@@ -187,6 +190,13 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
   const backend = yield* backends.getById(input.backendID, flags)
   if (!backend) return yield* new BackendNotFoundError({ backendID: input.backendID })
   const account = yield* backends.account(backend)
+  const currentAccountContext = accountContextToken(backend.id, account?.key)
+  if (input.accountContext !== undefined && input.accountContext !== currentAccountContext) {
+    return yield* new AccountContextMismatchError({
+      backendID: backend.id,
+      message: `Active ${backend.name} account changed since sessions were listed; refresh and try again`,
+    })
+  }
   const cwd = canonicalPath(location.directory)
   const workspaceID = location.workspaceID
   const targetKey = externalTargetKey(backend.id, cwd, sessionId, account?.key, workspaceID)

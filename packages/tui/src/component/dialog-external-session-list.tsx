@@ -19,9 +19,10 @@ import { projectName } from "../util/project"
 
 type BackendInfo = ExperimentalAcpBackendsOutput["data"][number]
 type ExternalSession = ExperimentalAcpSessionsOutput["data"]["sessions"][number]
+type ListedSession = ExternalSession & { readonly accountContext?: string }
 
 type RowValue =
-  | { readonly kind: "session"; readonly session: ExternalSession }
+  | { readonly kind: "session"; readonly session: ListedSession }
   | { readonly kind: "manual" }
   | { readonly kind: "more"; readonly cursor: string }
 
@@ -145,7 +146,7 @@ export function DialogExternalSessionList(props: {
   })
 
   const [manualBackend, setManualBackend] = createSignal<BackendInfo | undefined>(undefined)
-  const [sessions, setSessions] = createSignal<ExternalSession[]>([])
+  const [sessions, setSessions] = createSignal<ListedSession[]>([])
   const [supportsList, setSupportsList] = createSignal<boolean>(true)
   const [nextCursor, setNextCursor] = createSignal<string | undefined>(undefined)
   const [loading, setLoading] = createSignal<boolean>(false)
@@ -181,12 +182,17 @@ export function DialogExternalSessionList(props: {
       })
       if (disposed || seq !== requestSeq) return
       setSupportsList(res.data.supportsList)
+      const pageAccountContext = res.data.accountContext
       const returnedCursor =
         res.data.nextCursor && !seenCursors.has(res.data.nextCursor) ? res.data.nextCursor : undefined
       setNextCursor(returnedCursor)
+      const incoming: ListedSession[] = res.data.sessions.map((item) => ({
+        ...item,
+        accountContext: pageAccountContext,
+      }))
       if (!cursor) {
         const seen = new Set<string>()
-        const unique = res.data.sessions.filter((item) => {
+        const unique = incoming.filter((item) => {
           if (seen.has(item.sessionId)) return false
           seen.add(item.sessionId)
           return true
@@ -195,8 +201,8 @@ export function DialogExternalSessionList(props: {
       } else {
         setSessions((prev) => {
           const seen = new Set(prev.map((item) => item.sessionId))
-          const appended: ExternalSession[] = []
-          for (const item of res.data.sessions) {
+          const appended: ListedSession[] = []
+          for (const item of incoming) {
             if (seen.has(item.sessionId)) continue
             seen.add(item.sessionId)
             appended.push(item)
@@ -226,18 +232,23 @@ export function DialogExternalSessionList(props: {
     void fetchPage(backend)
   })
 
-  async function openSession(backend: BackendInfo, sessionId: string, title?: string) {
+  async function openSession(
+    backend: BackendInfo,
+    rawSessionId: string,
+    options?: { readonly title?: string; readonly accountContext?: string; readonly trim?: boolean },
+  ) {
     if (opening()) return
-    const trimmed = sessionId.trim()
-    if (!trimmed) return
+    const sessionId = options?.trim ? rawSessionId.trim() : rawSessionId
+    if (!sessionId.trim()) return
     const token = ++openToken
     setOpening(true)
     try {
       const opened = await client.api.experimental.acp.open({
         backend: backend.id,
         location: pickerLocation(),
-        sessionId: trimmed,
-        ...(title ? { title } : {}),
+        sessionId,
+        ...(options?.title ? { title: options.title } : {}),
+        ...(options?.accountContext !== undefined ? { accountContext: options.accountContext } : {}),
       })
       if (disposed || token !== openToken) return
       activeLocation.set(opened.session.location)
@@ -465,7 +476,11 @@ export function DialogExternalSessionList(props: {
               if (!loading()) void fetchPage(backend, row.cursor)
               return
             }
-            void openSession(backend, row.session.sessionId, row.session.title)
+            void openSession(backend, row.session.sessionId, {
+              title: row.session.title,
+              accountContext: row.session.accountContext,
+              trim: false,
+            })
           }}
           footerHints={[
             ...(backends().length > 1 ? [{ title: "harness", label: "ctrl+b", side: "right" as const }] : []),
@@ -483,7 +498,7 @@ export function DialogExternalSessionList(props: {
           busy={opening()}
           busyText={`Opening ${backend().name} session…`}
           onConfirm={(value) => {
-            void openSession(backend(), value)
+            void openSession(backend(), value, { trim: true })
           }}
           onCancel={() => {
             if (opening()) return

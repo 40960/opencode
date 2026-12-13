@@ -113,6 +113,7 @@ export type ExperimentalAcpSessionsOutput = {
       readonly updatedAt?: string | undefined
     }>
     readonly nextCursor?: string | undefined
+    readonly accountContext?: string | undefined
   }
 }
 export type ExperimentalAcpSessionsOperation<E = never> = (
@@ -124,6 +125,7 @@ export type ExperimentalAcpOpenInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
   readonly sessionId: string
   readonly title?: string | undefined
+  readonly accountContext?: string | undefined
 }
 export type ExperimentalAcpOpenOutput = {
   readonly session: Session.Info

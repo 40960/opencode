@@ -20,6 +20,7 @@ import { KV } from "../src/kv.js"
 import { Location } from "../src/location.js"
 import { Model } from "../src/model.js"
 import { Permission } from "../src/permission.js"
+import { Plugin } from "../src/plugin/service.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { Provider } from "../src/provider.js"
@@ -716,6 +717,153 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
         })
         .pipe(Effect.exit)
       expect(Exit.isFailure(wsMismatch)).toBe(true)
+
+      // 13. Move round-trip (A -> B -> A -> reopen) preserves idempotency, AND cannot steal from a newer wrapper.
+      const dirB = path.join(dir, "dir-b")
+      yield* Effect.promise(() => fs.mkdir(dirB, { recursive: true }))
+      const rtOpened = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-roundtrip-1",
+      }).pipe(Effect.provide(locationLayer))
+      expect(rtOpened.created).toBe(true)
+      yield* bus.publish(SessionEvent.Moved, {
+        sessionID: rtOpened.session.id,
+        projectID: rtOpened.session.projectID,
+        location: { directory: AbsolutePath.make(dirB) },
+      })
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const s = yield* sessions.get(rtOpened.session.id)
+        if (s.location.directory === AbsolutePath.make(dirB)) break
+        yield* Effect.sleep("5 millis")
+      }
+      // Move back to A with no competing wrapper -> reclaims target, reopen returns original session!
+      yield* bus.publish(SessionEvent.Moved, {
+        sessionID: rtOpened.session.id,
+        projectID: rtOpened.session.projectID,
+        location: { directory: AbsolutePath.make(dir) },
+      })
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const s = yield* sessions.get(rtOpened.session.id)
+        if (s.location.directory === AbsolutePath.make(dir)) break
+        yield* Effect.sleep("5 millis")
+      }
+      const rtReopened = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-roundtrip-1",
+      }).pipe(Effect.provide(locationLayer))
+      expect(rtReopened.created).toBe(false)
+      expect(rtReopened.session.id).toBe(rtOpened.session.id)
+
+      // Now move away again, let a SECOND wrapper claim ext-roundtrip-1 at A, then move original back to A.
+      yield* bus.publish(SessionEvent.Moved, {
+        sessionID: rtOpened.session.id,
+        projectID: rtOpened.session.projectID,
+        location: { directory: AbsolutePath.make(dirB) },
+      })
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const s = yield* sessions.get(rtOpened.session.id)
+        if (s.location.directory === AbsolutePath.make(dirB)) break
+        yield* Effect.sleep("5 millis")
+      }
+      const rtReplacement = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-roundtrip-1",
+      }).pipe(Effect.provide(locationLayer))
+      expect(rtReplacement.created).toBe(true)
+      expect(rtReplacement.session.id).not.toBe(rtOpened.session.id)
+      yield* bus.publish(SessionEvent.Moved, {
+        sessionID: rtOpened.session.id,
+        projectID: rtOpened.session.projectID,
+        location: { directory: AbsolutePath.make(dir) },
+      })
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const s = yield* sessions.get(rtOpened.session.id)
+        if (s.location.directory === AbsolutePath.make(dir)) break
+        yield* Effect.sleep("5 millis")
+      }
+      // Reopen still returns the replacement owner, and prompting the displaced wrapper fails closed.
+      const rtOwner = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-roundtrip-1",
+      }).pipe(Effect.provide(locationLayer))
+      expect(rtOwner.created).toBe(false)
+      expect(rtOwner.session.id).toBe(rtReplacement.session.id)
+      const displacedRun = yield* turn
+        .run({
+          backend,
+          cwd: dir,
+          sessionID: rtOpened.session.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          prior: [],
+          current: [userMessage("displaced writer")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(displacedRun)).toBe(true)
+
+      // 14. Account context from listExternalSessions rejects stale opens after account switch,
+      // AND preserves leading/trailing whitespace in opaque listed session IDs.
+      let activeAccountKey = "acct-alpha"
+      const multiAcctBackend: AcpBackend.Descriptor = {
+        ...backend,
+        id: "multi-acct",
+        name: "Multi Account ACP",
+        resolveAccount: () => ({ key: activeAccountKey, env: { ACCOUNT: activeAccountKey } }),
+        listSessions: async () => ({
+          supportsList: true,
+          sessions: [{ sessionId: " thread-verbatim ", cwd: dir, title: "Alpha thread" }],
+        }),
+      }
+      const multiAcctLayer = Layer.mergeAll(
+        Layer.succeed(Location.Service, {
+          directory: AbsolutePath.make(dir),
+          project: { id: "global", directory: AbsolutePath.make(dir) },
+        } as unknown as Location.Interface),
+        AcpBackend.layer([multiAcctBackend]),
+        Layer.succeed(
+          Model.Service,
+          Model.Service.of({
+            available: () => Effect.succeed([ModelSchema.Info.default(ProviderSchema.ID.antigravity, model.id)]),
+          } as never),
+        ),
+      )
+      const listedAlpha = yield* SessionAcpExternal.listExternalSessions({ backendID: "multi-acct" }).pipe(
+        Effect.provide(multiAcctLayer),
+      )
+      expect(listedAlpha.accountContext).toBeDefined()
+      expect(listedAlpha.sessions[0]?.sessionId).toBe(" thread-verbatim ")
+      // Opening under the same account preserves the exact verbatim sessionId.
+      const openedVerbatim = yield* SessionAcpExternal.openExternalSession({
+        backendID: "multi-acct",
+        sessionId: listedAlpha.sessions[0]!.sessionId,
+        accountContext: listedAlpha.accountContext,
+      }).pipe(Effect.provide(multiAcctLayer))
+      expect(openedVerbatim.externalSessionId).toBe(" thread-verbatim ")
+      // Switch active account to beta -> opening with alpha's accountContext fails closed!
+      activeAccountKey = "acct-beta"
+      const staleAccountOpen = yield* SessionAcpExternal.openExternalSession({
+        backendID: "multi-acct",
+        sessionId: listedAlpha.sessions[0]!.sessionId,
+        accountContext: listedAlpha.accountContext,
+      }).pipe(Effect.provide(multiAcctLayer), Effect.exit)
+      expect(Exit.isFailure(staleAccountOpen)).toBe(true)
+
+      // 15. Discovery never blocks behind an unrelated pending plugin activation.
+      const pendingPluginLayer = Layer.mergeAll(
+        locationLayer,
+        Layer.succeed(
+          Plugin.Service,
+          Plugin.Service.of({
+            awaitActivation: Effect.never,
+          } as never),
+        ),
+      )
+      const discovered = yield* SessionAcpExternal.listBackends().pipe(
+        Effect.provide(pendingPluginLayer),
+        Effect.timeout("1 second"),
+      )
+      expect(discovered.map((b) => b.id)).toEqual([backend.id])
     }),
   )
 })

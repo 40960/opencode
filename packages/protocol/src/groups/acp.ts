@@ -29,11 +29,13 @@ export const AcpExternalSessionList = Schema.Struct({
   supportsList: Schema.Boolean,
   sessions: Schema.Array(AcpExternalSession),
   nextCursor: Schema.String.pipe(optional),
+  accountContext: Schema.String.pipe(optional),
 }).annotate({ identifier: "AcpExternalSessionList" })
 
 export const AcpOpenExternalPayload = Schema.Struct({
   sessionId: Schema.String,
   title: Schema.String.pipe(optional),
+  accountContext: Schema.String.pipe(optional),
 }).annotate({ identifier: "AcpOpenExternalPayload" })
 
 export const AcpOpenExternalResponse = Schema.Struct({

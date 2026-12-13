@@ -64,7 +64,8 @@ export function DialogSessionList() {
             : undefined
         // Hide the shortcut on servers without the endpoint (404); allow opening the picker
         // on transient failures so the user can see the error and retry with Ctrl+R.
-        return { backends: [], failed: status !== 404 && !/404|not found/i.test(errorMessage(error)) }
+        const isNotFound = typeof status === "number" ? status === 404 : /\b404\b/.test(errorMessage(error))
+        return { backends: [], failed: !isNotFound }
       }
     },
   )

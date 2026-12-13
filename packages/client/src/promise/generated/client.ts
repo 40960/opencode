@@ -637,7 +637,7 @@ export function make(options: ClientOptions) {
               method: "POST",
               path: `/api/experimental/acp/backends/${encodeURIComponent(input.backend)}/sessions/open`,
               query: { location: input["location"] },
-              body: { sessionId: input["sessionId"], title: input["title"] },
+              body: { sessionId: input["sessionId"], title: input["title"], accountContext: input["accountContext"] },
               successStatus: 200,
               declaredStatuses: [400, 401, 404, 503],
               empty: false,

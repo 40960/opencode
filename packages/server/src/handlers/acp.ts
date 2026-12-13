@@ -53,6 +53,7 @@ export const AcpHandler = HttpApiBuilder.group(Api, "server.acp", (handlers) =>
             backendID: ctx.params.backend,
             sessionId: ctx.payload.sessionId,
             title: ctx.payload.title,
+            accountContext: ctx.payload.accountContext,
           }).pipe(
             Effect.provideService(KV.Service, kv),
             Effect.provideService(Session.Service, sessions),
@@ -77,6 +78,14 @@ export const AcpHandler = HttpApiBuilder.group(Api, "server.acp", (handlers) =>
               (error) =>
                 new InvalidRequestError({
                   field: "sessionId",
+                  message: error.message,
+                }),
+            ),
+            Effect.catchTag(
+              "SessionAcpExternal.AccountContextMismatchError",
+              (error) =>
+                new InvalidRequestError({
+                  field: "accountContext",
                   message: error.message,
                 }),
             ),

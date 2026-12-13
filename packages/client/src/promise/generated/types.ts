@@ -547,7 +547,12 @@ export type AcpBackendInfo = { id: string; name: string; providerID: ProviderID 
 
 export type ModelRef = { id: string; providerID: ProviderID; variant?: string }
 
-export type AcpExternalSessionList = { supportsList: boolean; sessions: Array<AcpExternalSession>; nextCursor?: string }
+export type AcpExternalSessionList = {
+  supportsList: boolean
+  sessions: Array<AcpExternalSession>
+  nextCursor?: string
+  accountContext?: string
+}
 
 export type SessionForkBoundary =
   | { type: "before"; messageID: SessionMessageID }
@@ -3962,6 +3967,7 @@ export type ExperimentalAcpOpenInput = {
   readonly location?: { readonly directory?: string | undefined } | undefined
   readonly sessionId: string
   readonly title?: string | undefined
+  readonly accountContext?: string | undefined
 }
 
 export type ExperimentalAcpOpenOutput = AcpOpenExternalResponse

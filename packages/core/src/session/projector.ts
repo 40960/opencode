@@ -18,7 +18,15 @@ import { SessionInbox } from "./inbox.js"
 import { InstructionState } from "./instruction-state.js"
 import { SessionBlob } from "./blob.js"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable, SessionTable, type SessionPartData } from "./sql.js"
-import { withoutExternalMetadata } from "./acp/mapping.js"
+import { canonicalPath } from "#acp-connection"
+import {
+  ExternalBinding,
+  externalBindingKey,
+  externalTargetKey,
+  legacyMappingKey,
+  mappingPrefix,
+  withoutExternalMetadata,
+} from "./acp/mapping.js"
 import { SessionStored } from "./stored.js"
 import { InstructionEntry } from "./instruction-entry.js"
 import type { SQLiteUpdateSetSource } from "drizzle-orm/sqlite-core/query-builders/update"
@@ -34,7 +42,6 @@ import { SessionHistory } from "./history.js"
 import { CodeModeRepl } from "../codemode/repl.js"
 import { ProjectTable } from "../project/sql.js"
 import { KVTable } from "../kv/sql.js"
-import { legacyMappingKey, mappingPrefix } from "./acp/mapping.js"
 import { prefixEnd } from "../kv.js"
 
 type DatabaseService = Database.Interface["db"]
@@ -1026,6 +1033,41 @@ function projectSession(
           workspace_id: event.data.location.workspaceID ?? null,
           time_updated: event.created,
         })
+        const bindingRow = yield* db
+          .select({ value: KVTable.value })
+          .from(KVTable)
+          .where(eq(KVTable.key, externalBindingKey(event.data.sessionID)))
+          .get()
+          .pipe(Effect.orDie)
+        const binding = Schema.decodeUnknownOption(ExternalBinding)(bindingRow?.value)
+        if (Option.isSome(binding)) {
+          const boundCwd = canonicalPath(binding.value.cwd)
+          const targetKey = externalTargetKey(
+            binding.value.backendID,
+            boundCwd,
+            binding.value.sessionId,
+            binding.value.accountKey,
+            binding.value.workspaceID,
+          )
+          const matchesBinding =
+            canonicalPath(event.data.location.directory) === boundCwd &&
+            (event.data.location.workspaceID ?? undefined) === (binding.value.workspaceID ?? undefined)
+          if (matchesBinding) {
+            // Reclaim target only if unclaimed so a session moved away and back cannot steal from a newer wrapper.
+            yield* db
+              .insert(KVTable)
+              .values({ key: targetKey, value: event.data.sessionID })
+              .onConflictDoNothing()
+              .run()
+              .pipe(Effect.orDie)
+          } else {
+            yield* db
+              .delete(KVTable)
+              .where(and(eq(KVTable.key, targetKey), eq(KVTable.value, event.data.sessionID)))
+              .run()
+              .pipe(Effect.orDie)
+          }
+        }
       })
     case SessionEvent.Deleted.type:
       return Effect.gen(function* () {
@@ -1033,11 +1075,33 @@ function projectSession(
         const end = prefixEnd(prefix)
         yield* SessionBlob.releaseSession(db, event.data.sessionID)
         yield* repl.releaseSession(db, event.data.sessionID)
+        const bindingRow = yield* db
+          .select({ value: KVTable.value })
+          .from(KVTable)
+          .where(eq(KVTable.key, externalBindingKey(event.data.sessionID)))
+          .get()
+          .pipe(Effect.orDie)
+        const binding = Schema.decodeUnknownOption(ExternalBinding)(bindingRow?.value)
+        if (Option.isSome(binding)) {
+          const targetKey = externalTargetKey(
+            binding.value.backendID,
+            canonicalPath(binding.value.cwd),
+            binding.value.sessionId,
+            binding.value.accountKey,
+            binding.value.workspaceID,
+          )
+          yield* db
+            .delete(KVTable)
+            .where(and(eq(KVTable.key, targetKey), eq(KVTable.value, event.data.sessionID)))
+            .run()
+            .pipe(Effect.orDie)
+        }
         yield* db
           .delete(KVTable)
           .where(
             or(
               eq(KVTable.key, legacyMappingKey(event.data.sessionID)),
+              eq(KVTable.key, externalBindingKey(event.data.sessionID)),
               and(gte(KVTable.key, prefix), end === undefined ? undefined : lt(KVTable.key, end)),
             ),
           )

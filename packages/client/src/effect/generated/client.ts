@@ -477,7 +477,7 @@ const EndpointExperimentalAcpOpen = (raw: RawClient["server.acp"]) => (input: Ex
     raw["acp.open"]({
       params: { backend: input["backend"] },
       query: { location: input["location"] },
-      payload: { sessionId: input["sessionId"], title: input["title"] },
+      payload: { sessionId: input["sessionId"], title: input["title"], accountContext: input["accountContext"] },
     }).pipe(Effect.mapError(mapClientError)),
   )
 

@@ -56,7 +56,8 @@ import { Skill } from "../../skill.js"
 import { SessionAcpTurn } from "../acp/turn.js"
 import { splitInput, transcript } from "../acp/history.js"
 import { AcpBackend } from "../acp/backend.js"
-import { backendOf, ExternalBinding, ExternalMetadata, externalBindingKey } from "../acp/mapping.js"
+import { canonicalPath } from "#acp-connection"
+import { backendOf, ExternalBinding, ExternalMetadata, externalBindingKey, externalTargetKey } from "../acp/mapping.js"
 
 const AGENT_INSTRUCTION_KEY = "core/agent"
 const ACP_INSTRUCTION_KEYS = new Set(["core/instructions", "core/reference-guidance", AGENT_INSTRUCTION_KEY])
@@ -327,7 +328,7 @@ const layer = Layer.effect(
                   const backend = yield* acpBackend(model)
                   const externalCheck = yield* checkExternalRoute(selected.session, model, backend)
                   const autoCompact =
-                    model && backend && !externalCheck.error
+                    model && backend && !externalCheck.isExternal
                       ? yield* Effect.gen(function* () {
                           const priorMessages = transcript(yield* store.context(sessionID, "local"))
                           const catalog = (yield* models.all()).filter((info) => !info.package)
@@ -543,6 +544,21 @@ const layer = Layer.effect(
         return {
           isExternal: true as const,
           error: `External ACP session ${binding.value.sessionId} is bound to a different workspace`,
+        }
+      }
+      const targetOwner = yield* kv.get(
+        externalTargetKey(
+          binding.value.backendID,
+          canonicalPath(binding.value.cwd),
+          binding.value.sessionId,
+          binding.value.accountKey,
+          binding.value.workspaceID,
+        ),
+      )
+      if (typeof targetOwner === "string" && targetOwner !== session.id) {
+        return {
+          isExternal: true as const,
+          error: `External ACP session ${binding.value.sessionId} is now attached to another OpenCode session`,
         }
       }
       const boundBackend = yield* backends.getById(binding.value.backendID, Option.some(flags))

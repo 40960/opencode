@@ -107,6 +107,18 @@ rl.on("line", (line) => {
       params: {
         sessionId: id,
         update: {
+          sessionUpdate: "usage_update",
+          used: 195000,
+          size: 200000,
+        },
+      },
+    }) + "\\n");
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: id,
+        update: {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "Resumed reply for " + id },
         },
@@ -212,10 +224,16 @@ test(
           .map((line) => JSON.parse(line) as { method: string; params?: Record<string, unknown> })
       })
 
-    // 1. Backends endpoint is passive and lists enabled ACP backends generically.
-    const backendsRes = yield* request<{ data: Array<{ id: string; name: string; providerID: string }> }>(
+    // 1. Backends endpoint is passive and lists enabled ACP backends generically (clients wait for cold Location providers to load).
+    let backendsRes = yield* request<{ data: Array<{ id: string; name: string; providerID: string }> }>(
       "/api/experimental/acp/backends",
     )
+    for (let attempt = 0; attempt < 50 && backendsRes.body.data.length === 0; attempt++) {
+      yield* Effect.sleep("25 millis")
+      backendsRes = yield* request<{ data: Array<{ id: string; name: string; providerID: string }> }>(
+        "/api/experimental/acp/backends",
+      )
+    }
     expect(backendsRes.status).toBe(200)
     expect(backendsRes.body.data).toEqual([
       { id: "recording-acp", name: "Recording ACP", providerID: "recording-acp" },
@@ -270,6 +288,21 @@ test(
     const logAfterPrompt = yield* readLog()
     expect(logAfterPrompt.some((e) => e.method === "session/resume" && e.params?.sessionId === "ext-target-1")).toBe(true)
     expect(logAfterPrompt.some((e) => e.method === "session/new")).toBe(false)
+    const promptsAfterFirst = logAfterPrompt.filter((e) => e.method === "session/prompt")
+    expect(promptsAfterFirst.length).toBe(1)
+
+    // 4b. Even though turn 1 reported above-threshold context usage (195k / 200k), turn 2 skips
+    // ineffective automatic compaction and delivers the user prompt exactly once.
+    const secondPromptRes = yield* request(`/api/session/${open1.body.session.id}/prompt`, {
+      body: { text: "second turn above compaction threshold" },
+    })
+    expect(secondPromptRes.status).toBe(200)
+    yield* sessions.wait(SessionSchema.ID.make(open1.body.session.id))
+
+    const logAfterSecond = yield* readLog()
+    const promptsAfterSecond = logAfterSecond.filter((e) => e.method === "session/prompt")
+    expect(promptsAfterSecond.length).toBe(2)
+    expect(logAfterSecond.some((e) => e.method === "session/new")).toBe(false)
 
     // 5. Busy writer / bad ID on open + prompt fails cleanly without ever calling session/new.
     const openBusy = yield* request<{ session: { id: string } }>(
@@ -377,9 +410,15 @@ test(
                 return { status: res.status, body: text ? (JSON.parse(text) as T) : (undefined as T) }
               })
 
-            const backends = yield* request<{ data: Array<{ id: string; name: string; providerID: string }> }>(
+            let backends = yield* request<{ data: Array<{ id: string; name: string; providerID: string }> }>(
               "/api/experimental/acp/backends",
             )
+            for (let attempt = 0; attempt < 50 && !backends.body.data.some((b) => b.id === "custom-acp"); attempt++) {
+              yield* Effect.sleep("25 millis")
+              backends = yield* request<{ data: Array<{ id: string; name: string; providerID: string }> }>(
+                "/api/experimental/acp/backends",
+              )
+            }
             expect(backends.status).toBe(200)
             expect(backends.body.data).toContainEqual({
               id: "custom-acp",

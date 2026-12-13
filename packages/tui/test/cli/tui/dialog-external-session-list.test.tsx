@@ -535,3 +535,71 @@ test("DialogSessionList keeps ctrl+e reachable on transient discovery error so c
     await ctx.cleanup()
   }
 })
+
+test("preserves listed sessionId verbatim and forwards accountContext from listing to open", async () => {
+  const dir = process.cwd()
+  const openedPayloads: Array<{ sessionId: string; accountContext?: string; title?: string }> = []
+
+  const ctx = await mountDialog(
+    async (url, init) => {
+      if (url.pathname === "/api/location") {
+        return json({ directory: dir, project: { id: "proj_ext", directory: dir, canonical: dir } })
+      }
+      if (url.pathname === "/api/experimental/acp/backends") {
+        return json({
+          location: { directory: dir, project: { id: "proj_ext", directory: dir } },
+          data: [{ id: "codex", name: "Codex", providerID: "codex" }],
+        })
+      }
+      if (url.pathname === "/api/experimental/acp/backends/codex/sessions") {
+        return json({
+          location: { directory: dir, project: { id: "proj_ext", directory: dir } },
+          data: {
+            supportsList: true,
+            accountContext: "opaque-acct-token-a",
+            sessions: [{ sessionId: " thread-padded ", cwd: dir, title: "Padded ID thread" }],
+          },
+        })
+      }
+      if (url.pathname === "/api/experimental/acp/backends/codex/sessions/open" && init.method === "POST") {
+        const body = (await init.json()) as {
+          sessionId: string
+          accountContext?: string
+          title?: string
+        }
+        openedPayloads.push(body)
+        return json({
+          created: true,
+          backendID: "codex",
+          externalSessionId: body.sessionId,
+          session: {
+            id: "ses_padded",
+            projectID: "proj_ext",
+            cost: 0,
+            tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+            location: { directory: dir },
+            title: body.title ?? body.sessionId,
+            time: { created: 1, updated: 2 },
+          },
+        })
+      }
+      return undefined
+    },
+    () => <DialogExternalSessionList />,
+  )
+
+  try {
+    await ctx.app.waitForFrame((frame) => frame.includes("Padded ID thread"))
+    ctx.app.mockInput.pressEnter()
+    await waitFor(() => openedPayloads.length === 1)
+    expect(openedPayloads).toEqual([
+      {
+        sessionId: " thread-padded ",
+        title: "Padded ID thread",
+        accountContext: "opaque-acct-token-a",
+      },
+    ])
+  } finally {
+    await ctx.cleanup()
+  }
+})

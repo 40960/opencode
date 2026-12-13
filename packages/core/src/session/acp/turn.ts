@@ -225,8 +225,10 @@ export const make = Effect.gen(function* () {
     if (sessions.get(id) === owner) sessions.delete(id)
   }
   const resolveExternal = (options: {
+    readonly sessionID: SessionSchema.ID
     readonly metadata: unknown
     readonly bindingRaw: unknown
+    readonly targetOwner?: unknown
     readonly backend: AcpBackend.Descriptor
     readonly cwd: string
     readonly workspaceID?: string
@@ -280,6 +282,11 @@ export const make = Effect.gen(function* () {
     if (options.saved && options.saved.value.sessionId !== binding.value.sessionId) {
       throw new Error(
         `Saved ACP checkpoint ${options.saved.value.sessionId} conflicts with bound external session ${binding.value.sessionId}`,
+      )
+    }
+    if (typeof options.targetOwner === "string" && options.targetOwner !== options.sessionID) {
+      throw new Error(
+        `External ${options.backend.name} session ${binding.value.sessionId} is now attached to another OpenCode session`,
       )
     }
     return binding.value
@@ -498,11 +505,9 @@ export const make = Effect.gen(function* () {
       if (event.type === "session.moved") {
         const destination = LocationServiceMap.canonical(event.data.location)
         if (destination.directory === self.directory && destination.workspaceID === self.workspaceID) return Effect.void
-        // Clear the reverse lookup so reopening the original target does not return the moved session,
-        // while keeping the forward binding so the moved session still fails closed on incompatible cwd.
-        return Effect.promise(() => remove(event.data.sessionID)).pipe(
-          Effect.andThen(clearExternalReverseTarget(event.data.sessionID)),
-        )
+        // Reverse-index ownership on move is maintained synchronously by SessionProjector;
+        // here we only close any live peer bound to the old location.
+        return Effect.promise(() => remove(event.data.sessionID))
       }
       return Effect.promise(() => remove(event.data.sessionID)).pipe(
         Effect.andThen(clearExternalBinding(event.data.sessionID)),
@@ -534,6 +539,18 @@ export const make = Effect.gen(function* () {
     const key = mappingKey(input.sessionID, input.backend.id)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
     const externalBindingRaw = yield* kv.get(externalBindingKey(input.sessionID))
+    const externalBindingDecoded = Schema.decodeUnknownOption(ExternalBinding)(externalBindingRaw)
+    const externalTargetOwner = Option.isSome(externalBindingDecoded)
+      ? yield* kv.get(
+          externalTargetKey(
+            externalBindingDecoded.value.backendID,
+            canonicalPath(externalBindingDecoded.value.cwd),
+            externalBindingDecoded.value.sessionId,
+            externalBindingDecoded.value.accountKey,
+            externalBindingDecoded.value.workspaceID,
+          ),
+        )
+      : undefined
     const saved = checkpoint(
       input.prior,
       input.backend.id,
@@ -611,8 +628,10 @@ export const make = Effect.gen(function* () {
               task = (async () => {
                 if (input.unavailable) throw new Error(input.unavailable)
                 const external = resolveExternal({
+                  sessionID: input.sessionID,
                   metadata: currentSession?.metadata?.acpExternal,
                   bindingRaw: externalBindingRaw,
+                  targetOwner: externalTargetOwner,
                   backend: input.backend,
                   cwd: input.cwd,
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
@@ -985,6 +1004,18 @@ export const make = Effect.gen(function* () {
     }
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
     const externalBindingRaw = yield* kv.get(externalBindingKey(input.sessionID))
+    const externalBindingDecoded = Schema.decodeUnknownOption(ExternalBinding)(externalBindingRaw)
+    const externalTargetOwner = Option.isSome(externalBindingDecoded)
+      ? yield* kv.get(
+          externalTargetKey(
+            externalBindingDecoded.value.backendID,
+            canonicalPath(externalBindingDecoded.value.cwd),
+            externalBindingDecoded.value.sessionId,
+            externalBindingDecoded.value.accountKey,
+            externalBindingDecoded.value.workspaceID,
+          ),
+        )
+      : undefined
     const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
     const isExternalSession = currentSession?.metadata?.acpExternal !== undefined || externalBindingRaw !== undefined
     const saved = checkpoint(
@@ -1021,8 +1052,10 @@ export const make = Effect.gen(function* () {
               task = (async () => {
                 if (input.unavailable) throw new Error(input.unavailable)
                 const external = resolveExternal({
+                  sessionID: input.sessionID,
                   metadata: currentSession?.metadata?.acpExternal,
                   bindingRaw: externalBindingRaw,
+                  targetOwner: externalTargetOwner,
                   backend: input.backend,
                   cwd: input.cwd,
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,

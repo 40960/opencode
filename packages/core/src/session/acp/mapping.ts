@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { Provider } from "@opencode/schema/provider"
 import { Schema } from "effect"
 import type { SessionMessage } from "../message.js"
@@ -46,6 +47,13 @@ export const externalTargetKey = (
   workspaceID?: string,
 ) =>
   `acp-external-target:${JSON.stringify([backendID, cwd, sessionId, accountKey ?? "", workspaceID ?? ""])}`
+
+/** Opaque per-backend account context token passed from session listing to open so account switches fail closed. */
+export const accountContextToken = (backendID: string, accountKey?: string) =>
+  createHash("sha256")
+    .update(JSON.stringify([backendID, accountKey ?? ""]))
+    .digest("hex")
+    .slice(0, 32)
 
 /**
  * Strips session-owned `acpExternal` metadata when creating independent child or forked sessions,
