@@ -172,7 +172,7 @@ const layer = Layer.effect(
       if (!acp.hasPeer(sessionID)) return
       const active = activeExecutions ? yield* activeExecutions : undefined
       if (!options?.ignoreSelfActive && active?.has(sessionID)) return
-      const session = yield* store.get(sessionID).pipe(Effect.orElseSucceed(() => undefined))
+      const session = yield* store.get(sessionID)
       if (!session?.parentID) return
       const background = yield* SessionBackground.outstanding(jobs, store, sessionID, active)
       if (background.length > 0) return
@@ -183,7 +183,14 @@ const layer = Layer.effect(
     // Recheck idle ACP subagent peers when background work or a descendant execution finishes without waking them.
     yield* bus.subscribe([Job.BackgroundSettled, ExecutionIdle]).pipe(
       Stream.runForEach(() =>
-        Effect.forEach(acp.idlePeers(), (sessionID) => retireIdleSubagentAcp(sessionID), { discard: true }),
+        Effect.forEach(
+          acp.idlePeers(),
+          (sessionID) =>
+            retireIdleSubagentAcp(sessionID).pipe(
+              Effect.ignoreCause({ log: "Warn", message: "Failed to retire idle ACP subagent peer" }),
+            ),
+          { discard: true },
+        ),
       ),
       Effect.forkScoped({ startImmediately: true }),
     )
