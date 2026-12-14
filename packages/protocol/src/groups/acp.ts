@@ -4,7 +4,7 @@ import { Session } from "@opencode/schema/session"
 import { optional } from "@opencode/schema/schema"
 import { Schema, Struct } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api"
-import { InvalidRequestError, ProviderNotFoundError, ServiceUnavailableError } from "../errors.js"
+import { ForbiddenError, InvalidRequestError, ProviderNotFoundError, ServiceUnavailableError } from "../errors.js"
 import { LocationQuery, locationQueryOpenApi } from "./location.js"
 
 const PublicSessionInfo = Schema.Struct({
@@ -57,6 +57,7 @@ export const AcpGroup = HttpApiGroup.make("server.acp")
     HttpApiEndpoint.get("acp.backends", "/api/experimental/acp/backends", {
       query: LocationQuery,
       success: Location.response(Schema.Array(AcpBackendInfo)),
+      error: [ForbiddenError],
     })
       .annotateMerge(locationQueryOpenApi)
       .annotateMerge(
@@ -73,7 +74,7 @@ export const AcpGroup = HttpApiGroup.make("server.acp")
       params: { backend: Schema.String },
       query: AcpSessionsQuery,
       success: Location.response(AcpExternalSessionList),
-      error: [ProviderNotFoundError, ServiceUnavailableError],
+      error: [ForbiddenError, ProviderNotFoundError, ServiceUnavailableError],
     })
       .annotateMerge(locationQueryOpenApi)
       .annotateMerge(
@@ -91,7 +92,7 @@ export const AcpGroup = HttpApiGroup.make("server.acp")
       query: LocationQuery,
       payload: AcpOpenExternalPayload,
       success: AcpOpenExternalResponse,
-      error: [ProviderNotFoundError, InvalidRequestError, ServiceUnavailableError],
+      error: [ForbiddenError, ProviderNotFoundError, InvalidRequestError, ServiceUnavailableError],
     })
       .annotateMerge(locationQueryOpenApi)
       .annotateMerge(

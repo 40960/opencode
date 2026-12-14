@@ -98,6 +98,7 @@ import { ArgsProvider, useArgs, type Args } from "./context/args"
 import { openUrl } from "@opencode/util/open"
 import { PromptRefProvider, usePromptRef } from "./context/prompt"
 import { Config, ConfigProvider, useConfig } from "./config"
+import { useAcpExternalSessions } from "./config/flag"
 import { newSessionLocation } from "./config/new-session-location"
 import { UpdateNotificationProvider, useUpdateNotification, type UpdateSource } from "./context/update-notification"
 import { PluginProvider, usePlugin, type PackageSource } from "./plugin/context"
@@ -505,6 +506,7 @@ function App() {
   const app = useTuiApp()
   const startup = useTuiStartup()
   const config = useConfig()
+  const acpExternalSessions = useAcpExternalSessions()
   const devtools = createMemo(() => config.data.debug?.devtools ?? app.channel === "local")
   const route = useRoute()
   const dimensions = useTerminalDimensions()
@@ -800,14 +802,18 @@ function App() {
           dialog.replace(() => <DialogSessionList />)
         },
       },
-      {
-        name: "session.external",
-        title: "Open external ACP session",
-        category: "Session",
-        run: () => {
-          dialog.replace(() => <DialogExternalSessionList />)
-        },
-      },
+      ...(acpExternalSessions()
+        ? [
+            {
+              name: "session.external",
+              title: "Open external ACP session",
+              category: "Session",
+              run: () => {
+                dialog.replace(() => <DialogExternalSessionList />)
+              },
+            },
+          ]
+        : []),
       {
         name: "session.new",
         title: "New session",

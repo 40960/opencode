@@ -41,7 +41,6 @@ export const handlers = Layer.mergeAll(
   DebugHandler,
   MigrationHandler,
   LocationHandler,
-  AcpHandler,
   AgentHandler,
   PluginHandler,
   SessionHandler,
@@ -71,4 +70,5 @@ export const handlers = Layer.mergeAll(
   WorktreeHandler,
   VcsHandler,
   ConfigHandler,
+  AcpHandler,
 )

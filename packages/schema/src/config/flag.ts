@@ -9,6 +9,8 @@ export const wildcard = "all"
  */
 export const registry = {
   antigravity: "Offer Antigravity models through the locally authenticated agy ACP agent.",
+  acp_external_sessions:
+    "Discover and lazily attach external ACP sessions from enabled ACP backends in the server API and TUI.",
   todo: "Enable the experimental todowrite tool. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=todo or experimental.todo: true.",
   media_blob: "Store new session media once in a deduplicated blob table instead of inline in every message row.",
   artifacts: "Enable experimental artifacts backed by pluggable providers.",

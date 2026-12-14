@@ -16,6 +16,7 @@ import { createDebouncedSignal } from "../util/signal"
 import { useToast } from "../ui/toast"
 import { DialogSessionRename } from "./dialog-session-rename"
 import { DialogExternalSessionList } from "./dialog-external-session-list"
+import { useAcpExternalSessions } from "../config/flag"
 import { Spinner } from "./spinner"
 import { errorMessage } from "../util/error"
 import { useSessionTabs } from "../context/session-tabs"
@@ -51,8 +52,9 @@ export function DialogSessionList() {
     activeLocation.ref ??
     data.location.default()
 
+  const acpExternalSessions = useAcpExternalSessions()
   const [externalBackends] = createResource(
-    () => pickerLocation(),
+    () => (acpExternalSessions() ? pickerLocation() : undefined),
     async (location) => {
       try {
         const result = await client.api.experimental.acp.backends({ location })
@@ -66,17 +68,19 @@ export function DialogSessionList() {
           typeof error === "object" && error !== null && "reason" in error
             ? (error as { reason?: unknown }).reason
             : undefined
-        // Hide the shortcut on servers without the endpoint (404 or empty-body 404 UnsupportedContentType);
-        // allow opening the picker on transient failures so the user can see the error and retry with Ctrl+R.
+        // Hide the shortcut on servers without the endpoint (404 / empty-body 404 UnsupportedContentType)
+        // or when the server disables the feature flag (403); allow opening on transient failures so the
+        // user can see the error and retry with Ctrl+R.
         const isUnsupported =
-          (typeof status === "number" && status === 404) ||
+          (typeof status === "number" && (status === 404 || status === 403)) ||
           reason === "UnsupportedContentType" ||
-          /\b404\b/.test(errorMessage(error))
+          /\b(403|404)\b/.test(errorMessage(error))
         return { backends: [], failed: !isUnsupported }
       }
     },
   )
   const showExternalShortcut = createMemo(() => {
+    if (!acpExternalSessions()) return false
     const info = externalBackends()
     return Boolean(info && (info.backends.length > 0 || info.failed))
   })

@@ -1,7 +1,7 @@
 import { KV } from "@opencode/core/kv"
 import { Session } from "@opencode/core/session"
 import { SessionAcpExternal } from "@opencode/core/session/acp/external"
-import { InvalidRequestError, ProviderNotFoundError, ServiceUnavailableError } from "@opencode/protocol/errors"
+import { ForbiddenError, InvalidRequestError, ProviderNotFoundError, ServiceUnavailableError } from "@opencode/protocol/errors"
 import { Effect } from "effect"
 import { HttpApiBuilder } from "effect/http-api"
 import { Api } from "../api"
@@ -15,7 +15,14 @@ export const AcpHandler = HttpApiBuilder.group(Api, "server.acp", (handlers) =>
       .handle(
         "acp.backends",
         Effect.fnUntraced(function* () {
-          return yield* response(SessionAcpExternal.listBackends())
+          return yield* response(
+            SessionAcpExternal.listBackends().pipe(
+              Effect.catchTag(
+                "SessionAcpExternal.FeatureDisabledError",
+                (error) => new ForbiddenError({ message: error.message }),
+              ),
+            ),
+          )
         }),
       )
       .handle(
@@ -26,6 +33,10 @@ export const AcpHandler = HttpApiBuilder.group(Api, "server.acp", (handlers) =>
               backendID: ctx.params.backend,
               cursor: ctx.query.cursor,
             }).pipe(
+              Effect.catchTag(
+                "SessionAcpExternal.FeatureDisabledError",
+                (error) => new ForbiddenError({ message: error.message }),
+              ),
               Effect.catchTag(
                 "SessionAcpExternal.BackendNotFoundError",
                 (error) =>
@@ -57,6 +68,10 @@ export const AcpHandler = HttpApiBuilder.group(Api, "server.acp", (handlers) =>
           }).pipe(
             Effect.provideService(KV.Service, kv),
             Effect.provideService(Session.Service, sessions),
+            Effect.catchTag(
+              "SessionAcpExternal.FeatureDisabledError",
+              (error) => new ForbiddenError({ message: error.message }),
+            ),
             Effect.catchTag(
               "SessionAcpExternal.BackendNotFoundError",
               (error) =>

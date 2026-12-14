@@ -173,6 +173,7 @@ test(
       Bun.write(
         path.join(tmp.path, "opencode.json"),
         JSON.stringify({
+          experimental: { acp_external_sessions: true },
           providers: {
             "recording-acp": {
               package: "",
@@ -369,6 +370,7 @@ test(
               Bun.write(
                 path.join(tmp.path, "opencode.json"),
                 JSON.stringify({
+                  experimental: { acp_external_sessions: true },
                   providers: {
                     "custom-acp": {
                       name: "Custom ACP",

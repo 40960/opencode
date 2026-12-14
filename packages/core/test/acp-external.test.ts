@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { sql } from "drizzle-orm"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Model as ModelSchema } from "@opencode/schema/model"
 import { Provider as ProviderSchema } from "@opencode/schema/provider"
@@ -565,7 +566,20 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
       expect(yield* kv.get(externalBindingKey(opened.session.id))).toBeDefined()
       yield* kv.set(targetKey, opened.session.id)
 
-      // 8. Deleting the session removes BOTH kv entries before reopening creates a new OpenCode session.
+      // 8a. A failed SQLite DELETE on session_v2 must roll back atomically without prematurely deleting KV entries.
+      const database = yield* Database.Service
+      yield* database.db
+        .run(
+          sql`CREATE TRIGGER fail_external_session_delete BEFORE DELETE ON session_v2 BEGIN SELECT RAISE(ABORT, 'simulated delete failure'); END`,
+        )
+        .pipe(Effect.orDie)
+      const failedRemove = yield* sessions.remove(opened.session.id).pipe(Effect.exit)
+      expect(Exit.isFailure(failedRemove)).toBe(true)
+      expect(yield* kv.get(externalBindingKey(opened.session.id))).toBeDefined()
+      expect(yield* kv.get(targetKey)).toBe(opened.session.id)
+      yield* database.db.run(sql`DROP TRIGGER fail_external_session_delete`).pipe(Effect.orDie)
+
+      // 8b. Deleting the session removes BOTH kv entries atomically via the projector before reopening creates a new OpenCode session.
       expect(yield* kv.get(externalBindingKey(opened.session.id))).toBeDefined()
       expect(yield* kv.get(targetKey)).toBe(opened.session.id)
       yield* sessions.remove(opened.session.id)
@@ -980,6 +994,30 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
       }).pipe(Effect.provide(profileBLayer))
       expect(openedProfileB.created).toBe(true)
       expect(openedProfileB.session.id).not.toBe(openedProfileA.session.id)
+
+      // Disabling the acp_external_sessions feature flag blocks discovery and attachment.
+      const disabledFlagLayer = Layer.succeed(
+        Flag.Service,
+        Flag.Service.of({
+          enabled: (key) => Effect.succeed(key !== "acp_external_sessions"),
+          all: Effect.succeed({} as never),
+        }),
+      )
+      const disabledBackends = yield* SessionAcpExternal.listBackends().pipe(
+        Effect.provide(Layer.merge(profileALayer, disabledFlagLayer)),
+        Effect.exit,
+      )
+      expect(Exit.isFailure(disabledBackends)).toBe(true)
+      const disabledList = yield* SessionAcpExternal.listExternalSessions({ backendID: "codex-profile" }).pipe(
+        Effect.provide(Layer.merge(profileALayer, disabledFlagLayer)),
+        Effect.exit,
+      )
+      expect(Exit.isFailure(disabledList)).toBe(true)
+      const disabledOpen = yield* SessionAcpExternal.openExternalSession({
+        backendID: "codex-profile",
+        sessionId: "shared-profile-id",
+      }).pipe(Effect.provide(Layer.merge(profileALayer, disabledFlagLayer)), Effect.exit)
+      expect(Exit.isFailure(disabledOpen)).toBe(true)
     }),
   )
 })

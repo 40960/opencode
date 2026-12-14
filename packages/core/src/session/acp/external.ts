@@ -125,6 +125,20 @@ export class ListFailedError extends Schema.TaggedError<ListFailedError>()(
   { backendID: Schema.String, message: Schema.String },
 ) {}
 
+export class FeatureDisabledError extends Schema.TaggedError<FeatureDisabledError>()(
+  "SessionAcpExternal.FeatureDisabledError",
+  { message: Schema.String },
+) {}
+
+const requireEnabled = (flags: Option.Option<Flag.Interface>) =>
+  Effect.gen(function* () {
+    if (Option.isNone(flags)) return
+    if (yield* flags.value.enabled("acp_external_sessions")) return
+    return yield* new FeatureDisabledError({
+      message: "External ACP session discovery is disabled; enable experimental.acp_external_sessions.",
+    })
+  })
+
 function shortSessionId(sessionId: string) {
   return sessionId.length <= 12 ? sessionId : sessionId.slice(0, 8)
 }
@@ -132,6 +146,7 @@ function shortSessionId(sessionId: string) {
 export const listBackends = Effect.fn("SessionAcpExternal.listBackends")(function* () {
   const backends = yield* AcpBackend.Service
   const flags = yield* Effect.serviceOption(Flag.Service)
+  yield* requireEnabled(flags)
   const enabled = yield* backends.list(flags)
   return enabled.map(
     (backend): BackendInfo => ({
@@ -148,6 +163,7 @@ export const listExternalSessions = Effect.fn("SessionAcpExternal.listExternalSe
 }) {
   const backends = yield* AcpBackend.Service
   const flags = yield* Effect.serviceOption(Flag.Service)
+  yield* requireEnabled(flags)
   const location = yield* Location.Service
   const backend = yield* backends.getById(input.backendID, flags)
   if (!backend) return yield* new BackendNotFoundError({ backendID: input.backendID })
@@ -183,6 +199,7 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
   }
   const backends = yield* AcpBackend.Service
   const flags = yield* Effect.serviceOption(Flag.Service)
+  yield* requireEnabled(flags)
   const kv = yield* KV.Service
   const location = yield* Location.Service
   const models = yield* Effect.serviceOption(Model.Service)

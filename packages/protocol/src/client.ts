@@ -38,7 +38,6 @@ export const groupNames = {
   "server.debug": "debug",
   "server.migration": "migration",
   "server.location": "location",
-  "server.acp": "acp",
   "server.agent": "agent",
   "server.plugin": "plugin",
   "server.session": "session",
@@ -68,6 +67,7 @@ export const groupNames = {
   "server.worktree": "worktree",
   "server.vcs": "vcs",
   "server.config": "config",
+  "server.acp": "acp",
 } as const
 
 // Experimental routes carry no compatibility promise, so the generated clients nest them under

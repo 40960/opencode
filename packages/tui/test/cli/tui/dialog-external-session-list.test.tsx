@@ -37,6 +37,7 @@ async function mountDialog(
   handler: Parameters<typeof createFetch>[0],
   initial: () => any,
   size: { width: number; height: number } = { width: 100, height: 30 },
+  experimental: Record<string, boolean> = { acp_external_sessions: true },
 ) {
   const events = createEventStream()
   const calls = createFetch(handler, events)
@@ -63,7 +64,7 @@ async function mountDialog(
         <TuiAppProvider value={{ name: "test", version: "test", channel: "test" }}>
           <StorageProvider>
             <ArgsProvider>
-              <ConfigProvider config={createTuiResolvedConfig()}>
+              <ConfigProvider config={createTuiResolvedConfig({ experimental })}>
                 <Keymap.Provider>
                   <ToastProvider>
                     <RouteProvider>
