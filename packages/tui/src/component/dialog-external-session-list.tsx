@@ -157,6 +157,7 @@ export function DialogExternalSessionList(props: {
   let requestSeq = 0
   let openToken = 0
   let disposed = false
+  let accountContext: string | undefined
   let seenCursors = new Set<string>()
 
   onCleanup(() => {
@@ -181,8 +182,16 @@ export function DialogExternalSessionList(props: {
         ...(cursor ? { cursor } : {}),
       })
       if (disposed || seq !== requestSeq) return
-      setSupportsList(res.data.supportsList)
       const pageAccountContext = res.data.accountContext
+      if (cursor && pageAccountContext !== accountContext) {
+        // A cursor from the previous account may skip the new account's first page.
+        setSessions([])
+        setNextCursor(undefined)
+        await fetchPage(backend)
+        return
+      }
+      accountContext = pageAccountContext
+      setSupportsList(res.data.supportsList)
       const returnedCursor =
         res.data.nextCursor && !seenCursors.has(res.data.nextCursor) ? res.data.nextCursor : undefined
       setNextCursor(returnedCursor)
@@ -212,11 +221,10 @@ export function DialogExternalSessionList(props: {
       }
     } catch (error) {
       if (disposed || seq !== requestSeq) return
-      setLoadError(errorMessage(error))
-      if (!cursor) {
-        setSessions([])
-        setNextCursor(undefined)
-      }
+      // A rejected cursor can also mean the active account changed.
+      setSessions([])
+      setNextCursor(undefined)
+      setLoadError(cursor ? `ctrl+r to reload from the first page: ${errorMessage(error)}` : errorMessage(error))
     } finally {
       if (!disposed && seq === requestSeq) setLoading(false)
     }

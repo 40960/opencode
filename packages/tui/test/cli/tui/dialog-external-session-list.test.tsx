@@ -604,3 +604,48 @@ test("preserves listed sessionId verbatim and forwards accountContext from listi
     await ctx.cleanup()
   }
 })
+
+test.each(["same", "changed", "rejected"])("paginates external sessions: %s account cursor", async (scenario) => {
+  const switched = scenario !== "same"
+  const directory = process.cwd()
+  const location = { directory, project: { id: "proj_ext", directory, canonical: directory } }
+  const cursors: Array<string | null> = []
+  const ctx = await mountDialog(
+    async (url) => {
+      if (url.pathname === "/api/location") return json(location)
+      if (url.pathname !== "/api/experimental/acp/backends/codex/sessions") return undefined
+      const cursor = url.searchParams.get("cursor")
+      cursors.push(cursor)
+      if (cursor && scenario === "rejected") return Response.json({ message: "Invalid cursor" }, { status: 503 })
+      const accountContext = switched && cursors.length > 1 ? "B" : "A"
+      const title = accountContext + (cursor ? " second page" : " first page")
+      return json({
+        location,
+        data: {
+          supportsList: true,
+          accountContext,
+          sessions: [{ sessionId: title, title, cwd: directory }],
+          ...(!cursor ? { nextCursor: "next" } : {}),
+        },
+      })
+    },
+    () => <DialogExternalSessionList backends={[{ id: "codex", name: "Codex", providerID: "codex" }]} />,
+  )
+  try {
+    await ctx.app.waitForFrame((frame) => frame.includes("A first page"))
+    ctx.app.mockInput.pressArrow("down")
+    ctx.app.mockInput.pressEnter()
+    if (scenario === "rejected") {
+      await ctx.app.waitForFrame((frame) => frame.includes("ctrl+r to reload"))
+      expect(ctx.app.captureCharFrame()).not.toContain("A first page")
+      ctx.app.mockInput.pressKey("r", { ctrl: true })
+    }
+    await ctx.app.waitForFrame((frame) => frame.includes(switched ? "B first page" : "A second page"))
+    const frame = ctx.app.captureCharFrame()
+    expect(frame.includes("A first page")).toBe(!switched)
+    expect(frame).not.toContain("B second page")
+    expect(cursors).toEqual(switched ? [null, "next", null] : [null, "next"])
+  } finally {
+    await ctx.cleanup()
+  }
+})
