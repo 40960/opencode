@@ -21,6 +21,8 @@ export function localConfiguredAcp(entries: readonly Entry[]): ReadonlyMap<strin
   for (const entry of entries) {
     if (!isTrustedLocalConfig(entry)) continue
     for (const [providerID, item] of Object.entries(entry.info.providers ?? {})) {
+      // ACP checkpoint keys share their suffix with the recovery records in session/acp/mapping.ts.
+      if (providerID === "$pending" || providerID === "$unsent-steer") continue
       if (item.acp !== undefined) {
         launchers.set(providerID, {
           command: [...item.acp.command],

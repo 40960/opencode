@@ -14,6 +14,13 @@ import { AcpBackend } from "../src/session/acp/backend.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 
 describe("Config-driven ACP provider trust boundaries and availability", () => {
+  test("rejects only the provider IDs reserved for session recovery", () => {
+    const provider = new ConfigProvider.Info({ acp: { command: ["custom-acp"] } })
+    const providers = { $pending: provider, "$unsent-steer": provider, $$pending: provider, normal: provider }
+    const document = new Document({ type: "document", info: new Info({ providers }) })
+    expect([...localConfiguredAcp([document]).keys()]).toEqual(["$$pending", "normal"])
+  })
+
   test("remote integration and well-known configs cannot supply local ACP commands", () => {
     const remoteDoc = ConfigIntegration.make({
       integrationID: IntegrationID.make("remote-console"),
