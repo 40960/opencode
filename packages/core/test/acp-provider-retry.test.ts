@@ -103,82 +103,96 @@ const makeWorld = Effect.gen(function* () {
 })
 
 describe("ACP provider retry", () => {
-  it.live("retries the same input on the account a plugin switches to", () =>
-    Effect.gen(function* () {
-      const { project, server } = yield* makeWorld
-      let active = "a"
-      const calls: Array<{ account: string; text: string }> = []
-      const backend: AcpBackend.Descriptor = {
-        id: PROVIDER_ID,
-        name: "Test ACP",
-        providerID: PROVIDER_ID,
-        command: ["test-acp"],
-        loadTools: async () => unmappedTools,
-        resolve: () => ({}),
-        resolveAccount: () => ({ key: active, env: { TEST_ACP_ACCOUNT: active } }),
-        noticePrefix: "⚠",
-        detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
-        connect: async (_command, _cwd, client, _signal, _resume, _mcp, env) => {
-          const account = env?.TEST_ACP_ACCOUNT ?? "a"
-          const sessionId = `peer-${account}`
-          return {
-            sessionId,
-            image: false,
-            mcpServers: [],
-            closed: new Promise<void>(() => {}),
-            prompt: async (blocks, written) => {
-              written?.()
-              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
-              calls.push({ account, text })
-              client.sessionUpdate({
+  for (const exhausted of [false, true])
+    it.live(
+      exhausted
+        ? "settles the last quota failure after two retries"
+        : "retries the same input on the account a plugin switches to",
+      () =>
+        Effect.gen(function* () {
+          const { project, server } = yield* makeWorld
+          let active = "a"
+          const calls: Array<{ account: string; text: string }> = []
+          const backend: AcpBackend.Descriptor = {
+            id: PROVIDER_ID,
+            name: "Test ACP",
+            providerID: PROVIDER_ID,
+            command: ["test-acp"],
+            loadTools: async () => unmappedTools,
+            resolve: () => ({}),
+            resolveAccount: () => ({ key: active, env: { TEST_ACP_ACCOUNT: active } }),
+            noticePrefix: "⚠",
+            detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
+            connect: async (_command, _cwd, client, _signal, _resume, _mcp, env) => {
+              const account = env?.TEST_ACP_ACCOUNT ?? "a"
+              const sessionId = `peer-${account}`
+              return {
                 sessionId,
-                update: {
-                  sessionUpdate: "agent_message_chunk",
-                  content: { type: "text", text: account === "a" ? "⚠ quota reached" : "answer from b" },
+                image: false,
+                mcpServers: [],
+                closed: new Promise<void>(() => {}),
+                prompt: async (blocks, written) => {
+                  written?.()
+                  const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+                  calls.push({ account, text })
+                  client.sessionUpdate({
+                    sessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: {
+                        type: "text",
+                        text: exhausted || account === "a" ? "⚠ quota reached" : "answer from b",
+                      },
+                    },
+                  } as never)
+                  return { stopReason: "end_turn" as const }
                 },
-              } as never)
-              return { stopReason: "end_turn" as const }
+                cancel: async () => {},
+                close: async () => {},
+              }
             },
-            cancel: async () => {},
-            close: async () => {},
           }
-        },
-      }
-      const scope = yield* Scope.make()
-      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
-      const one = yield* server(scope, backend)
-      const sessions = Context.get(one, Session.Service)
-      const session = yield* sessions.create({
-        location: { directory: AbsolutePath.make(project) },
-        title: "Provider retry",
-        agent: Agent.ID.make("build"),
-        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
-      })
-      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
-      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
-      yield* registerAcpModel(services, scope)
-      const seen: string[] = []
-      yield* Effect.gen(function* () {
-        const hooks = yield* PluginHooks.Service
-        yield* hooks.register("session", "retry", (event) =>
-          Effect.sync(() => {
-            seen.push(event.error.type)
-            if (event.decision.retry) return
-            active = "b"
-            event.decision = { retry: true, delay: 0 }
-          }),
-        )
-      }).pipe(Effect.provide(services))
-      yield* sessions.prompt({ sessionID: session.id, text: "hello" })
-      yield* sessions.wait(session.id)
-      const messages = yield* sessions.context(session.id)
-      const assistant = messages.findLast((message) => message.type === "assistant")
-      expect(seen).toEqual(["provider.quota"])
-      expect(assistant?.type === "assistant" ? assistant.error : undefined).toBeUndefined()
-      expect(calls.map((call) => call.account)).toEqual(["a", "b"])
-      expect(calls[1]?.text).toContain("hello")
-      expect(JSON.stringify(assistant)).toContain("answer from b")
-      expect(JSON.stringify(assistant)).not.toContain("quota reached")
-    }),
-  )
+          const scope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+          const one = yield* server(scope, backend)
+          const sessions = Context.get(one, Session.Service)
+          const session = yield* sessions.create({
+            location: { directory: AbsolutePath.make(project) },
+            title: "Provider retry",
+            agent: Agent.ID.make("build"),
+            model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+          })
+          const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+          yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+          yield* registerAcpModel(services, scope)
+          const seen: string[] = []
+          yield* Effect.gen(function* () {
+            const hooks = yield* PluginHooks.Service
+            yield* hooks.register("session", "retry", (event) =>
+              Effect.sync(() => {
+                seen.push(`${event.error.type}:${event.attempt}`)
+                if (event.decision.retry) return
+                active = event.attempt === 1 ? "b" : "c"
+                event.decision = { retry: true, delay: 0 }
+              }),
+            )
+          }).pipe(Effect.provide(services))
+          yield* sessions.prompt({ sessionID: session.id, text: "hello" })
+          yield* sessions.wait(session.id)
+          const messages = yield* sessions.context(session.id)
+          const assistant = messages.findLast((message) => message.type === "assistant")
+          if (exhausted) {
+            expect(seen).toEqual(["provider.quota:1", "provider.quota:2"])
+            expect(calls.map((call) => call.account)).toEqual(["a", "b", "c"])
+            expect(assistant).toMatchObject({ error: { type: "provider.quota" } })
+            return
+          }
+          expect(seen).toEqual(["provider.quota:1"])
+          expect(assistant?.type === "assistant" ? assistant.error : undefined).toBeUndefined()
+          expect(calls.map((call) => call.account)).toEqual(["a", "b"])
+          expect(calls[1]?.text).toContain("hello")
+          expect(JSON.stringify(assistant)).toContain("answer from b")
+          expect(JSON.stringify(assistant)).not.toContain("quota reached")
+        }),
+    )
 })

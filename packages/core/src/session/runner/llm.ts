@@ -975,24 +975,25 @@ const layer = Layer.effect(
                         ...batch,
                         unavailable: target.unavailable,
                         interruption: input.interruption,
-                        retryProviderFailure: (error: {
-                          readonly type: string
-                          readonly message: string
-                        }) =>
+                        retryProviderFailure: (
+                          attempt: number,
+                          error: {
+                            readonly type: string
+                            readonly message: string
+                          },
+                        ) =>
                           hooks
                             .trigger("session", "retry", {
                               sessionID,
                               agent: selected.agent.id,
                               model: target.model,
                               error,
-                              attempt: 1,
+                              attempt,
                               decision: { retry: false },
                             })
                             .pipe(
                               Effect.map((event) =>
-                                event.decision.retry
-                                  ? { retry: true, delay: event.decision.delay }
-                                  : { retry: false },
+                                event.decision.retry ? { retry: true, delay: event.decision.delay } : { retry: false },
                               ),
                             ),
                       },
@@ -1033,10 +1034,11 @@ const layer = Layer.effect(
             let retries = 0
             while (true) {
               const outcome = yield* acp
-                .run(attempt.input)
+                .run({ ...attempt.input, retryAttempt: retries < 2 ? retries + 1 : undefined })
                 .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, attempt.activeCwd))
               if (outcome?.unsentSteer?.length) carriedInputIDs = outcome.unsentSteer
-              if (outcome?.retry === undefined || retries++ >= 2) break
+              if (outcome?.retry === undefined) break
+              retries++
               // A retry usually follows a plugin switching the active account. The failed peer is
               // retired, so resolve again to dispatch the same input on whatever is active now.
               if (outcome.retry > 0) yield* Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000)))

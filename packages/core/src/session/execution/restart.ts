@@ -1116,7 +1116,8 @@ export const layer = (options?: Options) =>
           // Suspended sessions a dead worker owns: none of their calls can resume, so Code Mode recovery skips them
           // and the sweep below cleans them.
           const deadSessions = new Map<SessionSchema.ID, SessionSchema.Info>()
-          for (const sessionID of yield* store.listSuspended()) {
+          const claimed = yield* store.listSuspended()
+          for (const sessionID of claimed) {
             if (active.has(sessionID) || !(yield* isDeadWorkerTree(sessionID))) continue
             const session = yield* store.get(sessionID)
             if (session) deadSessions.set(sessionID, session)
@@ -1127,6 +1128,25 @@ export const layer = (options?: Options) =>
                 ? [background.recovery.childSessionID]
                 : [],
             ),
+          )
+          // Clean foreground commands while cancelled children still have their recovery claims.
+          const backgroundShells = new Set(
+            allPending.flatMap((item) => (item.recovery.kind === "shell" ? [item.recovery.shellID] : [])),
+          )
+          yield* Effect.forEach(
+            new Set([...claimed, ...children].filter((id) => !active.has(id) && !deadSessions.has(id))),
+            Effect.fnUntraced(function* (sessionID) {
+              const shell = yield* shellOf(sessionID)
+              if (!shell) return
+              const orphaned = (yield* shell.list()).filter(
+                (info) =>
+                  info.metadata.sessionID === sessionID &&
+                  info.metadata.bridged === true &&
+                  !backgroundShells.has(info.id),
+              )
+              yield* Effect.forEach(orphaned, (info) => stopAndReleaseShell(shell, info.id), { discard: true })
+            }),
+            { discard: true },
           )
           yield* store.releaseOrphanedChildClaims()
           // Job.cancel persists the cancellation before interrupting the execution. A crash
@@ -1144,24 +1164,6 @@ export const layer = (options?: Options) =>
             [...(yield* store.listSuspended()), ...children].filter(
               (sessionID) => !active.has(sessionID) && !deadSessions.has(sessionID),
             ),
-          )
-          const backgroundShells = new Set(
-            allPending.flatMap((item) => (item.recovery.kind === "shell" ? [item.recovery.shellID] : [])),
-          )
-          yield* Effect.forEach(
-            suspended,
-            Effect.fnUntraced(function* (sessionID) {
-              const shell = yield* shellOf(sessionID)
-              if (!shell) return
-              const orphaned = (yield* shell.list()).filter(
-                (info) =>
-                  info.metadata.sessionID === sessionID &&
-                  info.metadata.bridged === true &&
-                  !backgroundShells.has(info.id),
-              )
-              yield* Effect.forEach(orphaned, (info) => stopAndReleaseShell(shell, info.id), { discard: true })
-            }),
-            { discard: true },
           )
           const state = { defer: true }
           const marked = yield* db

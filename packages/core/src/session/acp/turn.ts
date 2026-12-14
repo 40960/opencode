@@ -74,11 +74,15 @@ type Input = {
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
+  readonly retryAttempt?: number
   /** Asks whether a provider failure should be retried, for example after a plugin switched accounts. */
-  readonly retryProviderFailure?: (error: {
-    readonly type: string
-    readonly message: string
-  }) => Effect.Effect<{ readonly retry: boolean; readonly delay?: number }>
+  readonly retryProviderFailure?: (
+    attempt: number,
+    error: {
+      readonly type: string
+      readonly message: string
+    },
+  ) => Effect.Effect<{ readonly retry: boolean; readonly delay?: number }>
   readonly interruption?: () => "user" | "shutdown" | undefined
   /** Consumes and returns the next eligible mid-turn steer batch when the session is still compatible. */
   readonly steer?: (
@@ -2388,20 +2392,21 @@ export const make = Effect.gen(function* () {
             !aborted &&
             !shuttingDown &&
             error.type.startsWith("provider.") &&
+            input.retryAttempt !== undefined &&
             input.retryProviderFailure &&
             dispatchedSteerIDs.length === 0 &&
             !currentSegment.output?.wrote()
           ) {
-            const decision = yield* input.retryProviderFailure(error)
+            const decision = yield* input.retryProviderFailure(input.retryAttempt, error)
             if (decision.retry) {
               yield* bus.publish(SessionEvent.RetryScheduled, {
                 sessionID: input.sessionID,
                 assistantMessageID: currentSegment.assistantMessageID,
-                attempt: 1,
+                attempt: input.retryAttempt,
                 at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
                 error,
               })
-              return { retry: decision.delay }
+              return { retry: decision.delay ?? 0 }
             }
           }
           const unsentDetail = aborted
