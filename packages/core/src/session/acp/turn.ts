@@ -734,6 +734,7 @@ export const make = Effect.gen(function* () {
                   commands: selectedOwner.commands(),
                 })
                 signal.throwIfAborted()
+                if (closing || input.interruption?.() === "shutdown") throw new Error("ACP turn interrupted")
                 // Write the durable assistant marker, retire the previous checkpoint, and clear the
                 // pending-input marker right before dispatch: a shutdown or crash before this cutoff
                 // leaves the prior checkpoint and pending marker intact for safe boot recovery, while

@@ -2007,4 +2007,123 @@ describe("ACP shutdown and restart recovery", () => {
       }),
     30_000,
   )
+
+  it.live(
+    "aborts before durable cutoff when shutdown starts during preparePeer, preserving checkpoint and pending marker",
+    () =>
+      Effect.gen(function* () {
+        const { database, project, server } = yield* makeWorld
+        let connectCalls = 0
+        let promptCalls = 0
+        const resumedFrom: Array<string | undefined> = []
+        const turn2ConnectEntered = Promise.withResolvers<void>()
+        const allowTurn2Connect = Promise.withResolvers<void>()
+        let closeTurn1Peer = () => {}
+
+        const backend: AcpBackend.Descriptor = {
+          id: "test-acp",
+          name: "Test ACP",
+          providerID: PROVIDER_ID,
+          command: ["test-acp"],
+          loadTools: async () => unmappedTools,
+          resolve: () => ({}),
+          connect: async (_command, _cwd, client, _signal, resume) => {
+            connectCalls++
+            resumedFrom.push(resume?.sessionId)
+            const id = resume?.sessionId ?? `acp-peer-${connectCalls}`
+            if (connectCalls === 2) {
+              turn2ConnectEntered.resolve()
+              await allowTurn2Connect.promise
+            }
+            const peerClosed = Promise.withResolvers<void>()
+            if (connectCalls === 1) closeTurn1Peer = () => peerClosed.resolve()
+            return {
+              sessionId: id,
+              image: false,
+              mcpServers: [],
+              closed: peerClosed.promise,
+              prompt: async () => {
+                promptCalls++
+                client.sessionUpdate({
+                  sessionId: id,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: `reply-${promptCalls}` },
+                  },
+                })
+                return { stopReason: "end_turn" }
+              },
+              cancel: async () => {},
+              close: async () => {
+                peerClosed.resolve()
+              },
+            }
+          },
+        }
+
+        const first = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+        const one = yield* server(first, backend)
+        const sessionsOne = Context.get(one, Session.Service)
+        const executionOne = Context.get(one, SessionExecution.Service)
+        const kvOne = Context.get(one, KV.Service)
+        const session = yield* sessionsOne.create({
+          location: { directory: AbsolutePath.make(project) },
+          title: "Shutdown before cutoff",
+          agent: Agent.ID.make("build"),
+          model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        })
+        const servicesOne = Context.get(one, LocationServiceMap.Service).get(session.location)
+        yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(servicesOne))
+        yield* registerAcpModel(servicesOne, first)
+
+        yield* sessionsOne.prompt({ sessionID: session.id, text: "turn 1 ok" })
+        yield* sessionsOne.wait(session.id)
+        expect(promptCalls).toBe(1)
+        const checkpointAfterTurn1 = yield* kvOne.get(mappingKey(session.id, "test-acp"))
+
+        closeTurn1Peer()
+        yield* Effect.sleep("20 millis")
+
+        yield* sessionsOne.prompt({ sessionID: session.id, text: "turn 2 must not be lost" })
+        yield* Effect.promise(() => turn2ConnectEntered.promise)
+
+        yield* executionOne.beginShutdown ?? Effect.void
+        allowTurn2Connect.resolve()
+        yield* sessionsOne.wait(session.id)
+        yield* Scope.close(first, Exit.void)
+
+        expect(promptCalls).toBe(1)
+
+        const second = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+        const two = yield* server(second, backend)
+        const sessionsTwo = Context.get(two, Session.Service)
+        const kvTwo = Context.get(two, KV.Service)
+        const servicesTwo = Context.get(two, LocationServiceMap.Service).get(session.location)
+        yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(servicesTwo))
+        yield* registerAcpModel(servicesTwo, second)
+
+        expect(yield* kvTwo.get(pendingKey(session.id))).toBeDefined()
+        expect(yield* kvTwo.get(mappingKey(session.id, "test-acp"))).toEqual(checkpointAfterTurn1)
+        const msgsBeforeRestart = yield* sessionsTwo.context(session.id)
+        expect(msgsBeforeRestart.at(-1)?.type).toBe("user")
+
+        yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+        yield* Effect.yieldNow
+        yield* sessionsTwo.wait(session.id)
+
+        expect(promptCalls).toBe(2)
+        expect(resumedFrom.at(-1)).toBe("acp-peer-1")
+        const suspended = (
+          yield* database.db
+            .select({ suspended: SessionTable.time_suspended })
+            .from(SessionTable)
+            .where(eq(SessionTable.id, session.id))
+            .get()
+        )?.suspended
+        expect(suspended).toBeNull()
+      }),
+    30_000,
+  )
 })
