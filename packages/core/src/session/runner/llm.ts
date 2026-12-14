@@ -158,7 +158,6 @@ const layer = Layer.effect(
     const plugins = yield* Plugin.Service
     const hooks = yield* PluginHooks.Service
     const jobs = yield* Job.Service
-    const kv = yield* KV.Service
     const title = yield* SessionTitle.Service
     const steps = yield* SessionStep.make
     const acp = yield* SessionAcpTurn.make
@@ -850,8 +849,9 @@ const layer = Layer.effect(
                       )
                       return isDeepStrictEqual(candidatePolicy, toolPolicy)
                     }
+                    const midTurnSteerEnabled = !target.unavailable && (yield* flags.enabled("acp_mid_turn_steer"))
                     const steerConfigAllowed = () => !lifecycle.isClosed()
-                    const commitSteerDispatch = target.unavailable
+                    const commitSteerDispatch = !midTurnSteerEnabled
                       ? undefined
                       : (
                           steeredIDs: readonly SessionMessage.ID[],
@@ -911,7 +911,7 @@ const layer = Layer.effect(
                               return outcome
                             }),
                           )
-                    const steer = target.unavailable
+                    const steer = !midTurnSteerEnabled
                       ? undefined
                       : (
                           getUsage: () => { readonly used: number; readonly size: number } | undefined,
@@ -943,7 +943,7 @@ const layer = Layer.effect(
                             const delivered = yield* hydrateByIDs(promotedIDs)
                             return delivered.length > 0 ? delivered : undefined
                           }).pipe(Effect.catch(() => Effect.succeed(undefined)))
-                    const revalidateSteer = target.unavailable
+                    const revalidateSteer = !midTurnSteerEnabled
                       ? undefined
                       : (getUsage: () => { readonly used: number; readonly size: number } | undefined) =>
                           checkSteerEligible(getUsage).pipe(

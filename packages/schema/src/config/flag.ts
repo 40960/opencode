@@ -11,6 +11,8 @@ export const registry = {
   antigravity: "Offer Antigravity models through the locally authenticated agy ACP agent.",
   acp_external_sessions:
     "Discover and lazily attach external ACP sessions from enabled ACP backends in the server API and TUI.",
+  acp_mid_turn_steer:
+    "Allow mid-turn steering of active ACP turns by forwarding steered prompts into the running peer session. Off by default in every build; opt in with OPENCODE_FLAGS=acp_mid_turn_steer or experimental.acp_mid_turn_steer: true.",
   todo: "Enable the experimental todowrite tool. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=todo or experimental.todo: true.",
   media_blob: "Store new session media once in a deduplicated blob table instead of inline in every message row.",
   artifacts: "Enable experimental artifacts backed by pluggable providers.",
@@ -56,7 +58,7 @@ export type Key = keyof typeof registry
 /** Flags the server reports to clients at `GET /api/experimental/flag`, so they can adapt their UI. */
 export const ui: readonly Key[] = ["full_codemode", "mcp_apps", "env_secrets"]
 
-export const optInOnly: ReadonlySet<Key> = new Set(["todo", "env_secrets", "model_speeds"])
+export const optInOnly: ReadonlySet<Key> = new Set(["todo", "env_secrets", "model_speeds", "acp_mid_turn_steer"])
 
 /** Flags that stay off outside local and dev builds, whatever `OPENCODE_FLAGS` or config say. */
 export const localOnly: ReadonlySet<Key> = new Set(["opencode_api"])

@@ -43,9 +43,24 @@ export const read = Effect.fn("SessionCwd.read")(function* (db: Database.Interfa
   return readStored(row?.metadata).cwd
 })
 
+const MAX_REVISIONS = 4096
 const revisions = new Map<string, number>()
+let nextRevision = 1
 
 export const revision = (sessionID: string) => revisions.get(sessionID) ?? 0
+
+export const clearRevision = (sessionID: string) => {
+  revisions.delete(sessionID)
+}
+
+function bumpRevision(sessionID: string) {
+  revisions.delete(sessionID)
+  revisions.set(sessionID, nextRevision++)
+  if (revisions.size > MAX_REVISIONS) {
+    const oldest = revisions.keys().next().value
+    if (oldest !== undefined) revisions.delete(oldest)
+  }
+}
 
 export const write = Effect.fn("SessionCwd.write")(function* (
   db: Database.Interface["db"],
@@ -73,7 +88,7 @@ export const write = Effect.fn("SessionCwd.write")(function* (
             .pipe(Effect.orDie)
           // Advance the conservative in-process revision fence inside the write transaction before
           // SQLite commits so no reader can observe the updated cwd ahead of the revision bump.
-          revisions.set(sessionID, (revisions.get(sessionID) ?? 0) + 1)
+          bumpRevision(sessionID)
         }),
       { behavior: "immediate" },
     )

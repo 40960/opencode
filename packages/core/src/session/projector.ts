@@ -1142,6 +1142,7 @@ function projectSession(
       })
     case SessionEvent.Deleted.type:
       return Effect.gen(function* () {
+        SessionCwdStore.clearRevision(event.data.sessionID)
         const prefix = mappingPrefix(event.data.sessionID)
         const end = prefixEnd(prefix)
         yield* SessionBlob.releaseSession(db, event.data.sessionID)

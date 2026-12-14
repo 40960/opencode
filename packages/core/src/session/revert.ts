@@ -12,6 +12,7 @@ import { MessageNotFoundError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
 import { SessionHistory } from "./history.js"
+import { backendOf } from "./acp/mapping.js"
 import { SessionMessageTable } from "./sql.js"
 
 interface BoundaryInput {
@@ -140,6 +141,12 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       continue
     }
     if (!input.restoreFiles) continue
+    // Only ACP turns require strict [start, end] file boundary enforcement; preserve non-ACP revert behavior.
+    const isAcpAssistant =
+      backendOf(message) !== undefined ||
+      message.native?.acpFileBoundary !== undefined ||
+      message.metadata?.acpFileBoundary !== undefined
+    if (!isAcpAssistant) continue
     // If both endpoints of THIS step are durably known, diff strictly within [start, end]
     // (equal endpoints mean zero edits). Never infer ownership from a later turn or the live
     // working tree, which could include unrelated manual edits; decline before touching disk.

@@ -185,7 +185,7 @@ function makeFakeBackend(options?: {
 
 const waitTick = (ms = 40) => Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, ms)))
 
-const makeRuntime = (directory: string, backend: AcpBackend.Descriptor, machines = false) => {
+const makeRuntime = (directory: string, backend: AcpBackend.Descriptor, machines = false, steerFlag = true) => {
   const llm = TestLLM.testLayer({ fallback: TestLLM.text("ok", "ok") })
   return Layer.merge(
     llm,
@@ -217,12 +217,20 @@ const makeRuntime = (directory: string, backend: AcpBackend.Descriptor, machines
       [
         Location.node.replace(Location.boundNode({ directory: AbsolutePath.make(directory) })),
         Watcher.node.replace(Watcher.configured({ enabled: false })),
-        ...(machines ? [Flag.node.replace(Flag.testLayer([], { overrides: "machines" }))] : []),
+        Flag.node.replace(
+          Flag.testLayer([], {
+            overrides: [machines ? "machines" : undefined, steerFlag ? "acp_mid_turn_steer" : undefined]
+              .filter(Boolean)
+              .join(","),
+          }),
+        ),
         LayerNodePlatform.aiClient.replace(llm),
         AcpBackend.node.replace(
           Layer.succeed(AcpBackend.Service, {
             get: (id) => Effect.succeed(id === backend.providerID ? backend : undefined),
             has: (id) => Effect.succeed(id === backend.providerID),
+            list: () => Effect.succeed([backend]),
+            getById: (id) => Effect.succeed(id === backend.id ? backend : undefined),
             account: () => Effect.succeed(undefined),
           }),
         ),
@@ -241,7 +249,11 @@ const withFakeAcp = <A, E, R>(
       eff: Effect.Effect<B, E2, R2>,
     ) => Effect.Effect<B, E2 | Instance.Error, Exclude<R2, Instance.Services>>
   }) => Effect.Effect<A, E, R>,
-  options?: Parameters<typeof makeFakeBackend>[0] & { readonly git?: boolean; readonly machines?: boolean },
+  options?: Parameters<typeof makeFakeBackend>[0] & {
+    readonly git?: boolean
+    readonly machines?: boolean
+    readonly steerFlag?: boolean
+  },
 ) =>
   Effect.scoped(
     Effect.gen(function* () {
@@ -257,7 +269,7 @@ const withFakeAcp = <A, E, R>(
         })
       }
       const fake = makeFakeBackend(options)
-      const runtime = makeRuntime(dir, fake.descriptor, options?.machines === true)
+      const runtime = makeRuntime(dir, fake.descriptor, options?.machines === true, options?.steerFlag ?? true)
       return yield* Effect.gen(function* () {
         const instances = yield* Instance.Service
         const inLocation = <B, E2, R2>(session: Session.Info, eff: Effect.Effect<B, E2, R2>) =>
@@ -4608,14 +4620,18 @@ rl.on("line", (line) => {
               yield* inbox.promoteIDs(session.id, "input")
               const startSnap = yield* snapshot.capture()
               const assistantID = SessionMessage.ID.create()
-              yield* bus.publish(SessionEvent.Step.Started, {
-                sessionID: session.id,
-                assistantMessageID: assistantID,
-                agent: Agent.defaultID,
-                model: acpModel,
-                snapshot: startSnap,
-                started: Date.now(),
-              })
+              yield* bus.publish(
+                SessionEvent.Step.Started,
+                {
+                  sessionID: session.id,
+                  assistantMessageID: assistantID,
+                  agent: Agent.defaultID,
+                  model: acpModel,
+                  snapshot: startSnap,
+                  started: Date.now(),
+                },
+                { metadata: { acpBackend: "antigravity" } },
+              )
               // Simulate crash recovery settling the assistant without snapshot.end or snapshot.files.
               yield* bus.publish(SessionEvent.Step.Failed, {
                 sessionID: session.id,
@@ -5057,6 +5073,80 @@ rl.on("line", (line) => {
             else if (call.text.includes("CompactOwn P1")) Effect.runSync(Deferred.succeed(cmP1, call))
           },
         },
+      )
+    }),
+  )
+
+  it.live("gates mid-turn steering behind opt-in acp_mid_turn_steer flag and preserves non-ACP revert behavior", () =>
+    Effect.gen(function* () {
+      // 1. With acp_mid_turn_steer off (default), steered prompt waits for turn 1 to finish instead of mid-turn steer.
+      const calls: string[] = []
+      const turn1 = yield* Deferred.make<FakeCall>()
+      const turn2 = yield* Deferred.make<FakeCall>()
+      yield* withFakeAcp(
+        ({ dir }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Flag off defers steer to next turn",
+              model: acpModel,
+            })
+            yield* sessions.prompt({ sessionID: session.id, text: "First turn" })
+            const first = yield* Deferred.await(turn1)
+            yield* sessions.prompt({ sessionID: session.id, text: "Steered while flag off", delivery: "steer" })
+            yield* waitTick(60)
+            expect(calls.filter((text) => text.includes("Steered while flag off"))).toHaveLength(0)
+            first.resolve({ stopReason: "end_turn" })
+            const second = yield* Deferred.await(turn2)
+            expect(second.kind).toBe("prompt")
+            second.resolve({ stopReason: "end_turn" })
+            yield* sessions.wait(session.id)
+          }),
+        {
+          steerFlag: false,
+          onCall: (_peer, call) => {
+            calls.push(call.text)
+            call.notifyWritten()
+            if (call.text.includes("First turn")) Effect.runSync(Deferred.succeed(turn1, call))
+            else if (call.text.includes("Steered while flag off")) Effect.runSync(Deferred.succeed(turn2, call))
+          },
+        },
+      )
+
+      // 2. Non-ACP assistant with start-only snapshot still succeeds when reverting with files: true.
+      yield* withFakeAcp(
+        ({ dir, inLocation }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Non-ACP revert compatibility",
+              model: Model.Ref.make({ id: Model.ID.make("test-model"), providerID: Provider.ID.make("test") }),
+            })
+            const u1 = yield* sessions.prompt({ sessionID: session.id, text: "Non-ACP turn", resume: false })
+            yield* inLocation(
+              session,
+              Effect.gen(function* () {
+                const bus = yield* Bus.Service
+                const inbox = yield* SessionInbox.Service
+                const snapshot = yield* Snapshot.Service
+                yield* inbox.promoteIDs(session.id, "input")
+                const startSnap = yield* snapshot.capture()
+                yield* bus.publish(SessionEvent.Step.Started, {
+                  sessionID: session.id,
+                  assistantMessageID: SessionMessage.ID.create(),
+                  agent: Agent.defaultID,
+                  model: Model.Ref.make({ id: Model.ID.make("test-model"), providerID: Provider.ID.make("test") }),
+                  snapshot: startSnap,
+                  started: Date.now(),
+                })
+              }),
+            )
+            const reverted = yield* sessions.revert.stage({ sessionID: session.id, messageID: u1.id, files: true })
+            expect(reverted.messageID).toBe(u1.id)
+          }),
+        { git: true, steerFlag: false },
       )
     }),
   )
