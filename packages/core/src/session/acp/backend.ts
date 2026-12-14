@@ -210,5 +210,5 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
 export const node = makeLocationNode({
   service: Service,
   layer: layer(),
-  deps: [Provider.node, Integration.node, Environment.node],
+  deps: [Provider.node, Integration.node, Config.node, Environment.node],
 })

@@ -432,11 +432,7 @@ export function supportsText(model: Pick<Info, "capabilities">) {
   )
 }
 
-export function compatibility(input: unknown): Compatibility | undefined {
-  if (typeof input === "string") return { reasoningField: input }
-  if (typeof input !== "object" || input === null || Array.isArray(input) || !("field" in input)) return undefined
-  return typeof input.field === "string" ? { reasoningField: input.field } : undefined
-}
+export { compatibility } from "./model-compatibility.js"
 
 export function parse(input: string): { providerID: Provider.ID; modelID: ID } {
   const index = input.indexOf("/")
