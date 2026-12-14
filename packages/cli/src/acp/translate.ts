@@ -58,6 +58,7 @@ export type TurnState = {
   /** Background shells that will wake their session, with the inbox ID of their notice once it is queued. */
   readonly shells: ReadonlyMap<string, string | undefined>
   readonly asks: ReadonlySet<string>
+  readonly currentStepID?: SessionMessage.ID
   readonly finish?: SessionMessage.Assistant["finish"]
   readonly usage?: { readonly turn: TokenUsage.Info; readonly last: TokenUsage.Info }
   readonly stepError?: SessionError.Error
@@ -265,12 +266,37 @@ function childCreated(state: TurnState, event: CreatedEvent, ctx: TurnContext): 
 function rootEvent(state: TurnState, event: OpenCodeEvent, ctx: TurnContext): Folded {
   switch (event.type) {
     case "session.step.started":
-      return sessionEvent({ ...state, stepError: undefined }, event, ctx, undefined)
-    case "session.step.ended":
-      return { state: { ...recordStep(state, event.data.tokens), finish: event.data.finish }, outputs: [] }
+      return sessionEvent(
+        {
+          ...state,
+          currentStepID: event.data.assistantMessageID,
+          stepError: undefined,
+          finish: undefined,
+        },
+        event,
+        ctx,
+        undefined,
+      )
+    case "session.step.ended": {
+      const recorded = recordStep(state, event.data.tokens)
+      if (state.currentStepID && event.data.assistantMessageID !== state.currentStepID) {
+        return { state: recorded, outputs: [] }
+      }
+      return { state: { ...recorded, finish: event.data.finish, stepError: undefined }, outputs: [] }
+    }
     case "session.step.failed": {
       const recorded = event.data.tokens ? recordStep(state, event.data.tokens) : state
-      return { state: { ...recorded, stepError: event.data.error }, outputs: [] }
+      if (state.currentStepID && event.data.assistantMessageID !== state.currentStepID) {
+        return { state: recorded, outputs: [] }
+      }
+      return {
+        state: {
+          ...recorded,
+          stepError: event.data.error,
+          ...(event.data.finish !== undefined ? { finish: event.data.finish } : {}),
+        },
+        outputs: [],
+      }
     }
     case "session.execution.succeeded":
       return { state: { ...state, started: Boolean(ctx.start) }, outputs: [], terminal: "succeeded" }

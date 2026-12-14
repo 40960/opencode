@@ -133,12 +133,19 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
   let stepFailure: SessionError.Error | undefined
   let stepSettlement: StepRecord["finish"]
 
-  const startAssistant = Effect.fnUntraced(function* () {
+  const startAssistant = Effect.fnUntraced(function* (commit?: () => Effect.Effect<void>) {
     if (stepStarted) return assistantMessageID
     const snapshot = input.pendingSnapshot ? yield* input.pendingSnapshot : undefined
     // Check again after the await, so the check and the mark below never straddle a yield.
     if (stepStarted) return assistantMessageID
     stepStarted = true
+    const options =
+      input.assistantMetadata === undefined && commit === undefined
+        ? undefined
+        : {
+            ...(input.assistantMetadata === undefined ? {} : { metadata: input.assistantMetadata }),
+            ...(commit === undefined ? {} : { commit }),
+          }
     yield* bus.publish(
       SessionEvent.Step.Started,
       {
@@ -149,7 +156,7 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
         snapshot,
         started: input.started,
       },
-      input.assistantMetadata === undefined ? undefined : { metadata: input.assistantMetadata },
+      options,
     )
     return assistantMessageID
   })
@@ -440,18 +447,24 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
     readonly tokens?: TokenUsage.Info
     readonly snapshot?: Snapshot.ID
     readonly files?: readonly RelativePath[]
+    readonly commit?: () => Effect.Effect<void>
   }) {
     if (stepFailure === undefined) return
     const assistantMessageID = yield* startAssistant()
-    yield* bus.publish(SessionEvent.Step.Failed, {
-      sessionID: input.sessionID,
-      assistantMessageID,
-      error: stepFailure,
-      finish: stepSettlement?.finish === "content-filter" ? stepSettlement.finish : undefined,
-      rawFinish: stepSettlement?.rawFinish,
-      native: stepSettlement?.native,
-      ...details,
-    })
+    const { commit, ...rest } = details ?? {}
+    yield* bus.publish(
+      SessionEvent.Step.Failed,
+      {
+        sessionID: input.sessionID,
+        assistantMessageID,
+        error: stepFailure,
+        finish: stepSettlement?.finish === "content-filter" ? stepSettlement.finish : undefined,
+        rawFinish: stepSettlement?.rawFinish,
+        native: stepSettlement?.native,
+        ...rest,
+      },
+      commit === undefined ? undefined : { commit },
+    )
   })
 
   const failUnsettledTools = Effect.fn("SessionRunner.failUnsettledTools")(

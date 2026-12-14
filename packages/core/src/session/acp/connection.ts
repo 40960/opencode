@@ -40,7 +40,6 @@ async function openProcess(
   client: Client,
   signal: AbortSignal,
   env?: NodeJS.ProcessEnv,
-  onPromptWrite?: () => void,
 ) {
   const { ClientSideConnection, ndJsonStream } = await import("@agentclientprotocol/sdk")
   signal.throwIfAborted()
@@ -76,9 +75,18 @@ async function openProcess(
       if (!(error instanceof Error && "code" in error && (error.code === "ESRCH" || error.code === "EPERM"))) throw error
     }
   }
+  const promptWritten: Array<(() => void) | undefined> = []
+  const pendingPermissions = new Set<string | number>()
+  const permissionDrained = new Set<() => void>()
+  const clearTrackers = () => {
+    promptWritten.length = 0
+    pendingPermissions.clear()
+    permissionDrained.clear()
+  }
   let closing: Promise<void> | undefined
   const close = () =>
     (closing ??= (async () => {
+      clearTrackers()
       stop()
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
@@ -114,24 +122,54 @@ async function openProcess(
   const stream = ndJsonStream(Writable.toWeb(child.stdin), stdout, {
     maxMessageBytes: 16 * 1024 * 1024,
   })
+  const readable = stream.readable.pipeThrough(
+    new TransformStream({
+      transform(message, controller) {
+        if (
+          message &&
+          "method" in message &&
+          message.method === "session/request_permission" &&
+          "id" in message &&
+          (typeof message.id === "string" || typeof message.id === "number")
+        ) {
+          pendingPermissions.add(message.id)
+        }
+        controller.enqueue(message)
+      },
+    }),
+  )
+  // The prompt frame's write is what tells a turn that setup notifications can no longer be told
+  // apart from its own, so this marker must not depend on the opt-in trace.
   const connection = new ClientSideConnection(() => client, {
     ...stream,
+    readable,
     writable: new WritableStream({
       async write(message) {
-        const notify =
-          message && "method" in message && message.method === "session/prompt" ? onPromptWrite : undefined
+        const isPrompt = Boolean(message && "method" in message && message.method === "session/prompt")
+        const written = isPrompt ? promptWritten.shift() : undefined
+        const responseId =
+          message &&
+          !("method" in message) &&
+          "id" in message &&
+          (typeof message.id === "string" || typeof message.id === "number")
+            ? message.id
+            : undefined
         const writer = stream.writable.getWriter()
         try {
           await writer.write(message)
         } finally {
           writer.releaseLock()
         }
-        notify?.()
+        if (responseId !== undefined && pendingPermissions.delete(responseId) && pendingPermissions.size === 0) {
+          for (const listener of [...permissionDrained]) listener()
+        }
+        written?.()
       },
     }),
   })
+  void exited.promise.catch(() => clearTrackers())
   const rpc = <T>(request: Promise<T>) => Promise.race([exited.promise, request])
-  return { connection, rpc, stop, close, reaped }
+  return { connection, rpc, stop, close, reaped, promptWritten, pendingPermissions, permissionDrained }
 }
 
 export async function listSessions(
@@ -218,12 +256,8 @@ export async function connect(
   env?: NodeJS.ProcessEnv,
   sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
 ) {
-  let promptWritten: (() => void) | undefined
-  // The prompt frame's write is what tells a turn that setup notifications can no longer be told
-  // apart from its own, so this marker must not depend on the opt-in trace.
-  const { connection, rpc, stop, close, reaped } = await openProcess(command, cwd, client, signal, env, () =>
-    promptWritten?.(),
-  )
+  const { connection, rpc, stop, close, reaped, promptWritten, pendingPermissions, permissionDrained } =
+    await openProcess(command, cwd, client, signal, env)
   const interrupt = () => stop()
   signal.addEventListener("abort", interrupt, { once: true })
   try {
@@ -264,11 +298,25 @@ export async function connect(
       close,
       closed: Promise.race([connection.closed, reaped]),
       session,
+      agentInfo: initialized.agentInfo,
+      agentCapabilities: initialized.agentCapabilities,
       mcpServers: servers.map((server) => server.name),
       image: initialized.agentCapabilities?.promptCapabilities?.image === true,
       prompt: (prompt: Parameters<typeof connection.prompt>[0]["prompt"], written?: () => void) => {
-        promptWritten = written
-        return rpc(connection.prompt({ sessionId, prompt }))
+        promptWritten.push(written)
+        try {
+          return rpc(connection.prompt({ sessionId, prompt }))
+        } catch (error) {
+          promptWritten.pop()
+          throw error
+        }
+      },
+      permissionPending: () => pendingPermissions.size > 0,
+      onPermissionDrained: (listener: () => void) => {
+        permissionDrained.add(listener)
+        return () => {
+          permissionDrained.delete(listener)
+        }
       },
       cancel: () => rpc(connection.cancel({ sessionId })),
       setConfig: (configId: string, value: string) =>

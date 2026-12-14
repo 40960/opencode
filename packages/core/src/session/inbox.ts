@@ -307,13 +307,28 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
       defer?: (items: ReadonlyArray<Prompt>) => boolean,
       onCommit?: (item: Prompt, batch: ReadonlyArray<Prompt>) => Effect.Effect<void>,
       options?: { readonly deferCompaction?: boolean },
-    ) => serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, defer, onCommit, options)),
+    ) =>
+      serialized(
+        sessionID,
+        promoteUnlockedIDs(db, bus, sessionID, scope, defer, onCommit, options).pipe(Effect.map((ids) => ids?.length)),
+      ),
+  )
+
+  const promoteIDs = Effect.fn("SessionInbox.promoteIDs")(
+    (
+      sessionID: SessionSchema.ID,
+      scope: Promotable,
+      defer?: (items: ReadonlyArray<Prompt>) => boolean,
+      onCommit?: (item: Prompt, batch: ReadonlyArray<Prompt>) => Effect.Effect<void>,
+      options?: { readonly deferCompaction?: boolean },
+    ) => serialized(sessionID, promoteUnlockedIDs(db, bus, sessionID, scope, defer, onCommit, options)),
   )
 
   return {
     list: (sessionID: SessionSchema.ID) => list(db, sessionID),
     serialized,
     promote,
+    promoteIDs,
     reconcile,
     admit,
     admitCompaction,
@@ -631,10 +646,10 @@ const publish = Effect.fn("SessionInbox.publish")(function* (
     },
     { discard: true },
   )
-  return items.length
+  return items.map((item) => item.id)
 })
 
-const promoteUnlocked = (
+const promoteUnlockedIDs = (
   db: DatabaseService,
   bus: Bus.Interface,
   sessionID: SessionSchema.ID,
@@ -646,7 +661,7 @@ const promoteUnlocked = (
   Effect.gen(function* () {
     const next = plan(yield* pending(db, sessionID), scope, options)
     if (next._tag === "Control") return undefined
-    if (next._tag !== "Promote") return 0
+    if (next._tag !== "Promote") return [] as ReadonlyArray<SessionMessage.ID>
     if (defer?.(next.items)) return undefined
     const promoted = yield* publish(db, bus, sessionID, next.items, onCommit)
     if (next.items[0].delivery === "steer") return promoted
@@ -654,7 +669,7 @@ const promoteUnlocked = (
     // published join it at this boundary.
     const joined = plan(yield* pending(db, sessionID), "steer", options)
     if (joined._tag !== "Promote" || defer?.(joined.items)) return promoted
-    return promoted + (yield* publish(db, bus, sessionID, joined.items, onCommit))
+    return [...promoted, ...(yield* publish(db, bus, sessionID, joined.items, onCommit))]
   })
 
 /** The service's `promote`, for callers holding the database and bus. */
@@ -668,7 +683,10 @@ export const promote = Effect.fn("SessionInbox.promote")(function* (
   options?: { readonly deferCompaction?: boolean },
 ) {
   const inbox = yield* Service
-  return yield* inbox.serialized(sessionID, promoteUnlocked(db, bus, sessionID, scope, defer, onCommit, options))
+  return yield* inbox.serialized(
+    sessionID,
+    promoteUnlockedIDs(db, bus, sessionID, scope, defer, onCommit, options).pipe(Effect.map((ids) => ids?.length)),
+  )
 })
 
 const pending = (db: DatabaseService, sessionID: SessionSchema.ID) =>
