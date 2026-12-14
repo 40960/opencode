@@ -682,6 +682,14 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* wait()
       expect((yield* assistant())?.error?.message).toContain("selected model is not available")
       expect((yield* assistant())?.content).toHaveLength(0)
+      yield* send("antigravity", "gemini-one", "simulate quota banner")
+      yield* wait()
+      expect((yield* assistant())?.error).toMatchObject({
+        type: "provider.quota",
+        message:
+          "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 71h0m31s.",
+      })
+      expect((yield* assistant())?.content).toHaveLength(0)
       const acpSession = () =>
         messages().pipe(
           Effect.map((items) => {

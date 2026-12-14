@@ -74,6 +74,11 @@ type Input = {
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
+  /** Asks whether a provider failure should be retried, for example after a plugin switched accounts. */
+  readonly retryProviderFailure?: (error: {
+    readonly type: string
+    readonly message: string
+  }) => Effect.Effect<{ readonly retry: boolean; readonly delay?: number }>
   readonly interruption?: () => "user" | "shutdown" | undefined
   /** Consumes and returns the next eligible mid-turn steer batch when the session is still compatible. */
   readonly steer?: (
@@ -187,6 +192,8 @@ const TITLE_MAX_LENGTH = 100
 const SETUP_MS = 60_000
 const IDLE_MS = 10 * 60_000
 const COMPACT_MS = 15 * 60_000
+class QuotaError extends Error {}
+
 const causeMessage = (cause: Cause.Cause<string>) =>
   Option.getOrElse(Cause.findErrorOption(cause), () => Cause.pretty(cause))
 
@@ -1099,6 +1106,7 @@ export const make = Effect.gen(function* () {
                       ),
                     signal,
                     {
+                      noticePrefix: input.backend.noticePrefix,
                       cwd: input.cwd,
                       permissionSignal,
                       fail: (id, _name, result) =>
@@ -1796,8 +1804,7 @@ export const make = Effect.gen(function* () {
                   !turnSettled &&
                   !signal.aborted &&
                   dispatched &&
-                  pendingPermissions.size === 0 &&
-                  peer.permissionPending?.() !== true &&
+                        peer.permissionPending?.() !== true &&
                   readSettled() === undefined
 
                 const runSteer = async () => {
@@ -2190,8 +2197,11 @@ export const make = Effect.gen(function* () {
                       )
                     }
                   }
-                  currentSegment.output?.end()
+                  const quota = currentSegment.output?.end(
+                    response.stopReason === "end_turn" ? input.backend.detectQuotaBanner : undefined,
+                  )
                   await drainWrites()
+                  if (quota) throw new QuotaError(quota)
                   const finalUsage = addUsage(currentSegment.rpcUsage, response.usage)
                   currentSegment.rpcUsage = undefined
                   currentSegment.usageFinalized = true
@@ -2260,7 +2270,13 @@ export const make = Effect.gen(function* () {
                 throw cause
               })
             },
-            catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
+            catch: (cause) =>
+              cause instanceof QuotaError
+                ? ({ type: "provider.quota", message: cause.message } as const)
+                : ({
+                    type: "unknown",
+                    message: `${input.backend.name}: ${cause instanceof Error ? cause.message : String(cause)}`,
+                  } as const),
           }),
         ).pipe(Effect.exit)
         const reason = input.interruption?.()
@@ -2364,7 +2380,30 @@ export const make = Effect.gen(function* () {
           }
           const error = aborted
             ? ({ type: "aborted", message: "ACP turn interrupted" } as const)
-            : ({ type: "unknown", message: `${input.backend.name}: ${causeMessage(result.cause)}` } as const)
+            : Option.getOrElse(Cause.findErrorOption(result.cause), () => ({
+                type: "unknown" as const,
+                message: `${input.backend.name}: ${Cause.pretty(result.cause)}`,
+              }))
+          if (
+            !aborted &&
+            !shuttingDown &&
+            error.type.startsWith("provider.") &&
+            input.retryProviderFailure &&
+            dispatchedSteerIDs.length === 0 &&
+            !currentSegment.output?.wrote()
+          ) {
+            const decision = yield* input.retryProviderFailure(error)
+            if (decision.retry) {
+              yield* bus.publish(SessionEvent.RetryScheduled, {
+                sessionID: input.sessionID,
+                assistantMessageID: currentSegment.assistantMessageID,
+                attempt: 1,
+                at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
+                error,
+              })
+              return { retry: decision.delay }
+            }
+          }
           const unsentDetail = aborted
             ? "Mid-turn steer was not sent because the turn was interrupted"
             : `Mid-turn steer was not sent because the active ACP turn failed: ${error.message}`
@@ -2739,7 +2778,7 @@ export const make = Effect.gen(function* () {
                   await writes.drain()
                   signal.throwIfAborted()
                   if (!summary.trim()) throw new Error("ACP compaction returned an empty summary")
-                  const error = input.backend.detectOutputError?.(summary)
+                  const error = input.backend.detectQuotaBanner?.(summary)
                   if (error) throw new Error(error)
                   return { text: summary.trim(), response }
                 } finally {

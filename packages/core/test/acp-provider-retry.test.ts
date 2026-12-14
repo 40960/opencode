@@ -1,0 +1,184 @@
+import { describe, expect } from "bun:test"
+import path from "path"
+import { Context, Effect, Exit, Layer, Scope } from "effect"
+import type { ChildProcess } from "effect/process"
+import { AI } from "@opencode/ai/effect"
+import { TestLLM } from "@opencode/ai/testing"
+import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
+import { Database } from "@opencode/core/database/database"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
+import { Environment } from "@opencode/core/environment/index"
+import { Watcher } from "@opencode/core/filesystem/watcher"
+import { KV } from "@opencode/core/kv"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { Model } from "@opencode/core/model"
+import { Permission } from "@opencode/core/permission"
+import { PersistentPty } from "@opencode/core/persistent-pty"
+import { Plugin } from "@opencode/core/plugin"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Provider } from "@opencode/core/provider"
+import { AbsolutePath } from "@opencode/core/schema"
+import { Session } from "@opencode/core/session"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
+import { unmappedTools } from "@opencode/core/session/acp/tool"
+import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { Shell } from "@opencode/core/shell"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Global } from "@opencode/util/global"
+import { recordingEnvironmentLayer } from "./fixture/environment"
+import { tempGlobalLayer } from "./fixture/global"
+import { offlineModels } from "./fixture/models"
+import { fakeDaemon } from "./fixture/persistent-pty-daemon"
+import { tmpdirScoped } from "./fixture/tmpdir"
+import { testEffect } from "./lib/effect"
+import { permissionLayer } from "./lib/permission"
+
+const it = testEffect(tempGlobalLayer)
+
+const PROVIDER_ID = Provider.ID.make("test-acp")
+const MODEL_ID = Model.ID.make("fake-acp-model")
+
+const registerAcpModel = (services: ReturnType<LocationServiceMap.Interface["get"]>, scope: Scope.Scope) =>
+  Provider.Service.use((providers) =>
+    providers.transform((editor) =>
+      editor.add({
+        info: { id: PROVIDER_ID, name: "Test ACP", activation: "enabled", package: "" },
+        models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+      }),
+    ),
+  ).pipe(Effect.provide(services), Scope.provide(scope))
+
+const makeWorld = Effect.gen(function* () {
+  const daemon = yield* fakeDaemon()
+  const root = (yield* tmpdirScoped()).path
+  const data = path.join(root, "data")
+  const global = Global.layerWith({
+    data,
+    cache: path.join(root, "cache"),
+    config: path.join(root, "config"),
+    state: path.join(root, "state"),
+    tmp: path.join(root, "tmp"),
+    bin: path.join(root, "cache", "bin"),
+    log: path.join(data, "log"),
+    repos: path.join(data, "repos"),
+  })
+  const database = yield* Layer.build(Database.layer())
+  const llm = yield* Layer.build(TestLLM.testLayer({ fallback: TestLLM.text("Done", "done") }))
+  const project = (yield* tmpdirScoped()).path
+  const spawns: ChildProcess.Command[] = []
+  const server = (scope: Scope.Scope, backend: AcpBackend.Descriptor) =>
+    Layer.buildWithScope(
+      AppNodeBuilder.build(
+        LayerNode.group([
+          Bus.node,
+          KV.node,
+          PersistentPty.node,
+          Shell.daemonNode,
+          Session.node,
+          SessionExecution.node,
+          SessionInbox.node,
+          LocationServiceMap.node,
+          PluginHooks.node,
+          SessionRestart.node,
+        ]),
+        [
+          Global.node.replace(global),
+          Database.node.replace(Layer.succeedContext(database)),
+          LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+          PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+          Environment.node.replace(recordingEnvironmentLayer(spawns)),
+          Permission.node.replace(permissionLayer()),
+          Watcher.node.replace(Watcher.configured({ enabled: false })),
+          AcpBackend.node.replace(AcpBackend.layer([backend])),
+          offlineModels,
+        ],
+      ),
+      scope,
+    )
+  return { project, server }
+})
+
+describe("ACP provider retry", () => {
+  it.live("retries the same input on the account a plugin switches to", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      let active = "a"
+      const calls: Array<{ account: string; text: string }> = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: active, env: { TEST_ACP_ACCOUNT: active } }),
+        noticePrefix: "⚠",
+        detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
+        connect: async (_command, _cwd, client, _signal, _resume, _mcp, env) => {
+          const account = env?.TEST_ACP_ACCOUNT ?? "a"
+          const sessionId = `peer-${account}`
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              calls.push({ account, text })
+              client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: account === "a" ? "⚠ quota reached" : "answer from b" },
+                },
+              } as never)
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Provider retry",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      const seen: string[] = []
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            seen.push(event.error.type)
+            if (event.decision.retry) return
+            active = "b"
+            event.decision = { retry: true, delay: 0 }
+          }),
+        )
+      }).pipe(Effect.provide(services))
+      yield* sessions.prompt({ sessionID: session.id, text: "hello" })
+      yield* sessions.wait(session.id)
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.findLast((message) => message.type === "assistant")
+      expect(seen).toEqual(["provider.quota"])
+      expect(assistant?.type === "assistant" ? assistant.error : undefined).toBeUndefined()
+      expect(calls.map((call) => call.account)).toEqual(["a", "b"])
+      expect(calls[1]?.text).toContain("hello")
+      expect(JSON.stringify(assistant)).toContain("answer from b")
+      expect(JSON.stringify(assistant)).not.toContain("quota reached")
+    }),
+  )
+})

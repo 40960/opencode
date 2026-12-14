@@ -2,7 +2,7 @@ export * as SessionRunnerLLM from "./llm.js"
 
 import { Message } from "@opencode/ai/effect"
 import { and, desc, eq, inArray, sql } from "drizzle-orm"
-import { Cause, Clock, Effect, Exit, FiberMap, Layer, Option, Schema, Stream } from "effect"
+import { Cause, Clock, Duration, Effect, Exit, FiberMap, Layer, Option, Schema, Stream } from "effect"
 import { isDeepStrictEqual } from "node:util"
 import { Database } from "../../database/database.js"
 import { Bus } from "../../bus.js"
@@ -975,6 +975,26 @@ const layer = Layer.effect(
                         ...batch,
                         unavailable: target.unavailable,
                         interruption: input.interruption,
+                        retryProviderFailure: (error: {
+                          readonly type: string
+                          readonly message: string
+                        }) =>
+                          hooks
+                            .trigger("session", "retry", {
+                              sessionID,
+                              agent: selected.agent.id,
+                              model: target.model,
+                              error,
+                              attempt: 1,
+                              decision: { retry: false },
+                            })
+                            .pipe(
+                              Effect.map((event) =>
+                                event.decision.retry
+                                  ? { retry: true, delay: event.decision.delay }
+                                  : { retry: false },
+                              ),
+                            ),
                       },
                     }
                   }
@@ -1009,10 +1029,20 @@ const layer = Layer.effect(
           deferredCompaction = false
           const next = yield* advanceToStep()
           if (next._tag === "Acp") {
-            const outcome = yield* acp
-              .run(next.input)
-              .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, next.activeCwd))
-            if (outcome?.unsentSteer?.length) carriedInputIDs = outcome.unsentSteer
+            let attempt = next
+            let retries = 0
+            while (true) {
+              const outcome = yield* acp
+                .run(attempt.input)
+                .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, attempt.activeCwd))
+              if (outcome?.unsentSteer?.length) carriedInputIDs = outcome.unsentSteer
+              if (outcome?.retry === undefined || retries++ >= 2) break
+              // A retry usually follows a plugin switching the active account. The failed peer is
+              // retired, so resolve again to dispatch the same input on whatever is active now.
+              if (outcome.retry > 0) yield* Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000)))
+              const account = yield* backends.account(attempt.input.backend)
+              attempt = { ...attempt, input: { ...attempt.input, account } }
+            }
             at = { _tag: "BetweenTurns" }
             entering = false
             continue

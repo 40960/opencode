@@ -55,5 +55,6 @@ export const antigravityBackend: AcpBackend.Descriptor = {
   },
   unavailable: (model) =>
     `Model ${model.id}${model.variant ? `#${model.variant}` : ""} is unavailable; check agy and its available models`,
-  detectOutputError: antigravityOutputError,
+  noticePrefix: "⚠",
+  detectQuotaBanner: antigravityOutputError,
 }

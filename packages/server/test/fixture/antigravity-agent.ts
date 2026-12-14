@@ -358,6 +358,12 @@ for await (const line of createInterface({ input: process.stdin })) {
         reply(request.id, { stopReason: "end_turn" })
         break
       }
+      if (input.trim().endsWith("simulate quota banner")) {
+        text("⚠ Individual quo")
+        text("ta reached. Please upgrade your subscription to increase your limits. Resets in 71h0m31s.")
+        reply(request.id, { stopReason: "end_turn" })
+        break
+      }
       text(`${model}:${state.sessionId}:${input}`)
       // Arrives once the turn has produced output, where ACP cannot tell it from the turn's own.
       flushPendingUsage("after-output")

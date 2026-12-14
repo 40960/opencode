@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import type { StreamEvent } from "@opencode/ai/effect"
 import { output } from "../src/session/acp/output.js"
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
+import { antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 
 const permissionRequest = (tool: ToolCallUpdate, cwd?: string) => antigravityTools.normalize(tool, cwd).permission
@@ -14,6 +15,40 @@ const approveBridge = (turn: ReturnType<typeof output>, toolCall: ToolCallUpdate
   })
 
 describe("ACP output translation", () => {
+  test("streams normal replies and preserves warning text unless the entire reply is a quota notice", () => {
+    const events: StreamEvent[] = []
+    const create = () =>
+      output(
+        antigravityTools,
+        (event) => events.push(event),
+        async () => false,
+        () => {},
+        new AbortController().signal,
+        { noticePrefix: "⚠" },
+      )
+    const chunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }) as const
+    const banner = chunk("⚠ Individual quota reached.")
+    const turn = create()
+    turn.update(chunk("hello"))
+    expect(events.at(-1)).toMatchObject({ text: "hello" })
+    turn.end()
+    const warning = create()
+    warning.update(banner)
+    warning.update(chunk("\nThis is an example."))
+    expect(warning.end(antigravityOutputError)).toBeUndefined()
+    expect(events.at(-2)).toMatchObject({ text: banner.content.text + "\nThis is an example." })
+    const tool = create()
+    tool.update({ sessionUpdate: "tool_call", toolCallId: "1", title: "Read", status: "completed" })
+    tool.update(banner)
+    expect(tool.end(antigravityOutputError)).toBeUndefined()
+    expect(events.at(-2)).toMatchObject({ text: banner.content.text })
+    const long = create()
+    long.update(chunk("⚠" + "x".repeat(2048)))
+    long.update(banner)
+    expect(long.end(antigravityOutputError)).toBeUndefined()
+    expect(events.at(-2)).toMatchObject({ text: banner.content.text })
+  })
+
   test("pairs a bridged shell with its transcript ID and metadata", async () => {
     const events: StreamEvent[] = []
     const completed: Array<{ id: string; metadata?: Record<string, unknown> }> = []

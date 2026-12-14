@@ -85,7 +85,13 @@ export function output(
   ask: Ask,
   progress: (id: string, update: ToolCallUpdate, input?: Record<string, unknown>) => void,
   signal: AbortSignal,
-  options?: { cwd?: string; complete?: Complete; fail?: Complete; permissionSignal?: AbortSignal },
+  options?: {
+    noticePrefix?: string
+    cwd?: string
+    complete?: Complete
+    fail?: Complete
+    permissionSignal?: AbortSignal
+  },
 ) {
   const permSignal = options?.permissionSignal ?? signal
   type Entry = NormalizedTool & {
@@ -104,13 +110,32 @@ export function output(
   }
   const tools = new Map<string, Entry>()
   const unsupported = new Set<string>()
+  // Only a short, standalone text response can be a provider notice.
+  const prefix = options?.noticePrefix
+  let notice = prefix ? "" : undefined
   let active: { type: "text" | "reasoning"; id: string } | undefined
+  let wrote = false
   const endActive = () => {
     if (!active) return
     emit(active.type === "text" ? StreamEvent.textEnd({ id: active.id }) : StreamEvent.reasoningEnd({ id: active.id }))
     active = undefined
   }
+  const write = (type: "text" | "reasoning", text: string) => {
+    wrote = true
+    if (active?.type !== type) {
+      endActive()
+      active = { type, id: crypto.randomUUID() }
+      emit(type === "text" ? StreamEvent.textStart({ id: active.id }) : StreamEvent.reasoningStart({ id: active.id }))
+    }
+    const delta = { id: active.id, text }
+    emit(type === "text" ? StreamEvent.textDelta(delta) : StreamEvent.reasoningDelta(delta))
+  }
+  const flushNotice = () => {
+    if (notice) write("text", notice)
+    notice = undefined
+  }
   const tool = (update: ToolCallUpdate, request = false) => {
+    wrote = true
     endActive()
     let entry = tools.get(update.toolCallId)
     if (!entry) {
@@ -233,13 +258,27 @@ export function output(
       const entry = [...tools.values()].find((item) => item.id === id && item.claimed && !item.settled)
       if (entry) entry.bridgeMetadata = metadata
     },
+    wrote: () => wrote,
     update(update: SessionUpdate) {
       if (signal.aborted) return
+      if (prefix && notice !== undefined && update.sessionUpdate === "agent_message_chunk") {
+        if (update.content.type === "text" && notice.length + update.content.text.length <= 1024) {
+          const next = notice + update.content.text
+          if (!next.trimStart() || next.trimStart().startsWith(prefix)) {
+            notice = next
+            return
+          }
+        }
+        flushNotice()
+      }
+      if (update.sessionUpdate === "agent_thought_chunk" && notice) flushNotice()
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+        flushNotice()
         tool(update)
         return
       }
       if (update.sessionUpdate === "plan") {
+        flushNotice()
         const todos = parseTodos(update.entries)
         if (!todos) return
         endActive()
@@ -263,13 +302,7 @@ export function output(
       if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") return
       if (update.content.type !== "text" || !update.content.text) return
       const type = update.sessionUpdate === "agent_message_chunk" ? "text" : "reasoning"
-      if (active?.type !== type) {
-        endActive()
-        active = { type, id: crypto.randomUUID() }
-        emit(type === "text" ? StreamEvent.textStart({ id: active.id }) : StreamEvent.reasoningStart({ id: active.id }))
-      }
-      const delta = { id: active.id, text: update.content.text }
-      emit(type === "text" ? StreamEvent.textDelta(delta) : StreamEvent.reasoningDelta(delta))
+      write(type, update.content.text)
     },
     async permission(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
       if (permSignal.aborted) return cancelled()
@@ -337,7 +370,10 @@ export function output(
     ownsTool(toolCallId: string) {
       return tools.has(toolCallId)
     },
-    end() {
+    end(detect?: (text: string) => string | undefined) {
+      const quota = notice ? detect?.(notice) : undefined
+      if (quota) notice = undefined
+      flushNotice()
       endActive()
       for (const entry of tools.values()) {
         if (entry.published || entry.settled) continue
@@ -346,6 +382,7 @@ export function output(
         Object.assign(entry, translated, { published: true })
         emit(StreamEvent.toolCall({ id: entry.id, name: entry.name, providerExecuted: true, input: entry.input }))
       }
+      return quota
     },
   }
 }
