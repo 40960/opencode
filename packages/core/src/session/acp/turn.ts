@@ -2263,10 +2263,8 @@ export const make = Effect.gen(function* () {
             catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
           }),
         ).pipe(Effect.exit)
-        const shuttingDown =
-          closing ||
-          input.interruption?.() === "shutdown" ||
-          (Exit.hasInterrupts(result) && input.interruption?.() !== "user")
+        const reason = input.interruption?.()
+        const shuttingDown = reason !== "user" && (closing || reason === "shutdown" || Exit.hasInterrupts(result))
         const aborted = Exit.hasInterrupts(result) || shuttingDown
         if (Exit.isFailure(result)) {
           trace?.(aborted ? "interrupted" : "failed")
@@ -2374,7 +2372,9 @@ export const make = Effect.gen(function* () {
             yield* currentSegment.publisher.failUnsettledTools(error)
             yield* currentSegment.publisher.failAssistant(error)
           }
-          const unsentEvents = yield* unsentFailureEvents(aborted, unsentDetail)
+          // Shutdown preserves the execution claim. Leave pending steers for restart, but
+          // still retire dispatched IDs with the interrupted assistant below.
+          const unsentEvents = shuttingDown ? ([] as const) : yield* unsentFailureEvents(aborted, unsentDetail)
           const primaryEvent = !currentSegment.ended
             ? ([
                 SessionEvent.Step.Failed,

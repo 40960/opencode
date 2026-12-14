@@ -10,6 +10,7 @@ import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Environment } from "@opencode/core/environment/index"
+import { Flag } from "@opencode/core/flag"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { KV } from "@opencode/core/kv"
 import { KVTable } from "@opencode/core/kv/sql"
@@ -25,7 +26,7 @@ import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
-import { mappingKey, pendingKey } from "@opencode/core/session/acp/mapping"
+import { mappingKey, pendingKey, unsentSteerKey } from "@opencode/core/session/acp/mapping"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -125,6 +126,106 @@ const promptText = (blocks: ReadonlyArray<{ readonly type: string; readonly text
     .join("\n")
 
 describe("ACP shutdown and restart recovery", () => {
+  const shutdownAtFence = (cancel: boolean) =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      const started = Promise.withResolvers<void>()
+      const recovered = Promise.withResolvers<void>()
+      const fenced = Promise.withResolvers<void>()
+      const stopped = Promise.withResolvers<never>()
+      const calls: string[] = []
+      let blocked = false
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        connect: async () => ({
+          sessionId: "steer-recovery",
+          image: false,
+          mcpServers: [],
+          closed: new Promise<void>(() => {}),
+          permissionPending: () => {
+            if (blocked) fenced.resolve()
+            return blocked
+          },
+          prompt: async (blocks, written) => {
+            calls.push(promptText(blocks))
+            written?.()
+            if (calls.length > 1) {
+              recovered.resolve()
+              return { stopReason: "end_turn" }
+            }
+            started.resolve()
+            return stopped.promise
+          },
+          steer: async () => {
+            calls.push("unexpected dispatch")
+            return { stopReason: "end_turn" }
+          },
+          cancel: async () => {},
+          close: async () => stopped.reject(new Error("peer stopped")),
+        }),
+      }
+      const first = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+      const one = yield* server(first, backend, [
+        Flag.node.replace(Flag.testLayer([], { overrides: "acp_mid_turn_steer" })),
+      ])
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Steer recovery",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, first)
+      yield* sessions.prompt({ sessionID: session.id, text: "first request" })
+      yield* Effect.promise(() => started.promise)
+      const unlisten = yield* Context.get(one, Bus.Service).listen((event) => {
+        if (event.type === SessionEvent.InboxDelivered.type) blocked = true
+        return Effect.void
+      })
+      yield* sessions.prompt({ sessionID: session.id, text: "new direction", delivery: "steer" })
+      yield* Effect.promise(() => fenced.promise)
+      yield* unlisten
+      if (cancel) {
+        const execution = Context.get(one, SessionExecution.Service)
+        if (!execution.beginShutdown) throw new Error("Missing shutdown hook")
+        yield* execution.beginShutdown
+        expect(yield* execution.interrupt(session.id)).toBe(true)
+        yield* sessions.wait(session.id)
+      }
+      yield* Scope.close(first, Exit.void)
+      expect(calls).toHaveLength(1)
+
+      blocked = false
+      const second = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+      const two = yield* server(second, backend)
+      const resumed = Context.get(two, Session.Service)
+      const next = Context.get(two, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(next))
+      yield* registerAcpModel(next, second)
+      const kv = Context.get(two, KV.Service)
+      const key = unsentSteerKey(session.id)
+      expect((yield* kv.get(key)) !== undefined).toBe(!cancel)
+      yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+      if (cancel) yield* resumed.prompt({ sessionID: session.id, text: "fresh request" })
+      yield* Effect.promise(() => recovered.promise)
+      yield* resumed.wait(session.id)
+      expect(calls).toHaveLength(2)
+      expect(calls[1]).toContain(cancel ? "fresh request" : "new direction")
+      expect(yield* kv.get(key)).toBeUndefined()
+    })
+
+  it.live("recovers only the unsent steer after shutdown at the permission fence", () => shutdownAtFence(false))
+  it.live("honors user cancellation during shutdown at the permission fence", () => shutdownAtFence(true))
+
   it.live(
     "classifies peer SIGKILL during server shutdown as interrupted and preserves claim without re-running mid-turn prompt",
     () =>

@@ -139,7 +139,7 @@ export const layer = Layer.effect(
           sessionID,
           at,
           promotable,
-          interruption: () => (shuttingDown ? "shutdown" : interruption(sessionID)),
+          interruption: () => interruption(sessionID) ?? (shuttingDown ? "shutdown" : undefined),
           stopReason: (reason) => stop(sessionID, reason),
           active: coordinator.active,
           wakeControl: Effect.suspend(() =>
