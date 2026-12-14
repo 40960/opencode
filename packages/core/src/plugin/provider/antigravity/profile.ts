@@ -83,7 +83,7 @@ export function loginCommand(home: string | undefined) {
 }
 
 export function extractLoginUrl(output: string): string | undefined {
-  const match = output.match(/https:\/\/[^\s"'<>]+/)
+  const match = output.match(/https:\/\/[^\s"'<>\x1b]+(?=[\s"'<>\x1b])/)
   return match?.[0]
 }
 
@@ -154,7 +154,8 @@ export function authorizeAntigravityLogin(options?: {
     let exitCode: number | null = null
     let exitError: Error | undefined
     let committed = false
-    let startupOutput = ""
+    const startup = { stdout: "", stderr: "" }
+    const detailOutput = () => (startup.stdout + "\n" + startup.stderr).trim()
     let completionOutput = ""
     let capturingCompletion = false
     let notifyUpdate: (() => void) | undefined
@@ -165,15 +166,15 @@ export function authorizeAntigravityLogin(options?: {
       fn?.()
     }
 
-    const onChunk = (chunk: Buffer | string) => {
+    const onChunk = (stream: keyof typeof startup) => (chunk: Buffer | string) => {
       const text = typeof chunk === "string" ? chunk : chunk.toString("utf8")
       if (capturingCompletion) completionOutput = appendBounded(completionOutput, text)
-      if (!capturingCompletion) startupOutput = appendBounded(startupOutput, text)
+      if (!capturingCompletion) startup[stream] = appendBounded(startup[stream], text)
       wake()
     }
 
-    child.stdout?.on("data", onChunk)
-    child.stderr?.on("data", onChunk)
+    child.stdout?.on("data", onChunk("stdout"))
+    child.stderr?.on("data", onChunk("stderr"))
     child.on("error", (error) => {
       exitError = error
       exited = true
@@ -196,7 +197,7 @@ export function authorizeAntigravityLogin(options?: {
       try: (signal) =>
         new Promise<string>((resolve, reject) => {
           const check = () => {
-            const found = extractLoginUrl(startupOutput)
+            const found = extractLoginUrl(startup.stdout) ?? extractLoginUrl(startup.stderr)
             if (found) {
               cleanup()
               resolve(found)
@@ -204,7 +205,7 @@ export function authorizeAntigravityLogin(options?: {
             }
             if (!exited) return false
             cleanup()
-            const detail = startupOutput.trim() || exitError?.message || `exit code ${exitCode ?? "unknown"}`
+            const detail = detailOutput() || exitError?.message || `exit code ${exitCode ?? "unknown"}`
             reject(new Error(`Antigravity login failed to start: ${detail}`))
             return true
           }
@@ -214,7 +215,7 @@ export function authorizeAntigravityLogin(options?: {
           }
           const timer = setTimeout(() => {
             cleanup()
-            const detail = startupOutput.trim()
+            const detail = detailOutput()
             reject(
               new Error(
                 detail
@@ -249,7 +250,7 @@ export function authorizeAntigravityLogin(options?: {
             const trimmed = code.trim()
             if (!trimmed) throw new Error("Authorization code is required.")
             if (exited) {
-              const detail = startupOutput.trim() || exitError?.message
+              const detail = detailOutput() || exitError?.message
               throw new Error(detail ? `Antigravity login ended early: ${detail}` : "Antigravity login ended early.")
             }
             capturingCompletion = true
@@ -262,7 +263,7 @@ export function authorizeAntigravityLogin(options?: {
                   return true
                 }
                 if (exitCode !== 0) {
-                  const detail = completionOutput.trim() || startupOutput.trim()
+                  const detail = completionOutput.trim() || detailOutput()
                   reject(new Error(detail || `Antigravity login exited with code ${exitCode ?? "unknown"}.`))
                   return true
                 }

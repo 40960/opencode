@@ -3082,6 +3082,7 @@ export type ConfigEntry =
           all_flags?: boolean
           antigravity?: boolean
           acp_external_sessions?: boolean
+          acp_mid_turn_steer?: boolean
           todo?: boolean
           media_blob?: boolean
           artifacts?: boolean

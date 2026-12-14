@@ -18,6 +18,7 @@ import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.j
 import {
   antigravityCredentialLabel,
   authorizeAntigravityLogin,
+  extractLoginUrl,
   LOGIN_METHOD_ID,
   loginCommand,
   METHOD_ID,
@@ -446,6 +447,12 @@ describe("Antigravity interactive OAuth login", () => {
     )
     return script
   }
+
+  test("waits for the URL boundary across arbitrary login output chunks", () => {
+    const url = "https://accounts.google.com/o/oauth2/auth?state=abc&redirect_uri=xyz"
+    for (let i = 1; i <= url.length; i++) expect(extractLoginUrl(url.slice(0, i))).toBeUndefined()
+    expect(extractLoginUrl(url + "\r\nPaste code:")).toBe(url)
+  })
 
   it.live(
     "spawns agy login --no-browser in an isolated HOME, exchanges the pasted code, and revokes managed dirs",
