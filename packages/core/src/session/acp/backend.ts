@@ -1,18 +1,22 @@
 export * as AcpBackend from "./backend.js"
 
+import type { ConfigProvider } from "@opencode/schema/config/provider"
 import type { Credential } from "@opencode/schema/credential"
 import type { Model } from "@opencode/schema/model"
 import type { InitializeResponse } from "@agentclientprotocol/sdk"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Option } from "effect"
-import type { connect } from "#acp-connection"
+import { connect, supported } from "#acp-connection"
 import type { Agent } from "../../agent.js"
-import { Flag } from "../../flag.js"
+import { Config } from "../../config.js"
+import { localConfiguredAcp } from "../../config/local-acp.js"
+import { Environment } from "../../environment/index.js"
+import type { Flag } from "../../flag.js"
 import { Integration } from "../../integration.js"
 import type { PermissionPolicy } from "../../permission/policy.js"
 import { antigravityBackend } from "../../plugin/provider/antigravity/backend.js"
 import { Provider } from "../../provider.js"
-import type { ToolAdapter } from "./tool.js"
+import { unmappedTools, type ToolAdapter } from "./tool.js"
 
 export type Peer = Omit<Awaited<ReturnType<typeof connect>>, "session" | "setConfig" | "extension"> & {
   readonly legacy?: boolean
@@ -65,34 +69,122 @@ export interface Interface {
   readonly account: (backend: Descriptor) => Effect.Effect<Account | undefined>
 }
 
+function configuredDescriptor(
+  provider: Provider.Info | undefined,
+  acp: ConfigProvider.Acp | undefined,
+): Descriptor | undefined {
+  if (!provider || !acp || provider.package !== "" || provider.activation === "disabled") return undefined
+  const mergeEnv = (env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined => {
+    if (!acp.env) return env
+    return { ...(env ?? process.env), ...acp.env }
+  }
+  return {
+    id: provider.id,
+    name: provider.name,
+    providerID: provider.id,
+    command: acp.command,
+    connect: async (command, cwd, client, signal, resume, mcpServers, env, sessionMeta) => {
+      const peer = await connect(command, cwd, client, signal, resume, mcpServers, mergeEnv(env), sessionMeta)
+      const modelOption = peer.session.configOptions?.find((entry) => entry.category === "model")
+      return {
+        ...peer,
+        ...(modelOption?.type === "select"
+          ? {
+              select: async (id: string) => {
+                const selected = await peer.setConfig(modelOption.id, id)
+                const current = selected.configOptions.find((entry) => entry.id === modelOption.id)
+                if (current?.type !== "select" || current.currentValue !== id)
+                  throw new Error(`${provider.name} did not select model ${id}`)
+              },
+            }
+          : {}),
+      }
+    },
+    // Configured providers use fail-closed unmappedTools: harness-native actions are not mapped to OpenCode permission targets.
+    loadTools: async () => unmappedTools,
+    resolve: (available, model) => {
+      const entry = available.find((item) => item.providerID === model.providerID && item.id === model.id)
+      if (!entry) return undefined
+      if (entry.id === "default" && entry.modelID === "default") return {}
+      return { modelID: String(entry.modelID ?? entry.id) }
+    },
+  }
+}
+
 export const builtins: readonly Descriptor[] = [antigravityBackend]
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/AcpBackend") {}
 
 export const layer = (backends: readonly Descriptor[] = builtins) => {
   const byProvider = new Map(backends.map((backend) => [backend.providerID, backend]))
-  if (byProvider.size !== backends.length || new Set(backends.map((backend) => backend.id)).size !== backends.length)
+  const byId = new Map(backends.map((backend) => [backend.id, backend]))
+  if (byProvider.size !== backends.length || byId.size !== backends.length)
     throw new Error("ACP backend and provider IDs must be unique")
   return Layer.effect(
     Service,
     Effect.gen(function* () {
       const providers = yield* Effect.serviceOption(Provider.Service)
       const integrations = yield* Effect.serviceOption(Integration.Service)
+      const config = yield* Effect.serviceOption(Config.Service)
+      const environment = yield* Effect.serviceOption(Environment.Service)
+      const isLocalRuntime = () => supported && (Option.isNone(environment) || environment.value.local)
+      const configuredLaunchers = Effect.fnUntraced(function* () {
+        if (Option.isNone(config)) return new Map<string, ConfigProvider.Acp>()
+        return localConfiguredAcp(yield* config.value.entries())
+      })
+      const availableProvider = Effect.fnUntraced(function* (providerID: Provider.ID) {
+        if (Option.isNone(providers)) return { checked: false, provider: undefined as Provider.Info | undefined }
+        if (typeof providers.value.available === "function") {
+          const all = yield* providers.value.available()
+          return { checked: true, provider: all.find((item) => item.id === providerID) }
+        }
+        const provider = yield* providers.value.get(providerID)
+        return {
+          checked: true,
+          provider: provider?.activation === "disabled" ? undefined : provider,
+        }
+      })
+      const resolveBuiltin = Effect.fnUntraced(function* (
+        backend: Descriptor | undefined,
+        flags?: Option.Option<Flag.Interface>,
+        modelPackage?: string,
+      ) {
+        if (!isLocalRuntime() || !backend || modelPackage) return undefined
+        if (backend.flag && flags && Option.isSome(flags) && !(yield* flags.value.enabled(backend.flag)))
+          return undefined
+        const launchers = yield* configuredLaunchers()
+        if (launchers.has(backend.id) || launchers.has(backend.providerID)) {
+          yield* Effect.logWarning(
+            "Configured providers.<id>.acp collides with built-in ACP backend; refusing ambiguous launch configuration",
+            { backendID: backend.id, providerID: backend.providerID },
+          )
+          return undefined
+        }
+        const { checked, provider } = yield* availableProvider(backend.providerID)
+        if (checked) {
+          // Built-in ACP providers must be available and register with an empty package;
+          // custom API providers with the same ID keep their package.
+          if (!provider || provider.package !== "") return undefined
+        }
+        return backend
+      })
+      const resolveConfigured = Effect.fnUntraced(function* (providerID: Provider.ID, modelPackage?: string) {
+        if (!isLocalRuntime() || modelPackage || Option.isNone(providers)) return undefined
+        if (byId.has(providerID) || byProvider.has(providerID)) return undefined
+        const launchers = yield* configuredLaunchers()
+        const acp = launchers.get(providerID)
+        if (!acp) return undefined
+        const { provider } = yield* availableProvider(providerID)
+        return configuredDescriptor(provider, acp)
+      })
       const get = Effect.fnUntraced(function* (
         providerID: Provider.ID,
         flags?: Option.Option<Flag.Interface>,
         modelPackage?: string,
       ) {
-        const backend = byProvider.get(providerID)
-        if (!backend || modelPackage) return undefined
-        if (backend.flag && flags && Option.isSome(flags) && !(yield* flags.value.enabled(backend.flag)))
-          return undefined
-        if (Option.isSome(providers)) {
-          const provider = yield* providers.value.get(providerID)
-          // Built-in ACP providers register with an empty package; custom providers with the same ID keep their package.
-          if (provider && provider.package !== "") return undefined
-        }
-        return backend
+        const builtin = yield* resolveBuiltin(byProvider.get(providerID), flags, modelPackage)
+        if (builtin) return builtin
+        return yield* resolveConfigured(providerID, modelPackage)
       })
       const account = Effect.fnUntraced(function* (backend: Descriptor) {
         if (!backend.resolveAccount) return undefined
@@ -115,4 +207,8 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
   )
 }
 
-export const node = makeLocationNode({ service: Service, layer: layer(), deps: [Provider.node, Integration.node] })
+export const node = makeLocationNode({
+  service: Service,
+  layer: layer(),
+  deps: [Provider.node, Integration.node, Environment.node],
+})

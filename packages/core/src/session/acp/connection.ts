@@ -4,6 +4,8 @@ import { Writable } from "node:stream"
 
 export type Connect = typeof connect
 
+export const supported = true
+
 const CLOSE_TIMEOUT_MS = 2_000
 
 export async function connect(
