@@ -65,6 +65,8 @@ export interface Interface {
     readonly stopReason?: (reason: "user") => Effect.Effect<void>
     /** Active sessions currently draining, for checking descendant work when going idle. */
     readonly active?: Effect.Effect<ReadonlySet<SessionSchema.ID>>
+    /** Rings a steer wake when a failed turn deferred a waiting control that still needs to settle. */
+    readonly wakeControl?: Effect.Effect<void>
   }) => Effect.Effect<DrainResult, RunError>
 }
 

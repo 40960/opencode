@@ -1,13 +1,15 @@
 export * as SessionStore from "./store.js"
 
-import { and, asc, desc, eq, gt, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
 import { Model } from "@opencode/schema/model"
 import { Project } from "@opencode/schema/project"
 import { Workspace } from "@opencode/schema/workspace"
 import { AbsolutePath, PositiveInt, RelativePath } from "@opencode/schema/schema"
 import { Database } from "../database/database.js"
+import { KVTable } from "../kv/sql.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { pendingKey } from "./acp/mapping.js"
 import { SessionHistory } from "./history.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionMessage } from "./message.js"
@@ -292,6 +294,7 @@ const layer = Layer.effect(
         // A terminal retires wakes this execution started with. A later admission may
         // have rung the doorbell during settlement and still need a successor.
         if (wakeThroughSeq !== undefined) yield* SessionInbox.retireWakes(db, sessionID, wakeThroughSeq)
+        yield* db.delete(KVTable).where(eq(KVTable.key, pendingKey(sessionID))).run().pipe(Effect.orDie)
         yield* db
           .update(SessionTable)
           .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
@@ -301,15 +304,35 @@ const layer = Layer.effect(
       }),
       releaseOrphanedChildClaims: Effect.fn("SessionStore.releaseOrphanedChildClaims")(() =>
         db
-          .update(SessionTable)
-          .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
-          .where(
-            and(
-              isNotNull(SessionTable.time_suspended),
-              notInArray(SessionTable.parent_id, db.select({ id: SessionTable.id }).from(SessionTable)),
-            ),
+          .transaction(() =>
+            Effect.gen(function* () {
+              const orphaned = and(
+                isNotNull(SessionTable.time_suspended),
+                notInArray(SessionTable.parent_id, db.select({ id: SessionTable.id }).from(SessionTable)),
+              )
+              // Delete pending ACP recovery markers via subquery so bulk cleanup never hits
+              // SQLite's bound-variable limit.
+              yield* db
+                .delete(KVTable)
+                .where(
+                  inArray(
+                    KVTable.key,
+                    db
+                      .select({ key: sql<string>`'acp:' || json_quote(${SessionTable.id}) || ':$pending'` })
+                      .from(SessionTable)
+                      .where(orphaned),
+                  ),
+                )
+                .run()
+                .pipe(Effect.orDie)
+              yield* db
+                .update(SessionTable)
+                .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
+                .where(orphaned)
+                .run()
+                .pipe(Effect.orDie)
+            }),
           )
-          .run()
           .pipe(Effect.orDie, Effect.asVoid),
       ),
       countResume: Effect.fn("SessionStore.countResume")(function* (sessionID) {

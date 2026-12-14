@@ -5,7 +5,14 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { Skill } from "@opencode/schema/skill"
 import { SessionMessage } from "../src/session/message.js"
-import { checkpoint, content, fingerprint, runtimeInstructions, splitInput } from "../src/session/acp/history.js"
+import {
+  checkpoint,
+  content,
+  fingerprint,
+  pendingBatch,
+  runtimeInstructions,
+  splitInput,
+} from "../src/session/acp/history.js"
 import { toLLMMessages } from "../src/session/runner/to-llm-message.js"
 
 const model = Model.Ref.make({ providerID: Provider.ID.antigravity, id: Model.ID.make("gemini-4-neon") })
@@ -574,5 +581,61 @@ describe("ACP history handoff", () => {
     const serialized = JSON.stringify(handedOff)
     expect(serialized).toContain("git status")
     expect(serialized).toContain("On branch dev")
+  })
+
+  test("recovers pending batches by durable firstID while keeping restart notices out of prompt blocks", () => {
+    const firstUser = userMessage("first turn")
+    const answered: SessionMessage.Info = {
+      type: "assistant",
+      id: SessionMessage.ID.create(),
+      time: { created: DateTime.makeUnsafe(2), completed: DateTime.makeUnsafe(3) },
+      model,
+      agent: Agent.ID.make("build"),
+      finish: "stop",
+      content: [{ type: "text", text: "done" }],
+    }
+    const restartNotice = SessionMessage.Synthetic.make({
+      id: SessionMessage.ID.create(),
+      type: "synthetic",
+      text: "The server restarted while you were working.",
+      metadata: { notice: "restart" },
+      time: { created: DateTime.makeUnsafe(4) },
+    })
+    const secondUser = userMessage("undispatched prompt")
+    const steer = SessionMessage.Synthetic.make({
+      id: SessionMessage.ID.create(),
+      type: "synthetic",
+      text: "late steer",
+      time: { created: DateTime.makeUnsafe(5) },
+    })
+
+    // A firstID already behind an assistant message is stale and must not recover.
+    expect(pendingBatch([firstUser, answered, restartNotice], { firstID: firstUser.id })).toBeUndefined()
+
+    // When eligibleID did not commit (e.g. cancelled waking item), a leading context-only item must not dispatch.
+    expect(
+      pendingBatch([firstUser, answered, steer, restartNotice], { firstID: steer.id, eligibleID: secondUser.id }),
+    ).toBeUndefined()
+
+    // An undispatched firstID after the last assistant recovers the full tail, preserving
+    // transcript order (including restart notices and steers) for checkpoint prefix parity.
+    const recovered = pendingBatch([firstUser, answered, secondUser, restartNotice, steer], {
+      firstID: secondUser.id,
+      eligibleID: secondUser.id,
+    })
+    expect(recovered).toEqual({
+      prior: [firstUser, answered],
+      current: [secondUser, restartNotice, steer],
+    })
+
+    // Prompt rendering omits the restart notice while keeping the original prompt and steer.
+    const rendered = content(recovered!.prior, recovered!.current, model, false)
+    const renderedText = rendered.blocks
+      .filter((block): block is { type: "text"; text: string } => block.type === "text")
+      .map((block) => block.text)
+      .join("\n")
+    expect(renderedText).toContain("undispatched prompt")
+    expect(renderedText).toContain("late steer")
+    expect(renderedText).not.toContain("The server restarted while you were working.")
   })
 })

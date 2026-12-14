@@ -41,6 +41,24 @@ export const transcript = (messages: readonly SessionMessage.Info[]) =>
     (message) => message.type !== "idle" && message.type !== "model-switched" && message.type !== "agent-switched",
   )
 
+// The shell, Code Mode and subagent result producers use these source literals.
+const BACKGROUND_SOURCES = ["shell", "codemode", ImageGenerateTool.name, VideoGenerateTool.name]
+
+function isBackgroundResult(message: SessionMessage.Info) {
+  if (message.type !== "synthetic") return false
+  const metadata = message.metadata
+  if (metadata?.source === "subagent") return typeof metadata.childID === "string" && metadata.childID.length > 0
+  return (
+    typeof metadata?.source === "string" &&
+    BACKGROUND_SOURCES.includes(metadata.source) &&
+    typeof metadata.jobID === "string" &&
+    metadata.jobID.length > 0
+  )
+}
+
+const isRestartNotice = (message: SessionMessage.Info) =>
+  message.type === "synthetic" && message.metadata?.notice === "restart"
+
 export function splitInput(messages: readonly SessionMessage.Info[], promoted: number) {
   // Count backward over the newly delivered inputs, ignoring other transcript events.
   let remaining = promoted
@@ -49,6 +67,28 @@ export function splitInput(messages: readonly SessionMessage.Info[], promoted: n
   )
   if (boundary < 0) return
   return { prior: messages.slice(0, boundary), current: messages.slice(boundary) }
+}
+
+/**
+ * Recovers an already-promoted eligible ACP input batch starting at `firstID` when a server
+ * shutdown or crash happened before the ACP turn wrote its assistant marker. When `eligibleID`
+ * is specified, requires that eligible item to have actually committed into `messages` so a
+ * cancelled or requeued waking item cannot dispatch a leading context-only notice alone.
+ * Keeps all messages from `firstID` onward (including any restart notice or newly promoted
+ * steers) so the saved checkpoint prefix matches the stored transcript on the following turn.
+ */
+export function pendingBatch(
+  messages: readonly SessionMessage.Info[],
+  pending: { readonly firstID: string; readonly eligibleID?: string },
+) {
+  const lastHandled = messages.findLastIndex(
+    (message) => message.type === "assistant" || message.type === "compaction",
+  )
+  const boundary = messages.findIndex((message, index) => index > lastHandled && message.id === pending.firstID)
+  if (boundary < 0) return
+  const current = messages.slice(boundary)
+  if (pending.eligibleID !== undefined && !current.some((message) => message.id === pending.eligibleID)) return
+  return { prior: messages.slice(0, boundary), current }
 }
 
 const MAX_HISTORY_BYTES = 32_000
@@ -304,22 +344,10 @@ export function content(
 ) {
   const blocks: ContentBlock[] = []
   const userMessageIDs: string[] = []
-  // The shell, Code Mode and subagent result producers use these source literals.
-  const sources = ["shell", "codemode", ImageGenerateTool.name, VideoGenerateTool.name]
-  const background = (message: SessionMessage.Info) => {
-    if (message.type !== "synthetic") return false
-    const metadata = message.metadata
-    if (metadata?.source === "subagent") return typeof metadata.childID === "string" && metadata.childID.length > 0
-    return (
-      typeof metadata?.source === "string" &&
-      sources.includes(metadata.source) &&
-      typeof metadata.jobID === "string" &&
-      metadata.jobID.length > 0
-    )
-  }
+  const visible = current.filter((message) => !isRestartNotice(message))
   const resultOnly =
-    current.some(background) &&
-    !current.some((message) => message.type === "user" || (message.type === "synthetic" && !background(message)))
+    visible.some(isBackgroundResult) &&
+    !visible.some((message) => message.type === "user" || (message.type === "synthetic" && !isBackgroundResult(message)))
   const text = (value: string) => blocks.push({ type: "text", text: value })
   const instructions = options?.instructions?.trim()
   if (instructions) {
@@ -378,7 +406,8 @@ export function content(
       continue
     }
     if (message.type === "synthetic") {
-      if (background(message)) {
+      if (isRestartNotice(message)) continue
+      if (isBackgroundResult(message)) {
         text(`OpenCode background context (not a user request):\n${JSON.stringify(message.text)}`)
         continue
       }
