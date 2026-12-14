@@ -1,12 +1,13 @@
 export * as AcpBackend from "./backend.js"
 
+import { createHash } from "node:crypto"
 import type { ConfigProvider } from "@opencode/schema/config/provider"
 import type { Credential } from "@opencode/schema/credential"
 import type { Model } from "@opencode/schema/model"
 import type { InitializeResponse } from "@agentclientprotocol/sdk"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { Context, Effect, Layer, Option } from "effect"
-import { connect, supported } from "#acp-connection"
+import { connect, listSessions, supported } from "#acp-connection"
 import type { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { localConfiguredAcp } from "../../config/local-acp.js"
@@ -43,6 +44,7 @@ export interface Descriptor {
   readonly command: readonly [string, ...string[]]
   readonly flag?: Flag.Key
   readonly connect: (...args: Parameters<typeof connect>) => Promise<Peer>
+  readonly listSessions?: typeof listSessions
   readonly loadTools: () => Promise<ToolAdapter>
   readonly systemPromptMeta?: (initialized: InitializeResponse, text: string) => Record<string, unknown> | undefined
   readonly bridgeToolMeta?: (name: string, info?: { readonly direct: boolean }) => Record<string, unknown> | undefined
@@ -61,6 +63,8 @@ export interface Interface {
     flags?: Option.Option<Flag.Interface>,
     modelPackage?: string,
   ) => Effect.Effect<Descriptor | undefined>
+  readonly getById: (id: string, flags?: Option.Option<Flag.Interface>) => Effect.Effect<Descriptor | undefined>
+  readonly list: (flags?: Option.Option<Flag.Interface>) => Effect.Effect<readonly Descriptor[]>
   readonly has: (
     providerID: Provider.ID,
     flags?: Option.Option<Flag.Interface>,
@@ -69,11 +73,22 @@ export interface Interface {
   readonly account: (backend: Descriptor) => Effect.Effect<Account | undefined>
 }
 
+function configuredProfileKey(providerID: Provider.ID, acp: ConfigProvider.Acp): string {
+  const sortedEnv = acp.env
+    ? Object.entries(acp.env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    : []
+  return `config:${createHash("sha256")
+    .update(JSON.stringify([providerID, acp.command, sortedEnv]))
+    .digest("hex")
+    .slice(0, 32)}`
+}
+
 function configuredDescriptor(
   provider: Provider.Info | undefined,
   acp: ConfigProvider.Acp | undefined,
 ): Descriptor | undefined {
   if (!provider || !acp || provider.package !== "" || provider.activation === "disabled") return undefined
+  const profileKey = configuredProfileKey(provider.id, acp)
   const mergeEnv = (env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv | undefined => {
     if (!acp.env) return env
     return { ...(env ?? process.env), ...acp.env }
@@ -83,6 +98,7 @@ function configuredDescriptor(
     name: provider.name,
     providerID: provider.id,
     command: acp.command,
+    resolveAccount: () => ({ key: profileKey }),
     connect: async (command, cwd, client, signal, resume, mcpServers, env, sessionMeta) => {
       const peer = await connect(command, cwd, client, signal, resume, mcpServers, mergeEnv(env), sessionMeta)
       const modelOption = peer.session.configOptions?.find((entry) => entry.category === "model")
@@ -100,6 +116,11 @@ function configuredDescriptor(
           : {}),
       }
     },
+    listSessions: (command, cwd, signal, options) =>
+      listSessions(command, cwd, signal, {
+        ...(options?.cursor ? { cursor: options.cursor } : {}),
+        ...(acp.env || options?.env ? { env: mergeEnv(options?.env) } : {}),
+      }),
     // Configured providers use fail-closed unmappedTools: harness-native actions are not mapped to OpenCode permission targets.
     loadTools: async () => unmappedTools,
     resolve: (available, model) => {
@@ -168,7 +189,10 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
         }
         return backend
       })
-      const resolveConfigured = Effect.fnUntraced(function* (providerID: Provider.ID, modelPackage?: string) {
+      const resolveConfigured = Effect.fnUntraced(function* (
+        providerID: Provider.ID,
+        modelPackage?: string,
+      ) {
         if (!isLocalRuntime() || modelPackage || Option.isNone(providers)) return undefined
         if (byId.has(providerID) || byProvider.has(providerID)) return undefined
         const launchers = yield* configuredLaunchers()
@@ -186,6 +210,36 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
         if (builtin) return builtin
         return yield* resolveConfigured(providerID, modelPackage)
       })
+      const getById = Effect.fnUntraced(function* (id: string, flags?: Option.Option<Flag.Interface>) {
+        const builtin = yield* resolveBuiltin(byId.get(id), flags)
+        if (builtin) return builtin
+        return yield* resolveConfigured(Provider.ID.make(id))
+      })
+      const list = Effect.fnUntraced(function* (flags?: Option.Option<Flag.Interface>) {
+        if (!isLocalRuntime()) return []
+        const enabled: Descriptor[] = []
+        const seen = new Set<string>()
+        for (const backend of backends) {
+          const resolved = yield* resolveBuiltin(backend, flags)
+          if (resolved) {
+            enabled.push(resolved)
+            seen.add(resolved.id)
+          }
+        }
+        if (Option.isSome(providers) && typeof providers.value.available === "function") {
+          const launchers = yield* configuredLaunchers()
+          const all = yield* providers.value.available()
+          for (const provider of all) {
+            if (seen.has(provider.id) || byId.has(provider.id) || byProvider.has(provider.id)) continue
+            const descriptor = configuredDescriptor(provider, launchers.get(provider.id))
+            if (descriptor) {
+              enabled.push(descriptor)
+              seen.add(descriptor.id)
+            }
+          }
+        }
+        return enabled
+      })
       const account = Effect.fnUntraced(function* (backend: Descriptor) {
         if (!backend.resolveAccount) return undefined
         if (Option.isNone(integrations)) return backend.resolveAccount(undefined)
@@ -199,6 +253,8 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
       })
       return Service.of({
         get,
+        getById,
+        list,
         has: (providerID, flags, modelPackage) =>
           get(providerID, flags, modelPackage).pipe(Effect.map((backend) => backend !== undefined)),
         account,

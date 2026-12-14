@@ -46,6 +46,7 @@ import { WebSearch } from "./websearch.js"
 import { EnvSecretInstructions } from "./env-secret/instructions.js"
 import { ReferenceInstructions } from "./reference/instructions.js"
 import { ServerHandoff } from "./codemode/handoff-signal.js"
+import { AcpBackend } from "./session/acp/backend.js"
 import { SessionRunnerLLM } from "./session/runner/llm.js"
 import { SessionRunnerModel } from "./session/runner/model.js"
 import { SessionCompaction } from "./session/compaction.js"
@@ -82,6 +83,7 @@ const nodes = [
   Integration.node,
   Provider.node,
   Model.node,
+  AcpBackend.node,
   ModelResolver.node,
   AISDK.node,
   Plugin.node,

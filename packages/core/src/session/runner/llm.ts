@@ -56,7 +56,8 @@ import { Skill } from "../../skill.js"
 import { SessionAcpTurn } from "../acp/turn.js"
 import { splitInput, transcript } from "../acp/history.js"
 import { AcpBackend } from "../acp/backend.js"
-import { backendOf } from "../acp/mapping.js"
+import { canonicalPath } from "#acp-connection"
+import { backendOf, ExternalBinding, ExternalMetadata, externalBindingKey, externalTargetKey } from "../acp/mapping.js"
 
 const AGENT_INSTRUCTION_KEY = "core/agent"
 const ACP_INSTRUCTION_KEYS = new Set(["core/instructions", "core/reference-guidance", AGENT_INSTRUCTION_KEY])
@@ -130,6 +131,7 @@ const layer = Layer.effect(
     const flags = yield* Flag.Service
     const lifecycle = yield* LocationLifecycle.Service
     const store = yield* SessionStore.Service
+    const kv = yield* KV.Service
     const context = yield* SessionContext.Service
     const modelTransport = yield* SessionModelTransport.Service
     const db = (yield* Database.Service).db
@@ -266,6 +268,17 @@ const layer = Layer.effect(
                     const selected = yield* context.select(sessionID)
                     const model = selected.session.model
                     const backend = yield* acpBackend(model)
+                    const externalCheck = yield* checkExternalRoute(selected.session, model, backend)
+                    if (externalCheck.isExternal && externalCheck.error) {
+                      const error = { type: "compaction.failed" as const, message: externalCheck.error }
+                      yield* bus.publish(SessionEvent.Compaction.Failed, {
+                        sessionID,
+                        reason: "manual",
+                        inputID,
+                        error,
+                      })
+                      return { status: "failed" as const, error, recoverable: false as const }
+                    }
                     if (model && backend) {
                       const target = yield* resolveAcp(selected, sessionID, model, backend, "compaction")
                       const history = transcript(yield* store.context(sessionID, "local"))
@@ -346,8 +359,9 @@ const layer = Layer.effect(
                   const selected = yield* prepareContext(sessionID)
                   const model = selected.session.model
                   const backend = yield* acpBackend(model)
+                  const externalCheck = yield* checkExternalRoute(selected.session, model, backend)
                   const autoCompact =
-                    model && backend
+                    model && backend && !externalCheck.isExternal
                       ? yield* Effect.gen(function* () {
                           const priorMessages = transcript(yield* store.context(sessionID, "local"))
                           const catalog = (yield* models.all()).filter((info) => !info.package)
@@ -411,6 +425,21 @@ const layer = Layer.effect(
                   }
                   // A control admitted during context preparation owns this boundary.
                   if (promoted === undefined) return undefined
+                  if (externalCheck.isExternal && externalCheck.error) {
+                    // External sessions must fail closed rather than fall back to an ordinary LLM or another ACP backend.
+                    if (!promoted) {
+                      if (at._tag !== "Continue") return DrainResult.Complete()
+                      at = { _tag: "Fresh", forced: false }
+                      return undefined
+                    }
+                    if (!acpInput) {
+                      at = { _tag: "Fresh", forced: false }
+                      return undefined
+                    }
+                    return yield* new StepFailedError({
+                      error: { type: "unknown", message: externalCheck.error },
+                    })
+                  }
                   if (model && backend) {
                     // Forced recovery can settle an interrupted transcript, but only newly promoted
                     // eligible input may dispatch an external agent that can have performed side effects.
@@ -511,6 +540,75 @@ const layer = Layer.effect(
       if (!model) return
       const info = yield* models.get(model.providerID, model.id)
       return yield* backends.get(model.providerID, Option.some(flags), info?.package)
+    })
+
+    const checkExternalRoute = Effect.fnUntraced(function* (
+      session: SessionSchema.Info,
+      model: Model.Ref | undefined,
+      backend: AcpBackend.Descriptor | undefined,
+    ) {
+      const metadataRaw = session.metadata?.acpExternal
+      const bindingRaw = yield* kv.get(externalBindingKey(session.id))
+      if (metadataRaw === undefined && bindingRaw === undefined) {
+        return { isExternal: false as const, error: undefined }
+      }
+      const binding = Schema.decodeUnknownOption(ExternalBinding)(bindingRaw)
+      if (Option.isNone(binding)) {
+        return {
+          isExternal: true as const,
+          error: "External ACP session binding is missing or corrupted; refusing to fall back to an ordinary session",
+        }
+      }
+      if (metadataRaw !== undefined) {
+        const metadata = Schema.decodeUnknownOption(ExternalMetadata)(metadataRaw)
+        if (
+          Option.isNone(metadata) ||
+          metadata.value.backendID !== binding.value.backendID ||
+          metadata.value.sessionId !== binding.value.sessionId ||
+          (metadata.value.workspaceID ?? undefined) !== (binding.value.workspaceID ?? undefined)
+        ) {
+          return {
+            isExternal: true as const,
+            error: "External ACP session metadata disagrees with persisted binding; refusing to continue",
+          }
+        }
+      }
+      if ((binding.value.workspaceID ?? undefined) !== (session.location.workspaceID ?? undefined)) {
+        return {
+          isExternal: true as const,
+          error: `External ACP session ${binding.value.sessionId} is bound to a different workspace`,
+        }
+      }
+      const targetOwner = yield* kv.get(
+        externalTargetKey(
+          binding.value.backendID,
+          canonicalPath(binding.value.cwd),
+          binding.value.sessionId,
+          binding.value.accountKey,
+          binding.value.workspaceID,
+        ),
+      )
+      if (targetOwner !== session.id) {
+        return {
+          isExternal: true as const,
+          error: `External ACP session ${binding.value.sessionId} is no longer owned by this OpenCode session`,
+        }
+      }
+      const boundBackend = yield* backends.getById(binding.value.backendID, Option.some(flags))
+      if (!boundBackend) {
+        return {
+          isExternal: true as const,
+          error: `ACP backend ${binding.value.backendID} is unavailable for external session ${binding.value.sessionId}`,
+        }
+      }
+      if (!model || !backend || backend.id !== binding.value.backendID || model.providerID !== binding.value.providerID) {
+        const selectedDesc = model ? `${model.providerID}/${model.id}` : "no model"
+        return {
+          isExternal: true as const,
+          error: `External ${boundBackend.name} session ${binding.value.sessionId} cannot run on ${selectedDesc}; switch back to an ACP model for ${binding.value.providerID}`,
+        }
+      }
+      return { isExternal: true as const, error: undefined }
     })
 
     const resolveAcp = Effect.fnUntraced(function* (

@@ -2,7 +2,7 @@ export * as Session from "./session.js"
 export * from "./session/schema.js"
 
 import { AI } from "@opencode/ai/effect"
-import { DateTime, Effect, Layer, Context, Option, Stream } from "effect"
+import { DateTime, Effect, Layer, Context, Option, Schema, Stream } from "effect"
 import { ListAnchor, ListCursor, ListFilter } from "@opencode/schema/session"
 import { and, desc, eq } from "drizzle-orm"
 import { Project } from "./project.js"
@@ -16,6 +16,9 @@ import { Instance } from "./instance/service.js"
 import { Plugin } from "./plugin/service.js"
 import { PluginHooks } from "./plugin/hooks.js"
 import { Database } from "./database/database.js"
+import { KVTable } from "./kv/sql.js"
+import { canonicalPath } from "#acp-connection"
+import { ExternalBinding, externalBindingKey, externalTargetKey, withoutExternalMetadata } from "./session/acp/mapping.js"
 import { SessionProjector } from "./session/projector.js"
 import { SessionMessageTable } from "./session/sql.js"
 import { SessionBlob } from "./session/blob.js"
@@ -331,8 +334,11 @@ const layer = Layer.effect(
               title: input.title,
               agent: input.agent,
               // Children inherit metadata and permissions the way they inherit
-              // location, so host policies that read them treat the family uniformly.
-              metadata: input.metadata ?? parent?.metadata,
+              // location, so host policies that read them treat the family uniformly,
+              // except session-owned `acpExternal` attachment markers which belong only to the bound parent.
+              metadata: input.parentID
+                ? withoutExternalMetadata(input.metadata ?? parent?.metadata)
+                : (input.metadata ?? parent?.metadata),
               permissions: input.permissions ?? parent?.permissions,
               model: input.model,
             },
@@ -433,6 +439,30 @@ const layer = Layer.effect(
         // path, and a report admitted just before the parent's deletion wakes an execution whose
         // lifecycle write then fails on the deleted row.
         yield* environments.clear(sessionID)
+        const externalRow = yield* db
+          .select({ value: KVTable.value })
+          .from(KVTable)
+          .where(eq(KVTable.key, externalBindingKey(sessionID)))
+          .get()
+          .pipe(Effect.orDie)
+        if (externalRow !== undefined) {
+          const binding = Schema.decodeUnknownOption(ExternalBinding)(externalRow.value)
+          if (Option.isSome(binding)) {
+            const targetKey = externalTargetKey(
+              binding.value.backendID,
+              canonicalPath(binding.value.cwd),
+              binding.value.sessionId,
+              binding.value.accountKey,
+              binding.value.workspaceID,
+            )
+            yield* db
+              .delete(KVTable)
+              .where(and(eq(KVTable.key, targetKey), eq(KVTable.value, sessionID)))
+              .run()
+              .pipe(Effect.orDie)
+          }
+          yield* db.delete(KVTable).where(eq(KVTable.key, externalBindingKey(sessionID))).run().pipe(Effect.orDie)
+        }
         yield* bus.publish(SessionEvent.Deleted, { sessionID })
         yield* bus.remove(sessionID)
         yield* Effect.forEach(children, (child) => result.remove(child.id), { concurrency: 1, discard: true })
