@@ -1449,13 +1449,15 @@ describe("Session.prompt", () => {
       yield* session.synthetic({ sessionID, text: "explicit result", result: true, resume: true, deferWake: true })
       yield* session.synthetic({ sessionID, text: "quiet result", result: true, resume: false })
       const items = yield* session.inbox(sessionID)
-      expect(items).toMatchObject([
-        { type: "synthetic", payload: { text: "context", wake: false } },
-        { type: "synthetic", payload: { text: "notice", wake: false } },
-        { type: "synthetic", payload: { text: "deferred result", wake: true } },
-        { type: "synthetic", payload: { text: "explicit result", wake: true } },
-        { type: "synthetic", payload: { text: "quiet result", wake: false } },
-      ])
+      expect(items).toHaveLength(5)
+      for (const item of items) expect(item.payload).not.toHaveProperty("wake")
+      const inbox = yield* SessionInbox.Service
+      const wakes: Array<boolean | undefined> = []
+      yield* inbox.promote(sessionID, "steer", (batch) => {
+        wakes.push(...batch.map((item) => item.wake))
+        return true
+      })
+      expect(wakes).toEqual([false, false, true, true, false])
       expect(Schema.decodeUnknownSync(SessionInbox.SyntheticPayload)({ text: "legacy" })).toEqual({ text: "legacy" })
     }),
   )

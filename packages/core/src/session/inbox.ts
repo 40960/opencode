@@ -82,6 +82,8 @@ const decodeMediaUser = Schema.decodeUnknownSync(MediaUserPayload)
 const decodeStoredUser = Schema.decodeUnknownSync(SessionStored.UserPayload)
 const encodeStoredUser = Schema.encodeSync(SessionStored.UserPayload)
 const decodeSynthetic = Schema.decodeUnknownSync(SyntheticPayload)
+// This projection-only bit survives retirement of the separate restart marker.
+const decodeWake = Schema.decodeUnknownSync(Schema.Struct({ wake: Schema.optional(Schema.Boolean) }))
 const encodeSynthetic = Schema.encodeSync(SyntheticPayload)
 const encodeCompaction = Schema.encodeSync(CompactionPayload)
 const decodeMove = Schema.decodeUnknownSync(MovePayload)
@@ -194,15 +196,31 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly item: Item & { readonly type: Type }
+    readonly wake?: boolean
   }) {
     const existing = yield* reconcile({ ...request, type: request.item.type, delivery: request.item.delivery })
     if (existing !== undefined) return existing
+    const item: Item = request.item
+    const payload =
+      item.type === "synthetic" && request.wake !== undefined
+        ? { ...encodeSynthetic(item.payload), wake: request.wake }
+        : undefined
     const admitted = yield* bus
-      .publish(SessionEvent.InboxEnqueued, {
-        inboxID: request.id,
-        sessionID: request.sessionID,
-        item: request.item,
-      })
+      .publish(
+        SessionEvent.InboxEnqueued,
+        { inboxID: request.id, sessionID: request.sessionID, item: request.item },
+        {
+          commit: payload
+            ? () =>
+                db
+                  .update(SessionInboxTable)
+                  .set({ payload })
+                  .where(eq(SessionInboxTable.id, request.id))
+                  .run()
+                  .pipe(Effect.orDie, Effect.asVoid)
+            : undefined,
+        },
+      )
       .pipe(
         Effect.map((event) =>
           Info.make({
@@ -714,7 +732,7 @@ const promotion = (
       id: row.id,
       type: row.type,
       delivery: row.delivery,
-      wake: decodeSynthetic(row.payload).wake ?? row.wake_on_restart,
+      wake: decodeWake(row.payload).wake ?? row.wake_on_restart,
     }
   return { id: row.id, type: row.type, delivery: row.delivery }
 }

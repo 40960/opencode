@@ -34,6 +34,7 @@ export type Inbox = {
   readonly admit: (request: {
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
+    readonly wake?: boolean
     readonly item: SessionInbox.Item
   }) => Effect.Effect<unknown, SessionInbox.LifecycleConflict>
 }
@@ -103,13 +104,13 @@ export const make = (deps: Deps) => {
           deps.inbox.admit({
             id: notice.id ?? report.notificationID,
             sessionID: notice.sessionID,
+            wake: true,
             item: {
               type: "synthetic",
               payload: SessionInbox.SyntheticPayload.make({
                 text: notice.text,
                 description: notice.description,
                 metadata: notice.metadata,
-                wake: true,
               }),
               delivery: "steer",
             },

@@ -508,9 +508,9 @@ test("switches providers through the session API and preserves ACP context", () 
           typeof host.session.synthetic
         >[0])
       }).pipe(Effect.provide(quietLocation), Effect.provide(server.context))
-      expect(Array.from(yield* Fiber.join(pluginAdmission))[0]).toMatchObject({
-        data: { item: { type: "synthetic", payload: { wake: false } } },
-      })
+      const admission = Array.from(yield* Fiber.join(pluginAdmission))[0]
+      expect(admission).toMatchObject({ data: { item: { type: "synthetic", payload: { text: "plugin notice" } } } })
+      expect(admission).not.toHaveProperty("data.item.payload.wake")
       yield* wait()
       expect((yield* messages()).filter((item) => item.type === "assistant")).toHaveLength(assistantCount)
       yield* SessionRunner.Service.use((runner) => runner.drain({ sessionID, at: { _tag: "Continue", step: 1 } })).pipe(

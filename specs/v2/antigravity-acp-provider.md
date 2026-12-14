@@ -106,7 +106,7 @@ The plugin skips registration where opencode cannot start local processes
 - An ACP turn runs on a local session (including top-level interactive sessions, explicit
   `opencode run -m antigravity/...`, and subagent child sessions that inherit or explicitly select
   an ACP model), for a newly promoted user prompt or synthetic
-  item stored with `wake: true`: its producer marked it as a result and did not pass `resume: false`.
+  item with an internal wake flag set at admission: its producer marked it as a result and did not pass `resume: false`.
   These include a background shell's completion, a Code Mode, image or video job's notice, a
   subagent's report, restart recovery's job notice, and synthetic input posted through the HTTP API.
   Other synthetic notices and recovery drains that have no newly promoted
@@ -448,3 +448,20 @@ fixed-model fixture and back. Both peers deliberately report the same remote ses
 ID; their checkpoint cursors and restored state remain separate.
 `packages/core/test/acp-history.test.ts` covers bounded handoff and legacy checkpoints.
 Real-agent checks are separate from the synthetic backend test.
+
+## Launcher and account trust boundaries
+
+Local user and project configuration documents can supply ACP commands and environment
+overrides. Treat project configuration as executable code: review it before using a project
+with the server account. Integration and well-known remote documents cannot supply launchers.
+Provider listings omit command and environment values; access to raw config is privileged.
+
+A managed Antigravity profile redirects HOME (and USERPROFILE on Windows) for agy, not
+for host tools. The child inherits the server account's OS permissions and other environment
+variables, including any secrets passed to the server. Use separate OS users or containers
+for mutually untrusted profiles. The profile directory separates login state, not processes.
+
+Synthetic wake intent is stored only in the pending row, atomically with admission. It is
+absent from public payloads and events. Existing rows retain explicit true/false; rows
+without the flag fall back to the restart marker. Retiring that marker must not erase
+the distinction between background results and quiet notices.

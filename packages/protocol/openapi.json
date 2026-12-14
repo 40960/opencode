@@ -29081,9 +29081,6 @@
           },
           "metadata": {
             "type": "object"
-          },
-          "wake": {
-            "type": "boolean"
           }
         },
         "required": ["text"],

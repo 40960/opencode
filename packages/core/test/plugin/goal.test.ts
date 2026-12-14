@@ -82,7 +82,8 @@ describe("goal plugin", () => {
       yield* sessions.command({ sessionID: session.id, command: "goal", text: "  Make the test suite pass  " })
       yield* sessions.wait(session.id)
       const kickoff = Array.from(yield* Fiber.join(enqueued))[0]
-      expect(kickoff).toMatchObject({ data: { item: { type: "synthetic", payload: { wake: false } } } })
+      expect(kickoff).toMatchObject({ data: { item: { type: "synthetic" } } })
+      expect(kickoff).not.toHaveProperty("data.item.payload.wake")
 
       expect(verdicts.asked()).toBe(2)
       expect(yield* goal(session.id)).toMatchObject({

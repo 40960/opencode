@@ -102,6 +102,7 @@ describe("SessionExecution lifecycle", () => {
       ]) {
         yield* inbox.admit({
           id: item.id,
+          wake: item.payload.wake,
           sessionID,
           item: { type: "synthetic", delivery: "steer", payload: SessionInbox.SyntheticPayload.make(item.payload) },
         })
@@ -2017,15 +2018,18 @@ describe("SessionRestart background recovery", () => {
               ({ sessionID }) =>
                 Effect.gen(function* () {
                   drained.push(sessionID)
-                  const pending = yield* SessionInbox.list(database.db, sessionID)
-                  yield* SessionInbox.promote(database.db, bus, sessionID, "steer")
+                  const pending: SessionInbox.Prompt[] = []
+                  yield* SessionInbox.promote(database.db, bus, sessionID, "steer", (items) => {
+                    pending.push(...items)
+                    return false
+                  })
                   if (sessionID === parent) {
                     yield* Deferred.succeed(parentWoken, undefined)
                     return
                   }
                   yield* Deferred.succeed(observed, {
                     attempts: yield* attempts(database, sessionID),
-                    wake: pending.find((item) => item.type === "synthetic")?.payload.wake,
+                    wake: pending.find((item) => item.type === "synthetic")?.wake,
                     notices: (yield* store.context(sessionID))
                       .filter((message) => message.type === "synthetic")
                       .map((message) => message.text),
@@ -2335,9 +2339,12 @@ describe("SessionRestart background recovery", () => {
       expect(yield* jobs.pendingBackground).toEqual([])
       yield* Context.get(context, SessionExecution.Service).awaitIdle(parent)
       expect(drained).toEqual([parent])
-      expect(yield* SessionInbox.list(database.db, parent)).toMatchObject([
-        { type: "synthetic", payload: { wake: true } },
-      ])
+      const pending: SessionInbox.Prompt[] = []
+      yield* SessionInbox.promote(database.db, bus, parent, "steer", (items) => {
+        pending.push(...items)
+        return true
+      })
+      expect(pending).toMatchObject([{ type: "synthetic", wake: true }])
     }),
   )
 

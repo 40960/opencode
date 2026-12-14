@@ -34,6 +34,7 @@ export const make = (
       .admit({
         id,
         sessionID,
+        wake: input.result === true && input.resume !== false,
         item: {
           type: "synthetic",
           delivery: input.delivery ?? "steer",
@@ -41,7 +42,6 @@ export const make = (
             text: input.text,
             description: input.description,
             metadata: input.metadata,
-            wake: input.result === true && input.resume !== false,
           }),
         },
       })

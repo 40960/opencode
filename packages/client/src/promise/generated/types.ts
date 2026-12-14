@@ -95,12 +95,7 @@ export type SkillName = string
 
 export type SessionInboxDelivery = "steer" | "queue"
 
-export type SessionInboxSyntheticPayload = {
-  text: string
-  description?: string
-  metadata?: { [x: string]: JsonValue }
-  wake?: boolean
-}
+export type SessionInboxSyntheticPayload = { text: string; description?: string; metadata?: { [x: string]: JsonValue } }
 
 export type SessionInboxCompactionPayload = {}
 
@@ -209,12 +204,7 @@ export type InstructionKey = string
 
 export type InstructionHash = string
 
-export type SessionInboxSyntheticPayload1 = {
-  text: string
-  description?: string
-  metadata?: { [x: string]: any }
-  wake?: boolean
-}
+export type SessionInboxSyntheticPayload1 = { text: string; description?: string; metadata?: { [x: string]: any } }
 
 export type SessionMessageNative1 = { [x: string]: any }
 
