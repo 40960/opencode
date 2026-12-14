@@ -740,7 +740,7 @@ const layer = Layer.effect(
                             backend,
                             cwd: target.cwd,
                             modelID: target.modelID,
-                            account: target.account,
+                            account: target.titleAccount,
                             text: firstUser.text,
                           }),
                           { onlyIfMissing: true },
@@ -1170,10 +1170,11 @@ const layer = Layer.effect(
               selected.session.location.directory,
             )
           : undefined
-      const account = target ? yield* backends.account(backend) : undefined
+      const account = target ? yield* backends.account(backend, "text") : undefined
       return {
         ...target,
-        account,
+        titleAccount: account,
+        account: account?.unavailable ? undefined : account,
         model: resolved,
         active,
         cwd: active?.absolute ?? selected.session.location.directory,

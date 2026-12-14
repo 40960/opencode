@@ -21687,6 +21687,9 @@
               "antigravity": {
                 "type": "boolean"
               },
+              "acp_generate_text": {
+                "type": "boolean"
+              },
               "acp_external_sessions": {
                 "type": "boolean"
               },

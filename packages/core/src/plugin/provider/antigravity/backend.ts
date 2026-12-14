@@ -4,6 +4,7 @@ import { antigravityCommand } from "./command.js"
 import { connectAntigravity } from "./connection.js"
 import { antigravityRoute, recordContextLimit } from "./models.js"
 import { resolveAntigravityAccount } from "./profile.js"
+import { withTextProfile } from "./text.js"
 
 const quotaBanner =
   /^⚠\uFE0F?\s+(?:(?:Individual|Team|Enterprise|Workspace|Daily|Weekly|Monthly|Model)\s+)?quota\s+(?:reached|exceeded)\.(?:\s+Please\s+upgrade\s+your\s+subscription[^.]*\.)?(?:\s+Resets\s+in\s+[^.]+\.?)?$/i
@@ -21,6 +22,7 @@ export const antigravityBackend: AcpBackend.Descriptor = {
   providerID: Provider.ID.antigravity,
   flag: "antigravity",
   command: antigravityCommand,
+  withTextProfile,
   connect: connectAntigravity,
   resolveAccount: resolveAntigravityAccount,
   systemPromptMeta(initialized, text) {

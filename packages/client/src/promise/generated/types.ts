@@ -3071,6 +3071,7 @@ export type ConfigEntry =
           codemode_vm?: boolean
           all_flags?: boolean
           antigravity?: boolean
+          acp_generate_text?: boolean
           acp_external_sessions?: boolean
           acp_mid_turn_steer?: boolean
           todo?: boolean

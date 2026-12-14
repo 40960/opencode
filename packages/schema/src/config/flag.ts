@@ -9,6 +9,8 @@ export const wildcard = "all"
  */
 export const registry = {
   antigravity: "Offer Antigravity models through the locally authenticated agy ACP agent.",
+  acp_generate_text:
+    "Allow explicit Antigravity models for stateless text generation. Starts a local agy process with terminal restrictions and consumes account quota. Follows Antigravity by default; set false to disable.",
   acp_external_sessions:
     "Discover and lazily attach external ACP sessions from enabled ACP backends in the server API and TUI.",
   acp_mid_turn_steer:

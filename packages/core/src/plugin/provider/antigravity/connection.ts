@@ -94,6 +94,22 @@ export async function connectAntigravity(...args: Parameters<typeof connect>) {
       ...peer,
       models,
       legacy,
+      selectTextMode: async () => {
+        // Some builds offer default/auto but no plan. Never inherit auto.
+        if (modeOption?.type === "select") {
+          if (!choices(modeOption).some((mode) => mode.value === DEFAULT_MODE))
+            throw new Error("agy acp does not offer default mode")
+          const selected = await peer.setConfig(modeOption.id, DEFAULT_MODE)
+          const current = selected.configOptions.find((entry) => entry.id === modeOption.id)
+          if (current?.type !== "select" || current.currentValue !== DEFAULT_MODE)
+            throw new Error("agy acp did not select default mode")
+          return
+        }
+        if (!declaredModes) return
+        if (!declaredModes.availableModes.some((mode) => mode.id === DEFAULT_MODE))
+          throw new Error("agy acp does not offer default mode")
+        await peer.extension("session/set_mode", { modeId: DEFAULT_MODE })
+      },
       // Verified agy acp builds (>= 1.5.29, or explicit capability) accept a concurrent session/prompt to steer.
       ...(supportsMidTurnSteer(peer.agentInfo, peer.agentCapabilities) ? { steer: peer.prompt } : {}),
       ...(configMode || legacyMode

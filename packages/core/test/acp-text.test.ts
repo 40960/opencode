@@ -1,0 +1,299 @@
+import { expect, test } from "bun:test"
+import { Effect, Logger } from "effect"
+import { withEnv } from "./fixture/env.js"
+import { it } from "./lib/effect.js"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
+import fs from "node:fs/promises"
+import path from "node:path"
+import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
+import { generateText, QuotaError } from "../src/session/acp/generate.js"
+import { withTextProfile } from "../src/plugin/provider/antigravity/text.js"
+import { tmpdir, tmpdirScoped } from "./fixture/tmpdir.js"
+
+function unexpectedCleanupFailure() {
+  throw new Error("Unexpected cleanup failure")
+}
+
+test("only the chosen application directory is linked and failure cleanup preserves the account", async () => {
+  await using account = await tmpdir()
+  const source = path.join(account.path, ".gemini")
+  const app = path.join(source, "antigravity-cli")
+  await fs.mkdir(app, { recursive: true })
+  await fs.mkdir(path.join(source, "config"))
+  await fs.writeFile(path.join(source, "config", "config.json"), "user settings")
+  await fs.writeFile(path.join(app, "settings.json"), "user permissions")
+  for (const unified of [false, true]) {
+    if (unified) {
+      await fs.writeFile(path.join(source, "antigravity-unified-session"), "marker")
+      await fs.writeFile(path.join(app, "antigravity-oauth-token-unified-session"), "forced marker")
+    }
+    const name = unified ? "antigravity-oauth-token-unified" : "antigravity-oauth-token"
+    const marker = path.join(app, name)
+    await fs.writeFile(marker, "synthetic")
+    const env = {
+      ...(process.platform === "win32"
+        ? { HOME: path.join(account.path, "other"), UserProfile: account.path, Path: "/test" }
+        : { HOME: account.path, PATH: "/test" }),
+      DBUS_SESSION_BUS_ADDRESS: "unix:path=/fake",
+      NODE_OPTIONS: "unsafe",
+      AGY_SECRET: "secret",
+    }
+    const before = await fs.readdir(app)
+    let root = ""
+    await expect(
+      withTextProfile(["mock-agy", "acp"], { key: "second", env }, unexpectedCleanupFailure, async (profile) => {
+        root = path.dirname(profile.cwd)
+        const gemini = path.join(root, "home", ".gemini")
+        const target = path.join(gemini, "antigravity-cli")
+        expect(profile.command[0]).toBe("mock-agy")
+        expect(profile.env?.HOME).toBe(path.dirname(gemini))
+        expect(profile.env?.NODE_OPTIONS).toBeUndefined()
+        expect(profile.env?.AGY_SECRET).toBeUndefined()
+        expect(profile.env?.PATH).toBe("/test")
+        expect(profile.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+        expect(profile.env?.DBUS_SESSION_BUS_ADDRESS).toBeUndefined()
+        const cli = profile.command.find((arg) => arg.startsWith("--cli_dir_name="))?.split("=")[1] ?? ""
+        expect(cli).toMatch(/^opencode-strict-[a-zA-Z0-9]+$/)
+        expect(await Bun.file(path.join(target, cli, "settings.json")).json()).toMatchObject({
+          agentMode: "",
+          toolPermission: "strict",
+        })
+        expect(await fs.realpath(target)).toBe(await fs.realpath(app))
+        expect(await fs.realpath(gemini)).not.toBe(await fs.realpath(source))
+        expect((await fs.stat(path.join(target, name))).ino).toBe((await fs.stat(marker)).ino)
+        expect((await fs.lstat(path.join(target, name))).isFile()).toBe(true)
+        expect(await fs.readFile(path.join(gemini, "config", "config.json"), "utf8")).toBe("{}")
+        expect(await fs.stat(path.join(gemini, "config", ".migrated"))).toBeDefined()
+        expect(await Bun.file(path.join(target, "antigravity-oauth-token-unified-session")).exists()).toBe(unified)
+        throw new Error("peer failed")
+      }),
+    ).rejects.toThrow("peer failed")
+    expect(root).not.toBe("")
+    await expect(fs.stat(root)).rejects.toMatchObject({ code: "ENOENT" })
+    expect(await fs.readdir(app)).toEqual(before)
+    expect(await fs.readFile(marker, "utf8")).toBe("synthetic")
+    expect(await fs.readFile(path.join(app, "settings.json"), "utf8")).toBe("user permissions")
+  }
+})
+
+test("an unavailable account or missing explicit file login cannot fall back to the OS keyring", async () => {
+  await using home = await tmpdir()
+  const env = { HOME: home.path, USERPROFILE: home.path, DBUS_SESSION_BUS_ADDRESS: "unix:path=/fake" }
+  for (const account of [
+    { key: "missing", env },
+    { key: "unresolved", unavailable: true },
+  ]) {
+    await expect(
+      withTextProfile(["mock-agy"], account, unexpectedCleanupFailure, async () => "wrong account"),
+    ).rejects.toThrow("unavailable")
+  }
+})
+
+it.live("only the default Linux account can use the session bus", () =>
+  Effect.gen(function* () {
+    const home = (yield* tmpdirScoped()).path
+    const bus = "unix:path=" + path.join(home, "fake-bus")
+    yield* withEnv(
+      { HOME: home, USERPROFILE: home, DBUS_SESSION_BUS_ADDRESS: bus, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: undefined },
+      () =>
+        Effect.promise(() =>
+          withTextProfile(["mock-agy"], { key: "default" }, unexpectedCleanupFailure, async (profile) => {
+            expect(profile.env?.DBUS_SESSION_BUS_ADDRESS).toBe(process.platform === "linux" ? bus : undefined)
+            expect(profile.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBeUndefined()
+            return "ok"
+          }),
+        ),
+    )
+  }),
+)
+
+test("explicit profiles select the same source marker as agy login, even when both logins exist", async () => {
+  await using account = await tmpdir()
+  const app = path.join(account.path, ".gemini", "antigravity-cli")
+  await fs.mkdir(app, { recursive: true })
+  const plain = "antigravity-oauth-token"
+  const unified = plain + "-unified"
+  await fs.writeFile(path.join(app, plain), "plain")
+  await fs.writeFile(path.join(app, unified), "unified")
+  await fs.writeFile(path.join(app, unified + "-session"), "")
+  for (const [value, name] of [
+    ["1", unified],
+    [" TrUe ", unified],
+    ["yes", plain],
+    ["false", plain],
+  ]) {
+    const env = { HOME: account.path, USERPROFILE: account.path, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: value }
+    const launch = withTextProfile(
+      ["mock-agy"],
+      { key: "selected", env },
+      unexpectedCleanupFailure,
+      async (profile) => {
+        const gemini = path.join(path.dirname(profile.cwd), "home", ".gemini")
+        const target = path.join(gemini, "antigravity-cli")
+        const forced = profile.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "true"
+        const marker = forced
+          ? path.join(target, unified + "-session")
+          : path.join(gemini, "antigravity-unified-session")
+        expect(await Bun.file(marker).exists()).toBe(name === unified)
+        expect(await fs.realpath(path.join(target, name))).toBe(await fs.realpath(path.join(app, name)))
+        if (!forced) expect(profile.env?.DBUS_SESSION_BUS_ADDRESS).toBe("unix:path=/dev/null")
+        return "ok"
+      },
+    )
+    if (name === plain && process.platform !== "linux")
+      await expect(launch).rejects.toThrow("conflicting storage markers")
+    else expect(await launch).toBe("ok")
+    expect(await Bun.file(path.join(app, unified + "-session")).exists()).toBe(true)
+  }
+  await fs.unlink(path.join(app, unified))
+  const env = { HOME: account.path, USERPROFILE: account.path, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }
+  await expect(
+    withTextProfile(["mock-agy"], { key: "selected", env }, unexpectedCleanupFailure, async () => "unexpected"),
+  ).rejects.toThrow("unavailable")
+})
+
+it.effect(
+  "cleanup warnings preserve generated text and the original quota error without leaking peer diagnostics",
+  () =>
+    Effect.gen(function* () {
+      const messages: unknown[] = []
+      const logger = Logger.make((event) => {
+        messages.push(event.message)
+      })
+      const run = (text: string) =>
+        generateText({
+          backend: {
+            ...antigravityBackend,
+            withTextProfile: async (command, _, warn, request) => {
+              try {
+                return await request({ command, cwd: "/mock" })
+              } finally {
+                warn("opencode-acp-text-test")
+              }
+            },
+            connect: async (_command, _cwd, handlers) => ({
+              sessionId: "text",
+              image: false,
+              mcpServers: [],
+              closed: Promise.resolve(),
+              cancel: async () => {},
+              close: async () => {
+                throw new Error("private path and peer message")
+              },
+              prompt: async () => {
+                await handlers.sessionUpdate({
+                  sessionId: "text",
+                  update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+                })
+                return { stopReason: "end_turn" }
+              },
+            }),
+          },
+          cwd: "/mock",
+          prompt: "private prompt",
+        }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })))
+      expect(yield* run("already generated")).toBe("already generated")
+      expect(yield* Effect.flip(run("⚠ Individual quota reached."))).toBeInstanceOf(QuotaError)
+      const logs = JSON.stringify(messages)
+      expect(logs.match(/could not close peer/g)).toHaveLength(2)
+      expect(logs.match(/opencode-acp-text-test/g)).toHaveLength(2)
+      expect(logs).not.toContain("private")
+    }),
+)
+
+test("a second process contends on the same sibling lock and its atomic replacement survives both cleanups", async () => {
+  await using home = await tmpdir()
+  const app = path.join(home.path, ".gemini", "antigravity-cli")
+  await fs.mkdir(app, { recursive: true })
+  const name = "antigravity-oauth-token"
+  const file = path.join(app, name)
+  await fs.writeFile(file, "synthetic-old")
+  const account = { key: "selected", env: { HOME: home.path, USERPROFILE: home.path } }
+  // The fixture models sibling locking and atomic rename; it doesn't implement OAuth.
+  const refresh = `
+    const fs = require("node:fs")
+    const file = require("node:path").join(process.env.HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token")
+    try {
+      fs.closeSync(fs.openSync(file + ".lock", "wx"))
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error
+      console.log("busy")
+      process.exit(0)
+    }
+    try {
+      fs.writeFileSync(file + ".new","synthetic-refreshed")
+      fs.renameSync(file + ".new",file)
+      console.log("refreshed")
+    } finally {
+      fs.unlinkSync(file + ".lock")
+    }
+  `
+  const result = await withTextProfile(["mock"], account, unexpectedCleanupFailure, async (first) => {
+    const linked = path.join(path.dirname(first.cwd), "home", ".gemini", "antigravity-cli", name)
+    return withTextProfile(["mock"], account, unexpectedCleanupFailure, async (second) => {
+      expect(first.cwd).not.toBe(second.cwd)
+      expect((await fs.readdir(app)).filter((entry) => entry.startsWith("opencode-strict-"))).toHaveLength(2)
+      const child = () =>
+        promisify(execFile)(process.execPath, ["-e", refresh], {
+          env: second.env,
+          cwd: second.cwd,
+          timeout: 5000,
+          killSignal: "SIGKILL",
+          maxBuffer: 4096,
+        })
+      await fs.writeFile(file + ".lock", "held", { flag: "wx" })
+      expect((await child()).stdout.trim()).toBe("busy")
+      expect(await fs.readFile(file, "utf8")).toBe("synthetic-old")
+      await fs.unlink(file + ".lock")
+      expect((await child()).stdout.trim()).toBe("refreshed")
+      expect(await fs.readFile(linked, "utf8")).toBe("synthetic-refreshed")
+      return "ok"
+    })
+  })
+  expect(result).toBe("ok")
+  expect(await fs.readFile(file, "utf8")).toBe("synthetic-refreshed")
+  expect(await fs.readdir(app)).toEqual([name])
+})
+
+test("redirected account roots are rejected without touching the destination", async () => {
+  await using home = await tmpdir()
+  await using other = await tmpdir()
+  await fs.mkdir(path.join(home.path, ".gemini"))
+  await fs.symlink(
+    other.path,
+    path.join(home.path, ".gemini", "antigravity-cli"),
+    process.platform === "win32" ? "junction" : "dir",
+  )
+  await fs.writeFile(path.join(other.path, "antigravity-oauth-token"), "other account")
+  const account = { key: "selected", env: { HOME: home.path, USERPROFILE: home.path } }
+  await expect(withTextProfile(["mock"], account, unexpectedCleanupFailure, async () => "unsafe")).rejects.toThrow(
+    "unavailable",
+  )
+  expect(await fs.readdir(other.path)).toEqual(["antigravity-oauth-token"])
+})
+
+test("cleanup never descends into unexpected files inside a private settings directory", async () => {
+  await using home = await tmpdir()
+  const app = path.join(home.path, ".gemini", "antigravity-cli")
+  await fs.mkdir(app, { recursive: true })
+  await fs.writeFile(path.join(app, "antigravity-oauth-token"), "synthetic")
+  const warnings: string[] = []
+  const account = { key: "selected", env: { HOME: home.path, USERPROFILE: home.path } }
+  const result = await withTextProfile(
+    ["mock"],
+    account,
+    (name) => warnings.push(name),
+    async (profile) => {
+      const cli = profile.command.find((arg) => arg.startsWith("--cli_dir_name="))?.split("=")[1] ?? ""
+      expect(cli).toStartWith("opencode-strict-")
+      await fs.writeFile(path.join(app, cli, "unexpected"), "preserve")
+      return "already generated"
+    },
+  )
+  expect(result).toBe("already generated")
+  expect(warnings).toHaveLength(1)
+  expect(warnings[0]).toStartWith("opencode-strict-")
+  expect(await fs.readdir(path.join(app, warnings[0]))).toEqual(["unexpected"])
+  expect(await fs.readFile(path.join(app, "antigravity-oauth-token"), "utf8")).toBe("synthetic")
+})

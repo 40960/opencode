@@ -57,14 +57,20 @@ test("switches providers through the session API and preserves ACP context", () 
   const logger = Logger.make((event) => {
     if (Array.isArray(event.message)) logs.push(event.message)
   })
-  return withEnv({ OPENCODE_ACP_TRACE: undefined }, () =>
+  return Effect.flatMap(tmpdirScoped(), (tmp) => withEnv({
+    HOME: tmp.path,
+    USERPROFILE: tmp.path,
+    DBUS_SESSION_BUS_ADDRESS: undefined,
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: undefined,
+    OPENCODE_ACP_TRACE: undefined,
+    AGY_TEST_SECRET: "sentinel",
+  }, () =>
     Effect.gen(function* () {
-      const tmp = yield* tmpdirScoped()
       const before = process.env.PATH
       const executable = path.join(tmp.path, "agy")
       const script = path.join(import.meta.dir, "fixture", "antigravity-agent.ts")
       yield* Effect.promise(() =>
-        fs.writeFile(executable, `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o700 }),
+        fs.writeFile(executable, `#!/bin/sh\nexport FIXTURE_ROOT="${tmp.path}"\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o700 }),
       )
       yield* Effect.acquireRelease(
         Effect.sync(() => {
@@ -191,6 +197,73 @@ test("switches providers through the session API and preserves ACP context", () 
         "gemini-unavailable",
         "new-model",
       ])
+      const route = "/api/experimental/generate/text"
+      const selection = { providerID: "antigravity", id: "gemini-4-neon", variant: "low" }
+      const generated = yield* call<{ text: string }>(route, { model: selection, prompt: "first line\nsecond line" })
+      expect(generated.text).toStartWith("gemini-4-neon-low:")
+      expect(generated.text).toContain("first line\nsecond line\n\nDo not invoke any tools.")
+      const sandbox = yield* call<{ text: string }>(route, { model: selection, prompt: "text generation probe" })
+      const profile = JSON.parse(sandbox.text)
+      const textRoot = path.dirname(profile.cwd)
+      expect(profile.args).toEqual([
+        "acp",
+        "--sandbox",
+        "--include-default-customizations=false",
+        "--dangerously-skip-permissions=false",
+        "--disable-telemetry",
+        `--gemini-dir=${path.join(textRoot, "home", ".gemini")}`,
+        expect.stringMatching(/^--cli_dir_name=opencode-strict-[a-zA-Z0-9]+$/),
+        `--log-file=${path.join(textRoot, "agy.log")}`,
+      ])
+      expect(profile).toMatchObject({
+        mode: "default",
+        leaked: false,
+        home: path.join(textRoot, "home"),
+        tmp: path.join(textRoot, "runtime"),
+      })
+      expect(profile.bridge).toBeUndefined()
+      expect(profile.strict).toBe(true)
+      expect(profile.shared).toBe(true)
+      expect(path.basename(textRoot)).toStartWith("opencode-acp-text-")
+      expect(
+        yield* Effect.promise(() =>
+          fs.stat(textRoot).then(
+            () => true,
+            () => false,
+          ),
+        ),
+      ).toBe(false)
+      for (const [prompt, reason] of [
+        ["simulate quota banner", "rate_limit"],
+        ["text generation tool", "provider"],
+        ["text generation permission", "provider"],
+        ["text generation auth", "authentication"],
+        ["session/new auth", "authentication"],
+      ]) {
+        const marker = path.join(tmp.path, ".acp-fixture-new-auth")
+        if (prompt === "session/new auth") yield* Effect.promise(() => Bun.write(marker, "auth"))
+        const failed = yield* Effect.promise(() =>
+          server.fetch(new URL(route, "http://opencode.local"), {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ model: selection, prompt }),
+          }),
+        )
+        if (prompt === "session/new auth") yield* Effect.promise(() => fs.unlink(marker))
+        expect(failed.status).toBe(502)
+        const body = yield* Effect.promise(() => failed.json())
+        expect(body).toMatchObject({ reason })
+        expect(JSON.stringify(body)).not.toContain("private fixture")
+      }
+      for (const mode of ["--legacy-mode", "--only-auto"]) {
+        const title = yield* generateTitle({
+          backend: { ...antigravityBackend, command: [executable, "acp", mode] },
+          cwd: tmp.path,
+          modelID: "gemini-one",
+          text: "mode probe",
+        })
+        expect(title).toBe(mode === "--legacy-mode" ? "ACP Generated Title" : undefined)
+      }
       const neon = antigravityModels.find((model) => model.id === "gemini-4-neon")
       expect(neon).toMatchObject({ modelID: "gemini-4-neon-high", variants: [{ id: "low" }, { id: "high" }], cost: [] })
       expect(neon?.limit).toEqual({ context: 512000, output: 0 })
@@ -2062,10 +2135,16 @@ test("switches providers through the session API and preserves ACP context", () 
       })
       yield* call(`/api/session/${quotaTitleSession.id}/prompt`, { text: "first prompt under quota" })
       yield* call(`/api/experimental/session/${quotaTitleSession.id}/wait`, {})
-      yield* Effect.tryPromise(() => Bun.file(path.join(tmp.path, ".acp-fixture-title-quota")).text()).pipe(
+      // A second prompt only starts a title if the previous title fiber is gone.
+      // Wait for cleanup, not merely for the peer to begin writing its response.
+      yield* Effect.tryPromise(async () => {
+        const dir = await Bun.file(path.join(tmp.path, ".acp-fixture-title-quota")).text()
+        if (!path.basename(dir).startsWith("opencode-acp-text-")) return false
+        return fs.stat(dir).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT")
+      }).pipe(
         Effect.filterOrFail(
-          (value) => value === "seen",
-          () => "waiting for quota title attempt",
+          (removed) => removed,
+          () => "waiting for quota title cleanup",
         ),
         Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
       )
@@ -2155,6 +2234,8 @@ test("switches providers through the session API and preserves ACP context", () 
         expect(process.kill(pid, 0)).toBe(true)
         yield* TestClock.adjust("30 seconds")
         expect(yield* Fiber.join(title).pipe(Effect.timeout("5 seconds"), TestClock.withLive)).toBeUndefined()
+        const dir = yield* Effect.promise(() => Bun.file(path.join(tmp.path, ".acp-fixture-title-root")).text())
+        expect(yield* Effect.promise(() => fs.stat(dir).catch((error: NodeJS.ErrnoException) => error.code))).toBe("ENOENT")
         expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }))
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer()))
 
@@ -2220,5 +2301,5 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(JSON.stringify(overrideMessages)).toContain("ORDINARY_REPLY")
       expect(regularPrompts.at(-1)).toContain("route through the model's own package")
     }),
-  ).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })), Effect.scoped)
+  )).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })), Effect.scoped)
 }, { timeout: 90_000 })

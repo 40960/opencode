@@ -17,12 +17,18 @@ import type {
   ImageResult,
   VideoRequest,
 } from "@opencode/schema/generate"
+import { Provider } from "@opencode/schema/provider"
 import { Money } from "@opencode/schema/money"
 import { SessionID } from "@opencode/schema/session-id"
-import { absurd, Context, Effect, Layer, Schema, Stream } from "effect"
+import { absurd, Context, Effect, Layer, Option, Schema, Semaphore, Stream } from "effect"
 import { HttpClient } from "effect/http"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { AIHttpClient, aiClient, aiHttpClient } from "./effect/app-node-platform.js"
+import { Environment } from "./environment/index.js"
+import { Flag } from "./flag.js"
+import { Location } from "./location.js"
+import { AcpBackend } from "./session/acp/backend.js"
+import { AuthenticationError, generateText, ProfileError, QuotaError } from "./session/acp/generate.js"
 import { Integration } from "./integration.js"
 import { ModelResolver } from "./model-resolver.js"
 import { Model } from "./model.js"
@@ -142,7 +148,68 @@ export const layer = Layer.effect(
     const models = yield* Model.Service
     const http = yield* AIHttpClient
 
+    const backends = yield* AcpBackend.Service
+    const flags = yield* Flag.Service
+    const environment = yield* Environment.Service
+    const location = yield* Location.Service
+    const serial = yield* Semaphore.make(1)
+
     const runText = Effect.fn("Generate.text")(function* (input: TextInput) {
+      const ref = input.model
+      if (
+        ref?.providerID === Provider.ID.antigravity &&
+        environment.local &&
+        (yield* flags.enabled("acp_generate_text"))
+      ) {
+        const info = yield* models.get(ref.providerID, ref.id)
+        const backend = yield* backends.get(ref.providerID, Option.some(flags), info?.package)
+        if (backend?.withTextProfile) {
+          const available = yield* models.available()
+          const target = backend.resolve(
+            available.filter((item) => !item.package),
+            ref,
+            location.directory,
+          )
+          if (!target) {
+            if (!info) return yield* missing(ref, "chat")
+            return yield* new InvalidRequestError({
+              field: ref.variant ? "model.variant" : "model",
+              message: backend.unavailable?.(ref) ?? `Unavailable ACP model: ${ref.id}`,
+            })
+          }
+          return yield* Effect.gen(function* () {
+            const account = yield* backends.account(backend, "text")
+            return yield* generateText({
+              backend,
+              account,
+              modelID: target.modelID,
+              cwd: location.directory,
+              prompt: input.prompt,
+            }).pipe(
+              Effect.mapError((error) =>
+                error instanceof ProfileError
+                  ? new UnavailableError({ service: ref.providerID, message: error.message })
+                  : new ProviderRequestError({
+                      providerID: ref.providerID,
+                      reason:
+                        error instanceof QuotaError
+                          ? "rate_limit"
+                          : error instanceof AuthenticationError
+                            ? "authentication"
+                            : "provider",
+                      message: error.message,
+                    }),
+              ),
+            )
+          }).pipe(
+            serial.withPermit,
+            Effect.timeoutOrElse({
+              duration: "5 minutes",
+              orElse: () => new UnavailableError({ service: ref.providerID, message: "ACP text generation timed out" }),
+            }),
+          )
+        }
+      }
       const resolved = yield* resolver
         .resolve(input.model)
         .pipe(Effect.mapError((error) => resolutionError(input.model, "chat", error)))
@@ -391,5 +458,14 @@ function providerError(ref: Model.Ref, error: AIError) {
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [ModelResolver.node, Model.node, aiClient, aiHttpClient],
+  deps: [
+    AcpBackend.node,
+    Environment.node,
+    Flag.node,
+    Location.node,
+    ModelResolver.node,
+    Model.node,
+    aiClient,
+    aiHttpClient,
+  ],
 })

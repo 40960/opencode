@@ -23,6 +23,7 @@ export type Peer = Omit<
   Awaited<ReturnType<typeof connect>>,
   "session" | "agentInfo" | "agentCapabilities" | "setConfig" | "extension" | "permissionPending" | "onPermissionDrained"
 > & {
+  readonly selectTextMode?: () => Promise<void>
   readonly legacy?: boolean
   readonly select?: (id: string) => Promise<void>
   // Only peers that can mirror the OpenCode agent's mode implement this.
@@ -34,6 +35,7 @@ export type Peer = Omit<
 }
 
 export type Account = {
+  readonly unavailable?: boolean
   readonly key: string
   readonly env?: NodeJS.ProcessEnv
 }
@@ -49,6 +51,13 @@ export interface Descriptor {
   readonly name: string
   readonly providerID: Provider.ID
   readonly command: readonly [string, ...string[]]
+  /** Only backends with a restricted launch profile may serve stateless text requests. */
+  readonly withTextProfile?: (
+    command: Descriptor["command"],
+    account: Account | undefined,
+    onCleanupFailure: (directory: string) => void,
+    run: (profile: { command: Descriptor["command"]; cwd: string; env?: NodeJS.ProcessEnv }) => Promise<string>,
+  ) => Promise<string>
   readonly flag?: Flag.Key
   readonly connect: (...args: Parameters<typeof connect>) => Promise<Peer>
   readonly listSessions?: typeof listSessions
@@ -78,7 +87,7 @@ export interface Interface {
     flags?: Option.Option<Flag.Interface>,
     modelPackage?: string,
   ) => Effect.Effect<boolean>
-  readonly account: (backend: Descriptor) => Effect.Effect<Account | undefined>
+  readonly account: (backend: Descriptor, purpose?: "text") => Effect.Effect<Account | undefined>
 }
 
 function configuredProfileKey(providerID: Provider.ID, acp: ConfigProvider.Acp): string {
@@ -248,7 +257,7 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
         }
         return enabled
       })
-      const account = Effect.fnUntraced(function* (backend: Descriptor) {
+      const account = Effect.fnUntraced(function* (backend: Descriptor, purpose?: "text") {
         if (!backend.resolveAccount) return undefined
         if (Option.isNone(integrations)) return backend.resolveAccount(undefined)
         const active = yield* integrations.value.connection.active(Integration.ID.make(backend.providerID))
@@ -256,8 +265,9 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
         const value = yield* integrations.value.connection
           .resolve(active)
           .pipe(Effect.orElseSucceed(() => undefined))
-        if (!value) return backend.resolveAccount(undefined)
-        return backend.resolveAccount({ id: active.id, value })
+        const resolved = value ? backend.resolveAccount({ id: active.id, value }) : backend.resolveAccount(undefined)
+        if (!resolved && purpose === "text" && backend.withTextProfile) return { key: active.id, unavailable: true }
+        return resolved
       })
       return Service.of({
         get,

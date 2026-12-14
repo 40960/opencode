@@ -16,6 +16,12 @@ import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { AISDK } from "@opencode/core/aisdk"
 import { Credential } from "@opencode/core/credential"
+import { AbsolutePath } from "@opencode/core/schema"
+import { location } from "./fixture/location"
+import { Environment } from "@opencode/core/environment/index"
+import { Flag } from "@opencode/core/flag"
+import { Location } from "@opencode/core/location"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { Generate } from "@opencode/core/generate"
 import { Integration } from "@opencode/core/integration"
 import { IntegrationConnection } from "@opencode/core/integration/connection"
@@ -90,11 +96,21 @@ const resolver = ModelResolver.layer.pipe(
 )
 const aiHttp = (http: Layer.Layer<HttpClient.HttpClient>) =>
   Layer.effect(AIHttpClient, Effect.service(HttpClient.HttpClient)).pipe(Layer.provide(http))
+const generation = Generate.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      Layer.succeed(Environment.Service, Environment.bare()),
+      Layer.succeed(Location.Service, Location.Service.of(location({ directory: AbsolutePath.make(process.cwd()) }))),
+      Flag.testLayer(),
+      AcpBackend.layer(),
+    ),
+  ),
+)
 const generateDeps = Layer.mergeAll(models, aiHttp(FetchHttpClient.layer))
-const it = testEffect(Generate.layer.pipe(Layer.provide(Layer.mergeAll(resolver, client, generateDeps))))
+const it = testEffect(generation.pipe(Layer.provide(Layer.mergeAll(resolver, client, generateDeps))))
 const resolverIt = testEffect(resolver)
 const retryIt = testEffect(
-  Generate.layer.pipe(Layer.provideMerge(Layer.mergeAll(resolver, TestLLM.testLayer(), generateDeps))),
+  generation.pipe(Layer.provideMerge(Layer.mergeAll(resolver, TestLLM.testLayer(), generateDeps))),
 )
 
 it.effect("loads dynamic AI SDK models", () =>
@@ -275,7 +291,7 @@ testEffect(Layer.empty).effect("attributes each stateless completion without cre
           }),
         ).toBe("OK")
       }
-    }).pipe(Effect.provide(Generate.layer.pipe(Layer.provide(Layer.mergeAll(resolver, native, models, aiHttp(http))))))
+    }).pipe(Effect.provide(generation.pipe(Layer.provide(Layer.mergeAll(resolver, native, models, aiHttp(http))))))
     expect(sessions).toHaveLength(2)
     expect(sessions[0]).toStartWith("ses_")
     expect(sessions[1]).not.toBe(sessions[0])
@@ -447,7 +463,7 @@ describe("image and decision generation", () => {
     Layer.provide(Layer.mergeAll(mediaProviders, mediaModels, mediaIntegrations, noIdentities, npm, aisdk)),
   )
   const mediaIt = testEffect(
-    Generate.layer.pipe(
+    generation.pipe(
       Layer.provide(Layer.mergeAll(mediaResolver, AI.layer.pipe(Layer.provide(http)), mediaModels, aiHttp(http))),
     ),
   )

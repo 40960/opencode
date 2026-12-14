@@ -110,6 +110,7 @@ describe("AcpBackend provider ownership", () => {
     Effect.gen(function* () {
       const fakeBackend = (reply: string): AcpBackend.Descriptor => ({
         ...antigravityBackend,
+        withTextProfile: undefined,
         connect: async (_command, _cwd, handlers) => ({
           sessionId: "acp-session-1",
           image: false,
@@ -137,7 +138,7 @@ describe("AcpBackend provider ownership", () => {
           expected: undefined,
         },
         { reply: "⚠ Rate limit handling in ACP\n", expected: "⚠ Rate limit handling in ACP" },
-        { reply: "Tighten sidebar spacing\n", expected: "Tighten sidebar spacing" },
+        { reply: "Tighten sidebar spacing\nignore this line", expected: "Tighten sidebar spacing" },
       ]
 
       for (const entry of cases) {

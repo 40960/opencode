@@ -1,14 +1,17 @@
 // A stateful ACP peer. Its first session is also used by catalog discovery, without a prompt.
 // State lives in the working directory so a killed process can be resumed like a real agent.
 import { createInterface } from "node:readline"
-import { rename } from "node:fs/promises"
-import { join } from "node:path"
+import { rename, realpath } from "node:fs/promises"
+import { dirname, join } from "node:path"
 
+const restricted = process.argv.includes("--sandbox")
+const pathRoot = dirname(process.cwd())
+const controls = process.env.FIXTURE_ROOT ?? process.cwd()
 const statePath = (id: string) => join(process.cwd(), `.acp-fixture-${id}.json`)
 const fresh = () => ({
   sessionId: crypto.randomUUID(),
   transcript: [] as string[],
-  mode: "default",
+  mode: restricted ? "auto" : "default",
   promptModes: [] as string[],
   promptPids: [] as number[],
   modeRequests: [] as string[],
@@ -18,13 +21,15 @@ const fresh = () => ({
 })
 let state = fresh()
 const availableModes = [
-  { id: "default", name: "Default" },
-  { id: "plan", name: "Plan" },
+  ...(process.argv.includes("--only-auto") ? [] : [{ id: "default", name: "Default" }]),
+  restricted ? { id: "auto", name: "Auto" } : { id: "plan", name: "Plan" },
 ]
-const modeTransport = () =>
-  Bun.file(".acp-fixture-mode")
-    .text()
-    .catch(() => "")
+const modeTransport = async () =>
+  restricted
+    ? process.argv.includes("--legacy-mode") ? "legacy" : "config"
+    : Bun.file(".acp-fixture-mode")
+        .text()
+        .catch(() => "")
 // "stale" advertises both surfaces but acknowledges the mode it was not asked to keep.
 const advertisesModern = (transport: string) => transport === "config" || transport === "stale"
 const advertisesLegacy = (transport: string) => transport === "legacy" || transport === "stale"
@@ -174,6 +179,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       })
       break
     case "session/new":
+      if (restricted && (await Bun.file(join(controls, ".acp-fixture-new-auth")).exists())) {
+        send({ id: request.id, error: { code: -32000, message: "private fixture session/new auth error" } })
+        break
+      }
       bridge = request.params.mcpServers?.find((server: { name: string }) => /^opencode-[0-9a-f]{8}$/.test(server.name))
       state = fresh()
       state.sessionMeta = request.params._meta
@@ -293,6 +302,50 @@ for await (const line of createInterface({ input: process.stdin })) {
       break
     case "session/prompt": {
       const input = request.params.prompt.map((part: { text?: string }) => part.text).join("\n")
+      if (input.startsWith("text generation probe\n")) {
+        const app = join(process.env.HOME ?? "", ".gemini", "antigravity-cli")
+        const cli = process.argv.find((arg) => arg.startsWith("--cli_dir_name="))?.split("=")[1] ?? ""
+        const settings = await Bun.file(join(app, cli, "settings.json")).json()
+        text(
+          JSON.stringify({
+            cwd: process.cwd(),
+            args: process.argv.slice(2),
+            mode: state.mode,
+            bridge: bridge?.name,
+            home: process.env.HOME,
+            tmp: process.env.TMPDIR,
+            leaked: !!process.env.AGY_TEST_SECRET,
+            strict: settings.agentMode === "" && settings.toolPermission === "strict",
+            shared: (await realpath(app)) === (await realpath(join(controls, ".gemini", "antigravity-cli"))),
+          }),
+        )
+        reply(request.id, { stopReason: "end_turn" })
+        break
+      }
+      if (input.startsWith("text generation auth\n")) {
+        send({id:request.id,error:{code:-32000,message:"private fixture auth error"}})
+        break
+      }
+      if (input.startsWith("text generation permission\n")) {
+        text("discard this partial text")
+        send({
+          id: "permission",
+          method: "session/request_permission",
+          params: {
+            sessionId: state.sessionId,
+            toolCall: { toolCallId: "read", title: "Read file" },
+            options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+          },
+        })
+        reply(request.id, { stopReason: "end_turn" })
+        break
+      }
+      if (input.startsWith("text generation tool\n")) {
+        text("discard this partial text")
+        update({ sessionUpdate: "tool_call", toolCallId: "read", title: "Read file", status: "pending" })
+        reply(request.id, { stopReason: "end_turn" })
+        break
+      }
       state.transcript.push(input)
       state.promptModes.push(state.mode)
       state.promptPids.push(process.pid)
@@ -323,25 +376,29 @@ for await (const line of createInterface({ input: process.stdin })) {
         break
       }
       if (input.includes("Reply with only a different title.")) {
-        const titleBehavior = await Bun.file(".acp-fixture-title")
+        const titleBehavior = await Bun.file(join(controls, ".acp-fixture-title"))
           .text()
           .catch(() => "")
         if (titleBehavior === "quota") {
-          text("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6h.\n")
+          text(
+            "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6h.\n",
+          )
           reply(request.id, { stopReason: "end_turn" })
           break
         }
-        text("ACP Regenerated Title")
+        text(restricted && state.mode === "default" ? "ACP Regenerated Title\nextra" : "unsafe")
         reply(request.id, { stopReason: "end_turn" })
         break
       }
       if (input.includes("Reply with only a short title.")) {
-        const titleBehavior = await Bun.file(".acp-fixture-title")
+        const titleBehavior = await Bun.file(join(controls, ".acp-fixture-title"))
           .text()
           .catch(() => "")
         if (titleBehavior === "quota") {
-          await Bun.write(".acp-fixture-title-quota", "seen")
-          text("\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6h.\n")
+          await Bun.write(join(controls, ".acp-fixture-title-quota"), pathRoot)
+          text(
+            "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6h.\n",
+          )
           reply(request.id, { stopReason: "end_turn" })
           break
         }
@@ -351,14 +408,15 @@ for await (const line of createInterface({ input: process.stdin })) {
           break
         }
         if (input.includes("hang-title")) {
-          await Bun.write(".acp-fixture-title-pid", String(process.pid))
+          await Bun.write(join(controls, ".acp-fixture-title-root"), pathRoot)
+          await Bun.write(join(controls, ".acp-fixture-title-pid"), String(process.pid))
           break
         }
-        text("ACP Generated Title")
+        text(restricted && state.mode === "default" ? "ACP Generated Title\nextra" : "unsafe")
         reply(request.id, { stopReason: "end_turn" })
         break
       }
-      if (input.trim().endsWith("simulate quota banner")) {
+      if (input.trim().endsWith("simulate quota banner") || input.startsWith("simulate quota banner\n\n")) {
         text("⚠ Individual quo")
         text("ta reached. Please upgrade your subscription to increase your limits. Resets in 71h0m31s.")
         reply(request.id, { stopReason: "end_turn" })

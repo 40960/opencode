@@ -432,6 +432,88 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   non-interactive callers cannot accidentally select an ACP model; users select
   Antigravity explicitly on interactive sessions.
 
+## Stateless text generation
+
+Automatic titles, title regeneration and explicit Antigravity requests to
+`POST /api/experimental/generate/text` share one restricted, fresh ACP launch.
+The endpoint follows Antigravity by default; `experimental.acp_generate_text: false`
+disables only that route for ACP. It uses the global Location's active account,
+not a checkpoint, preserves multiple lines and serializes requests per Generate
+service (five minutes including queueing). Titles use the session Location,
+keep the first nonempty line and silently skip failures or a 30-second timeout.
+Configured ACP providers retain their own title launch and do not gain this route.
+
+Each call uses a private temporary HOME, Gemini root with empty migrated config,
+CLI settings, cwd, runtime and log. Only executable lookup, platform, locale,
+HTTP proxy and CA settings pass through, plus the Linux session bus for default
+keyring access. The launcher disables default
+customizations, telemetry and automatic approval, enables terminal sandboxing,
+writes [strict settings](https://antigravity.google/docs/agent-settings/)
+(`agentMode: ""`, `toolPermission: "strict"`), and selects `default` when a
+mode selector is advertised. Strict covers non-read operations, not all tools. No host MCP
+servers are attached. Permission or tool events abort the peer and discard
+partial output. Cleanup runs after peer close, including on cancellation.
+A cleanup error logs a warning (only the temporary basename for profile
+removal), preserving the original failure or already generated text. A failed
+removal can leave a settings directory or an application link behind. ACP authentication errors (-32000) at
+session creation or prompt time map to `authentication` without peer details.
+Quota banners become rate-limit errors; setup of the temporary profile and
+timeouts report unavailability. Calls can consume account quota.
+
+### Persistent file login and isolation boundary
+
+Only the selected account's `.gemini/antigravity-cli` is linked into the
+temporary Gemini root (POSIX directory symlink, Windows junction). Managed
+and external accounts use their selected HOME, with USERPROFILE taking
+priority on Windows. The [default login](https://antigravity.google/docs/install/)
+keeps OS keyring access. Redirected Gemini or application directories,
+unresolved accounts and missing explicit file logins fail closed. An explicit
+keyring-only profile is unsupported; it must not silently use the default keyring.
+
+A file link is insufficient: atomic replacement would replace the link and
+leave the old credential in place. Sharing the directory makes sibling lock
+files, temporary files and rename destinations resolve to the same filesystem
+objects as normal agy. OpenCode checks file metadata only; agy owns refresh,
+locking and writes. See the [1.5.27 storage fixes](https://antigravity.google/docs/changelog.md).
+This deliberately shares **application state**, including cache, databases,
+session data, built-ins and agy's internal crash reports. Normal ACP logs go to
+the disposable tree via `--log-file`. A process crash can leave state behind.
+
+Each invocation creates a unique private `opencode-strict-*` subdirectory
+inside that application directory, and supplies only its basename to
+`--cli_dir_name`. It does not edit the account's settings, login markers,
+or global Gemini config. After peer close it removes only its settings file
+and empty settings subdirectory. It explicitly unlinks the application link
+before recursive cleanup of the disposable tree. A failed unlink leaves the
+tree in place and emits a warning. This is not OS isolation: the linked
+application state is accessible, system policy still applies, and native
+actions may precede notifications. Chat and catalog launches are unchanged.
+
+**Login selection on Linux agy 1.5.30:** normal storage uses
+`.gemini/antigravity-unified-session`; forced storage
+(`AGY_CLI_FORCE_FILE_TOKEN_STORAGE` set to `1` or `true`, trimmed and
+case-insensitive) uses `.gemini/antigravity-cli/antigravity-oauth-token-unified-session`.
+Presence selects the unified filename. Only the normal marker is reproduced in
+the temporary root. The forced marker stays in the shared directory. Explicit
+profiles use forced file storage when its selector agrees with the source.
+If selectors disagree for a normal explicit login, Linux retains normal
+selection with an unavailable Secret Service address (`unix:path=/dev/null`),
+which triggered file fallback in the offline test. Other platforms reject
+that ambiguous combination. Never try the other filename if the chosen one
+is missing. These CLI behaviors are version-specific.
+
+**Verification scope:** the Core test uses an ordinary-path lock and a second
+process on the linked path, with synthetic markers and an exclusive sibling
+lock. It checks contention, atomic replacement, visibility from a concurrent
+profile and persistence after both cleanups. It does not run OAuth. A separate
+Linux 1.5.30 offline trace sent only ACP initialize and session/new with fake
+file logins and a fake bus. The old two flags triggered a global MCP marker.
+Default, explicit normal and forced launches did not; they read the strict
+settings, not the synthetic user settings or global config, and opened the
+expected persistent login. All stopped at authentication required. This does
+not verify a successful OAuth refresh, the CLI's internal lock implementation,
+keyring authentication, post-login hook behavior, Windows or macOS.
+
 ## Tests
 
 `packages/server/test/antigravity.test.ts` uses a controllable ACP agent through the

@@ -30,12 +30,13 @@ const document = (experimental?: ConstructorParameters<typeof ConfigExperimental
     info: new Info(experimental === undefined ? {} : { experimental: new ConfigExperimental.Info(experimental) }),
   })
 
-// todo, env_secrets and model_speeds are opt-in only, so build defaults and both wildcards leave them off.
+// Build defaults and both wildcards leave opt-in flags off.
 const every = (
   state: Flag.State,
   local: Flag.State = { enabled: false, source: "default" },
 ): Record<Flag.Key, Flag.State> => ({
   ...Record.map(ConfigFlag.registry, () => state),
+  acp_mid_turn_steer: { enabled: false, source: "default" },
   todo: { enabled: false, source: "default" },
   env_secrets: { enabled: false, source: "default" },
   model_speeds: { enabled: false, source: "default" },
@@ -71,6 +72,15 @@ describe("Flag.resolve", () => {
       })
     },
   )
+
+  test("ACP text follows Antigravity unless disabled separately", () => {
+    const entries = [document({ antigravity: true })]
+    expect(Flag.resolve({ entries, channel: "latest" }).acp_generate_text.enabled).toBe(true)
+    expect(Flag.resolve({ entries, channel: "latest", overrides: "-acp_generate_text" }).acp_generate_text.enabled).toBe(false)
+    expect(Flag.resolve({ entries: [], channel: "dev", overrides: "-antigravity" }).acp_generate_text.enabled).toBe(false)
+    const disabled = [document({ antigravity: true, acp_generate_text: false })]
+    expect(Flag.resolve({ entries: disabled, channel: "dev" }).acp_generate_text.enabled).toBe(false)
+  })
 
   test("opencode_api defaults to on in local and dev builds and stays unavailable in releases", () => {
     const resolve = (channel: string, overrides?: string, experimental?: { opencode_api?: boolean }) =>
