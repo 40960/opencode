@@ -996,13 +996,7 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
       expect(openedProfileB.session.id).not.toBe(openedProfileA.session.id)
 
       // Disabling the acp_external_sessions feature flag blocks discovery and attachment.
-      const disabledFlagLayer = Layer.succeed(
-        Flag.Service,
-        Flag.Service.of({
-          enabled: (key) => Effect.succeed(key !== "acp_external_sessions"),
-          all: Effect.succeed({} as never),
-        }),
-      )
+      const disabledFlagLayer = Flag.testLayer([], { overrides: "-acp_external_sessions" })
       const disabledBackends = yield* SessionAcpExternal.listBackends().pipe(
         Effect.provide(Layer.merge(profileALayer, disabledFlagLayer)),
         Effect.exit,

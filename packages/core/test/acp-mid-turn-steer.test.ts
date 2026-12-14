@@ -5081,8 +5081,8 @@ rl.on("line", (line) => {
     Effect.gen(function* () {
       // 1. With acp_mid_turn_steer off (default), steered prompt waits for turn 1 to finish instead of mid-turn steer.
       const calls: string[] = []
-      const turn1 = yield* Deferred.make<FakeCall>()
-      const turn2 = yield* Deferred.make<FakeCall>()
+      const turn1 = yield* Deferred.make<FakePromptCall>()
+      const turn2 = yield* Deferred.make<FakePromptCall>()
       yield* withFakeAcp(
         ({ dir }) =>
           Effect.gen(function* () {

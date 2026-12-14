@@ -160,6 +160,8 @@ const makeRuntime = (directory: string, backend: AcpBackend.Descriptor) => {
           Layer.succeed(AcpBackend.Service, {
             get: (id) => Effect.succeed(id === backend.providerID ? backend : undefined),
             has: (id) => Effect.succeed(id === backend.providerID),
+            list: () => Effect.succeed([backend]),
+            getById: (id) => Effect.succeed(id === backend.id ? backend : undefined),
             account: () => Effect.succeed(undefined),
           }),
         ),
