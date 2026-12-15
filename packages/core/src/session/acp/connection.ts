@@ -47,17 +47,25 @@ export async function shutdownProcess(
     }
   }
   const grace = Math.min(250, Math.floor(timeout / 2))
-  stop("SIGTERM")
+  const errors: unknown[] = []
+  const send = (signal: "SIGTERM" | "SIGKILL") => {
+    try {
+      stop(signal)
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  send("SIGTERM")
   const exited = await wait(grace)
   // A detached group can still contain descendants after its leader exits.
-  stop("SIGKILL")
+  send("SIGKILL")
   if (!exited && !(await wait(timeout - grace))) {
     // Keep the actual exit observation even when setup failed before returning a peer.
     // connection.closed may already have resolved just from destroying the pipes.
-    throw Object.assign(new Error(`ACP agent shutdown timed out after ${timeout}ms; process exit was not confirmed`), {
-      reaped,
-    })
+    const message = `ACP agent shutdown timed out after ${timeout}ms; process exit was not confirmed`
+    throw Object.assign(new Error(message, { cause: errors }), { reaped })
   }
+  if (errors.length) throw Object.assign(new AggregateError(errors, "ACP agent signaling failed"), { reaped })
 }
 
 export function canonicalPath(directory: string) {
@@ -91,7 +99,7 @@ async function openProcess(
   child.once("exit", (code, signal) => exited.reject(new Error(`ACP agent exited (${code ?? signal})`)))
   // The child can exit while no request is outstanding.
   void exited.promise.catch(() => {})
-  const stop = (signal?: "SIGTERM" | "SIGKILL") => {
+  const stop = (signal: "SIGTERM" | "SIGKILL") => {
     child.stdin.destroy()
     child.stdout.destroy()
     if (!child.pid) return
@@ -101,16 +109,16 @@ async function openProcess(
         child.kill("SIGKILL")
         return
       }
-      execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
-        if (error && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
-      })
+      // shutdownProcess owns the bounded fallback if taskkill fails.
+      execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true })
       return
     }
     try {
-      process.kill(-child.pid, signal ?? "SIGKILL")
+      process.kill(-child.pid, signal)
     } catch (error) {
       // macOS can report EPERM for a group whose leader exited but has not yet been reaped.
-      if (!(error instanceof Error && "code" in error && (error.code === "ESRCH" || error.code === "EPERM"))) throw error
+      if (!(error instanceof Error && "code" in error && (error.code === "ESRCH" || error.code === "EPERM")))
+        throw error
     }
   }
   const promptWritten: Array<(() => void) | undefined> = []
@@ -193,7 +201,13 @@ async function openProcess(
   })
   void exited.promise.catch(() => clearTrackers())
   const rpc = <T>(request: Promise<T>) => Promise.race([exited.promise, request])
-  return { connection, rpc, stop, close, reaped, promptWritten, pendingPermissions, permissionDrained }
+  const interrupt = () => {
+    // Break the RPC race even if destroying the pipes never produces EOF.
+    // Both setup callers join this same shutdown before releasing their lease.
+    exited.reject(signal.reason)
+    void close().catch(() => {})
+  }
+  return { connection, rpc, interrupt, close, reaped, promptWritten, pendingPermissions, permissionDrained }
 }
 
 export async function listSessions(
@@ -209,10 +223,10 @@ export async function listSessions(
     requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
     sessionUpdate: async () => {},
   }
-  const { connection, rpc, stop, close } = await openProcess(command, cwd, client, signal, options?.env)
-  const interrupt = () => stop()
+  const { connection, rpc, interrupt, close } = await openProcess(command, cwd, client, signal, options?.env)
   signal.addEventListener("abort", interrupt, { once: true })
   try {
+    signal.throwIfAborted()
     const initialized = await rpc(connection.initialize({ protocolVersion: 1, clientCapabilities: {} }))
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent does not support ACP protocol version 1")
     if (!initialized.agentCapabilities?.sessionCapabilities?.list) {
@@ -280,11 +294,11 @@ export async function connect(
   env?: NodeJS.ProcessEnv,
   sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
 ) {
-  const { connection, rpc, stop, close, reaped, promptWritten, pendingPermissions, permissionDrained } =
+  const { connection, rpc, interrupt, close, reaped, promptWritten, pendingPermissions, permissionDrained } =
     await openProcess(command, cwd, client, signal, env)
-  const interrupt = () => stop()
   signal.addEventListener("abort", interrupt, { once: true })
   try {
+    signal.throwIfAborted()
     const initialized = await rpc(connection.initialize({ protocolVersion: 1, clientCapabilities: {} }))
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent does not support ACP protocol version 1")
     const meta = sessionMeta?.(initialized)
@@ -320,6 +334,7 @@ export async function connect(
     const sessionId = session.sessionId
     return {
       close,
+      reaped,
       closed: Promise.race([connection.closed, reaped]),
       session,
       agentInfo: initialized.agentInfo,

@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { eq } from "drizzle-orm"
 import path from "path"
 import { Context, Effect, Exit, Layer, Scope, Stream } from "effect"
@@ -26,7 +26,14 @@ import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
-import { mappingKey, pendingKey, unsentSteerKey } from "@opencode/core/session/acp/mapping"
+import { canonicalPath, shutdownProcess } from "../src/session/acp/connection"
+import {
+  externalBindingKey,
+  externalTargetKey,
+  mappingKey,
+  pendingKey,
+  unsentSteerKey,
+} from "@opencode/core/session/acp/mapping"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -126,6 +133,136 @@ const promptText = (blocks: ReadonlyArray<{ readonly type: string; readonly text
     .join("\n")
 
 describe("ACP shutdown and restart recovery", () => {
+  for (const [status, shutdown] of [
+    ["completed", "times out"],
+    ["failed", "times out"],
+    ["completed", "is interrupted"],
+    ["failed", "is interrupted"],
+  ] as const) {
+    it.live(
+      `projects one ${status} manual compaction when external shutdown ${shutdown}`,
+      () =>
+        Effect.gen(function* () {
+          const { project, server } = yield* makeWorld
+          const reaped = Promise.withResolvers<void>()
+          const closing = Promise.withResolvers<void>()
+          const restores: Array<string | undefined> = []
+          const backend: AcpBackend.Descriptor = {
+            id: "test-acp",
+            name: "Test ACP",
+            providerID: PROVIDER_ID,
+            command: ["test-acp"],
+            loadTools: async () => unmappedTools,
+            resolve: () => ({}),
+            connect: async (_, _cwd, client, _signal, resume) => {
+              restores.push(resume?.sessionId)
+              const compacting = restores.length === 2
+              return {
+                sessionId: "native",
+                image: false,
+                mcpServers: [],
+                closed: new Promise<void>(() => {}),
+                cancel: async () => {},
+                close: async () => {
+                  if (!compacting) return
+                  closing.resolve()
+                  if (shutdown === "is interrupted") return reaped.promise
+                  await shutdownProcess(reaped.promise, () => {}, 10)
+                },
+                prompt: async (_, written) => {
+                  written?.()
+                  if (compacting && status === "failed") throw new Error("summary failed")
+                  await client.sessionUpdate({
+                    sessionId: "native",
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: compacting ? "summary" : "answer" },
+                    },
+                  })
+                  return { stopReason: "end_turn" }
+                },
+              }
+            },
+          }
+          const scope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+          const app = yield* server(scope, backend)
+          const sessions = Context.get(app, Session.Service)
+          const kv = Context.get(app, KV.Service)
+          const bus = Context.get(app, Bus.Service)
+          const binding = {
+            backendID: backend.id,
+            providerID: PROVIDER_ID,
+            sessionId: "native",
+            cwd: canonicalPath(project),
+          }
+          const session = yield* sessions.create({
+            location: { directory: AbsolutePath.make(project) },
+            title: "External compaction",
+            agent: Agent.ID.make("build"),
+            model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+            metadata: { acpExternal: binding },
+          })
+          yield* kv.set(externalBindingKey(session.id), binding)
+          yield* kv.set(externalTargetKey(backend.id, binding.cwd, binding.sessionId), session.id)
+          const services = Context.get(app, LocationServiceMap.Service).get(session.location)
+          yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+          yield* registerAcpModel(services, scope)
+          const prompt = Effect.fnUntraced(function* (text: string) {
+            yield* sessions.prompt({ sessionID: session.id, text })
+            yield* sessions.wait(session.id)
+          })
+          const messages = sessions.messages({ sessionID: session.id, order: "asc", limit: 20 })
+          yield* prompt("first")
+          expect(restores).toEqual(["native"])
+          const types: string[] = []
+          // A duplicate attempt rolls back in SQLite and never reaches onCommitted.
+          // The execution can still report Interrupted even with that defect.
+          const publish = spyOn(bus, "publish")
+          yield* Effect.addFinalizer(() => Effect.sync(() => publish.mockRestore()))
+          const unsubscribe = bus.onCommitted((event) => types.push(event.type))
+          yield* Effect.addFinalizer(() => Effect.sync(unsubscribe))
+          const id = SessionMessage.ID.create()
+          yield* sessions.compact({ sessionID: session.id, id })
+          if (shutdown === "is interrupted") {
+            try {
+              yield* Effect.promise(() => closing.promise).pipe(Effect.timeout("5 seconds"))
+              expect(yield* Context.get(app, SessionExecution.Service).interrupt(session.id)).toBe(true)
+              yield* Effect.yieldNow
+            } finally {
+              reaped.resolve()
+            }
+          }
+          yield* sessions.wait(session.id)
+          expect(types).not.toContain(SessionEvent.Execution.Failed.type)
+          if (shutdown === "is interrupted") expect(types).toContain(SessionEvent.Execution.Interrupted.type)
+          const failures = publish.mock.calls.filter(([event]) => event === SessionEvent.Compaction.Failed)
+          expect(failures).toHaveLength(status === "failed" ? 1 : 0)
+          expect(
+            types.filter(
+              (type) => type === SessionEvent.Compaction.Ended.type || type === SessionEvent.Compaction.Failed.type,
+            ),
+          ).toEqual([status === "completed" ? SessionEvent.Compaction.Ended.type : SessionEvent.Compaction.Failed.type])
+          const rows = (yield* messages).filter((message) => message.type === "compaction")
+          expect(rows).toHaveLength(1)
+          expect(rows[0]).toMatchObject(
+            status === "completed"
+              ? { id, status, summary: "summary" }
+              : { id, status, error: { message: expect.stringContaining("summary failed") } },
+          )
+          if (shutdown === "times out") {
+            yield* prompt("blocked")
+            expect(restores).toEqual(["native", "native"])
+            reaped.resolve()
+          }
+          yield* prompt("recovered")
+          expect(restores).toEqual(["native", "native", "native"])
+          expect((yield* messages).filter((m) => m.type === "assistant").at(-1)).toMatchObject({ finish: "stop" })
+        }),
+      30_000,
+    )
+  }
+
   const shutdownAtFence = (cancel: boolean) =>
     Effect.gen(function* () {
       const { project, server } = yield* makeWorld

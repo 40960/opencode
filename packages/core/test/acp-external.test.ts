@@ -6,6 +6,7 @@ import { Provider as ProviderSchema } from "@opencode/schema/provider"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { DateTime, Effect, Exit, Fiber, Layer, Option, Schema } from "effect"
 import fs from "node:fs/promises"
+import { existsSync, readFileSync } from "node:fs"
 import path from "node:path"
 import { Agent } from "../src/agent.js"
 import { Bus } from "../src/bus.js"
@@ -27,7 +28,7 @@ import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { Provider } from "../src/provider.js"
 import { Session } from "../src/session.js"
 import { AcpBackend, type Peer } from "../src/session/acp/backend.js"
-import { canonicalPath, listSessions, shutdownProcess } from "../src/session/acp/connection.js"
+import { canonicalPath, connect, listSessions, shutdownProcess } from "../src/session/acp/connection.js"
 import { SessionAcpExternal } from "../src/session/acp/external.js"
 import { checkpoint } from "../src/session/acp/history.js"
 import { externalBindingKey, externalTargetKey, Mapping, mappingKey } from "../src/session/acp/mapping.js"
@@ -473,47 +474,59 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
     }),
   )
 
-  it.live("fences a still-live child after shutdown timeout across runners until actual reap", () =>
-    Effect.gen(function* () {
-      const { turn, controls, input, attempts, events, mapping, reply } = yield* writerFixture
-      const other = yield* SessionAcpTurn.make
-      const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { cwd: input.cwd })
-      const reaped = child.exited.then(() => {})
-      const reap = Effect.promise(async () => {
-        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
-        await reaped
-      })
-      yield* Effect.addFinalizer(() => reap)
-      const signals: string[] = []
-      // Simulate a process group that the parent cannot signal. Only the test can reap it.
-      controls.close = () => shutdownProcess(reaped, (signal) => signals.push(signal), 10)
-      const failure = yield* turn.run(input).pipe(Effect.flip)
-      expect(failure.message).toContain("writer handoff failed")
-      expect(failure.message).toContain("shutdown timed out")
-      expect(signals).toEqual(["SIGTERM", "SIGKILL"])
-      expect(events).toEqual(["prompt 1", "closing 1"])
-      expect(turn.hasPeer(input.sessionID)).toBe(false)
-      const assistant = yield* reply
-      expect(assistant).toMatchObject({ finish: "stop" })
-      expect(yield* mapping).toEqual({ sessionId: "native-thread", cursor: assistant.id })
+  for (const throws of [false, true]) {
+    it.live(
+      `fences a still-live child across runners until actual reap when signals ${throws ? "throw" : "are ignored"}`,
+      () =>
+        Effect.gen(function* () {
+          const { turn, controls, input, attempts, events, mapping, reply } = yield* writerFixture
+          const other = yield* SessionAcpTurn.make
+          const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { cwd: input.cwd })
+          const reaped = child.exited.then(() => {})
+          const reap = Effect.promise(async () => {
+            if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+            await reaped
+          })
+          yield* Effect.addFinalizer(() => reap)
+          const signals: string[] = []
+          // Simulate a process group that the parent cannot signal. Only the test can reap it.
+          controls.close = () =>
+            shutdownProcess(
+              reaped,
+              (signal) => {
+                signals.push(signal)
+                if (throws) throw new Error("signal failed")
+              },
+              10,
+            )
+          const failure = yield* turn.run(input).pipe(Effect.flip)
+          expect(failure.message).toContain("writer handoff failed")
+          expect(failure.message).toContain("shutdown timed out")
+          expect(signals).toEqual(["SIGTERM", "SIGKILL"])
+          expect(events).toEqual(["prompt 1", "closing 1"])
+          expect(turn.hasPeer(input.sessionID)).toBe(false)
+          const assistant = yield* reply
+          expect(assistant).toMatchObject({ finish: "stop" })
+          expect(yield* mapping).toEqual({ sessionId: "native-thread", cursor: assistant.id })
 
-      controls.close = async () => {}
-      const next = { ...input, prior: [...input.current, assistant], current: [userMessage("continue")] }
-      expect(child.exitCode).toBeNull()
-      expect(child.signalCode).toBeNull()
-      for (const runner of [turn, other]) {
-        const blocked = yield* runner.run(next).pipe(Effect.flip, Effect.timeout("1 second"))
-        expect(blocked.message).toContain("unconfirmed")
-      }
-      expect(attempts).toEqual(["native-thread"])
-      expect(events).toEqual(["prompt 1", "closing 1"])
-      expect(yield* mapping).toEqual({ sessionId: "native-thread", cursor: assistant.id })
-      yield* reap
-      yield* turn.run(next)
-      expect(attempts).toEqual(["native-thread", "native-thread"])
-      expect(events.slice(2)).toEqual(["prompt 2", "closing 2", "closed 2"])
-    }),
-  )
+          controls.close = async () => {}
+          const next = { ...input, prior: [...input.current, assistant], current: [userMessage("continue")] }
+          expect(child.exitCode).toBeNull()
+          expect(child.signalCode).toBeNull()
+          for (const runner of [turn, other]) {
+            const blocked = yield* runner.run(next).pipe(Effect.flip, Effect.timeout("1 second"))
+            expect(blocked.message).toContain("unconfirmed")
+          }
+          expect(attempts).toEqual(["native-thread"])
+          expect(events).toEqual(["prompt 1", "closing 1"])
+          expect(yield* mapping).toEqual({ sessionId: "native-thread", cursor: assistant.id })
+          yield* reap
+          yield* turn.run(next)
+          expect(attempts).toEqual(["native-thread", "native-thread"])
+          expect(events.slice(2)).toEqual(["prompt 2", "closing 2", "closed 2"])
+        }),
+    )
+  }
 
   it.live("interrupts stuck compaction without waiting for prompt or cancel and fences the unreaped writer", () =>
     Effect.gen(function* () {
@@ -584,17 +597,96 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
     }),
   )
 
-  it.live("recovers after a synchronous throw from peer.close without retrying the poisoned peer", () =>
+  const posix = process.platform === "win32" ? it.live.skip : it.live
+  for (const method of ["initialize", "session/load", "session/resume"]) {
+    posix(
+      `bounds stalled ${method} and fences the writer until reap despite EPERM`,
+      () =>
+        Effect.gen(function* () {
+          const { turn, input, attempts } = yield* writerFixture
+          const marker = path.join(input.cwd, "stalled")
+          const script = `
+          import { writeFileSync } from "node:fs"
+          import { createInterface } from "node:readline"
+          setTimeout(() => process.exit(1), 7000)
+          for await (const line of createInterface({ input: process.stdin })) {
+            const { method, id } = JSON.parse(line)
+            if (method === ${JSON.stringify(method)}) {
+              writeFileSync("stalled", String(process.pid))
+              break
+            }
+            const agentCapabilities = { loadSession: true, sessionCapabilities: ${method === "session/resume" ? "{ resume: {} }" : "{}"} }
+            console.log(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: 1, agentCapabilities } }))
+          }`
+          const kill = process.kill
+          const signals: string[] = []
+          let stalled: number | undefined
+          let reaped: Promise<void> | undefined
+          const backend: AcpBackend.Descriptor = {
+            ...input.backend,
+            connect: async (_, cwd, client, signal, resume) => {
+              try {
+                return await connect(
+                  [process.execPath, "-e", script],
+                  cwd,
+                  client,
+                  AbortSignal.any([signal, AbortSignal.timeout(1000)]),
+                  resume,
+                )
+              } catch (error) {
+                if (error instanceof Error && "reaped" in error && error.reaped instanceof Promise)
+                  reaped = error.reaped
+                throw error
+              }
+            },
+          }
+          process.kill = (pid, signal) => {
+            if (pid < 0 && existsSync(marker) && -pid === Number(readFileSync(marker))) {
+              stalled = -pid
+              signals.push(String(signal))
+              throw Object.assign(new Error("denied"), { code: "EPERM" })
+            }
+            return kill(pid, signal)
+          }
+          try {
+            const failed = yield* turn.run({ ...input, backend }).pipe(Effect.flip, Effect.timeout("5 seconds"))
+            expect(failed.message).toContain("shutdown timed out")
+            expect(signals).toEqual(["SIGTERM", "SIGKILL"])
+            expect(reaped).toBeDefined()
+            const blocked = yield* turn.run(input).pipe(Effect.flip, Effect.timeout("1 second"))
+            expect(blocked.message).toContain("unconfirmed")
+            expect(attempts).toHaveLength(0)
+          } finally {
+            process.kill = kill
+            if (stalled) kill(stalled, "SIGKILL")
+          }
+          yield* Effect.promise(() => reaped!).pipe(Effect.timeout("1 second"))
+          yield* turn.run(input)
+          expect(attempts).toEqual(["native-thread"])
+        }),
+      10_000,
+    )
+  }
+
+  it.live("fences a synchronous peer.close failure until actual reap even after transport EOF", () =>
     Effect.gen(function* () {
       const { turn, input, controls, attempts, events } = yield* writerFixture
+      const reaped = Promise.withResolvers<void>()
       controls.setup = (peer) => {
+        const eof = Promise.withResolvers<void>()
+        Object.assign(peer, { reaped: reaped.promise, closed: eof.promise })
         peer.close = () => {
+          eof.resolve()
           events.push("throw")
           throw new Error("synchronous close failure")
         }
       }
       const failure = yield* turn.run(input).pipe(Effect.flip)
       controls.setup = () => {}
+      const blocked = yield* turn.run(input).pipe(Effect.flip, Effect.timeout("1 second"))
+      expect(blocked.message).toContain("unconfirmed")
+      expect(attempts).toHaveLength(1)
+      reaped.resolve()
       yield* turn.run({ ...input, current: [userMessage("try again")] })
       expect(failure.message).toContain("writer handoff failed")
       expect(failure.message).toContain("synchronous close failure")

@@ -239,15 +239,21 @@ class LateRefusalDuringEnd extends Schema.TaggedError<LateRefusalDuringEnd>()(
 
 // Like the target semaphore, this must outlive an individual runner or wrapper.
 // A timed-out close releases the semaphore, but not permission to spawn a writer.
-const unconfirmedExits = new Map<string, Promise<void>>()
+const unconfirmedExits = new Map<string, Promise<void> | undefined>()
 
-function fenceExit(target: string, error: unknown) {
-  if (!(error instanceof Error && "reaped" in error && error.reaped instanceof Promise)) return
-  const reaped = error.reaped
+function fenceExit(target: string, error: unknown, peer?: Peer) {
+  const reaped =
+    peer?.reaped ??
+    (error instanceof Error && "reaped" in error && error.reaped instanceof Promise ? error.reaped : undefined)
+  // Setup can fail before spawning. A failed close, however, always needs
+  // positive exit confirmation; peer.closed may only mean transport EOF.
+  if (!peer && !reaped) return
   unconfirmedExits.set(target, reaped)
-  void reaped.then(() => {
-    if (unconfirmedExits.get(target) === reaped) unconfirmedExits.delete(target)
-  })
+  void reaped
+    ?.then(() => {
+      if (unconfirmedExits.get(target) === reaped) unconfirmedExits.delete(target)
+    })
+    .catch(() => {})
 }
 
 export const make = Effect.gen(function* () {
@@ -353,6 +359,7 @@ export const make = Effect.gen(function* () {
     readonly targetOwner?: unknown
     readonly unavailable?: string
     owner?: SessionOwner
+    manualCompactionSettled?: boolean
     settle?: (abandon: boolean) => Promise<void>
   }
   const handoff = Effect.fnUntraced(function* (
@@ -364,7 +371,7 @@ export const make = Effect.gen(function* () {
     // close even if a transport listener already removed it from the cache.
     if (!writer.owner || !writer.target) return
     const closed = yield* Effect.promise(() => remove(sessionID, writer.owner))
-    if (closed?.status === "rejected") fenceExit(writer.target, closed.reason)
+    if (closed?.status === "rejected") fenceExit(writer.target, closed.reason, writer.owner.peer)
     // A superseded prompt can refuse while the terminal event is committing or the
     // process is shutting down. Its correction still belongs to this target lease.
     const settled = yield* Effect.tryPromise(() =>
@@ -380,7 +387,10 @@ export const make = Effect.gen(function* () {
     const message = `External ACP writer handoff failed: ${detail}`
     yield* Effect.logError(message, { sessionID })
     // Keep a committed reply intact and don't mask the original failure or interruption.
-    if (Exit.isSuccess(exit)) return yield* new StepFailedError({ error: { type: "unknown", message } })
+    // The runner turns a manual compaction error into Compaction.Failed. Never
+    // project a second terminal event for an already settled control input.
+    if (Exit.isSuccess(exit) && !writer.manualCompactionSettled)
+      return yield* new StepFailedError({ error: { type: "unknown", message } })
   })
   // Serialize even two calls for the same wrapper. Read the reverse claim and checkpoint
   // only after the previous writer has committed its terminal event and finished closing.
@@ -2898,6 +2908,7 @@ export const make = Effect.gen(function* () {
             error,
             ...(tokens ? { cost: Money.USD.zero, tokens } : {}),
           })
+          writer.manualCompactionSettled = input.reason === "manual"
           if (tokens) {
             yield* bus.publish(SessionEvent.UsageRecorded, {
               sessionID: input.sessionID,
@@ -2917,6 +2928,7 @@ export const make = Effect.gen(function* () {
           cost: Money.USD.zero,
           tokens,
         })
+        writer.manualCompactionSettled = input.reason === "manual"
         if (result.value.response.usage != null) {
           yield* bus.publish(SessionEvent.UsageRecorded, {
             sessionID: input.sessionID,
