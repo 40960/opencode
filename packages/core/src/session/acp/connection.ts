@@ -6,6 +6,8 @@ import { Writable } from "node:stream"
 
 export type Connect = typeof connect
 export type ListSessions = typeof listSessions
+export type SpawnProcess = typeof spawnProcess
+export type ShutdownProcess = typeof shutdownProcess
 
 export interface ExternalSessionSummary {
   readonly sessionId: string
@@ -77,14 +79,12 @@ export function canonicalPath(directory: string) {
   }
 }
 
-async function openProcess(
+export function spawnProcess(
   command: readonly [string, ...string[]],
   cwd: string,
-  client: Client,
   signal: AbortSignal,
   env?: NodeJS.ProcessEnv,
 ) {
-  const { ClientSideConnection, ndJsonStream } = await import("@agentclientprotocol/sdk")
   signal.throwIfAborted()
   const child = spawn(command[0], command.slice(1), {
     cwd,
@@ -121,6 +121,18 @@ async function openProcess(
         throw error
     }
   }
+  return { child, exited, reaped, stop }
+}
+
+async function openProcess(
+  command: readonly [string, ...string[]],
+  cwd: string,
+  client: Client,
+  signal: AbortSignal,
+  env?: NodeJS.ProcessEnv,
+) {
+  const { ClientSideConnection, ndJsonStream } = await import("@agentclientprotocol/sdk")
+  const { child, exited, reaped, stop } = spawnProcess(command, cwd, signal, env)
   const promptWritten: Array<(() => void) | undefined> = []
   const pendingPermissions = new Set<string | number>()
   const permissionDrained = new Set<() => void>()

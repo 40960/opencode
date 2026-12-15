@@ -44,7 +44,7 @@ import {
   restorePendingSteer,
   unsentSteerKey,
 } from "./mapping.js"
-import { removeTargetIfOwned, withTargetLock } from "./external.js"
+import { exitUnconfirmed, fenceExit, removeTargetIfOwned, withTargetLock } from "./external.js"
 import { cancelled, output } from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
 import { Location } from "../../location.js"
@@ -237,25 +237,6 @@ class LateRefusalDuringEnd extends Schema.TaggedError<LateRefusalDuringEnd>()(
   {},
 ) {}
 
-// Like the target semaphore, this must outlive an individual runner or wrapper.
-// A timed-out close releases the semaphore, but not permission to spawn a writer.
-const unconfirmedExits = new Map<string, Promise<void> | undefined>()
-
-function fenceExit(target: string, error: unknown, peer?: Peer) {
-  const reaped =
-    peer?.reaped ??
-    (error instanceof Error && "reaped" in error && error.reaped instanceof Promise ? error.reaped : undefined)
-  // Setup can fail before spawning. A failed close, however, always needs
-  // positive exit confirmation; peer.closed may only mean transport EOF.
-  if (!peer && !reaped) return
-  unconfirmedExits.set(target, reaped)
-  void reaped
-    ?.then(() => {
-      if (unconfirmedExits.get(target) === reaped) unconfirmedExits.delete(target)
-    })
-    .catch(() => {})
-}
-
 export const make = Effect.gen(function* () {
   const bus = yield* Bus.Service
   const db = (yield* Database.Service).db
@@ -410,14 +391,12 @@ export const make = Effect.gen(function* () {
         target,
         Effect.acquireUseRelease(
           Effect.gen(function* () {
-            // Let a reap already signalled in this tick clear the fence. Never
-            // await a still-live process while owning the target semaphore.
-            if (unconfirmedExits.has(target)) yield* Effect.promise(() => Promise.resolve())
+            const blocked = yield* exitUnconfirmed(target)
             return {
               bindingRaw,
               target,
               targetOwner: yield* kv.get(target),
-              unavailable: unconfirmedExits.has(target)
+              unavailable: blocked
                 ? "Previous external ACP writer exit is unconfirmed; refusing to start another writer"
                 : undefined,
             }

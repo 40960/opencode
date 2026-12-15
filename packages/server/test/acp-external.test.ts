@@ -3,6 +3,7 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { Context, Effect } from "effect"
 import { Session } from "@opencode/core/session"
+import { AbsolutePath } from "@opencode/core/schema"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { connect } from "@opencode/core/session/acp/connection"
@@ -14,6 +15,39 @@ import { it } from "../../core/test/lib/effect"
 import { serveRoutes } from "./fixture/routes"
 
 const test = process.platform === "win32" ? it.live.skip : it.live
+
+it.live("history and unbind use the wrapper's feature flag even if a different directory is supplied", () =>
+  Effect.gen(function* () {
+    const tmp = yield* tmpdirScoped()
+    const other = yield* tmpdirScoped()
+    for (const [directory, enabled] of [
+      [tmp.path, false],
+      [other.path, true],
+    ] as const) {
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(directory, "opencode.json"),
+          JSON.stringify({ experimental: { acp_external_sessions: enabled } }),
+        ),
+      )
+    }
+    const server = yield* serveRoutes({
+      database: { path: ":memory:" },
+      config: { directory: tmp.path, claude: false },
+      fs: { filewatcher: false },
+      models: { fetch: false },
+    })
+    const sessions = Context.get(server.context, Session.Service)
+    const session = yield* sessions.create({ location: { directory: AbsolutePath.make(tmp.path) } })
+    for (const action of ["history", "history/sync", "unbind"]) {
+      const url = new URL(`/api/experimental/acp/sessions/${session.id}/${action}`, "http://opencode.local")
+      url.searchParams.set("location[directory]", other.path)
+      const res = yield* Effect.promise(() => server.fetch(url, { method: action === "history" ? "GET" : "POST" }))
+      expect(res.status).toBe(403)
+      expect(yield* Effect.promise(() => res.text())).toContain("acp_external_sessions")
+    }
+  }),
+)
 
 async function writeRecordingAcpAgent(dir: string, logPath: string, otherDir: string, loadOnly = false) {
   const script = path.join(dir, "recording-acp-agent.mjs")
@@ -40,6 +74,8 @@ rl.on("line", (line) => {
       id: msg.id,
       result: {
         protocolVersion: 1,
+        _meta: { sessionRead: { supported: fs.existsSync(logPath + ".invalid")
+          ? "true" : process.env.TEST_ACP_SECRET_SENTINEL === "do-not-expose-in-provider-api" } },
         agentCapabilities: {
           sessionCapabilities: { list: {}, ...(${loadOnly} ? {} : { resume: {} }) },
           loadSession: ${loadOnly},
@@ -47,6 +83,18 @@ rl.on("line", (line) => {
       },
     }) + "\\n");
     return;
+  }
+
+  if (msg.method === "_session/read") {
+    const sessionId = msg.params.sessionId
+    if (sessionId !== "ext-target-1" || msg.params.cwd !== fs.realpathSync(targetDir)) throw Error("wrong binding")
+    const update = update => process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", method: "session/update", params: { sessionId, update },
+    }) + "\\n")
+    update({sessionUpdate: "user_message_chunk", content: {type: "text", text: "prior"}})
+    update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "reply"}})
+    process.stdout.write(JSON.stringify({jsonrpc: "2.0", id: msg.id, result: {}}) + "\\n")
+    return
   }
 
   if (msg.method === "session/list") {
@@ -159,11 +207,13 @@ test(
     const logPath = path.join(tmp.path, "acp-rpc.jsonl")
     const script = yield* Effect.promise(() => writeRecordingAcpAgent(tmp.path, logPath, other.path))
 
+    let accountKey = "primary"
     const recordingBackend: AcpBackend.Descriptor = {
       id: "recording-acp",
       name: "Recording ACP",
       providerID: Provider.ID.make("recording-acp"),
       command: [process.execPath, script],
+      resolveAccount: () => ({ key: accountKey }),
       connect,
       loadTools: async () => unmappedTools,
       resolve: (catalog, model) =>
@@ -271,6 +321,18 @@ test(
     expect(open2.status).toBe(200)
     expect(open2.body.created).toBe(false)
     expect(open2.body.session.id).toBe(open1.body.session.id)
+
+    const history = "/api/experimental/acp/sessions/" + open1.body.session.id + "/history"
+    const unsupported = yield* request(history + "/sync", { method: "POST" })
+    expect(unsupported.status).toBe(200)
+    expect(unsupported.body).toEqual({ supported: false, snapshot: null })
+    expect((yield* request(history)).body).toEqual(unsupported.body)
+    accountKey = "secondary"
+    expect((yield* request(history)).status).toBe(400)
+    expect((yield* request(history + "/sync", { method: "POST" })).status).toBe(400)
+    accountKey = "primary"
+    expect((yield* request(history)).body).toEqual({ supported: null, snapshot: null })
+    expect((yield* readLog()).slice(logAfterList.length).map((entry) => entry.method)).toEqual(["initialize"])
 
     // 4. First real OpenCode prompt resumes ext-target-1 natively (zero session/new).
     const sessions = Context.get(server.context, Session.Service)
@@ -488,6 +550,37 @@ test(
             expect(opened.body.session.model).toMatchObject({ providerID: "custom-acp", id: "default" })
 
             const sessions = Context.get(server.context, Session.Service)
+            const route = "/api/experimental/acp/sessions/" + opened.body.session.id
+            const before = yield* request(route + "/history")
+            expect(before.status).toBe(200)
+            expect(before.body).toEqual({ supported: null, snapshot: null })
+            const synced = yield* request(route + "/history/sync", {
+              sessionId: "not-the-target",
+              cwd: other.path,
+              backendID: "other",
+              command: ["ignored"],
+            })
+            expect(synced.status).toBe(200)
+            expect(synced.body).toEqual({
+              supported: true,
+              snapshot: {
+                version: 1,
+                entries: [
+                  { type: "user", text: "prior" },
+                  { type: "assistant", text: "reply" },
+                ],
+              },
+              syncedAt: expect.any(Number),
+            })
+            expect((yield* request(route + "/history")).body).toEqual(synced.body)
+            yield* Effect.promise(() => Bun.write(logPath + ".invalid", "invalid capability"))
+            const malformed = yield* request(route + "/history/sync", {})
+            expect(malformed.status).toBe(503)
+            expect(malformed.body.message).toContain("capability")
+            expect((yield* request(route + "/history")).body).toEqual(synced.body)
+            yield* Effect.promise(() => fs.unlink(logPath + ".invalid"))
+            const empty = yield* request(`/api/session/${opened.body.session.id}/message`)
+            expect(empty.body.data).toEqual([])
             const promptRes = yield* request(`/api/session/${opened.body.session.id}/prompt`, {
               text: "hello config acp",
             })
@@ -511,9 +604,53 @@ test(
               .map((line) => (JSON.parse(line) as { method: string }).method)
             expect(methods).toEqual([
               "initialize", "session/list",
+              "initialize", "_session/read",
+              "initialize",
               "initialize", "session/load", "session/prompt",
               "initialize", "session/load", "session/prompt",
             ])
+            const reader = JSON.parse(logContent.trim().split("\n")[3])
+            expect(() => process.kill(reader.pid, 0)).toThrow(/ESRCH|No such process/i)
+            const detached = yield* request(route + "/unbind", {})
+            expect(detached.status).toBe(200)
+            expect(detached.body).toEqual({ sessionID: opened.body.session.id, detached: true })
+            const id = SessionSchema.ID.make(opened.body.session.id)
+            expect((yield* sessions.get(id)).metadata).toEqual({ acpDetached: true })
+            expect((yield* request(route + "/history")).status).toBe(400)
+            expect((yield* request(route + "/history/sync", {})).status).toBe(400)
+            expect((yield* request(route + "/unbind", {})).status).toBe(400)
+            expect(yield* Effect.promise(() => Bun.file(logPath).text())).toBe(logContent)
+            const local = yield* request(`/api/session/${id}/prompt`, { text: "ordinary ACP" })
+            expect(local.status).toBe(200)
+            yield* sessions.wait(id)
+            const after = yield* Effect.promise(() => Bun.file(logPath).text())
+            const calls = after
+              .slice(logContent.length)
+              .trim()
+              .split("\n")
+              .map((line) => JSON.parse(line))
+            expect(calls.map((call) => call.method)).toEqual(["initialize", "session/new", "session/prompt"])
+            expect(calls[2].params.sessionId).not.toBe("ext-target-1")
+            yield* sessions.remove(id)
+            expect((yield* request(route + "/history")).status).toBe(404)
+            expect((yield* request(route + "/history/sync", {})).status).toBe(404)
+            expect((yield* request(route + "/unbind", {})).status).toBe(404)
+            const reopened = yield* request("/api/experimental/acp/backends/custom-acp/sessions/open", {
+              sessionId: "ext-target-1",
+            })
+            expect(reopened.body.created).toBe(true)
+            expect(reopened.body.session.id).not.toBe(opened.body.session.id)
+            const unlisted = yield* request("/api/experimental/acp/backends/custom-acp/sessions/open", {
+              sessionId: "ext-other-project",
+            })
+            const rejected = yield* request(
+              "/api/experimental/acp/sessions/" + unlisted.body.session.id + "/history/sync",
+              {},
+            )
+            expect(rejected.status).toBe(503)
+            expect(rejected.body.message).toContain("scope unconfirmed")
+            const end = yield* Effect.promise(() => Bun.file(logPath).text())
+            expect(JSON.parse(end.slice(after.length)).method).toBe("initialize")
           }),
       )
     }),

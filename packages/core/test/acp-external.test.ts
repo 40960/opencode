@@ -435,6 +435,38 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
     }),
   )
 
+  it.live("unbind joins the active writer's teardown and a later prompt cannot resume its checkpoint", () =>
+    Effect.gen(function* () {
+      const { turn, controls, input, sessions, kv, mapping, reply, attempts, events } = yield* writerFixture
+      const closing = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      controls.close = async () => {
+        closing.resolve()
+        await release.promise
+      }
+      const writer = yield* turn.run(input).pipe(Effect.forkChild)
+      yield* Effect.promise(() => closing.promise)
+      const assistant = yield* reply
+      const unbind = yield* SessionAcpExternal.unbind(input.sessionID).pipe(Effect.forkChild({ startImmediately: true }))
+      try {
+        expect(yield* mapping).toEqual({ sessionId: "native-thread", cursor: assistant.id })
+        expect(yield* kv.get(input.target)).toBe(input.sessionID)
+        expect(unbind.pollUnsafe()).toBeUndefined()
+        expect(events).toEqual(["prompt 1", "closing 1"])
+      } finally {
+        release.resolve()
+      }
+      yield* Fiber.join(writer)
+      yield* Fiber.join(unbind)
+      expect(events).toEqual(["prompt 1", "closing 1", "closed 1"])
+      expect(yield* mapping).toBeUndefined()
+      expect(yield* kv.get(input.target)).toBeUndefined()
+      expect((yield* sessions.get(input.sessionID)).metadata).toEqual({ acpDetached: true })
+      yield* turn.run({ ...input, prior: [...input.current, assistant], current: [userMessage("local")] })
+      expect(attempts).toEqual(["native-thread", undefined])
+    }),
+  )
+
   it.live("rejects a busy second restore without dispatch and accepts the explicit resend after release", () =>
     Effect.gen(function* () {
       const { turn, kv, attempts, events, controls, input, mapping, reply } = yield* writerFixture
@@ -513,6 +545,8 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
           const next = { ...input, prior: [...input.current, assistant], current: [userMessage("continue")] }
           expect(child.exitCode).toBeNull()
           expect(child.signalCode).toBeNull()
+          const detach = yield* SessionAcpExternal.unbind(input.sessionID).pipe(Effect.flip)
+          expect(detach.message).toContain("unconfirmed")
           for (const runner of [turn, other]) {
             const blocked = yield* runner.run(next).pipe(Effect.flip, Effect.timeout("1 second"))
             expect(blocked.message).toContain("unconfirmed")

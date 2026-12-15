@@ -5,6 +5,7 @@ import { Provider } from "@opencode/schema/provider"
 import { and, eq } from "drizzle-orm"
 import { Effect, Exit, Option, Schema, Semaphore } from "effect"
 import { canonicalPath, listSessions, type ExternalSessionSummary } from "#acp-connection"
+import { Bus } from "../../bus.js"
 import { Database } from "../../database/database.js"
 import { Flag } from "../../flag.js"
 import { KV } from "../../kv.js"
@@ -13,13 +14,52 @@ import { Location } from "../../location.js"
 import { LocationServiceMap } from "../../location-service-map.js"
 import { Model } from "../../model.js"
 import { Session } from "../../session.js"
+import { SessionEvent } from "../event.js"
+import { SessionProjector } from "../projector.js"
 import { SessionSchema } from "../schema.js"
-import { AcpBackend } from "./backend.js"
-import { accountContextToken, ExternalBinding, externalBindingKey, externalTargetKey } from "./mapping.js"
+import { AcpBackend, type Peer } from "./backend.js"
+import {
+  accountContextToken,
+  ExternalBinding,
+  externalBindingKey,
+  externalTargetKey,
+  withoutExternalMetadata,
+} from "./mapping.js"
+import { readHistory } from "./reader.js"
+import { cachedHistory, replaceHistory, snapshotKey, snapshotScope } from "./snapshot.js"
 
 const LIST_TIMEOUT_MS = 15_000
 
 const targetLocks = new Map<string, { readonly semaphore: Semaphore.Semaphore; waiters: number }>()
+
+// A timed-out close releases the semaphore, not permission to start another
+// process or detach its owner. The fence outlives the individual runner.
+const unconfirmedExits = new Map<string, Promise<void> | undefined>()
+
+export function fenceExit(target: string, error: unknown, peer?: Peer) {
+  const reaped =
+    peer?.reaped ??
+    (error instanceof Error && "reaped" in error && error.reaped instanceof Promise ? error.reaped : undefined)
+  // Setup can fail before spawning. A failed close, however, always needs
+  // positive exit confirmation; peer.closed may only mean transport EOF.
+  if (!peer && !reaped) return
+  unconfirmedExits.set(target, reaped)
+  void reaped
+    ?.then(() => {
+      if (unconfirmedExits.get(target) === reaped) unconfirmedExits.delete(target)
+    })
+    .catch(() => {})
+}
+
+export const exitUnconfirmed = Effect.fnUntraced(function* (target: string) {
+  if (unconfirmedExits.has(target)) yield* Effect.promise(() => Promise.resolve())
+  return unconfirmedExits.has(target)
+})
+
+// A lazy open accepts arbitrary IDs. A successful _session/read returning {}
+// alone does not attest to the thread's directory. Keep recent observations
+// for list-before-open; an existing owner gets durable evidence immediately.
+const listed = new WeakMap<KV.Interface, Set<string>>()
 
 /**
  * Serializes in-process reads/writes for a single external ACP target key.
@@ -181,6 +221,46 @@ export const listExternalSessions = Effect.fn("SessionAcpExternal.listExternalSe
         message: cause instanceof Error ? cause.message : String(cause),
       }),
   })
+  const kv = yield* KV.Service
+  const targets = listed.get(kv) ?? new Set<string>()
+  listed.set(kv, targets)
+  const cwd = canonicalPath(location.directory)
+  const page = new Map<string, string>()
+  for (const item of result.sessions) {
+    if (!item.cwd || canonicalPath(item.cwd) !== cwd) continue
+    const target = externalTargetKey(backend.id, cwd, item.sessionId, account?.key, location.workspaceID)
+    page.set(target, item.sessionId)
+    targets.delete(target)
+    targets.add(target)
+    if (targets.size > 4096) targets.delete(targets.values().next().value!)
+  }
+  if (page.size > 0) {
+    const { db } = yield* Database.Service
+    // Check the reverse claim and forward binding in the same transaction as
+    // the write. A concurrent move, delete or unbind must not resurrect a row.
+    const confirm = Effect.gen(function* () {
+      for (const [target, sessionId] of page) {
+        const owner = yield* kv.get(target)
+        if (typeof owner !== "string") continue
+        const key = externalBindingKey(owner)
+        const decoded = Schema.decodeUnknownOption(ExternalBinding)(yield* kv.get(key))
+        if (Option.isNone(decoded)) continue
+        const binding = decoded.value
+        if (
+          !binding.listed &&
+          binding.backendID === backend.id &&
+          binding.providerID === backend.providerID &&
+          binding.cwd === cwd &&
+          binding.workspaceID === location.workspaceID &&
+          binding.accountKey === account?.key &&
+          binding.sessionId === sessionId
+        ) {
+          yield* kv.set(key, { ...binding, listed: true })
+        }
+      }
+    })
+    yield* db.transaction(() => confirm, { behavior: "immediate" }).pipe(Effect.orDie)
+  }
   return {
     ...result,
     accountContext: accountContextToken(backend.id, account?.key),
@@ -316,6 +396,7 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
             providerID: backend.providerID,
             sessionId,
             cwd,
+            ...(listed.get(kv)?.has(targetKey) ? { listed: true } : {}),
             ...(workspaceID ? { workspaceID } : {}),
             ...(account?.key ? { accountKey: account.key } : {}),
             ...(input.title?.trim() ? { title: input.title.trim() } : {}),
@@ -345,6 +426,169 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
           }
         }),
       )
+    }),
+  )
+})
+
+const boundSession = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+  const flags = yield* Effect.serviceOption(Flag.Service)
+  yield* requireEnabled(flags)
+  const sessions = yield* Session.Service
+  const kv = yield* KV.Service
+  const session = yield* sessions.get(sessionID)
+  const decoded = Schema.decodeUnknownOption(ExternalBinding)(yield* kv.get(externalBindingKey(sessionID)))
+  if (Option.isNone(decoded) || !decoded.value.sessionId.trim() || !decoded.value.cwd)
+    return yield* new InvalidSessionIdError({ message: "Session is not bound to an external ACP session" })
+  const binding = decoded.value
+  const target = externalTargetKey(
+    binding.backendID,
+    canonicalPath(binding.cwd),
+    binding.sessionId,
+    binding.accountKey,
+    binding.workspaceID,
+  )
+  return { session, binding, target, flags, kv }
+})
+
+const requireExit = Effect.fnUntraced(function* (target: string, backendID: string) {
+  if (yield* exitUnconfirmed(target))
+    return yield* new BackendUnavailableError({
+      backendID,
+      message: "Previous external ACP process exit is unconfirmed",
+    })
+})
+
+export const history = Effect.fn("SessionAcpExternal.history")(function* (sessionID: SessionSchema.ID, sync = false) {
+  const { binding, target, kv, flags } = yield* boundSession(sessionID)
+  const scope = snapshotScope(binding)
+  const location = yield* Location.Service
+  const backends = yield* AcpBackend.Service
+  const mismatch = new InvalidSessionIdError({ message: "External ACP session scope or ownership changed" })
+
+  const authorize = Effect.fnUntraced(function* () {
+    const current = yield* boundSession(sessionID)
+    if (
+      snapshotScope(current.binding) !== scope ||
+      canonicalPath(current.session.location.directory) !== binding.cwd ||
+      canonicalPath(location.directory) !== binding.cwd ||
+      current.session.location.workspaceID !== binding.workspaceID ||
+      location.workspaceID !== binding.workspaceID ||
+      (yield* kv.get(target)) !== sessionID
+    )
+      return yield* mismatch
+    const backend = yield* backends.getById(binding.backendID, flags)
+    if (!backend) return yield* new BackendNotFoundError({ backendID: binding.backendID })
+    if (backend.providerID !== binding.providerID) return yield* mismatch
+    const account = yield* backends.account(backend)
+    if (account?.unavailable || account?.key !== binding.accountKey)
+      return yield* new AccountContextMismatchError({
+        backendID: backend.id,
+        message: `Active ${backend.name} account changed since the session was attached`,
+      })
+    return { backend, account, listed: current.binding.listed }
+  })
+  const checked = authorize().pipe(
+    Effect.tapError((error) =>
+      error instanceof AccountContextMismatchError || error instanceof InvalidSessionIdError
+        ? kv.remove(snapshotKey(sessionID))
+        : Effect.void,
+    ),
+  )
+  if (!sync) {
+    yield* checked
+    return yield* cachedHistory(kv, sessionID, scope)
+  }
+  return yield* withTargetLock(
+    target,
+    Effect.gen(function* () {
+      yield* requireExit(target, binding.backendID)
+      const { backend, account } = yield* checked
+      const accountContext = accountContextToken(backend.id, account?.key)
+      const context = yield* Effect.context<Session.Service | KV.Service>()
+      const run = Effect.runPromiseWith(context)
+      // Cancellation must join teardown before releasing the target semaphore.
+      let task: ReturnType<typeof readHistory> | undefined
+      const replay = yield* Effect.tryPromise({
+        try: (signal) => {
+          task = readHistory({
+            backend,
+            binding,
+            account,
+            accountContext,
+            signal,
+            verify: async () => {
+              const current = await run(checked, { signal })
+              if (!current.listed)
+                throw new Error("ACP history scope unconfirmed; list sessions in this project first")
+            },
+          })
+          void task.catch((cause) => fenceExit(target, cause))
+          return task
+        },
+        catch: (cause) =>
+          new BackendUnavailableError({
+            backendID: backend.id,
+            message:
+              cause instanceof SyntaxError
+                ? "Malformed ACP history frame"
+                : cause instanceof Error
+                  ? cause.message
+                  : "ACP history read failed",
+          }),
+      }).pipe(
+        Effect.onInterrupt(() =>
+          Effect.gen(function* () {
+            yield* Effect.promise(async () => {
+              await task?.catch(() => {})
+            })
+            yield* checked.pipe(Effect.ignore)
+          }),
+        ),
+        Effect.timeoutOrElse({
+          duration: "30 seconds",
+          orElse: () =>
+            Effect.fail(new BackendUnavailableError({ backendID: backend.id, message: "ACP history read timed out" })),
+        }),
+        Effect.result,
+      )
+      yield* checked
+      const snapshot = yield* Effect.fromResult(replay)
+      const updated = yield* replaceHistory(kv, sessionID, scope, target, snapshot)
+      if (!updated) return yield* mismatch
+      return updated
+    }),
+  )
+})
+
+export const unbind = Effect.fn("SessionAcpExternal.unbind")(function* (sessionID: SessionSchema.ID) {
+  const { target, binding } = yield* boundSession(sessionID)
+  const bus = yield* Bus.Service
+  const { db } = yield* Database.Service
+  return yield* withTargetLock(
+    target,
+    Effect.gen(function* () {
+      yield* requireExit(target, binding.backendID)
+      const expected = (yield* Bus.latestSequence(db, sessionID)) + 1
+      const current = yield* boundSession(sessionID)
+      const conflict = new InvalidSessionIdError({ message: "External ACP session changed during detachment; retry" })
+      if (current.target !== target) return yield* conflict
+      const metadata = { ...withoutExternalMetadata(current.session.metadata), acpDetached: true }
+      yield* bus.publish(
+        SessionEvent.MetadataUpdated,
+        { sessionID, metadata },
+        {
+          commit: (sequence) =>
+            Effect.gen(function* () {
+              if (sequence !== expected) return yield* conflict
+              const row = Schema.decodeUnknownOption(ExternalBinding)(
+                yield* current.kv.get(externalBindingKey(sessionID)),
+              )
+              if (Option.isNone(row) || snapshotScope(row.value) !== snapshotScope(binding)) return yield* conflict
+              yield* SessionProjector.releaseAcpState(db, sessionID)
+            }),
+        },
+      )
+      return { sessionID, detached: true as const }
     }),
   )
 })
