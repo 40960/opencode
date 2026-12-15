@@ -25,6 +25,41 @@ const MAX_FILTERED_LIST_PAGES = 5
 
 export const supported = true
 
+// Transport EOF alone doesn't release a native writer. Only the child's close
+// event confirms that the process has exited and its stdio has closed.
+export async function shutdownProcess(
+  reaped: Promise<void>,
+  stop: (signal: "SIGTERM" | "SIGKILL") => void,
+  timeout = CLOSE_TIMEOUT_MS,
+) {
+  const wait = async (ms: number) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        reaped.then(() => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), ms)
+          timer.unref()
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  const grace = Math.min(250, Math.floor(timeout / 2))
+  stop("SIGTERM")
+  const exited = await wait(grace)
+  // A detached group can still contain descendants after its leader exits.
+  stop("SIGKILL")
+  if (!exited && !(await wait(timeout - grace))) {
+    // Keep the actual exit observation even when setup failed before returning a peer.
+    // connection.closed may already have resolved just from destroying the pipes.
+    throw Object.assign(new Error(`ACP agent shutdown timed out after ${timeout}ms; process exit was not confirmed`), {
+      reaped,
+    })
+  }
+}
+
 export function canonicalPath(directory: string) {
   const resolved = path.resolve(directory)
   try {
@@ -56,20 +91,23 @@ async function openProcess(
   child.once("exit", (code, signal) => exited.reject(new Error(`ACP agent exited (${code ?? signal})`)))
   // The child can exit while no request is outstanding.
   void exited.promise.catch(() => {})
-  const stop = () => {
+  const stop = (signal?: "SIGTERM" | "SIGKILL") => {
     child.stdin.destroy()
     child.stdout.destroy()
     if (!child.pid) return
     if (process.platform === "win32") {
       if (child.exitCode !== null || child.signalCode !== null) return
+      if (signal === "SIGKILL") {
+        child.kill("SIGKILL")
+        return
+      }
       execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
         if (error && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
       })
       return
     }
-    // The detached group can still contain descendants after its leader exits.
     try {
-      process.kill(-child.pid, "SIGKILL")
+      process.kill(-child.pid, signal ?? "SIGKILL")
     } catch (error) {
       // macOS can report EPERM for a group whose leader exited but has not yet been reaped.
       if (!(error instanceof Error && "code" in error && (error.code === "ESRCH" || error.code === "EPERM"))) throw error
@@ -84,28 +122,14 @@ async function openProcess(
     permissionDrained.clear()
   }
   let closing: Promise<void> | undefined
-  const close = () =>
-    (closing ??= (async () => {
-      clearTrackers()
-      stop()
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        await Promise.race([
-          reaped,
-          new Promise<void>((resolve) => {
-            timer = setTimeout(() => {
-              if (process.platform === "win32" && child.exitCode === null && child.signalCode === null) {
-                child.kill("SIGKILL")
-              }
-              resolve()
-            }, CLOSE_TIMEOUT_MS)
-            timer.unref()
-          }),
-        ])
-      } finally {
-        clearTimeout(timer)
-      }
-    })())
+  const close = () => {
+    clearTrackers()
+    return (closing ??= shutdownProcess(reaped, stop).catch((error) => {
+      // A failed kill must still terminate local RPC waits; this is NOT proof of exit.
+      exited.reject(error)
+      throw error
+    }))
+  }
   const stdout = new ReadableStream<Uint8Array>({
     start(controller) {
       child.stdout.on("data", (chunk: Buffer) => controller.enqueue(chunk))

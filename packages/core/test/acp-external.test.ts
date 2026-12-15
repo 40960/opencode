@@ -4,7 +4,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Model as ModelSchema } from "@opencode/schema/model"
 import { Provider as ProviderSchema } from "@opencode/schema/provider"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { DateTime, Effect, Exit, Fiber, Layer } from "effect"
+import { DateTime, Effect, Exit, Fiber, Layer, Option, Schema } from "effect"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { Agent } from "../src/agent.js"
@@ -27,15 +27,17 @@ import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { Provider } from "../src/provider.js"
 import { Session } from "../src/session.js"
 import { AcpBackend, type Peer } from "../src/session/acp/backend.js"
-import { canonicalPath, listSessions } from "../src/session/acp/connection.js"
+import { canonicalPath, listSessions, shutdownProcess } from "../src/session/acp/connection.js"
 import { SessionAcpExternal } from "../src/session/acp/external.js"
-import { externalBindingKey, externalTargetKey, mappingKey } from "../src/session/acp/mapping.js"
+import { checkpoint } from "../src/session/acp/history.js"
+import { externalBindingKey, externalTargetKey, Mapping, mappingKey } from "../src/session/acp/mapping.js"
 import { SessionAcpTurn } from "../src/session/acp/turn.js"
 import { SessionEvent } from "../src/session/event.js"
 import { SessionMessage } from "../src/session/message.js"
 import { SessionStore } from "../src/session/store.js"
 import { ShellSelect } from "../src/shell/select.js"
 import { Snapshot } from "../src/snapshot.js"
+import { Workspace } from "../src/workspace.js"
 import { tmpdirScoped } from "./fixture/tmpdir.js"
 import { testEffect } from "./lib/effect.js"
 
@@ -276,6 +278,556 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
       ]),
       [Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") }))],
     ),
+  )
+
+  const writerFixture = Effect.gen(function* () {
+    const cwd = (yield* tmpdirScoped()).path
+    const kv = yield* KV.Service
+    const sessions = yield* Session.Service
+    const store = yield* SessionStore.Service
+    const turn = yield* SessionAcpTurn.make
+    const attempts: Array<string | undefined> = []
+    const events: string[] = []
+    const controls = {
+      busy: false,
+      reply: "answer",
+      refusal: false,
+      close: async () => {},
+      setup: (_peer: Peer) => {},
+    }
+    const backend: AcpBackend.Descriptor = {
+      ...antigravityBackend,
+      connect: async (_command, _cwd, client, _signal, resume) => {
+        attempts.push(resume?.sessionId)
+        if (controls.busy) throw new Error("-32600 thread_active_writer")
+        const sessionId = resume?.sessionId ?? "ordinary"
+        const id = attempts.length
+        const closed = Promise.withResolvers<void>()
+        const peer: Peer = {
+          sessionId,
+          image: false,
+          mcpServers: [],
+          closed: closed.promise,
+          close: async () => {
+            events.push(`closing ${id}`)
+            await controls.close()
+            closed.resolve()
+            events.push(`closed ${id}`)
+          },
+          cancel: async () => {},
+          prompt: async (_blocks, written) => {
+            events.push(`prompt ${id}`)
+            written?.()
+            await client.sessionUpdate({
+              sessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: controls.reply } },
+            })
+            return { stopReason: controls.refusal ? "refusal" : "end_turn" }
+          },
+        }
+        controls.setup(peer)
+        return peer
+      },
+    }
+    const bind = Effect.fnUntraced(function* (descriptor = backend, accountKey?: string) {
+      const binding = {
+        backendID: descriptor.id,
+        providerID: descriptor.providerID,
+        sessionId: "native-thread",
+        cwd: canonicalPath(cwd),
+        ...(accountKey ? { accountKey } : {}),
+      }
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(cwd) },
+        metadata: { acpExternal: binding },
+      })
+      const target = externalTargetKey(binding.backendID, binding.cwd, binding.sessionId, accountKey)
+      yield* kv.set(externalBindingKey(session.id), binding)
+      yield* kv.set(target, session.id)
+      return {
+        sessionID: session.id,
+        backend: descriptor,
+        model: ModelSchema.Ref.make({ providerID: descriptor.providerID, id: model.id }),
+        account: accountKey ? { key: accountKey } : undefined,
+        cwd,
+        agent: Agent.ID.make("build"),
+        prior: [],
+        current: [userMessage("first")],
+        target,
+      }
+    })
+    const input = yield* bind()
+    const mapping = kv.get(mappingKey(input.sessionID, backend.id))
+    const reply = store.context(input.sessionID, "local").pipe(Effect.map((messages) => messages.at(-1)!))
+    return { turn, sessions, kv, attempts, events, controls, bind, input, mapping, reply }
+  })
+
+  it.live("hands off each external writer after checkpointing, but keeps an ordinary root warm on the same runner", () =>
+    Effect.gen(function* () {
+      const { turn, sessions, attempts, events, input, mapping, reply } = yield* writerFixture
+      yield* turn.run(input)
+      const prior = [...input.current, yield* reply]
+      const saved = Schema.decodeUnknownSync(Mapping)(yield* mapping)
+      expect(checkpoint(prior, input.backend.id, input.cwd, input.sessionID, saved)?.offset).toBe(2)
+      expect(saved.sessionId).toBe("native-thread")
+      expect(events).toEqual(["prompt 1", "closing 1", "closed 1"])
+      expect(turn.hasPeer(input.sessionID)).toBe(false)
+      yield* turn.run({ ...input, prior, current: [userMessage("second")] })
+      expect(attempts).toEqual(["native-thread", "native-thread"])
+      expect(events.slice(3)).toEqual(["prompt 2", "closing 2", "closed 2"])
+      expect(yield* mapping).toEqual({ sessionId: "native-thread", cursor: (yield* reply).id })
+
+      const ordinary = yield* sessions.create({ location: { directory: AbsolutePath.make(input.cwd) } })
+      const root = { ...input, sessionID: ordinary.id }
+      yield* turn.run(root)
+      const store = yield* SessionStore.Service
+      const first = (yield* store.context(ordinary.id, "local")).at(-1)!
+      yield* turn.run({ ...root, prior: [...root.current, first], current: [userMessage("follow-up")] })
+      expect(attempts).toEqual(["native-thread", "native-thread", undefined])
+      expect(events.slice(6)).toEqual(["prompt 3", "prompt 3"])
+      expect(turn.hasPeer(ordinary.id)).toBe(true)
+    }),
+  )
+
+  it.live("holds the external target through the committed terminal and blocked writer exit", () =>
+    Effect.gen(function* () {
+      const { turn, attempts, events, controls, input, mapping, reply } = yield* writerFixture
+      const closing = Promise.withResolvers<void>()
+      const exit = Promise.withResolvers<void>()
+      controls.close = async () => {
+        closing.resolve()
+        await exit.promise
+      }
+      const first = yield* turn.run(input).pipe(Effect.forkChild)
+      yield* Effect.promise(() => closing.promise)
+      const assistant = yield* reply
+      const saved = yield* mapping
+      let entered = false
+      const probe = yield* SessionAcpExternal.withTargetLock(
+        input.target,
+        Effect.sync(() => {
+          entered = true
+        }),
+      ).pipe(Effect.forkChild({ startImmediately: true }))
+      const next = yield* turn
+        .run({
+          ...input,
+          prior: [...input.current, assistant],
+          current: [userMessage("arrived during exit")],
+        })
+        .pipe(Effect.forkChild({ startImmediately: true }))
+      try {
+        expect(assistant).toMatchObject({ type: "assistant", finish: "stop" })
+        expect(saved).toEqual({ sessionId: "native-thread", cursor: assistant.id })
+        expect(first.pollUnsafe()).toBeUndefined()
+        expect(entered).toBe(false)
+        expect(attempts).toEqual(["native-thread"])
+      } finally {
+        exit.resolve()
+      }
+      yield* Fiber.join(first)
+      yield* Fiber.join(probe)
+      yield* Fiber.join(next)
+      expect(entered).toBe(true)
+      expect(attempts).toEqual(["native-thread", "native-thread"])
+      expect(events).toEqual(["prompt 1", "closing 1", "closed 1", "prompt 2", "closing 2", "closed 2"])
+    }),
+  )
+
+  it.live("rejects a busy second restore without dispatch and accepts the explicit resend after release", () =>
+    Effect.gen(function* () {
+      const { turn, kv, attempts, events, controls, input, mapping, reply } = yield* writerFixture
+      yield* turn.run(input)
+      const prior = [...input.current, yield* reply]
+      const draft = userMessage("keep this draft")
+      const saved = yield* mapping
+      const binding = yield* kv.get(externalBindingKey(input.sessionID))
+      controls.busy = true
+      const failure = yield* turn.run({ ...input, prior, current: [draft] }).pipe(Effect.flip)
+      expect(failure.message).toContain("thread_active_writer")
+      expect(attempts).toEqual(["native-thread", "native-thread"])
+      expect(events).toEqual(["prompt 1", "closing 1", "closed 1"])
+      expect(yield* mapping).toEqual(saved)
+      expect(yield* kv.get(externalBindingKey(input.sessionID))).toEqual(binding)
+      expect(yield* kv.get(input.target)).toBe(input.sessionID)
+      controls.busy = false
+      yield* turn.run({ ...input, prior: [...prior, draft, yield* reply], current: [userMessage("keep this draft")] })
+      expect(attempts).toEqual(["native-thread", "native-thread", "native-thread"])
+      expect(events.slice(3)).toEqual(["prompt 3", "closing 3", "closed 3"])
+    }),
+  )
+
+  it.live("never requests provider retry for a dispatched external quota failure", () =>
+    Effect.gen(function* () {
+      const { turn, controls, input, events } = yield* writerFixture
+      controls.reply = "⚠ quota reached."
+      const failure = yield* turn
+        .run({
+          ...input,
+          retryAttempt: 1,
+          retryProviderFailure: () => Effect.die("external input must not be retried"),
+        })
+        .pipe(Effect.flip)
+      expect(failure.message).toContain("quota reached")
+      expect(events).toEqual(["prompt 1", "closing 1", "closed 1"])
+    }),
+  )
+
+  it.live("fences a still-live child after shutdown timeout across runners until actual reap", () =>
+    Effect.gen(function* () {
+      const { turn, controls, input, attempts, events, mapping, reply } = yield* writerFixture
+      const other = yield* SessionAcpTurn.make
+      const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { cwd: input.cwd })
+      const reaped = child.exited.then(() => {})
+      const reap = Effect.promise(async () => {
+        if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+        await reaped
+      })
+      yield* Effect.addFinalizer(() => reap)
+      const signals: string[] = []
+      // Simulate a process group that the parent cannot signal. Only the test can reap it.
+      controls.close = () => shutdownProcess(reaped, (signal) => signals.push(signal), 10)
+      const failure = yield* turn.run(input).pipe(Effect.flip)
+      expect(failure.message).toContain("writer handoff failed")
+      expect(failure.message).toContain("shutdown timed out")
+      expect(signals).toEqual(["SIGTERM", "SIGKILL"])
+      expect(events).toEqual(["prompt 1", "closing 1"])
+      expect(turn.hasPeer(input.sessionID)).toBe(false)
+      const assistant = yield* reply
+      expect(assistant).toMatchObject({ finish: "stop" })
+      expect(yield* mapping).toEqual({ sessionId: "native-thread", cursor: assistant.id })
+
+      controls.close = async () => {}
+      const next = { ...input, prior: [...input.current, assistant], current: [userMessage("continue")] }
+      expect(child.exitCode).toBeNull()
+      expect(child.signalCode).toBeNull()
+      for (const runner of [turn, other]) {
+        const blocked = yield* runner.run(next).pipe(Effect.flip, Effect.timeout("1 second"))
+        expect(blocked.message).toContain("unconfirmed")
+      }
+      expect(attempts).toEqual(["native-thread"])
+      expect(events).toEqual(["prompt 1", "closing 1"])
+      expect(yield* mapping).toEqual({ sessionId: "native-thread", cursor: assistant.id })
+      yield* reap
+      yield* turn.run(next)
+      expect(attempts).toEqual(["native-thread", "native-thread"])
+      expect(events.slice(2)).toEqual(["prompt 2", "closing 2", "closed 2"])
+    }),
+  )
+
+  it.live("interrupts stuck compaction without waiting for prompt or cancel and fences the unreaped writer", () =>
+    Effect.gen(function* () {
+      const { turn, controls, input, attempts, events } = yield* writerFixture
+      const sent = Promise.withResolvers<void>()
+      const stuck = Promise.withResolvers<{ stopReason: "cancelled" }>()
+      const reaped = Promise.withResolvers<void>()
+      controls.setup = (peer) => {
+        Object.assign(peer, {
+          prompt: () => {
+            sent.resolve()
+            return stuck.promise
+          },
+          cancel: () => {
+            events.push("cancel")
+            return stuck.promise.then(() => {})
+          },
+        } satisfies Partial<Peer>)
+      }
+      controls.close = () => shutdownProcess(reaped.promise, () => {}, 10)
+      const fiber = yield* turn.compact({ ...input, reason: "auto", history: input.current }).pipe(Effect.forkChild)
+      yield* Effect.promise(() => sent.promise)
+      fiber.interruptUnsafe()
+      try {
+        const exit = yield* Fiber.await(fiber).pipe(Effect.timeoutOption("1 second"))
+        expect(Option.isSome(exit) && Exit.hasInterrupts(exit.value)).toBe(true)
+        expect(events).toEqual(["cancel", "closing 1"])
+        controls.setup = () => {}
+        controls.close = async () => {}
+        const failure = yield* turn.run(input).pipe(Effect.flip, Effect.timeout("1 second"))
+        expect(failure.message).toContain("unconfirmed")
+        expect(attempts).toEqual(["native-thread"])
+        reaped.resolve()
+        yield* turn.run(input)
+        expect(attempts).toEqual(["native-thread", "native-thread"])
+        expect(events.slice(2)).toEqual(["prompt 2", "closing 2", "closed 2"])
+      } finally {
+        reaped.resolve()
+        stuck.resolve({ stopReason: "cancelled" })
+      }
+    }),
+  )
+
+  it.live("fences failed restore cleanup before a peer is returned without blocking a different account", () =>
+    Effect.gen(function* () {
+      const { turn, bind, input, attempts, events } = yield* writerFixture
+      const reaped = Promise.withResolvers<void>()
+      const backend: AcpBackend.Descriptor = {
+        ...input.backend,
+        connect: async () => {
+          await shutdownProcess(reaped.promise, () => {}, 10)
+          throw new Error("unexpected clean shutdown")
+        },
+      }
+      try {
+        const failed = yield* turn.run({ ...input, backend }).pipe(Effect.flip)
+        expect(failed.message).toContain("shutdown timed out")
+        const blocked = yield* turn.run(input).pipe(Effect.flip)
+        expect(blocked.message).toContain("unconfirmed")
+        expect(attempts).toHaveLength(0)
+        yield* turn.run(yield* bind(input.backend, "separate-account"))
+        expect(events).toEqual(["prompt 1", "closing 1", "closed 1"])
+      } finally {
+        reaped.resolve()
+      }
+      yield* turn.run(input)
+      expect(events.slice(3)).toEqual(["prompt 2", "closing 2", "closed 2"])
+    }),
+  )
+
+  it.live("recovers after a synchronous throw from peer.close without retrying the poisoned peer", () =>
+    Effect.gen(function* () {
+      const { turn, input, controls, attempts, events } = yield* writerFixture
+      controls.setup = (peer) => {
+        peer.close = () => {
+          events.push("throw")
+          throw new Error("synchronous close failure")
+        }
+      }
+      const failure = yield* turn.run(input).pipe(Effect.flip)
+      controls.setup = () => {}
+      yield* turn.run({ ...input, current: [userMessage("try again")] })
+      expect(failure.message).toContain("writer handoff failed")
+      expect(failure.message).toContain("synchronous close failure")
+      expect(attempts).toEqual(["native-thread", "native-thread"])
+      expect(events).toEqual(["prompt 1", "throw", "prompt 2", "closing 2", "closed 2"])
+    }),
+  )
+
+  for (const boundary of ["workspace", "directory"] as const) {
+    it.live(`isolates refusal invalidation by ${boundary} for identical peer IDs on one runner`, () =>
+      Effect.gen(function* () {
+        const { turn, input, sessions, attempts, controls, kv } = yield* writerFixture
+        const store = yield* SessionStore.Service
+        const cwd = boundary === "directory" ? (yield* tmpdirScoped()).path : input.cwd
+        const a = yield* sessions.create({
+          location: { directory: AbsolutePath.make(input.cwd), workspaceID: Workspace.ID.make("wrk_a") },
+        })
+        const b = yield* sessions.create({
+          location: {
+            directory: AbsolutePath.make(cwd),
+            workspaceID: Workspace.ID.make(boundary === "workspace" ? "wrk_b" : "wrk_a"),
+          },
+        })
+        const healthy = { ...input, sessionID: b.id, cwd }
+        yield* turn.run(healthy)
+        const prior = [...input.current, (yield* store.context(b.id, "local")).at(-1)!]
+        const key = mappingKey(b.id, input.backend.id)
+        const saved = Schema.decodeUnknownSync(Mapping)(yield* kv.get(key))
+        expect(checkpoint(prior, input.backend.id, cwd, b.id, saved)?.offset).toBe(2)
+        controls.refusal = true
+        const failure = yield* turn.run({ ...input, sessionID: a.id }).pipe(Effect.flip)
+        expect(failure.message).toContain("refused")
+        controls.refusal = false
+        yield* turn.run({ ...healthy, prior, current: [userMessage("continue healthy session")] })
+        expect(attempts).toHaveLength(2)
+        expect(yield* kv.get(key)).toMatchObject({ sessionId: "ordinary" })
+      }),
+    )
+  }
+
+  for (const timing of ["Step.Ended", "after close"] as const) {
+    it.live(`holds the target until a delayed P1 refusal projection finishes (${timing})`, () =>
+      Effect.gen(function* () {
+        const { turn, input, controls, attempts, events, reply } = yield* writerFixture
+        const bus = yield* Bus.Service
+        const first = Promise.withResolvers<{ stopReason: "refusal" }>()
+        const closing = Promise.withResolvers<void>()
+        const projecting = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        const unlisten = yield* bus.listen((event) => {
+          if (timing === "Step.Ended" && event.type === SessionEvent.Step.Ended.type)
+            first.resolve({ stopReason: "refusal" })
+          return Effect.void
+        })
+        yield* Effect.addFinalizer(() => unlisten)
+        const unproject = yield* bus.project(SessionEvent.Step.Failed, (event) => {
+          if (event.data.sessionID !== input.sessionID || !event.data.native?.acpLateRefusal) return Effect.void
+          projecting.resolve()
+          return Effect.promise(() => release.promise)
+        })
+        yield* Effect.addFinalizer(() => unproject)
+        controls.setup = (peer) => {
+          Object.assign(peer, {
+            prompt: (_blocks, written) => {
+              events.push("P1")
+              written?.()
+              return first.promise
+            },
+            steer: async (_blocks, written) => {
+              events.push("P2")
+              written?.()
+              return { stopReason: "end_turn" }
+            },
+          } satisfies Partial<Peer>)
+        }
+        controls.close = async () => {
+          closing.resolve()
+        }
+        const original = yield* turn
+          .run({ ...input, steer: () => Effect.succeed([userMessage("steer")]) })
+          .pipe(Effect.forkChild)
+        yield* Effect.promise(() => closing.promise)
+        if (timing === "after close") {
+          yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+          first.resolve({ stopReason: "refusal" })
+        }
+        yield* Effect.promise(() => projecting.promise)
+        controls.setup = () => {}
+        // Probe the semaphore directly too: the stalled SQLite transaction alone could block a second run.
+        let admitted = false
+        const probe = yield* SessionAcpExternal.withTargetLock(
+          input.target,
+          Effect.sync(() => {
+            admitted = true
+          }),
+        ).pipe(Effect.forkChild({ startImmediately: true }))
+        const next = yield* turn
+          .run({ ...input, current: [userMessage("next turn")] })
+          .pipe(Effect.forkChild({ startImmediately: true }))
+        try {
+          yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+          expect(events).toEqual(["P1", "P2", "closing 1", "closed 1"])
+          expect(admitted).toBe(false)
+          expect(original.pollUnsafe()).toBeUndefined()
+          expect(attempts).toEqual(["native-thread"])
+        } finally {
+          release.resolve()
+        }
+        yield* Fiber.join(original)
+        yield* Fiber.join(probe)
+        yield* Fiber.join(next)
+        expect(admitted).toBe(true)
+        expect(attempts).toEqual(["native-thread", "native-thread"])
+        const store = yield* SessionStore.Service
+        const assistants = (yield* store.context(input.sessionID, "local")).filter((m) => m.type === "assistant")
+        expect(assistants[0]?.finish).toBe("content-filter")
+        expect(yield* reply).toMatchObject({ finish: "stop" })
+      }),
+    )
+  }
+
+  it.live("confirms a delayed exit after escalation rather than treating a kill request as exit", () =>
+    Effect.gen(function* () {
+      const { turn, controls, input, events } = yield* writerFixture
+      const reaped = Promise.withResolvers<void>()
+      const killed = Promise.withResolvers<void>()
+      controls.close = () =>
+        shutdownProcess(reaped.promise, (signal) => {
+          if (signal === "SIGKILL") killed.resolve()
+        })
+      const first = yield* turn.run(input).pipe(Effect.forkChild)
+      yield* Effect.promise(() => killed.promise)
+      try {
+        expect(first.pollUnsafe()).toBeUndefined()
+        expect(events).toEqual(["prompt 1", "closing 1"])
+      } finally {
+        reaped.resolve()
+      }
+      yield* Fiber.join(first)
+      expect(events).toEqual(["prompt 1", "closing 1", "closed 1"])
+    }),
+  )
+
+  it.live("keeps the external writer through permission drain and mid-turn steering", () =>
+    Effect.gen(function* () {
+      const { turn, controls, input, attempts, events } = yield* writerFixture
+      const started = Promise.withResolvers<void>()
+      const first = Promise.withResolvers<{ stopReason: "end_turn" }>()
+      let pending = true
+      let drain: (() => void) | undefined
+      controls.setup = (peer) => {
+        Object.assign(peer, {
+          permissionPending: () => pending,
+          onPermissionDrained: (listener: () => void) => {
+            drain = listener
+            return () => {
+              drain = undefined
+            }
+          },
+          prompt: (_blocks, written) => {
+            events.push("prompt")
+            written?.()
+            started.resolve()
+            return first.promise
+          },
+          steer: async (_blocks, written) => {
+            events.push("steer")
+            written?.()
+            first.resolve({ stopReason: "end_turn" })
+            return { stopReason: "end_turn" }
+          },
+        } satisfies Partial<Peer>)
+      }
+      const fiber = yield* turn
+        .run({ ...input, steer: () => Effect.succeed([userMessage("redirect")]) })
+        .pipe(Effect.forkChild)
+      yield* Effect.promise(() => started.promise)
+      expect(events).toEqual(["prompt"])
+      expect(turn.hasPeer(input.sessionID)).toBe(true)
+      pending = false
+      drain!()
+      yield* Fiber.join(fiber)
+      expect(attempts).toEqual(["native-thread"])
+      expect(events).toEqual(["prompt", "steer", "closing 1", "closed 1"])
+    }),
+  )
+
+  it.live("hands off after cancellation without replaying an uncertain dispatch", () =>
+    Effect.gen(function* () {
+      const { turn, input, controls, attempts, events, reply } = yield* writerFixture
+      const sent = Promise.withResolvers<void>()
+      const response = Promise.withResolvers<{ stopReason: "cancelled" }>()
+      controls.setup = (peer) => {
+        Object.assign(peer, {
+          prompt: (_blocks, written) => {
+            events.push("sent")
+            written?.()
+            sent.resolve()
+            return response.promise
+          },
+          cancel: async () => {
+            events.push("cancel")
+            response.resolve({ stopReason: "cancelled" })
+          },
+        } satisfies Partial<Peer>)
+      }
+      const fiber = yield* turn.run({ ...input, interruption: () => "user" }).pipe(Effect.forkChild)
+      yield* Effect.promise(() => sent.promise)
+      yield* Fiber.interrupt(fiber)
+      expect(events).toEqual(["sent", "cancel", "closing 1", "closed 1"])
+      expect(yield* reply).toMatchObject({ error: { type: "aborted" } })
+      controls.setup = () => {}
+      yield* turn.run({ ...input, current: [userMessage("new request")] })
+      expect(attempts).toEqual(["native-thread", "native-thread"])
+      expect(events.slice(4)).toEqual(["prompt 2", "closing 2", "closed 2"])
+    }),
+  )
+
+  it.live("a refusal retires the writer without blacklisting an external ID across providers or accounts", () =>
+    Effect.gen(function* () {
+      const { turn, controls, input, bind, attempts, mapping } = yield* writerFixture
+      controls.refusal = true
+      const failure = yield* turn.run(input).pipe(Effect.flip)
+      expect(failure.message).toContain("refused")
+      expect(turn.hasPeer(input.sessionID)).toBe(false)
+      expect(yield* mapping).toEqual({ sessionId: "", cursor: "" })
+      controls.refusal = false
+      yield* turn.run(yield* bind(input.backend, "another-account"))
+      yield* turn.run(yield* bind({ ...input.backend, id: "other", providerID: ProviderSchema.ID.make("other") }))
+      yield* turn.run({ ...input, current: [userMessage("new explicit request")] })
+      expect(attempts).toEqual(Array(4).fill("native-thread"))
+      expect(yield* mapping).toMatchObject({ sessionId: "native-thread" })
+    }),
   )
 
   it.live("lazily binds without spawning ACP, reopens idempotently, and strictly resumes without session/new fallback", () =>
