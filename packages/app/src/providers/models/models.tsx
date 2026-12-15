@@ -161,6 +161,19 @@ const createModelsController = (directory: Accessor<string | undefined>) => {
   const recent = createMemo(() => uniqueModels(models.recent().map(standard)))
   const favorite = createMemo(() => uniqueModels(models.favorite().map(standard)))
 
+  // A recent entry alone must not opt a new conversation into a local ACP process.
+  const fallback = createMemo(() => {
+    for (const key of recent()) {
+      const model = find(key)
+
+      if (model && !model.acp) return key
+    }
+
+    const model = available().find((item) => !item.acp)
+
+    return model && { providerID: model.provider.id, modelID: model.id }
+  })
+
   const speed = {
     /** The speed the model runs at; none is its standard speed. */
     of: (key: ModelKey) => (isSpeed(key) ? find(key)?.speed?.id : undefined),
@@ -291,6 +304,7 @@ const createModelsController = (directory: Accessor<string | undefined>) => {
     list,
     /** The models offered as entries: every model but the ones that are another model's speed. */
     listed,
+    fallback,
     find,
     standard,
     speed,

@@ -343,7 +343,7 @@ test("composer fallback excludes inherited ACP models but keeps explicit selecti
   f.set("providers", [{ id: "antigravity", name: "Antigravity", package: "", activation: "enabled" }])
   f.set(
     "models",
-    f.state.models.slice(0, 1).map((model) => ({ ...model, providerID: "antigravity" })),
+    f.state.models.slice(0, 1).map((model) => ({ ...model, providerID: "antigravity", acp: true })),
   )
   const { composer } = f.mount(true)
 
@@ -372,6 +372,71 @@ test("composer fallback excludes inherited ACP models but keeps explicit selecti
       .map((model) => ({ ...model, providerID: "antigravity", package: "@ai-sdk/test" })),
   )
   expect(override.mount(true).composer?.current()?.id).toBe("a")
+})
+
+test("legacy Antigravity inherits ACP unless the server explicitly disables the route", () => {
+  const f = fixture()
+  f.set("route", "id", undefined)
+  f.set("providers", [{ id: "antigravity", name: "Antigravity", package: "", activation: "enabled" }])
+  const legacy = { ...f.state.models[0], providerID: "antigravity" }
+  f.set("models", [legacy])
+  const { composer } = f.mount(true)
+
+  if (!composer) throw new Error("missing draft composer")
+  expect(composer.current()).toBeUndefined()
+  f.set("models", [{ ...legacy, acp: false }])
+  expect(composer.current()?.id).toBe("a")
+})
+
+test("implicit choices skip custom ACP routes even in recents, but keep native models on the same provider", () => {
+  const f = fixture()
+  f.set("route", "id", undefined)
+  f.set("providers", (providers) => [{ id: "local", name: "Local", package: "", activation: "enabled" }, ...providers])
+  const acp = { ...f.state.models[0], providerID: "local", package: "", acp: true }
+  const native = { ...f.state.models[1], providerID: "local", package: "@ai-sdk/test" }
+  const ordinary = f.state.models[2]
+  f.set("models", [acp, ordinary])
+  f.setPreferences("recent", [{ providerID: "local", modelID: "a" }])
+  const { composer, local } = f.mount(true)
+
+  if (!composer) throw new Error("missing draft composer")
+  expect(composer.key()).toEqual(key("c"))
+  expect(local.model.key()).toEqual(key("c"))
+  f.set("models", [acp, native, ordinary])
+  expect(composer.key()).toEqual({ providerID: "local", modelID: "b" })
+  f.set("models", [acp])
+  expect(composer.current()).toBeUndefined()
+  expect(local.model.current()).toBeUndefined()
+  composer.set({ providerID: "local", modelID: "a" })
+  expect(composer.current()?.id).toBe("a")
+  f.set("models", [acp, ordinary])
+  expect(composer.current()?.id).toBe("a")
+  composer.set(undefined)
+  expect(composer.key()).toEqual(key("c"))
+})
+
+test("configured ACP choices win over native fallback while unrelated empty packages remain eligible", () => {
+  const f = fixture({ config: "local/a" })
+  f.set("route", "id", undefined)
+  f.set("providers", [
+    { id: "local", name: "Local", package: "", activation: "enabled" },
+    { id: "provider", name: "Other", package: "", activation: "enabled" },
+  ])
+  const acp = { ...f.state.models[0], providerID: "local", acp: true }
+  f.set("models", [acp, f.state.models[1]])
+  const { composer } = f.mount(true)
+
+  if (!composer) throw new Error("missing draft composer")
+  expect(composer.current()?.id).toBe("a")
+  f.set("config", undefined)
+  expect(composer.key()).toEqual(key("b"))
+})
+
+test("a session's explicit ACP choice survives a native fallback", () => {
+  const f = fixture({ session: durable("a") })
+  f.set("providers", 0, "package", "")
+  f.set("models", (models) => [{ ...models[0], acp: true }, models[1]])
+  expect(f.mount().local.model.current()?.id).toBe("a")
 })
 
 test("a draft speed switch uses the target's legacy variant instead of its sibling's", () => {

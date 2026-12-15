@@ -153,6 +153,8 @@ export const Info = Schema.Struct({
   name: Schema.String,
   compatibility: Compatibility.pipe(optional),
   package: Provider.Package.pipe(optional),
+  /** Whether the server routes this model through a local ACP backend. Omitted for native packages and older servers. */
+  acp: Schema.Boolean.pipe(optional),
   ...Overlays,
   capabilities: Capabilities,
   variants: Schema.Array(Variant),

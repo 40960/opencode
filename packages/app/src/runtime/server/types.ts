@@ -46,6 +46,7 @@ export type Agent = {
 type Model = {
   id: string
   providerID: string
+  acp?: boolean
   api: {
     id: string
     url: string

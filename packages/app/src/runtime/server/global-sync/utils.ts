@@ -67,6 +67,9 @@ export function normalizeProviderList(
     })
   }
 
+  // Older servers only identified the built-in ACP route by its empty provider package.
+  const legacyAntigravity = providers.find((provider) => provider.id === "antigravity")?.package === ""
+
   for (const model of models ?? []) {
     const provider = all.get(model.providerID)
 
@@ -75,6 +78,7 @@ export function normalizeProviderList(
     provider.models[model.id] = {
       id: model.id,
       providerID: model.providerID,
+      acp: model.acp ?? (model.providerID === "antigravity" && legacyAntigravity && !model.package),
       api: {
         id: model.modelID,
         url: "",

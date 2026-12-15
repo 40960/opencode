@@ -52,8 +52,11 @@ test("routes and prompts a config-driven local ACP provider through real Instanc
                       },
                       models: {
                         beta: { name: "Beta Model" },
+                        native: { package: "aisdk:@ai-sdk/openai-compatible" },
                       },
                     },
+                    ordinary: { package: "", models: { plain: {} } },
+                    antigravity: { package: "aisdk:@ai-sdk/openai-compatible", models: { api: {} } },
                   },
                 },
                 null,
@@ -106,8 +109,19 @@ test("routes and prompts a config-driven local ACP provider through real Instanc
             ),
             Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 40 }),
           )
-          expect(models.some((m) => m.providerID === "my-local-acp" && m.id === "default")).toBe(true)
-          expect(models.some((m) => m.providerID === "my-multi-acp" && m.id === "beta")).toBe(true)
+          expect(models.find((m) => m.providerID === "my-local-acp" && m.id === "default")?.acp).toBe(true)
+          expect(models.find((m) => m.providerID === "my-multi-acp" && m.id === "beta")?.acp).toBe(true)
+          const native = models.find((m) => m.providerID === "my-multi-acp" && m.id === "native")
+          expect(native?.package).toBeTruthy()
+          expect(native?.acp).toBeUndefined()
+          const ordinary = models.find((m) => m.providerID === "ordinary" && m.id === "plain")
+          expect(ordinary?.package).toBe("")
+          expect(ordinary?.acp).toBe(false)
+          const api = models.find((m) => m.providerID === "antigravity" && m.id === "api")
+          expect(api?.package).toBeTruthy()
+          expect(api?.acp).toBeUndefined()
+          expect(JSON.stringify(models)).not.toContain("CUSTOM_ACP_SENTINEL")
+          expect(JSON.stringify(models)).not.toContain("acp-config-agent.ts")
 
           const session = yield* call<{ id: string }>("/api/session", {
             location: { directory: tmp.path },

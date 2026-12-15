@@ -1,6 +1,7 @@
 import fs from "node:fs/promises"
 import path from "node:path"
 import { expect } from "bun:test"
+import { Flag } from "@opencode/core/flag"
 import { Effect } from "effect"
 import { tmpdir } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
@@ -56,6 +57,35 @@ it.live("lists configured models filtered by type", () =>
     expect(bothBody["data"].some((model) => isRecord(model) && model["id"] === "chat")).toBeTrue()
   }),
 )
+
+for (const enabled of [false, true]) {
+  it.live(`marks empty-package Antigravity models with the resolved ACP flag (${enabled})`, () =>
+    Effect.gen(function* () {
+      const tmp = yield* Effect.acquireDisposable(Effect.promise(() => tmpdir("opencode-model-acp-")))
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(tmp.path, "opencode.json"),
+          JSON.stringify({ providers: { antigravity: { package: "", models: { chat: {} } } } }),
+        ),
+      )
+      const server = yield* serveRoutes({
+        database: { path: ":memory:" },
+        config: { directory: tmp.path, claude: false },
+        fs: { filewatcher: false },
+        models: { fetch: false },
+      }).pipe(Effect.provideService(Flag.Overrides, enabled ? "antigravity" : "-antigravity"))
+      yield* server.pluginsLoaded(tmp.path)
+      const url = new URL("/api/model", "http://opencode.local")
+      url.searchParams.set("location[directory]", tmp.path)
+      const response = yield* Effect.promise(() => server.fetch(url))
+      expect(response.status).toBe(200)
+      const body = yield* Effect.promise(() => response.json())
+      expect(body.data).toContainEqual(
+        expect.objectContaining({ providerID: "antigravity", id: "chat", package: "", acp: enabled }),
+      )
+    }),
+  )
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
