@@ -1,5 +1,6 @@
 export * as SessionRunner from "./index.js"
 
+import type { TargetLease } from "../acp/external.js"
 import type { FileSystem } from "../../filesystem.js"
 import type { AIError } from "@opencode/ai/effect"
 import { Context, Data, Effect } from "effect"
@@ -50,11 +51,19 @@ export const ExecutionIdle = Bus.ephemeral({
   schema: { sessionID: SessionSchema.ID },
 })
 
+/** Shared by every drain in a coordinator busy period, through terminal commit. */
+export type Execution = {
+  readonly startedSeq: number
+  readonly external?: boolean
+  lease?: TargetLease
+}
+
 /** Runs one local continuation from already-recorded Session history. */
 export interface Interface {
   /** Drains eligible durable work, returning transient state when execution must continue at a new Location. */
   readonly drain: (input: {
     readonly sessionID: SessionSchema.ID
+    readonly execution?: Execution
     /** Where this drain picks up; defaults to unforced fresh work. */
     readonly at?: Position
     /** "steer" settles the active intent without promoting queued next-turn work. */

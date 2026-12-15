@@ -107,6 +107,7 @@ export async function readHistory(options: {
   readonly account?: AcpBackend.Account
   readonly accountContext: string
   readonly verify: () => Promise<void>
+  readonly onSpawn?: (pid: number) => Promise<void>
   readonly signal: AbortSignal
 }): Promise<AcpHistorySnapshot | null> {
   const { backend, binding, account, accountContext, signal } = options
@@ -117,6 +118,9 @@ export async function readHistory(options: {
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n")
   }
   const failed = Promise.withResolvers<never>()
+  // Exit or cancellation can precede the asynchronous child identity write.
+  // Join that write before teardown, then observe this failure in the RPC race.
+  void failed.promise.catch(() => {})
   const interrupt = () => failed.reject(signal.reason)
   signal.addEventListener("abort", interrupt, { once: true })
   child.stdin.on("error", failed.reject)
@@ -199,6 +203,7 @@ export async function readHistory(options: {
   }
   try {
     void consume().catch(failed.reject)
+    if (child.pid && options.onSpawn) await options.onSpawn(child.pid)
     send(1, "initialize", { protocolVersion: 1, clientCapabilities: {} })
     if (await Promise.race([initialized.promise, failed.promise])) {
       await Promise.race([failed.promise, options.verify()])

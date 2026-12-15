@@ -1,12 +1,18 @@
 export * as SessionExecution from "./execution.js"
 
-import { Cause, Context, Effect, Exit, Layer } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option, Schema } from "effect"
 import { Bus } from "../bus.js"
 import { CodeModeJob } from "../codemode/job.js"
 import { Database } from "../database/database.js"
+import { KV } from "../kv.js"
+import { KeyedMutex } from "../effect/keyed-mutex.js"
 import { Job } from "../job.js"
 import { Instance } from "../instance/service.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
+import { acquireTargetLease, type TargetLease, writerTarget } from "./acp/external.js"
+import { ExternalBinding, externalBindingKey } from "./acp/mapping.js"
+import type { SessionMessage } from "./message.js"
+import { AcpLeaseBusy, PromptConflictError } from "./error.js"
 import { SessionEvent } from "./event.js"
 import { SessionInbox } from "./inbox.js"
 import { SubagentReport } from "./execution/subagent-report.js"
@@ -17,7 +23,21 @@ import { SessionStore } from "./store.js"
 import { SessionSynthetic } from "./synthetic.js"
 import { toSessionError } from "./to-session-error.js"
 
+type PromptTarget = ReturnType<typeof writerTarget> & { check: () => Effect.Effect<void, PromptConflictError> }
+
 export interface Interface {
+  /** Snapshot the route before prompt hooks can yield to a detach or rebind. */
+  readonly promptTarget?: (
+    session: SessionSchema.Info,
+    messageID: SessionMessage.ID,
+  ) => Effect.Effect<PromptTarget | undefined, PromptConflictError>
+  /** Reserve an external target before publishing a prompt that wakes execution. */
+  readonly withPromptLease?: <A, E>(
+    session: SessionSchema.Info,
+    messageID: SessionMessage.ID,
+    expected: PromptTarget | undefined,
+    admit: Effect.Effect<A, E>,
+  ) => Effect.Effect<A, E | PromptConflictError>
   /** Snapshots active execution owned by this process. */
   readonly active: Effect.Effect<ReadonlySet<SessionSchema.ID>>
   /** Checks process-local ownership, including interruption cleanup and terminal settlement. */
@@ -66,6 +86,10 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const store = yield* SessionStore.Service
+    const kv = yield* KV.Service
+    const locks = KeyedMutex.makeUnsafe<SessionSchema.ID>()
+    const pending = new Map<SessionSchema.ID, TargetLease>()
+    yield* Effect.addFinalizer(() => Effect.forEach(pending.values(), (lease) => lease.release, { discard: true }))
     const instances = yield* Instance.Service
     const bus = yield* Bus.Service
     const jobs = yield* Job.Service
@@ -83,14 +107,6 @@ export const layer = Layer.effect(
         ),
         Effect.asVoid,
       )
-    // Write-ahead claim: starting records the durable intent that a turn is in flight, in the same
-    // transaction as the started event. Terminals release it — except shutdown interruption, which
-    // preserves the claim so the next server start resumes the turn. A claim that survives with no
-    // terminal is the signature of a process that died without teardown (crash, SIGKILL, eviction);
-    // recovery is a property of the database, never of a shutdown hook that may not run.
-    const claimOnCommit = (sessionID: SessionSchema.ID) => ({
-      commit: () => store.claim(sessionID),
-    })
     // The report coordinator is built first so the run coordinator's hooks can use it, while its
     // wake and draining dependencies bind late to the coordinator the hooks belong to.
     const holder: {
@@ -122,7 +138,11 @@ export const layer = Layer.effect(
         .transaction(() =>
           Effect.gen(function* () {
             if (!(yield* coordinator.isActive(sessionID)) || coordinator.interruption(sessionID)) return false
-            yield* SessionInbox.retireWakes(db, sessionID)
+            const period = subagentReport.current(sessionID)
+            // A stop may race either publication, before the period is registered
+            // or after it was consumed. Never retire a competing writer's wakes.
+            const external = period?.external ?? (yield* SessionStore.hasExternalBinding(db, sessionID))
+            if (!external || period?.lease) yield* SessionInbox.retireWakes(db, sessionID)
             return yield* coordinator.interrupt(sessionID, reason)
           }),
         )
@@ -137,6 +157,7 @@ export const layer = Layer.effect(
       const result = yield* SessionRunner.Service.use((runner) =>
         runner.drain({
           sessionID,
+          execution: subagentReport.current(sessionID),
           at,
           promotable,
           interruption: () => interruption(sessionID) ?? (shuttingDown ? "shutdown" : undefined),
@@ -162,6 +183,11 @@ export const layer = Layer.effect(
       })
     })
     const coordinator = yield* SessionRunCoordinator.make<SessionSchema.ID, SessionRunner.RunError, InterruptReason>({
+      // Write-ahead claim: starting records the durable intent that a turn is in flight, in the same
+      // transaction as the started event. Terminals release it — except shutdown interruption, which
+      // preserves the claim so the next server start resumes the turn. A claim that survives with no
+      // terminal is the signature of a process that died without teardown (crash, SIGKILL, eviction);
+      // recovery is a property of the database, never of a shutdown hook that may not run.
       started: (sessionID) =>
         reportLifecycle(
           sessionID,
@@ -169,19 +195,34 @@ export const layer = Layer.effect(
             // Bind before the started publication yields to SQLite so a cancel arriving during
             // that window still matches this generation.
             const before = yield* jobs.currentGeneration(sessionID)
-            const event = yield* bus.publish(SessionEvent.Execution.Started, { sessionID }, claimOnCommit(sessionID))
+            const lease = yield* locks.withLock(sessionID)(Effect.sync(() => pending.get(sessionID)))
+            let external = false
+            const event = yield* bus.publish(
+              SessionEvent.Execution.Started,
+              { sessionID },
+              {
+                commit: (seq) =>
+                  Effect.gen(function* () {
+                    external = yield* store.claim(sessionID, seq, lease ? "adopt" : undefined)
+                  }),
+              },
+            )
             const bound = before?.running ? before : yield* jobs.currentGeneration(sessionID)
             subagentReport.started(sessionID, {
               startedSeq: event.durable.seq,
+              lease,
+              external,
               boundGeneration: bound?.running ? bound.generation : undefined,
             })
+            pending.delete(sessionID)
           }),
         ),
       drain: (sessionID, force, promotable, continued) =>
         drain(sessionID, continued ? { _tag: "Continue", step: 1 } : { _tag: "Fresh", forced: force }, promotable),
       // One terminal observation per busy period, covering every coalesced drain.
-      settled: (sessionID, exit, reason) =>
-        reportLifecycle(
+      settled: (sessionID, exit, reason) => {
+        const period = subagentReport.current(sessionID)
+        return reportLifecycle(
           sessionID,
           Effect.gen(function* () {
             const outcome = terminal(exit, reason)
@@ -189,6 +230,16 @@ export const layer = Layer.effect(
               subagentReport.clear(sessionID)
               // Shutdown keeps the claim and the running Job row for restart continuity.
               yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "shutdown" })
+              return
+            }
+            // Before winning the lease we can only retire our provisional claim.
+            const external = period?.external ?? (yield* SessionStore.hasExternalBinding(db, sessionID))
+            const busy = Exit.isFailure(exit) && Cause.squash(exit.cause) instanceof AcpLeaseBusy
+            if ((external && !period?.lease) || busy) {
+              subagentReport.clear(sessionID)
+              yield* publishTerminal(bus, sessionID, outcome, () =>
+                period ? store.releaseContended(sessionID, period.startedSeq) : Effect.void,
+              )
               return
             }
             // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
@@ -201,13 +252,67 @@ export const layer = Layer.effect(
               Effect.ignoreCause({ log: "Error", message: "Subagent report delivery failed" }),
             )
           }),
-        ),
-      idle: (sessionID) => bus.publish(SessionRunner.ExecutionIdle, { sessionID }, { global: true }).pipe(Effect.asVoid),
+        ).pipe(
+          Effect.ensuring(
+            locks.withLock(sessionID)(
+              Effect.gen(function* () {
+                const lease = period?.lease ?? pending.get(sessionID)
+                pending.delete(sessionID)
+                if (lease) yield* lease.release
+              }),
+            ),
+          ),
+        )
+      },
+      idle: (sessionID) =>
+        bus.publish(SessionRunner.ExecutionIdle, { sessionID }, { global: true }).pipe(Effect.asVoid),
     })
     holder.coordinator = coordinator
 
     interruption = coordinator.interruption
+    const promptTarget = Effect.fnUntraced(function* (session: SessionSchema.Info, messageID: SessionMessage.ID) {
+      const raw = yield* kv.get(externalBindingKey(session.id))
+      if (raw === undefined && session.metadata?.acpExternal === undefined) return
+      const changed = () => new PromptConflictError({ sessionID: session.id, messageID, reason: "acp_changed" })
+      const binding = Schema.decodeUnknownOption(ExternalBinding)(raw)
+      if (Option.isNone(binding)) return yield* changed()
+      const route = writerTarget(kv, session.id, binding.value)
+      const check = Effect.fnUntraced(function* () {
+        if (!(yield* route.validate)) return yield* changed()
+      })
+      return { ...route, check }
+    })
     return Service.of({
+      promptTarget,
+      withPromptLease: (session, messageID, expected, admit) =>
+        locks.withLock(session.id)(
+          Effect.gen(function* () {
+            const sessionID = session.id
+            const busy = () => new PromptConflictError({ sessionID, messageID, reason: "acp_busy" })
+            // An initially ordinary session may have become external during preparation.
+            const route = expected ?? (yield* promptTarget(session, messageID))
+            if (!route) return yield* admit
+            yield* route.check()
+            if (shuttingDown) return yield* busy()
+            const { target, validate } = route
+            const held = pending.get(sessionID) ?? subagentReport.current(sessionID)?.lease
+            if (held) {
+              if (held.target !== target || !(yield* held.owned)) return yield* busy()
+              return yield* admit
+            }
+            if (yield* coordinator.isActive(sessionID)) return yield* busy()
+            // Reserve before the inbox event becomes visible. The started hook takes
+            // over this exact lease; settlement releases it after the terminal commit.
+            const lease = yield* acquireTargetLease(db, target, busy, { validate, adopt: Effect.void })
+            pending.set(sessionID, lease)
+            return yield* admit.pipe(
+              Effect.onError(() => {
+                pending.delete(sessionID)
+                return lease.release
+              }),
+            )
+          }),
+        ),
       active: coordinator.active,
       isActive: coordinator.isActive,
       interrupt: (sessionID, options) =>
@@ -255,7 +360,7 @@ function publishTerminal(
 export const node = makeGlobalNode({
   service: Service,
   layer,
-  deps: [SessionStore.node, Instance.node, Bus.node, Database.node, Job.node, SessionInbox.node],
+  deps: [SessionStore.node, KV.node, Instance.node, Bus.node, Database.node, Job.node, SessionInbox.node],
 })
 
 /** Low-level compatibility layer for callers that only need durable Session recording. */

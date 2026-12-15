@@ -28,6 +28,7 @@ import {
   mappingPrefix,
   withoutExternalMetadata,
 } from "./acp/mapping.js"
+import { claimKey } from "./store.js"
 import { SessionStored } from "./stored.js"
 import { InstructionEntry } from "./instruction-entry.js"
 import type { SQLiteUpdateSetSource } from "drizzle-orm/sqlite-core/query-builders/update"
@@ -1187,6 +1188,7 @@ function projectSession(
         yield* SessionBlob.releaseSession(db, event.data.sessionID)
         yield* repl.releaseSession(db, event.data.sessionID)
         yield* releaseAcpState(db, event.data.sessionID)
+        yield* db.delete(KVTable).where(eq(KVTable.key, claimKey(event.data.sessionID))).run().pipe(Effect.orDie)
         yield* db.delete(SessionTable).where(eq(SessionTable.id, event.data.sessionID)).run().pipe(Effect.orDie)
       })
     case SessionEvent.AgentSelected.type:

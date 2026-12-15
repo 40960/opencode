@@ -15,7 +15,7 @@ import { Database } from "../../database/database.js"
 import { Snapshot } from "../../snapshot.js"
 import { buildPrompt } from "../compaction.js"
 import { SessionEvent } from "../event.js"
-import { StepFailedError } from "../error.js"
+import { AcpLeaseBusy, StepFailedError } from "../error.js"
 import { SessionMessage } from "../message.js"
 import { contentFilterError } from "../to-session-error.js"
 import { SessionTitle } from "../title.js"
@@ -44,7 +44,8 @@ import {
   restorePendingSteer,
   unsentSteerKey,
 } from "./mapping.js"
-import { exitUnconfirmed, fenceExit, removeTargetIfOwned, withTargetLock } from "./external.js"
+import { exitUnconfirmed, fenceExit, removeTargetIfOwned, type TargetLease, withTargetLease, withTargetLock } from "./external.js"
+import { snapshotScope } from "./snapshot.js"
 import { cancelled, output } from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
 import { Location } from "../../location.js"
@@ -59,6 +60,8 @@ import { generateTitle } from "./title.js"
 export { generateTitle } from "./title.js"
 
 type Input = {
+  readonly externalScope?: string
+  readonly lease?: TargetLease
   readonly backend: AcpBackend.Descriptor
   readonly cwd: string
   readonly sessionID: SessionSchema.ID
@@ -107,6 +110,8 @@ type Input = {
 }
 
 type CompactInput = {
+  readonly externalScope?: string
+  readonly lease?: TargetLease
   readonly backend: AcpBackend.Descriptor
   readonly cwd: string
   readonly sessionID: SessionSchema.ID
@@ -335,9 +340,10 @@ export const make = Effect.gen(function* () {
     return owner.closing
   }
   type Writer = {
+    readonly onSpawn?: (pid: number) => Promise<void>
+    readonly scope?: string
     readonly bindingRaw: unknown
     readonly target?: string
-    readonly targetOwner?: unknown
     readonly unavailable?: string
     owner?: SessionOwner
     manualCompactionSettled?: boolean
@@ -373,13 +379,21 @@ export const make = Effect.gen(function* () {
     if (Exit.isSuccess(exit) && !writer.manualCompactionSettled)
       return yield* new StepFailedError({ error: { type: "unknown", message } })
   })
+  const ownsBinding = Effect.fnUntraced(function* (sessionID: string, target: string, scope: string) {
+    const current = Schema.decodeUnknownOption(ExternalBinding)(yield* kv.get(externalBindingKey(sessionID)))
+    return Option.isSome(current) && snapshotScope(current.value) === scope && (yield* kv.get(target)) === sessionID
+  })
   // Serialize even two calls for the same wrapper. Read the reverse claim and checkpoint
   // only after the previous writer has committed its terminal event and finished closing.
-  const withWriter = <A, E, R>(sessionID: SessionSchema.ID, use: (writer: Writer) => Effect.Effect<A, E, R>) =>
+  const withWriter = <A, E, R>(input: Input | CompactInput, use: (writer: Writer) => Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
+      const sessionID = input.sessionID
       const bindingRaw = yield* kv.get(externalBindingKey(sessionID))
       const binding = Schema.decodeUnknownOption(ExternalBinding)(bindingRaw)
-      if (Option.isNone(binding)) return yield* use({ bindingRaw })
+      const scope = Option.isSome(binding) ? snapshotScope(binding.value) : undefined
+      if (input.externalScope !== undefined && input.externalScope !== scope)
+        return yield* use({ bindingRaw, unavailable: "External ACP binding changed during preparation" })
+      if (Option.isNone(binding) || !scope) return yield* use({ bindingRaw })
       const target = externalTargetKey(
         binding.value.backendID,
         canonicalPath(binding.value.cwd),
@@ -387,30 +401,35 @@ export const make = Effect.gen(function* () {
         binding.value.accountKey,
         binding.value.workspaceID,
       )
-      return yield* withTargetLock(
-        target,
+      const dispatch = (onSpawn: TargetLease["onSpawn"]) =>
         Effect.acquireUseRelease(
           Effect.gen(function* () {
-            const blocked = yield* exitUnconfirmed(target)
             return {
               bindingRaw,
               target,
-              targetOwner: yield* kv.get(target),
-              unavailable: blocked
-                ? "Previous external ACP writer exit is unconfirmed; refusing to start another writer"
-                : undefined,
+              scope,
+              onSpawn,
+              unavailable: (yield* ownsBinding(sessionID, target, scope))
+                ? undefined
+                : "External ACP session is no longer owned by this OpenCode session",
             }
           }),
           use,
           (writer, exit) => handoff(sessionID, writer, exit),
-        ),
-      )
+        )
+      // The runner holds the SQLite lease from recovery through teardown. A
+      // direct turn (outside a drain) still acquires its own lease here.
+      const lease = input.lease
+      if (!lease) return yield* withTargetLease(db, target, (message) => new AcpLeaseBusy(message), dispatch)
+      if (lease.target !== target || !(yield* lease.owned))
+        return yield* new AcpLeaseBusy("External ACP target lease changed")
+      if (yield* exitUnconfirmed(target))
+        return yield* new AcpLeaseBusy("Previous external ACP process exit is unconfirmed")
+      return yield* withTargetLock(target, dispatch(lease.onSpawn))
     })
   const resolveExternal = (options: {
-    readonly sessionID: SessionSchema.ID
     readonly metadata: unknown
     readonly bindingRaw: unknown
-    readonly targetOwner?: unknown
     readonly backend: AcpBackend.Descriptor
     readonly cwd: string
     readonly workspaceID?: string
@@ -464,11 +483,6 @@ export const make = Effect.gen(function* () {
     if (options.saved && options.saved.value.sessionId !== binding.value.sessionId) {
       throw new Error(
         `Saved ACP checkpoint ${options.saved.value.sessionId} conflicts with bound external session ${binding.value.sessionId}`,
-      )
-    }
-    if (options.targetOwner !== options.sessionID) {
-      throw new Error(
-        `External ${options.backend.name} session ${binding.value.sessionId} is no longer owned by this OpenCode session`,
       )
     }
     return binding.value
@@ -553,7 +567,7 @@ export const make = Effect.gen(function* () {
             },
           },
           AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]),
-          resume,
+          resume && options.writer.onSpawn ? { ...resume, onSpawn: options.writer.onSpawn } : resume,
           bridge ? [bridge.mcpServer] : undefined,
           account?.env,
           instructions && systemPromptMeta
@@ -953,10 +967,8 @@ export const make = Effect.gen(function* () {
                 if (writer.unavailable) throw new Error(writer.unavailable)
                 if (input.unavailable) throw new Error(input.unavailable)
                 const external = resolveExternal({
-                  sessionID: input.sessionID,
                   metadata: currentSession?.metadata?.acpExternal,
                   bindingRaw: writer.bindingRaw,
-                  targetOwner: writer.targetOwner,
                   backend: input.backend,
                   cwd: input.cwd,
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
@@ -2683,7 +2695,12 @@ export const make = Effect.gen(function* () {
               commit: () =>
                 Effect.gen(function* () {
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
-                  if (canCheckpoint && !invalidated(completedOwner)) {
+                  // Keep the terminal reply, but never recreate a displaced wrapper's
+                  // mapping. These reads and the write share the event transaction.
+                  const owned =
+                    !writer.target ||
+                    (writer.scope && (yield* ownsBinding(input.sessionID, writer.target, writer.scope)))
+                  if (owned && canCheckpoint && !invalidated(completedOwner)) {
                     yield* kv.set(key, {
                       sessionId: peer.sessionId,
                       cursor: currentSegment.assistantMessageID,
@@ -2692,7 +2709,7 @@ export const make = Effect.gen(function* () {
                   }
                   if (clearDispatchedCommit) yield* clearDispatchedCommit()
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
-                  if (canCheckpoint && invalidated(completedOwner)) {
+                  if (owned && canCheckpoint && invalidated(completedOwner)) {
                     yield* kv.set(key, { sessionId: "", cursor: "" })
                     if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
                   }
@@ -2775,10 +2792,8 @@ export const make = Effect.gen(function* () {
                 if (writer.unavailable) throw new Error(writer.unavailable)
                 if (input.unavailable) throw new Error(input.unavailable)
                 const external = resolveExternal({
-                  sessionID: input.sessionID,
                   metadata: currentSession?.metadata?.acpExternal,
                   bindingRaw: writer.bindingRaw,
-                  targetOwner: writer.targetOwner,
                   backend: input.backend,
                   cwd: input.cwd,
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
@@ -2965,9 +2980,15 @@ export const make = Effect.gen(function* () {
 
   return {
     run: (input: Input) =>
-      withActive(input.sessionID, withWriter(input.sessionID, (writer) => Effect.scoped(run(input, writer)))),
+      withActive(
+        input.sessionID,
+        withWriter(input, (writer) => Effect.scoped(run(input, writer))),
+      ),
     compact: (input: CompactInput) =>
-      withActive(input.sessionID, withWriter(input.sessionID, (writer) => Effect.scoped(compact(input, writer)))),
+      withActive(
+        input.sessionID,
+        withWriter(input, (writer) => Effect.scoped(compact(input, writer))),
+      ),
     title,
     hasPeer,
     idlePeers,

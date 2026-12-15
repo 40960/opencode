@@ -15,17 +15,24 @@ import { Session } from "../src/session.js"
 import { AcpBackend } from "../src/session/acp/backend.js"
 import { canonicalPath } from "../src/session/acp/connection.js"
 import { SessionAcpExternal } from "../src/session/acp/external.js"
-import { externalBindingKey, externalTargetKey, mappingKey, pendingKey } from "../src/session/acp/mapping.js"
+import {
+  externalBindingKey,
+  externalTargetKey,
+  mappingKey,
+  pendingKey,
+  unsentSteerKey,
+} from "../src/session/acp/mapping.js"
 import { snapshotKey } from "../src/session/acp/snapshot.js"
 import { SessionMessageTable } from "../src/session/sql.js"
 import { tmpdirScoped } from "./fixture/tmpdir.js"
 import { testEffect } from "./lib/effect.js"
 
-const it = testEffect(
+const app = (file?: string) =>
   AppNodeBuilder.build(LayerNode.group([Session.node, KV.node, Database.node, Bus.node, Location.node]), [
     Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
-  ]),
-)
+    Database.node.replace(Database.configured({ path: file })),
+  ])
+const it = testEffect(app())
 
 const agent = `
 import fs from "node:fs"
@@ -447,6 +454,43 @@ it.live("wrong project fails before spawn and an in-flight sync cannot recreate 
   }),
 )
 
+it.live("detachment preserves pending input and pending or dispatching steers across database reopen", () =>
+  Effect.gen(function* () {
+    const file = path.join((yield* tmpdirScoped()).path, "recovery.db")
+    const records = yield* Effect.gen(function* () {
+      const records = []
+      for (const state of ["input", "pending", "dispatching"]) {
+        const { id, kv, target, log } = yield* fixture
+        const key = state === "input" ? pendingKey(id) : unsentSteerKey(id)
+        const value: KV.Value =
+          state === "input"
+            ? { firstID: "msg_input" }
+            : {
+                pending: state === "pending" ? ["msg_pending"] : [],
+                dispatching: state === "dispatching" ? ["msg_uncertain"] : [],
+              }
+        yield* kv.set(key, value)
+        records.push({ id, target, key, value, log })
+      }
+      return records
+    }).pipe(Effect.provide(Layer.fresh(app(file))))
+    yield* Effect.gen(function* () {
+      const kv = yield* KV.Service
+      const sessions = yield* Session.Service
+      for (const { id, target, key, value, log } of records) {
+        const rejected = yield* SessionAcpExternal.unbind(id).pipe(Effect.flip)
+        expect(rejected.message).toContain("input recovery is unresolved")
+        expect(yield* kv.get(key)).toEqual(value)
+        expect(yield* kv.get(target)).toBe(id)
+        expect(yield* kv.get(externalBindingKey(id))).toBeDefined()
+        expect((yield* sessions.get(id)).metadata?.acpExternal).toBeDefined()
+        expect(yield* sessions.messages({ sessionID: id, order: "asc", limit: 10 })).toEqual([])
+        expect(yield* log).toEqual([])
+      }
+    }).pipe(Effect.provide(Layer.fresh(app(file))))
+  }),
+)
+
 it.live("detachment rolls back on storage failure, then releases only local state and permits fresh open", () =>
   Effect.gen(function* () {
     const { id, sessions, kv, db, log, sync, open, target, key, sessionId } = yield* fixture
@@ -454,8 +498,7 @@ it.live("detachment rolls back on storage failure, then releases only local stat
     yield* sessions.setMetadata({ sessionID: id, metadata: { ...session.metadata, keep: "policy" } })
     yield* sync
     yield* kv.set(key, { sessionId, cursor: "saved" })
-    yield* kv.set(pendingKey(id), { firstID: "pending" })
-    const keys = [key, pendingKey(id), target, externalBindingKey(id), snapshotKey(id)]
+    const keys = [key, target, externalBindingKey(id), snapshotKey(id)]
     const calls = yield* log
     yield* db
       .run(sql`CREATE TRIGGER refuse_detach BEFORE DELETE ON kv BEGIN SELECT RAISE(ABORT, 'test rollback'); END`)

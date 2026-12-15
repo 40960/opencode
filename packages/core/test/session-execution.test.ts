@@ -18,6 +18,8 @@ import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionAcpExternal } from "@opencode/core/session/acp/external"
+import { externalBindingKey, externalTargetKey, pendingKey } from "@opencode/core/session/acp/mapping"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { CodeModeRepl } from "@opencode/core/codemode/repl"
 import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
@@ -722,6 +724,97 @@ describe("SessionExecution lifecycle", () => {
 })
 
 describe("SessionRestart background recovery", () => {
+  it.live("skips a leased external writer's running child, descendants and retained shells", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const jobs = yield* Job.Service
+      const kv = yield* KV.Service
+      const store = yield* SessionStore.Service
+      const parent = Session.ID.make("ses_busy_external")
+      const child = Session.ID.make("ses_busy_child")
+      const grandchild = Session.ID.make("ses_busy_grandchild")
+      const orphan = Session.ID.make("ses_busy_orphan")
+      const indirect = Session.ID.make("ses_busy_indirect")
+      const middle = Session.ID.make("ses_idle_middle")
+      const suspended = { time_suspended: 123, resume_attempts: 2 }
+      yield* seedSessions(database, [parent], suspended)
+      yield* seedSessions(database, [child], { ...suspended, parent_id: parent })
+      yield* seedSessions(database, [grandchild], { ...suspended, parent_id: child })
+      yield* seedSessions(database, [middle], { parent_id: parent })
+      yield* seedSessions(database, [indirect], { ...suspended, parent_id: middle })
+      // The job link still establishes ownership when the projected parent row is gone.
+      yield* seedSessions(database, [orphan], { ...suspended, parent_id: Session.ID.make("ses_missing") })
+      const binding = { backendID: "test", providerID: "test", sessionId: "native", cwd: "/project" }
+      const target = externalTargetKey(binding.backendID, binding.cwd, binding.sessionId)
+      yield* kv.set(externalBindingKey(parent), binding)
+      yield* kv.set(target, parent)
+      for (const [owner, id] of [
+        [parent, child],
+        [grandchild, orphan],
+      ] as const) {
+        yield* jobs.start({
+          id,
+          type: "subagent",
+          run: Effect.never,
+          recovery: {
+            kind: "subagent",
+            parentSessionID: owner,
+            childSessionID: id,
+            agent: "explore",
+            description: "Active child",
+          },
+        })
+        yield* jobs.background(id)
+      }
+      const daemon = yield* daemonShells()
+      const command = yield* daemon.withShell("/project", (shell) =>
+        shell.create({
+          shell: "/bin/sh",
+          command: "running",
+          cwd: "/tmp",
+          retain: true,
+          metadata: { sessionID: child, callID: "active-bridge", bridged: true },
+        }),
+      )
+      const scope = yield* Scope.fork(yield* Effect.scope)
+      const restarted = yield* Job.make.pipe(Scope.provide(scope))
+      const shell = yield* daemon.openShell("/project").pipe(Scope.provide(scope))
+      const drained: Session.ID[] = []
+      const context = yield* buildExecution(
+        scope,
+        ({ sessionID }) =>
+          Effect.sync(() => {
+            drained.push(sessionID)
+          }),
+        undefined,
+        restarted,
+        shell,
+      )
+      const before = yield* restarted.pendingBackground
+      expect(before).toHaveLength(2)
+      const ids = [parent, child, grandchild, indirect, orphan]
+      for (const id of ids) yield* kv.set(pendingKey(id), { firstID: id })
+      yield* SessionAcpExternal.withTargetLease(
+        database.db,
+        target,
+        (message) => new Error(message),
+        () => Context.get(context, SessionRestart.Service).resumeSuspendedSessions,
+      )
+      yield* Effect.yieldNow
+      yield* Effect.forEach(ids, Context.get(context, SessionExecution.Service).awaitIdle)
+      expect(drained).toEqual([])
+      expect(yield* restarted.pendingBackground).toEqual(before)
+      expect(daemon.signals(1)).toEqual([])
+      expect((yield* shell.get(command.id))?.status).toBe("running")
+      for (const id of ids) {
+        expect(yield* attempts(database, id)).toBe(2)
+        expect((yield* claims(database))[id]).toBe(true)
+        expect(yield* kv.get(pendingKey(id))).toEqual({ firstID: id })
+        expect(yield* store.context(id)).toEqual([])
+      }
+    }),
+  )
+
   it.effect("keeps shell owners idle until a user prompt delivers recovered notices exactly once", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

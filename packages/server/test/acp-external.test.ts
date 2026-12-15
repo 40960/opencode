@@ -2,11 +2,14 @@ import { expect } from "bun:test"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { Context, Effect } from "effect"
+import { Database } from "@opencode/core/database/database"
+import { SessionAcpExternal } from "@opencode/core/session/acp/external"
+import { externalTargetKey } from "@opencode/core/session/acp/mapping"
 import { Session } from "@opencode/core/session"
 import { AbsolutePath } from "@opencode/core/schema"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
-import { connect } from "@opencode/core/session/acp/connection"
+import { canonicalPath, connect } from "@opencode/core/session/acp/connection"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
 import { Provider } from "@opencode/schema/provider"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
@@ -336,6 +339,15 @@ test(
 
     // 4. First real OpenCode prompt resumes ext-target-1 natively (zero session/new).
     const sessions = Context.get(server.context, Session.Service)
+    const conflict = yield* SessionAcpExternal.withTargetLease(
+      Context.get(server.context, Database.Service).db,
+      externalTargetKey(recordingBackend.id, canonicalPath(tmp.path), "ext-target-1", accountKey),
+      (message) => new Error(message),
+      () => request(`/api/session/${open1.body.session.id}/prompt`, { body: { text: "must not run" } }),
+    )
+    expect(conflict.status).toBe(409)
+    expect(JSON.stringify(conflict.body)).toContain("External ACP target is busy")
+    expect(yield* sessions.inbox(SessionSchema.ID.make(open1.body.session.id))).toEqual([])
     const promptRes = yield* request(`/api/session/${open1.body.session.id}/prompt`, {
       body: { text: "continue this thread" },
     })

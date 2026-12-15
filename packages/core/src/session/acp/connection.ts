@@ -1,6 +1,7 @@
 import type { Client, InitializeResponse, McpServer } from "@agentclientprotocol/sdk"
 import { execFile, spawn } from "node:child_process"
 import { realpathSync } from "node:fs"
+import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { Writable } from "node:stream"
 
@@ -26,6 +27,32 @@ const CLOSE_TIMEOUT_MS = 2_000
 const MAX_FILTERED_LIST_PAGES = 5
 
 export const supported = true
+
+// A PID alone can identify a different process after a restart. Use boot ID
+// plus field 22 (start ticks) on Linux. The parenthesized name may contain
+// spaces and closing parentheses, so count from the last one.
+export async function processStart(pid: number): Promise<string | undefined> {
+  if (process.platform === "linux") {
+    const [boot, stat] = await Promise.all([
+      readFile("/proc/sys/kernel/random/boot_id", "utf8"),
+      readFile(`/proc/${pid}/stat`, "utf8"),
+    ]).catch(() => [])
+    const ticks = stat?.slice(stat.lastIndexOf(")") + 2).split(" ")[19]
+    if (boot && ticks) return `${boot.trim()}:${ticks}`
+    return
+  }
+  const windows = process.platform === "win32"
+  return new Promise((resolve) => {
+    execFile(
+      windows ? "powershell.exe" : "ps",
+      windows
+        ? ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().Ticks`]
+        : ["-p", String(pid), "-o", "lstart="],
+      { timeout: 3000, windowsHide: true, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } },
+      (error, stdout) => resolve(error ? undefined : stdout.trim() || undefined),
+    )
+  })
+}
 
 // Transport EOF alone doesn't release a native writer. Only the child's close
 // event confirms that the process has exited and its stdio has closed.
@@ -219,7 +246,17 @@ async function openProcess(
     exited.reject(signal.reason)
     void close().catch(() => {})
   }
-  return { connection, rpc, interrupt, close, reaped, promptWritten, pendingPermissions, permissionDrained }
+  return {
+    pid: child.pid,
+    connection,
+    rpc,
+    interrupt,
+    close,
+    reaped,
+    promptWritten,
+    pendingPermissions,
+    permissionDrained,
+  }
 }
 
 export async function listSessions(
@@ -301,15 +338,16 @@ export async function connect(
   cwd: string,
   client: Client,
   signal: AbortSignal,
-  resume?: { sessionId: string; legacy?: boolean },
+  resume?: { sessionId: string; legacy?: boolean; onSpawn?: (pid: number) => Promise<void> },
   mcpServers?: readonly McpServer[],
   env?: NodeJS.ProcessEnv,
   sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
 ) {
-  const { connection, rpc, interrupt, close, reaped, promptWritten, pendingPermissions, permissionDrained } =
+  const { pid, connection, rpc, interrupt, close, reaped, promptWritten, pendingPermissions, permissionDrained } =
     await openProcess(command, cwd, client, signal, env)
   signal.addEventListener("abort", interrupt, { once: true })
   try {
+    if (pid && resume?.onSpawn) await resume.onSpawn(pid)
     signal.throwIfAborted()
     const initialized = await rpc(connection.initialize({ protocolVersion: 1, clientCapabilities: {} }))
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent does not support ACP protocol version 1")

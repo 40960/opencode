@@ -31,7 +31,14 @@ import { AcpBackend, type Peer } from "../src/session/acp/backend.js"
 import { canonicalPath, connect, listSessions, shutdownProcess } from "../src/session/acp/connection.js"
 import { SessionAcpExternal } from "../src/session/acp/external.js"
 import { checkpoint } from "../src/session/acp/history.js"
-import { externalBindingKey, externalTargetKey, Mapping, mappingKey } from "../src/session/acp/mapping.js"
+import {
+  externalBindingKey,
+  externalTargetKey,
+  Mapping,
+  mappingKey,
+  pendingKey,
+  unsentSteerKey,
+} from "../src/session/acp/mapping.js"
 import { SessionAcpTurn } from "../src/session/acp/turn.js"
 import { SessionEvent } from "../src/session/event.js"
 import { SessionMessage } from "../src/session/message.js"
@@ -260,7 +267,7 @@ describe("AcpBackend generic listing", () => {
 })
 
 describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
-  const it = testEffect(
+  const app = (file?: string) =>
     AppNodeBuilder.build(
       LayerNode.group([
         AcpBackend.node,
@@ -277,9 +284,12 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
         ShellSelect.node,
         Location.node,
       ]),
-      [Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") }))],
-    ),
-  )
+      [
+        Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") })),
+        Database.node.replace(Database.configured({ path: file })),
+      ],
+    )
+  const it = testEffect(app())
 
   const writerFixture = Effect.gen(function* () {
     const cwd = (yield* tmpdirScoped()).path
@@ -387,6 +397,164 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
       expect(attempts).toEqual(["native-thread", "native-thread", undefined])
       expect(events.slice(6)).toEqual(["prompt 3", "prompt 3"])
       expect(turn.hasPeer(ordinary.id)).toBe(true)
+    }),
+  )
+
+  it.live("another process cannot detach, replace or write through a live external writer", () =>
+    Effect.gen(function* () {
+      const file = path.join((yield* tmpdirScoped()).path, "shared.db")
+      yield* Effect.gen(function* () {
+        const { turn, input, controls, kv, attempts, mapping } = yield* writerFixture
+        const closing = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        controls.close = () => {
+          closing.resolve()
+          return release.promise
+        }
+        const first = yield* turn.run(input).pipe(Effect.forkChild)
+        const exited = yield* Effect.gen(function* () {
+          yield* Effect.promise(() => closing.promise).pipe(Effect.timeout("5 seconds"))
+          const pending = { firstID: "msg_active", eligibleID: "msg_active" }
+          const steers = { pending: ["msg_pending"], dispatching: ["msg_uncertain"] }
+          yield* kv.set(pendingKey(input.sessionID), pending)
+          yield* kv.set(unsentSteerKey(input.sessionID), steers)
+          const contender = yield* Effect.promise(async (signal) => {
+            const child = Bun.spawn(
+              [
+                process.execPath,
+                path.join(import.meta.dir, "fixture/acp-contender.ts"),
+                file,
+                canonicalPath(input.cwd),
+                input.sessionID,
+              ],
+              { stdout: "pipe", stderr: "pipe", signal },
+            )
+            const [code, out, err] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()])
+            expect(code, err).toBe(0)
+            return { pid: child.pid, result: JSON.parse(out.trim()) }
+          }).pipe(Effect.timeout("20 seconds"))
+          expect(contender.result).toEqual({
+            error: "External ACP target is busy",
+            created: false,
+            owner: input.sessionID,
+            blocked: true,
+            connects: 0,
+          })
+          expect(yield* kv.get(input.target)).toBe(input.sessionID)
+          expect(attempts).toEqual(["native-thread"])
+          expect(yield* kv.get(pendingKey(input.sessionID))).toEqual(pending)
+          expect(yield* kv.get(unsentSteerKey(input.sessionID))).toEqual(steers)
+          yield* kv.remove(pendingKey(input.sessionID))
+          yield* kv.remove(unsentSteerKey(input.sessionID))
+          return contender.pid
+        }).pipe(Effect.ensuring(Effect.sync(() => release.resolve())))
+        yield* Fiber.join(first)
+        // A crashed owner is recoverable only once the agent is gone too.
+        const lease = `acp-lease:${input.target}`
+        expect(yield* kv.get(lease)).toBeUndefined()
+        yield* kv.set(lease, { owner: exited, nonce: "orphan", child: process.pid })
+        expect((yield* SessionAcpExternal.unbind(input.sessionID).pipe(Effect.flip)).message).toContain("busy")
+        yield* kv.set(lease, { owner: exited, nonce: "orphan", child: exited })
+        yield* SessionAcpExternal.unbind(input.sessionID)
+        expect(yield* kv.get(lease)).toBeUndefined()
+        expect(yield* kv.get(input.target)).toBeUndefined()
+        expect(yield* mapping).toBeUndefined()
+      }).pipe(Effect.provide(Layer.fresh(app(file))))
+    }),
+  )
+
+  it.live("reclaims reused PIDs only when neither recorded process identity remains live", () =>
+    Effect.gen(function* () {
+      const { turn, input, kv, attempts } = yield* writerFixture
+      const key = `acp-lease:${input.target}`
+      const pid = process.pid
+      const run = turn.run(input).pipe(Effect.provideService(SessionAcpExternal.ProcessStart, async () => "current"))
+      for (const [ownerStart, childStart] of [
+        ["current", "old"],
+        ["old", "current"],
+      ]) {
+        const token = { owner: pid, ownerStart, child: pid, childStart, nonce: "busy" }
+        yield* kv.set(key, token)
+        expect((yield* run.pipe(Effect.flip)).message).toContain("busy")
+        expect(yield* kv.get(key)).toEqual(token)
+      }
+      expect(attempts).toEqual([])
+      yield* kv.set(key, { owner: pid, ownerStart: "old", child: pid, childStart: "old", nonce: "stale" })
+      yield* run
+      expect(attempts).toEqual(["native-thread"])
+      expect(yield* kv.get(key)).toBeUndefined()
+    }),
+  )
+
+  it.live("retries failed deferred lease removal after the original writer is reaped", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const { turn, input, controls, kv, attempts } = yield* writerFixture
+      const key = `acp-lease:${input.target}`
+      const reaped = Promise.withResolvers<void>()
+      controls.setup = (peer) => Object.assign(peer, { reaped: reaped.promise })
+      controls.close = async () => {
+        throw new Error("not reaped yet")
+      }
+      const failure = yield* turn.run(input).pipe(Effect.flip)
+      expect(failure.message).toContain("writer handoff failed")
+      const token = yield* kv.get(key)
+      if (token === undefined) throw new Error("Missing deferred lease")
+      // FAIL preserves the trigger's marker so we know the asynchronous DELETE
+      // actually ran and failed before allowing the next acquisition.
+      yield* db
+        .run(
+          sql`CREATE TEMP TRIGGER fail_deferred BEFORE DELETE ON kv
+        WHEN OLD.key LIKE 'acp-lease:%' BEGIN
+          INSERT INTO kv (key, value, time_created, time_updated) VALUES ('failed-delete', 'true', 1, 1);
+          SELECT RAISE(FAIL, 'transient delete failure');
+        END`,
+        )
+        .pipe(Effect.orDie)
+      reaped.resolve()
+      yield* kv.get("failed-delete").pipe(Effect.repeat({ until: Boolean }), Effect.timeout("3 seconds"))
+      expect(yield* kv.get(key)).toEqual(token)
+      yield* db.run(sql`DROP TRIGGER fail_deferred`).pipe(Effect.orDie)
+      const replacement = { owner: process.pid, nonce: "different-runner" }
+      yield* kv.set(key, replacement)
+      expect((yield* turn.run(input).pipe(Effect.flip)).message).toContain("busy")
+      expect(yield* kv.get(key)).toEqual(replacement)
+      yield* kv.set(key, token)
+      controls.setup = () => {}
+      controls.close = async () => {}
+      yield* turn.run({ ...input, current: [userMessage("recovered")] })
+      expect(attempts).toEqual(["native-thread", "native-thread"])
+      expect(yield* kv.get(key)).toBeUndefined()
+    }),
+  )
+
+  it.live("does not commit a checkpoint after losing the binding or the reverse claim", () =>
+    Effect.gen(function* () {
+      for (const forward of [true, false]) {
+        const { turn, input, controls, kv, mapping } = yield* writerFixture
+        const started = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        controls.setup = (peer) => {
+          const prompt = peer.prompt
+          Object.assign(peer, {
+            prompt: async (...args: Parameters<Peer["prompt"]>) => {
+              const response = await prompt(...args)
+              started.resolve()
+              await release.promise
+              return response
+            },
+          })
+        }
+        const running = yield* turn.run(input).pipe(Effect.forkChild)
+        yield* Effect.gen(function* () {
+          yield* Effect.promise(() => started.promise).pipe(Effect.timeout("5 seconds"))
+          if (forward) yield* kv.remove(externalBindingKey(input.sessionID))
+          else yield* kv.set(input.target, "replacement")
+          yield* kv.remove(mappingKey(input.sessionID, input.backend.id))
+        }).pipe(Effect.ensuring(Effect.sync(() => release.resolve())))
+        yield* Fiber.join(running)
+        expect(yield* mapping).toBeUndefined()
+      }
     }),
   )
 
@@ -637,7 +805,7 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
       `bounds stalled ${method} and fences the writer until reap despite EPERM`,
       () =>
         Effect.gen(function* () {
-          const { turn, input, attempts } = yield* writerFixture
+          const { turn, input, attempts, kv } = yield* writerFixture
           const marker = path.join(input.cwd, "stalled")
           const script = `
           import { writeFileSync } from "node:fs"
@@ -687,6 +855,12 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
             expect(failed.message).toContain("shutdown timed out")
             expect(signals).toEqual(["SIGTERM", "SIGKILL"])
             expect(reaped).toBeDefined()
+            expect(yield* kv.get(`acp-lease:${input.target}`)).toMatchObject({
+              owner: process.pid,
+              ownerStart: expect.any(String),
+              child: stalled,
+              childStart: expect.any(String),
+            })
             const blocked = yield* turn.run(input).pipe(Effect.flip, Effect.timeout("1 second"))
             expect(blocked.message).toContain("unconfirmed")
             expect(attempts).toHaveLength(0)

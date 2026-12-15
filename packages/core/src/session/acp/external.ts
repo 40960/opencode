@@ -3,8 +3,8 @@ export * as SessionAcpExternal from "./external.js"
 import { Model as ModelSchema } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { and, eq } from "drizzle-orm"
-import { Effect, Exit, Option, Schema, Semaphore } from "effect"
-import { canonicalPath, listSessions, type ExternalSessionSummary } from "#acp-connection"
+import { Context, Effect, Exit, Option, Schema, Semaphore } from "effect"
+import { canonicalPath, listSessions, processStart, type ExternalSessionSummary } from "#acp-connection"
 import { Bus } from "../../bus.js"
 import { Database } from "../../database/database.js"
 import { Flag } from "../../flag.js"
@@ -23,6 +23,8 @@ import {
   ExternalBinding,
   externalBindingKey,
   externalTargetKey,
+  pendingKey,
+  unsentSteerKey,
   withoutExternalMetadata,
 } from "./mapping.js"
 import { readHistory } from "./reader.js"
@@ -85,6 +87,171 @@ export function withTargetLock<A, E, R>(targetKey: string, effect: Effect.Effect
           targetLocks.delete(targetKey)
         }
       }),
+  )
+}
+
+// Separate from session-owned keys: deletion must not free a live process's lease.
+const leaseKey = (target: string) => `acp-lease:${target}`
+
+// A suspended writer or a long permission prompt must never lose ownership.
+// The ACP agent can outlive its parent, so record both local PIDs before resume.
+const Lease = Schema.Struct({
+  owner: Schema.Int,
+  ownerStart: Schema.optionalKey(Schema.String),
+  nonce: Schema.String,
+  child: Schema.optionalKey(Schema.Int),
+  childStart: Schema.optionalKey(Schema.String),
+})
+export const ProcessStart = Context.Reference<typeof processStart>("@opencode/SessionAcpExternal/ProcessStart", {
+  defaultValue: () => processStart,
+})
+
+const alive = Effect.fnUntraced(function* (pid: number, expected?: string) {
+  if (pid <= 0) return true
+  try {
+    process.kill(pid, 0)
+  } catch (error) {
+    return !(error instanceof Error && "code" in error && error.code === "ESRCH")
+  }
+  // A missing identity (including a legacy lease) is not proof of exit.
+  if (!expected) return true
+  const start = yield* ProcessStart
+  const current = yield* Effect.promise(() => start(pid))
+  return current === undefined || current === expected
+})
+
+// Only confirmed exits enter this map. A failed DELETE is retried on the
+// next access, even if the server itself remains alive or reopened its DB.
+const released = new Map<string, string>()
+const leaseActive = Effect.fnUntraced(function* (db: Database.Interface["db"], target: string) {
+  const key = leaseKey(target)
+  const row = yield* db.select().from(KVTable).where(eq(KVTable.key, key)).get().pipe(Effect.orDie)
+  if (!row) return false
+  const lease = row.value
+  if (!Schema.is(Lease)(lease)) return true
+  if (released.get(lease.nonce) !== target) {
+    if (yield* alive(lease.owner, lease.ownerStart)) return true
+    if (lease.child !== undefined && (yield* alive(lease.child, lease.childStart))) return true
+  }
+  yield* db
+    .delete(KVTable)
+    .where(and(eq(KVTable.key, key), eq(KVTable.value, lease)))
+    .run()
+    .pipe(Effect.orDie)
+  released.delete(lease.nonce)
+  // A deferred removal may have won the race. Never assume a replacement token is ours.
+  return !!(yield* db.select().from(KVTable).where(eq(KVTable.key, key)).get().pipe(Effect.orDie))
+})
+
+/** Recheck both directions of the binding inside the lease INSERT transaction. */
+export function writerTarget(kv: KV.Interface, sessionID: SessionSchema.ID, binding: ExternalBinding) {
+  const target = externalTargetKey(
+    binding.backendID,
+    canonicalPath(binding.cwd),
+    binding.sessionId,
+    binding.accountKey,
+    binding.workspaceID,
+  )
+  const validate = Effect.gen(function* () {
+    const current = Schema.decodeUnknownOption(ExternalBinding)(yield* kv.get(externalBindingKey(sessionID)))
+    return (
+      Option.isSome(current) &&
+      snapshotScope(current.value) === snapshotScope(binding) &&
+      (yield* kv.get(target)) === sessionID
+    )
+  })
+  return { target, validate }
+}
+
+export const acquireTargetLease = <Busy>(
+  db: Database.Interface["db"],
+  target: string,
+  busy: (message: string) => Busy,
+  writer?: { validate: Effect.Effect<boolean>; adopt: Effect.Effect<unknown> },
+) =>
+  Effect.gen(function* () {
+    const key = leaseKey(target)
+    if (yield* exitUnconfirmed(target))
+      return yield* Effect.fail(busy("Previous external ACP process exit is unconfirmed"))
+    if (yield* leaseActive(db, target)) return yield* Effect.fail(busy("External ACP target is busy"))
+    const start = yield* ProcessStart
+    const ownerStart = yield* Effect.promise(() => start(process.pid))
+    const value = { owner: process.pid, nonce: crypto.randomUUID(), ...(ownerStart ? { ownerStart } : {}) }
+    const insert = db
+      .insert(KVTable)
+      .values({ key, value })
+      .onConflictDoNothing()
+      .returning({ key: KVTable.key })
+      .get()
+      .pipe(Effect.orDie)
+    // No observer may see a writer lease with the losing execution's claim.
+    // PID lookups above stay outside the SQLite write transaction.
+    const inserted = writer
+      ? yield* db
+          .transaction(
+            () =>
+              Effect.gen(function* () {
+                if (!(yield* writer.validate) || !(yield* insert)) return false
+                yield* writer.adopt
+                return true
+              }),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.orDie)
+      : yield* insert
+    if (!inserted) return yield* Effect.fail(busy("External ACP target is busy or binding changed"))
+    const run = Effect.runPromiseWith(yield* Effect.context<never>())
+    let token: typeof Lease.Type = value
+    const owned = () => and(eq(KVTable.key, key), eq(KVTable.value, token))
+    const onSpawn = async (child: number) => {
+      const childStart = await start(child)
+      const next = { ...value, child, ...(childStart ? { childStart } : {}) }
+      const updated = await run(
+        db.update(KVTable).set({ value: next }).where(owned()).returning({ key: KVTable.key }).all(),
+      )
+      if (!updated.length) throw new Error("External ACP target lease lost before setup")
+      token = next
+    }
+    const remove = Effect.gen(function* () {
+      released.set(value.nonce, target)
+      yield* db.delete(KVTable).where(owned()).run().pipe(Effect.orDie)
+      released.delete(value.nonce)
+    })
+    const release = Effect.gen(function* () {
+      if (!unconfirmedExits.has(target)) return yield* remove
+      // A throwing close can return before the child exits. Keep the SQLite
+      // fence visible to other processes until the same reap signal arrives.
+      void unconfirmedExits.get(target)?.then(
+        () => run(remove.pipe(Effect.catchCause(() => Effect.logWarning("Deferred ACP lease cleanup pending retry")))),
+        () => {},
+      )
+    })
+    return {
+      target,
+      onSpawn,
+      release,
+      owned: Effect.suspend(() =>
+        db.select({ key: KVTable.key }).from(KVTable).where(owned()).get().pipe(Effect.orDie, Effect.map(Boolean)),
+      ),
+    }
+  })
+
+export type TargetLease = Effect.Success<ReturnType<typeof acquireTargetLease>>
+
+export function withTargetLease<A, E, R, Busy>(
+  db: Database.Interface["db"],
+  target: string,
+  busy: (message: string) => Busy,
+  use: (onSpawn: (pid: number) => Promise<void>) => Effect.Effect<A, E, R>,
+) {
+  const acquire = acquireTargetLease(db, target, busy)
+  return withTargetLock(
+    target,
+    Effect.acquireUseRelease(
+      acquire,
+      (lease) => use(lease.onSpawn),
+      (lease) => lease.release,
+    ),
   )
 }
 
@@ -354,8 +521,10 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
     Effect.gen(function* () {
       const initial = yield* lookupExisting()
       if (initial.found) return initial.found
+      const database = yield* Effect.serviceOption(Database.Service)
+      if (Option.isSome(database) && (yield* leaseActive(database.value.db, targetKey)))
+        return yield* new BackendUnavailableError({ backendID: backend.id, message: "External ACP target is busy" })
       if (initial.stale !== undefined) {
-        const database = yield* Effect.serviceOption(Database.Service)
         if (Option.isSome(database)) {
           yield* database.value.db
             .delete(KVTable)
@@ -498,10 +667,12 @@ export const history = Effect.fn("SessionAcpExternal.history")(function* (sessio
     yield* checked
     return yield* cachedHistory(kv, sessionID, scope)
   }
-  return yield* withTargetLock(
+  const { db } = yield* Database.Service
+  return yield* withTargetLease(
+    db,
     target,
-    Effect.gen(function* () {
-      yield* requireExit(target, binding.backendID)
+    (message) => new BackendUnavailableError({ backendID: binding.backendID, message }),
+    Effect.fnUntraced(function* (onSpawn: (pid: number) => Promise<void>) {
       const { backend, account } = yield* checked
       const accountContext = accountContextToken(backend.id, account?.key)
       const context = yield* Effect.context<Session.Service | KV.Service>()
@@ -511,6 +682,7 @@ export const history = Effect.fn("SessionAcpExternal.history")(function* (sessio
       const replay = yield* Effect.tryPromise({
         try: (signal) => {
           task = readHistory({
+            onSpawn,
             backend,
             binding,
             account,
@@ -547,7 +719,9 @@ export const history = Effect.fn("SessionAcpExternal.history")(function* (sessio
         Effect.timeoutOrElse({
           duration: "30 seconds",
           orElse: () =>
-            Effect.fail(new BackendUnavailableError({ backendID: backend.id, message: "ACP history read timed out" })),
+            Effect.fail(
+              new BackendUnavailableError({ backendID: backend.id, message: "ACP history read timed out" }),
+            ),
         }),
         Effect.result,
       )
@@ -568,6 +742,10 @@ export const unbind = Effect.fn("SessionAcpExternal.unbind")(function* (sessionI
     target,
     Effect.gen(function* () {
       yield* requireExit(target, binding.backendID)
+      // Reclaim stale rows outside the event transaction. A new lease racing
+      // this check is rejected by the transactional presence check below.
+      const busy = new BackendUnavailableError({ backendID: binding.backendID, message: "External ACP target is busy" })
+      if (yield* leaseActive(db, target)) return yield* busy
       const expected = (yield* Bus.latestSequence(db, sessionID)) + 1
       const current = yield* boundSession(sessionID)
       const conflict = new InvalidSessionIdError({ message: "External ACP session changed during detachment; retry" })
@@ -584,6 +762,16 @@ export const unbind = Effect.fn("SessionAcpExternal.unbind")(function* (sessionI
                 yield* current.kv.get(externalBindingKey(sessionID)),
               )
               if (Option.isNone(row) || snapshotScope(row.value) !== snapshotScope(binding)) return yield* conflict
+              if ((yield* current.kv.get(leaseKey(target))) !== undefined) return yield* busy
+              // Both recovery keys are removed when settled. Fail closed even for
+              // malformed or legacy records; an uncertain send cannot be replayed.
+              if (
+                (yield* current.kv.get(pendingKey(sessionID))) !== undefined ||
+                (yield* current.kv.get(unsentSteerKey(sessionID))) !== undefined
+              )
+                return yield* new InvalidSessionIdError({
+                  message: "Cannot detach while ACP input recovery is unresolved",
+                })
               yield* SessionProjector.releaseAcpState(db, sessionID)
             }),
         },

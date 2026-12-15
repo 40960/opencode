@@ -3,6 +3,7 @@ import type { Connect, ListSessions, ShutdownProcess, SpawnProcess } from "./con
 
 // workerd cannot spawn local ACP processes, and the Antigravity plugin skips itself there.
 export const supported = false
+export const processStart = async (_pid: number): Promise<string | undefined> => undefined
 
 export const spawnProcess: SpawnProcess = () => {
   throw new Error("ACP processes are unavailable on the workerd runtime")

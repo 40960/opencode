@@ -1,6 +1,6 @@
 export * as SessionRestart from "./restart.js"
 
-import { Cause, Context, Effect, Exit, Layer, Option, Schema } from "effect"
+import { Cause, Context, Effect, Exit, Layer, Option, Schema, Scope } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
 import { and, asc, eq, inArray, sql } from "drizzle-orm"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -14,6 +14,7 @@ import { Environment } from "../../environment/index.js"
 import { FileAccess } from "../../file-access.js"
 import { Flag } from "../../flag.js"
 import { Instance } from "../../instance/service.js"
+import { KV } from "../../kv.js"
 import { Job } from "../../job.js"
 import { Permission } from "../../permission.js"
 import { Plugin } from "../../plugin.js"
@@ -29,6 +30,8 @@ import { ImageGenerateTool } from "../../tool/plugin/image-generate.js"
 import { ShellTool } from "../../tool/plugin/shell.js"
 import { VideoGenerateTool } from "../../tool/plugin/video-generate.js"
 import { VideoGeneration } from "../../video-generation.js"
+import { acquireTargetLease, writerTarget } from "../acp/external.js"
+import { ExternalBinding, externalBindingKey } from "../acp/mapping.js"
 import { SessionEvent } from "../event.js"
 import { SessionExecution } from "../execution.js"
 import { SessionHistory } from "../history.js"
@@ -99,11 +102,11 @@ export interface Interface {
  * Recovery is at-least-once: local coordination prevents concurrent drains,
  * not repeated external side effects after a crash.
  *
- * The sweep assumes every orphaned claim's owner is dead. The managed-server
- * protocol guarantees this: a successor is only spawned after the previous
- * process is confirmed dead (client service `kill`/`evict` poll the PID), the
- * registration lock admits one managed server at a time, and unregistered
- * servers sharing the database never sweep. The service is inert until called
+ * External ACP sessions require a SQLite lease even during recovery. For
+ * other sessions the managed-server protocol guarantees that a successor
+ * starts only after the previous process is confirmed dead (client service
+ * `kill`/`evict` poll the PID). The registration lock admits one managed
+ * server at a time, and unregistered servers sharing the database never sweep. The service is inert until called
  * — the managed server invokes it at boot; embedders may call it from their
  * own start-up.
  */
@@ -114,6 +117,7 @@ export const layer = (options?: Options) =>
     Service,
     Effect.gen(function* () {
       const store = yield* SessionStore.Service
+      const kv = yield* KV.Service
       const execution = yield* SessionExecution.Service
       const bus = yield* Bus.Service
       const jobs = yield* Job.Service
@@ -1059,7 +1063,70 @@ export const layer = (options?: Options) =>
       return Service.of({
         resumeSuspendedSessions: Effect.gen(function* () {
           const active = yield* execution.active
-          const allPending = yield* jobs.pendingBackground
+          const backgrounds = yield* jobs.pendingBackground
+          const claimed = yield* store.listSuspended()
+          const marked = yield* db
+            .selectDistinct({ sessionID: SessionInboxTable.session_id })
+            .from(SessionInboxTable)
+            .where(eq(SessionInboxTable.wake_on_restart, true))
+            .all()
+            .pipe(Effect.orDie)
+          const participants = (job: Job.Background) =>
+            job.recovery.kind === "subagent"
+              ? [job.recovery.parentSessionID, job.recovery.childSessionID]
+              : [job.recovery.sessionID]
+          // Reserve before any shell, job, inbox or claim cleanup. A live
+          // writer is not a crashed execution, even if its retry budget is spent.
+          const parent = yield* Effect.scope
+          const reservations = yield* Scope.fork(parent)
+          const busy = new Set<SessionSchema.ID>()
+          const leased: SessionSchema.ID[] = []
+          // Build both kinds of edges before filtering jobs. Follow parent IDs up
+          // through idle intermediates, then protect the tree down from each busy
+          // root. Set iteration visits added IDs once, even with cyclic records.
+          const candidates = new Set([
+            ...claimed,
+            ...backgrounds.flatMap(participants),
+            ...marked.map((row) => row.sessionID),
+          ])
+          const descendants = new Map<SessionSchema.ID, SessionSchema.ID[]>()
+          const link = (owner: SessionSchema.ID, child: SessionSchema.ID) => {
+            const ids = descendants.get(owner) ?? []
+            ids.push(child)
+            descendants.set(owner, ids)
+          }
+          for (const { recovery } of backgrounds) {
+            if (recovery.kind === "subagent") link(recovery.parentSessionID, recovery.childSessionID)
+          }
+          for (const id of candidates) {
+            const session = yield* store.get(id)
+            if (session?.parentID) {
+              link(session.parentID, id)
+              candidates.add(session.parentID)
+            }
+            const raw = yield* kv.get(externalBindingKey(id))
+            if (raw === undefined) continue
+            const binding = Schema.decodeUnknownOption(ExternalBinding)(raw)
+            if (active.has(id) || Option.isNone(binding)) {
+              busy.add(id)
+              continue
+            }
+            const { target, validate } = writerTarget(kv, id, binding.value)
+            const held = yield* Effect.acquireRelease(
+              acquireTargetLease(db, target, () => "busy" as const, { validate, adopt: Effect.void }),
+              (lease) => lease.release,
+            ).pipe(Scope.provide(reservations), Effect.option)
+            if (Option.isNone(held)) {
+              busy.add(id)
+              continue
+            }
+            leased.push(id)
+          }
+          for (const id of busy) {
+            for (const child of descendants.get(id) ?? []) busy.add(child)
+          }
+          const protection = { leased, busy }
+          const allPending = backgrounds.filter((job) => !participants(job).some((id) => busy.has(id)))
           // Dead Code Mode workers (closed or orphaned unclosed workers with no surviving script) and their
           // descendants: drop their orphaned jobs, stop any daemon shells they left running, release their claims,
           // and persist `closed: true` on orphaned workers.
@@ -1072,7 +1139,7 @@ export const layer = (options?: Options) =>
             const seen = new Set<SessionSchema.ID>()
             let current: SessionSchema.ID | undefined = sessionID
             let dead = false
-            while (current !== undefined) {
+            while (current !== undefined && !busy.has(current)) {
               const cached = deadWorkerCache.get(current)
               if (cached !== undefined) {
                 dead = cached
@@ -1116,8 +1183,8 @@ export const layer = (options?: Options) =>
           // Suspended sessions a dead worker owns: none of their calls can resume, so Code Mode recovery skips them
           // and the sweep below cleans them.
           const deadSessions = new Map<SessionSchema.ID, SessionSchema.Info>()
-          const claimed = yield* store.listSuspended()
           for (const sessionID of claimed) {
+            if (busy.has(sessionID)) continue
             if (active.has(sessionID) || !(yield* isDeadWorkerTree(sessionID))) continue
             const session = yield* store.get(sessionID)
             if (session) deadSessions.set(sessionID, session)
@@ -1134,7 +1201,7 @@ export const layer = (options?: Options) =>
             allPending.flatMap((item) => (item.recovery.kind === "shell" ? [item.recovery.shellID] : [])),
           )
           yield* Effect.forEach(
-            new Set([...claimed, ...children].filter((id) => !active.has(id) && !deadSessions.has(id))),
+            new Set([...claimed, ...children].filter((id) => !busy.has(id) && !active.has(id) && !deadSessions.has(id))),
             Effect.fnUntraced(function* (sessionID) {
               const shell = yield* shellOf(sessionID)
               if (!shell) return
@@ -1148,7 +1215,7 @@ export const layer = (options?: Options) =>
             }),
             { discard: true },
           )
-          yield* store.releaseOrphanedChildClaims()
+          yield* store.releaseOrphanedChildClaims(protection)
           // Job.cancel persists the cancellation before interrupting the execution. A crash
           // in between leaves its claim behind. Settlement writes an error to the
           // outbox atomically with release; such an older report can coexist with a new claim.
@@ -1161,18 +1228,12 @@ export const layer = (options?: Options) =>
           // Early notices wait for recovery's accounting, including Sessions that exhaust their budget. Dead workers
           // are left out: their calls are cleaned below, never resumed.
           const suspended = new Set(
-            [...(yield* store.listSuspended()), ...children].filter(
-              (sessionID) => !active.has(sessionID) && !deadSessions.has(sessionID),
+            [...(yield* store.listSuspended(protection)), ...children].filter(
+              (sessionID) => !busy.has(sessionID) && !active.has(sessionID) && !deadSessions.has(sessionID),
             ),
           )
           const state = { defer: true }
-          const marked = yield* db
-            .selectDistinct({ sessionID: SessionInboxTable.session_id })
-            .from(SessionInboxTable)
-            .where(eq(SessionInboxTable.wake_on_restart, true))
-            .all()
-            .pipe(Effect.orDie)
-          const wakes = new Set(marked.map((row) => row.sessionID).filter((id) => !suspended.has(id)))
+          const wakes = new Set(marked.map((row) => row.sessionID).filter((id) => !busy.has(id) && !suspended.has(id)))
           yield* Effect.addFinalizer(() =>
             Effect.gen(function* () {
               state.defer = false
@@ -1428,7 +1489,9 @@ export const layer = (options?: Options) =>
           // claimed execution before starting any of them, leaving running jobs to SubagentJob.
           const resumed = yield* execution.active
           const direct = yield* Effect.filter(
-            (yield* store.listSuspended()).filter((sessionID) => !resumed.has(sessionID) && !children.has(sessionID)),
+            (yield* store.listSuspended(protection)).filter(
+              (sessionID) => !busy.has(sessionID) && !resumed.has(sessionID) && !children.has(sessionID),
+            ),
             Effect.fnUntraced(function* (sessionID) {
               // A Code Mode child is never resumed by this loop. An agent.start() worker has nobody awaiting it after
               // a restart, and a durable agent() child is resumed by the wait of the script whose run this boot took
@@ -1446,6 +1509,9 @@ export const layer = (options?: Options) =>
               return yield* prepareResume(sessionID)
             }),
           )
+          // The runner acquires its own lease and adopts the claim. Release
+          // reservations only after all restart accounting has committed.
+          yield* Scope.close(reservations, Exit.void)
           yield* Effect.forEach(
             direct,
             Effect.fnUntraced(function* (sessionID) {
@@ -1479,6 +1545,7 @@ export const node = makeGlobalNode({
   layer: layer(),
   deps: [
     SessionStore.node,
+    KV.node,
     SessionExecution.node,
     Bus.node,
     CodeModeRepl.node,
