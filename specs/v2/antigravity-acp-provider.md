@@ -27,7 +27,8 @@ instead of calling it as if it were a model that answers one request at a time.
    select a model if needed, and how to interpret the agent's tool information.
    The new adapter uses the same turn and recovery code.
 
-Antigravity is the only production adapter in this PR. The adapter list is internal;
+Antigravity is the only built-in production adapter. Trusted local configuration
+documents can also register custom local ACP providers via `providers.<id>.acp.command`;
 clients keep using the same model picker and session API.
 
 ## Enabling
@@ -51,15 +52,29 @@ The plugin skips registration where opencode cannot start local processes
 - opencode runs `agy acp` from `PATH`. It never reads or copies the Google OAuth token,
   never calls Google APIs directly, and never proxies model traffic. `agy` owns login,
   quota, model access, and execution.
-- Users sign in with `agy acp --login`. When `agy` is missing or not signed in,
-  discovery fails and the provider stays empty; the turn path reports
-  `Model <id> is unavailable; check agy and its available models`.
-  Other providers are unaffected.
-- With no cached catalog, discovery runs at startup and retries every 15 seconds up to 8 times, so installing
-  or signing in shortly after opencode starts does not require a restart. When a cached catalog exists and `agy`
-  is on `PATH`, a failed background refresh logs a warning and retains the cached catalog so transient startup
-  timeouts do not drop models; dispatching a turn still surfaces the concrete error if `agy` is signed out.
-  Model lists are a snapshot; later changes need a provider reload or restart.
+- Three account modes are supported:
+  - **Default login**: sign in with `agy login` in your default `HOME`.
+  - **Managed in-app login** (`antigravity-login` OAuth integration method): OpenCode creates
+    an isolated profile directory under `<dataDir>/antigravity-profiles/profile_<uuid>` (mode `0700`),
+    runs `agy login --no-browser` with `HOME` (and `USERPROFILE` on Windows) redirected there,
+    accepts the pasted authorization code or callback URL, and verifies sign-in with
+    `agy login --status`. OpenCode stores only the profile path and optional email metadata
+    (empty `access`/`refresh` tokens); revoking the credential removes its managed profile directory.
+  - **External profile directory** (`antigravity-profile` external integration method): points
+    OpenCode at an existing isolated `HOME` (for example `HOME=~/.antigravity-profiles/work agy login`
+    on POSIX or `set "USERPROFILE=..." && agy login` on Windows), or empty for the default `HOME`.
+    Revoking does not delete user-managed directories.
+- When `agy` is missing or not signed in, discovery fails and the provider stays empty (or retains
+  a previously cached catalog when `agy` is on `PATH`); the turn path reports
+  `Model <id> is unavailable; check agy and its available models`. Other providers are unaffected.
+- With no cached catalog (`antigravity:catalog` in plugin storage), startup discovery runs and
+  retries every 15 seconds up to 7 times (8 attempts total), so installing or signing in shortly
+  after opencode starts does not require a restart. When a cached catalog exists and `agy` is on
+  `PATH`, or when switching the active account (`ProviderRefresh.onSwitch`), discovery runs once
+  without cold retries: a failed refresh updates the active connection's `needs_auth` status using
+  `agy login --status`, logs a warning, and retains the cached catalog so transient startup timeouts
+  do not drop models; dispatching a turn still surfaces the concrete error if `agy` is signed out.
+  Model lists are a snapshot; later changes need an account switch, provider reload, or restart.
 
 ## Model Catalog
 
@@ -99,6 +114,18 @@ The plugin skips registration where opencode cannot start local processes
   internal, Location-scoped backend registry and dispatches through `session/acp/turn.ts`.
   Antigravity is the only built-in descriptor. Its adapter supplies the command,
   model lookup and selection, context-limit recording, and tool normalization.
+- Trusted local user and project config documents (excluding remote integration and
+  well-known documents) may also register local ACP providers via `providers.<id>.acp.command`
+  (with optional `acp.env`). Reserved checkpoint keys (`$pending`, `$unsent-steer`) are ignored,
+  collisions with built-in ACP backend IDs are refused with a warning, providers must have an
+  empty `package` and not be `disabled`, and a `default` model is synthesized when no `models`
+  are configured. Configured ACP providers use fail-closed `unmappedTools` (harness-native actions
+  are not mapped to OpenCode permission targets), support config-option model selection and
+  `listSessions` when advertised, and omit `command` and `env` from public `/api/provider` listings.
+- Setting a non-empty `package` on `providers.antigravity` routes it as an ordinary API provider
+  and drops discovered ACP models (`dropAcpModelsOnApiRoute`). Explicit `opencode.json` model
+  overrides (such as `providers.antigravity.models.<id>.limit.context`) still apply and win over
+  discovered or capped limits.
 - The shared ACP connection supports agents with a fixed model and no model selector.
   Antigravity's legacy model list and model-selection requirements live in its adapter.
 - Antigravity turns never enter opencode's LLM tool loop and are never wrapped as an
@@ -276,9 +303,10 @@ the assistant's native metadata:
 - the sync cursor (the assistant message the agent's transcript ended on),
 - the fingerprint of the history before that turn,
 - the fingerprint of the reply content,
-- the working directory and whether the agent used the legacy model list.
+- the working directory and whether the agent used the legacy model list,
+- the active account key (`accountKey`, omitted only when no Antigravity credential is selected and ambient default `HOME` is used; an explicit external profile credential with an empty path still runs against default `HOME` but records its credential ID as `accountKey`).
 
-A separate KV entry per backend and OpenCode session remembers the latest mapping.
+A separate KV entry per backend and OpenCode session remembers the latest mapping (including `accountKey`).
 Antigravity retains the existing `antigravity:<session>` key and can read checkpoints
 written before backend identity was recorded. KV is outside the transcript, so
 rewinding does not make an older checkpoint look current. Switching ACP backends
@@ -289,17 +317,32 @@ The assistant records its backend identity when it starts, and successful, faile
 and interrupted turns retain it independently of the registry. This lets history
 conversion preserve external tool results as portable text after a backend is removed.
 
-Reuse requires the same backend and working directory, a matching transcript prefix
-and reply hash, and a KV cursor that matches the checkpoint. Then OpenCode resumes
-the agent's session and sends only the turns it missed. A different working directory,
-provider capability changes, a failed turn, a rewind, or a rejected resume forces a
-rebuild from history. Before dispatch, OpenCode invalidates the previous mapping. Only successful
-settlement replaces it, so an interrupted or crashed turn cannot make an older
-checkpoint resume a session that saw the failed prompt.
+For ordinary OpenCode sessions, reuse requires the same backend, working directory,
+and `accountKey`, a matching transcript prefix and reply hash, and a KV cursor that
+matches the checkpoint. Then OpenCode resumes the agent's session and sends only the
+turns it missed. A different working directory, an account switch, provider capability
+changes, a failed turn, a rewind, or a rejected resume forces a clean rebuild from
+bounded OpenCode history. Before dispatch, OpenCode invalidates the previous mapping.
+Only successful settlement replaces it, so an interrupted or crashed turn cannot make
+an older checkpoint resume a session that saw the failed prompt.
+
+Externally attached ACP sessions (gated by `acp_external_sessions`, stored under
+`acp-external:<sessionID>` and `metadata.acpExternal`) follow stricter rules: unlike
+ordinary checkpoints, an external binding strictly resumes its bound ACP session ID
+and **fails closed** instead of creating a replacement session if the binding is
+missing or corrupted, metadata disagrees with the persisted binding, or `backendID`,
+`cwd`, `workspaceID`, or `accountKey` changed since attachment. Separately from
+resuming an already-bound session, listing discovered external sessions returns an
+opaque `accountContext` token (derived via `accountContextToken`), and opening a
+listed session validates it only when the caller passes `accountContext` back: the
+TUI forwards `accountContext` so account switches between list and open fail closed,
+while legacy API callers may omit `accountContext` to skip the list-to-open check.
 
 Restoration follows the negotiated capabilities: `session/resume` when advertised,
-otherwise `session/load`, otherwise a new session. The KV mapping and native metadata
-live in opencode's database, so an opencode restart can restore the same ACP session.
+otherwise `session/load`. Falling back to a new session applies only to ordinary
+OpenCode session checkpoints; externally attached ACP sessions fail closed instead of
+creating a replacement session. The KV mapping and native metadata live in opencode's
+database, so an opencode restart can restore the same ACP session.
 
 ## Permissions, Cancellation, Errors
 
@@ -332,9 +375,12 @@ live in opencode's database, so an opencode restart can restore the same ACP ses
   a failed Step / assistant error with the agent's message (preserving any partial streamed output on refusal).
   There is no silent fallback to another model.
 - Usage is recorded only from what the agent reports. When `usage_update` reports the
-  current context occupancy (`used`) and window (`size`), the model's `limit.context`
-  is updated to `size` and cumulative multi-step turn prompt tokens are scaled to
-  `used` (preserving cache hit ratio) so context meters reflect real occupancy. When
+  current context occupancy (`used`) and window (`size`), the raw `size` is persisted in
+  plugin storage (`antigravity:context-limit:<modelID>`), the published `limit.context`
+  is updated using `effectiveContextLimit` (applying the 512K Gemini 4 / Orchestrator and
+  840K Claude 5.5 ceilings unless overridden in `opencode.json`), and cumulative multi-step
+  turn prompt tokens are scaled to `used` (preserving cache hit ratio) so context meters
+  reflect real occupancy. When
   the agent reports nothing, counters are 0 and `usageReported: false`; cost is 0
   because opencode has no billing data. `usage_update` names neither a model nor a
   request, so a turn records one only after its `session/prompt` frame was written and
@@ -399,18 +445,29 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   binary attachments (such as PDFs) pass their path so the agent can inspect them
   on demand.
 - Prices are unknown (no prices are published). Context windows are unknown (0) until
-  the agent reports `usage_update.size`, after which the observed window is persisted
-  in plugin storage so restarts keep it until updated again.
+  the agent reports `usage_update.size`, after which the raw observed window is persisted
+  in plugin storage so restarts keep it until updated again, while published `limit.context`
+  applies known effective compaction ceilings (512K for Gemini 4 / Orchestrator, 840K for
+  Claude 5.5) and explicit `opencode.json` `providers.antigravity.models.<id>.limit.context`
+  overrides still win. In release builds, `antigravity` and `acp_external_sessions` default
+  to off unless explicitly enabled via `OPENCODE_FLAGS` or `experimental.*`.
 - Background precomputed compaction is not run for ACP turns; automatic compaction
   runs at the turn boundary once `usage_update` reaches the configured ceiling.
 - Generic ACP v1 has no standard mid-turn steer RPC, so non-steering ACP backends queue
-  mid-turn input until the active prompt finishes or is cancelled. Verified Antigravity
-  (`Antigravity ACP Server` `>= 1.5.29`, or an explicit `_meta.antigravity.midTurnSteer`
-  capability) supports an opt-in backend exception: when a user submits a
-  `delivery: "steer"` prompt while an Antigravity turn is running, no permission response
-  is pending on the wire, and the session's model, agent, permission policy, cwd, and
-  auto-compaction eligibility still match, OpenCode durably consumes the exact steered
-  batch and forwards a concurrent `session/prompt` without cancelling in-flight tools.
+  mid-turn input until the active prompt finishes or is cancelled. Mid-turn steering is
+  gated by the `optInOnly` flag `acp_mid_turn_steer`: it is **off by default in every build**
+  (including local and dev, and skipped by `OPENCODE_FLAGS=all` and `experimental.all_flags: true`)
+  and must be explicitly enabled via `OPENCODE_FLAGS=acp_mid_turn_steer` or
+  `experimental.acp_mid_turn_steer: true`. Even when enabled, the peer must advertise
+  steering support: if `agentCapabilities._meta.antigravity.midTurnSteer` is a boolean,
+  that boolean takes precedence (so `false` disables steering on any version); otherwise
+  `agentInfo.name` must be `"Antigravity ACP Server"` with strict semver `>= 1.5.29` (no
+  prerelease suffix). When a user submits a `delivery: "steer"` prompt while an eligible
+  Antigravity turn is running, no permission response is pending on the wire, and the
+  session's active account (`accountKey`), non-reverted state, model, agent, permission
+  policy, cwd, and auto-compaction eligibility still match, OpenCode durably consumes the
+  exact steered batch and forwards a concurrent `session/prompt` without cancelling
+  in-flight tools.
   Waking synthetics alone (such as background shell or subagent results), queued prompts,
   and controls (`compaction` / `move`) stay on the turn-boundary path. When `agy acp` emits
   attributable post-steer output (a non-empty chunk with a new step `messageId` or a
@@ -419,14 +476,23 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   if attribution is ambiguous or no post-steer output arrives, OpenCode keeps all output,
   preserves latest context occupancy for compaction, and leaves the resume cursor invalid
   so the next turn rebuilds cleanly from OpenCode history.
-- ACP elicitation (`clientCapabilities.elicitation`) is not advertised yet; on
-  `agy acp` 1.5.24, `ask_question` falls back to plain chat text, and any unmapped
+- ACP elicitation (`clientCapabilities.elicitation`) is not advertised yet, and `agy`'s
+  built-in `ask_question` tool has no ACP v1 reply channel and fails when called. Instead,
+  OpenCode exposes its own `question` tool through the HTTP MCP bridge (marked
+  `antigravity/alwaysLoad`) and instructs the agent via runtime instructions to call the
+  bridged `question` tool when available, or fall back to plain chat text when `question`
+  is unavailable (for example in non-interactive or child sessions). Any unmapped
   permission requests fail closed (`cancelled`).
-- Subagent internal activity is not streamed over ACP v1: `agy acp` 1.5.24 only emits
-  parent-session tool calls such as `invoke_subagent` and `manage_subagents` without
-  child session updates or tool result bodies. OpenCode renders those parent tool calls
-  with readable summaries and displays the parent agent's final response, without
-  mirroring Antigravity's private local brain directory.
+- There are two distinct subagent paths:
+  - **OpenCode bridged `subagent`** (preferred): exposed via the HTTP MCP bridge while below
+    `experimental.subagent_depth` (default `1`). Runs real OpenCode child sessions (which can
+    inherit the parent's ACP model/variant or select another model), is visible, stoppable,
+    and recoverable in OpenCode, and wakes the parent session when finished.
+  - **Antigravity built-in subagents (`invoke_subagent` / `manage_subagents`)**: internal to
+    `agy`, ask no ACP permission (so only the system prompt rule steers away from them), and
+    do not stream child activity or tool result bodies over ACP v1. OpenCode renders those
+    parent tool calls with readable summaries and displays the parent agent's final response,
+    without mirroring Antigravity's private local brain directory.
 - Default model selection (`Model.default()` and implicit agent/previous-model
   fallback in `SessionRunnerModel`) excludes registered ACP providers so subagents and
   non-interactive callers cannot accidentally select an ACP model; users select
@@ -434,14 +500,20 @@ results, remote ACP session IDs, raw peer errors, or credentials.
 
 ## Stateless text generation
 
-Automatic titles, title regeneration and explicit Antigravity requests to
-`POST /api/experimental/generate/text` share one restricted, fresh ACP launch.
-The endpoint follows Antigravity by default; `experimental.acp_generate_text: false`
-disables only that route for ACP. It uses the global Location's active account,
-not a checkpoint, preserves multiple lines and serializes requests per Generate
-service (five minutes including queueing). Titles use the session Location,
-keep the first nonempty line and silently skip failures or a 30-second timeout.
-Configured ACP providers retain their own title launch and do not gain this route.
+Automatic titles, title regeneration, and explicit Antigravity requests through
+the shared `Generate.text` service (both `POST /api/experimental/generate/text`
+and plugin host `generate.text` calls) share one restricted, fresh ACP launch.
+`acp_generate_text` follows `antigravity` by default; setting
+`experimental.acp_generate_text: false` (or `OPENCODE_FLAGS=-acp_generate_text`)
+disables ACP routing for shared `Generate.text` (both HTTP and plugin callers),
+and does **not** control automatic titles or title regeneration. `Generate.text`
+uses the caller's Location active account (the global Location for
+`POST /api/experimental/generate/text`, or the plugin's Location for plugin calls),
+does not use a checkpoint, preserves multiple lines, and serializes requests per
+Generate service (five minutes including queueing). Titles call
+`SessionAcpTurn.generateTitle` directly using the session Location, keep the first
+nonempty line, and silently skip failures or a 30-second timeout. Configured ACP
+providers retain their own title launch and do not gain `Generate.text` routing.
 
 Each call uses a private temporary HOME, Gemini root with empty migrated config,
 CLI settings, cwd, runtime and log. Only executable lookup, platform, locale,

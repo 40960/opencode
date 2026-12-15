@@ -43,6 +43,11 @@
 
 ---
 
+> [!IMPORTANT]
+> **Fork notice (`acp-full-support`):** This branch is an unofficial fork of OpenCode adding the local Google Antigravity ACP provider, HTTP MCP tool bridge, multi-account profile management, external ACP session discovery, and trusted local ACP provider configuration. It is not built by or affiliated with the OpenCode team.
+>
+> The official installers and packages listed below install upstream OpenCode and do **not** include these fork features. To build, install, configure, or connect OpenChamber with this fork, see the [Antigravity ACP Fork Guide](./services/site/src/docs/content/antigravity-acp.mdx) and the [technical specification](./specs/v2/antigravity-acp-provider.md).
+
 ### Installation
 
 ```bash

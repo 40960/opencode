@@ -355,7 +355,7 @@ export const AntigravityPlugin = define({
                     )
                 yield* setStatus(status)
               }
-              yield* Effect.logWarning("Antigravity models unavailable; check agy and agy acp --login", { error })
+              yield* Effect.logWarning("Antigravity models unavailable; check agy and agy login", { error })
             }),
           ),
         )

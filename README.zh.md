@@ -43,6 +43,11 @@
 
 ---
 
+> [!IMPORTANT]
+> **分支说明（`acp-full-support`）：** 本分支是 OpenCode 的非官方分支，新增了本地 Google Antigravity ACP 提供商、HTTP MCP 工具桥接、多账号 profile 管理、外部 ACP 会话发现以及受信任的本地 ACP 提供商配置。本分支并非由 OpenCode 团队开发，亦不存在隶属关系。
+>
+> 下方列出的官方安装方式与软件包安装的是上游 OpenCode，**不包含**本分支特性。如需构建、安装、配置或连接 OpenChamber，请参阅 [Antigravity ACP 分支指南](./services/site/src/docs/content/zh/antigravity-acp.mdx) 与[技术规范](./specs/v2/antigravity-acp-provider.md)。
+
 ### 安装
 
 ```bash
