@@ -1,5 +1,6 @@
 import {
   batch,
+  createComputed,
   createEffect,
   createMemo,
   createSignal,
@@ -71,6 +72,7 @@ import { statusLabel } from "../../component/dialog-workspace-file-changes"
 import { DialogMessage } from "./dialog-message"
 import { DialogFork } from "./dialog-fork"
 import { DialogTimeline } from "./dialog-timeline"
+import { ExternalHistory, useExternalHistory } from "./external-history"
 import { DialogGoUpsell } from "../../component/dialog-go-upsell"
 import { UsageLimitNotice, useLimitNotice, useUsageAlerts } from "../../component/usage"
 import { useStorage } from "../../context/storage"
@@ -192,6 +194,7 @@ export function Session(props: {
   const theme = useTheme()
   const promptRef = usePromptRef()
   const session = createMemo(() => data.session.get(route.sessionID))
+  const external = useExternalHistory(session)
   const messages = () => data.session.message.list(route.sessionID)
   const messageIndexes = createMemo(() => new Map(messages().map((message, index) => [message.id, index])))
   const legacy = createMemo(() => SessionTurn.legacy(messages()))
@@ -452,10 +455,13 @@ export function Session(props: {
 
   // Pin an existing row before publication. Total height also counts streamed output below the
   // reader, which must not move their viewport when it arrives alongside the older rows.
-  const pinAbove = () => {
+  const pinAbove = (skip = 0) => {
     if (!scroll || scroll.isDestroyed) return
     if (scroll.stickyScroll && scroll.scrollTop >= scroll.scrollHeight - scroll.viewport.height) return
-    const node = scroll.getChildren().find((node) => node.height > 0 && node.y + node.height > scroll.viewport.y)
+    const node = scroll
+      .getChildren()
+      .find((node, index) => index >= skip && node.height > 0 && node.y + node.height > scroll.viewport.y)
+    if (skip && node && node.y >= scroll.viewport.y + scroll.viewport.height) return
     if (node) afterLayout(scroll.anchor(node))
   }
 
@@ -477,6 +483,20 @@ export function Session(props: {
   )
   const visibleEnd = createMemo(() => Math.max(hidden(), Math.min(visibleRowsEnd() ?? rows.length, rows.length)))
   const visibleRows = createMemo(() => rows.slice(hidden(), visibleEnd()))
+  // Keep a single keyed list: even an empty conditional before it changes OpenTUI's prepend anchor.
+  const externalRow = createMemo(() => {
+    const view = external.view()
+    if (!view || hidden() || data.session.message.more(route.sessionID)) return
+    return { type: "external" as const, view }
+  })
+  // Capture geometry before the keyed list replaces the external row. Anchor a surviving
+  // local row, not the outgoing history box, even if the box still overlaps the viewport.
+  createComputed(on(externalRow, (_, previous) => pinAbove(previous ? 1 : 0), { defer: true }))
+  const transcriptRows = createMemo(() => {
+    const first = externalRow()
+    return first ? [first, ...visibleRows()] : visibleRows()
+  })
+  const localOffset = (index: number) => index - (externalRow() ? 1 : 0)
   const prependHistory = createHistoryPrepend({
     sessionID: () => route.sessionID,
     more: (id) => data.session.message.more(id),
@@ -566,8 +586,9 @@ export function Session(props: {
     if (revealingOlderRows || revealingNewerRows || ensureAllRowsPending || firstJump()) return
     // Find counts matches in every mounted part, and unmounting a selected row would drop the selection.
     if (findActivePattern() || renderer.getSelection()) return
-    const offset = scroll.getChildren().findIndex((node) => node.height > 0 && node.y + node.height > scroll.viewport.y)
-    if (offset === -1 || offset >= visibleRows().length) return
+    const first = scroll.getChildren().findIndex((node) => node.height > 0 && node.y + node.height > scroll.viewport.y)
+    const offset = localOffset(first)
+    if (offset < 0 || offset >= visibleRows().length) return
     const index = hidden() + offset
     const start = Math.max(hidden(), rowsBefore(weights(), index, TRANSCRIPT_BACKFILL_CHUNK))
     // Every entry is at least a line tall, so the rows below fill the viewport at any new height.
@@ -1230,6 +1251,7 @@ export function Session(props: {
   ]
 
   const baseCommands = createMemo(() => [
+    ...external.commands(),
     {
       title: "Rename session",
       id: "session.rename",
@@ -1783,14 +1805,17 @@ export function Session(props: {
                   updateAwayFromBottom()
                 }}
               >
-                <For each={visibleRows()}>
-                  {(row, index) => (
-                    <SessionRowView
-                      row={row}
-                      message={(messageID) => data.session.message.get(route.sessionID, messageID)}
-                      boundaryID={boundaries()[index() + hidden()]}
-                    />
-                  )}
+                <For each={transcriptRows()}>
+                  {(row, index) => {
+                    if (row.type === "external") return <ExternalHistory view={row.view} />
+                    return (
+                      <SessionRowView
+                        row={row}
+                        message={(messageID) => data.session.message.get(route.sessionID, messageID)}
+                        boundaryID={boundaries()[localOffset(index()) + hidden()]}
+                      />
+                    )
+                  }}
                 </For>
                 <BackgroundToolHint messages={messages()} />
                 <Show when={session()?.revert?.messageID}>

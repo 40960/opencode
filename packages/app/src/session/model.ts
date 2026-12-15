@@ -12,6 +12,10 @@ import { useSessionLayout } from "./session-layout"
 import { useTabs } from "@/shell/tabs/tabs"
 import { useServer } from "@/runtime/server/current"
 import type { ServerCtx } from "@/runtime/server/runtime"
+import { useLanguage } from "@/runtime/i18n/language"
+import { formatServerError } from "@/runtime/server/errors"
+import { showToast } from "@/shell/notifications/toast"
+import { createExternalHistoryModel } from "./external-history-model"
 
 const emptyMessages: SessionMessageInfo[] = []
 
@@ -22,6 +26,7 @@ const idle = { type: "idle" as const }
 export function useSessionModel() {
   const data = useData()
   const server = useServer()
+  const language = useLanguage()
   const shellTabs = useTabs()
   const layout = useSessionLayout()
   const location = useWorkspaceLocation()
@@ -80,6 +85,14 @@ export function useSessionModel() {
 
   return {
     shared: { data },
+    external: createExternalHistoryModel({
+      session: info,
+      on: data.on,
+      api: () => server.ctx.sdk.api.experimental.acp,
+      sessions: data.session,
+      onError: (error) =>
+        showToast({ title: formatServerError(error, language.t, language.t("common.requestFailed")) }),
+    }),
     project,
     isDesktop,
     workspace: {

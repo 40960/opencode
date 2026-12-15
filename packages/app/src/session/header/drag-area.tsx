@@ -25,7 +25,7 @@ export function SessionHeaderGap(props: { active: boolean; register?: (gap: HTML
  * pane over the gap rather than placed in the header: the header sticks inside the timeline's scroller, and Chromium
  * only recomputes drag regions on layout, so a region inside it would stay behind on scroll.
  */
-export function SessionHeaderDrag(props: { pane?: HTMLElement; gap?: HTMLElement }) {
+export function SessionHeaderDrag(props: { pane?: HTMLElement; timeline?: HTMLElement; gap?: HTMLElement }) {
   const [rect, setRect] = createSignal<{ x: number; y: number; width: number; height: number }>()
 
   // Rename, truncation, readout updates and pane resizes all resize the gap; nothing here runs while the timeline scrolls.
@@ -52,6 +52,9 @@ export function SessionHeaderDrag(props: { pane?: HTMLElement; gap?: HTMLElement
 
     const resize = new ResizeObserver(measure)
     resize.observe(pane)
+
+    // Expanding external history moves the header without resizing the chat pane or its drag gap.
+    if (props.timeline) resize.observe(props.timeline)
     resize.observe(gap)
 
     // The row's sections catch moves that keep the gap's size, such as the breadcrumb and the actions trading width.

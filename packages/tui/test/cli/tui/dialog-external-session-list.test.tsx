@@ -1,5 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 import { expect, test } from "bun:test"
+import { TextareaRenderable } from "@opentui/core"
 import { testRender } from "@opentui/solid"
 import { onMount } from "solid-js"
 import { DialogExternalSessionList } from "../../../src/component/dialog-external-session-list"
@@ -99,6 +100,7 @@ async function mountDialog(
   app.renderer.start()
   return {
     app,
+    events,
     dir,
     get route() {
       return currentRoute
@@ -191,8 +193,8 @@ test("switches from DialogSessionList to external ACP sessions, disambiguates du
   }
 })
 
-test("surfaces unsupported listing status and allows manual exact-ID entry", async () => {
-  const openedRequests: Array<{ backend: string; sessionId: string }> = []
+test("unsupported listing rejects blank manual IDs but preserves opaque IDs and the account token", async () => {
+  const openedRequests: unknown[] = []
   const dir = process.cwd()
 
   const ctx = await mountDialog(
@@ -210,12 +212,12 @@ test("surfaces unsupported listing status and allows manual exact-ID entry", asy
       if (url.pathname === "/api/experimental/acp/backends/antigravity/sessions") {
         return json({
           location: { directory: dir, project: { id: "proj_ext", directory: dir } },
-          data: { supportsList: false, sessions: [] },
+          data: { supportsList: false, sessions: [], accountContext: "account-a" },
         })
       }
       if (url.pathname === "/api/experimental/acp/backends/antigravity/sessions/open" && request.method === "POST") {
         const payload = (await request.json()) as { sessionId: string }
-        openedRequests.push({ backend: "antigravity", sessionId: payload.sessionId })
+        openedRequests.push(payload)
         return json({
           created: true,
           backendID: "antigravity",
@@ -243,15 +245,187 @@ test("surfaces unsupported listing status and allows manual exact-ID entry", asy
       (frame) => frame.includes("Enter session ID") && frame.includes("does not advertise session listing"),
     )
     ctx.app.mockInput.pressEnter()
-    await ctx.app.waitForFrame((frame) => frame.includes("Open Antigravity session by ID"))
-    await ctx.app.mockInput.typeText("conv-manual-999")
+    await ctx.app.waitForFrame(
+      (frame) =>
+        frame.includes("Open Antigravity session by ID") &&
+        ctx.app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+    )
+    await ctx.app.mockInput.typeText("  ")
+    ctx.app.mockInput.pressEnter()
+    await ctx.app.renderOnce()
+    expect(openedRequests).toEqual([])
+    await ctx.app.mockInput.typeText("conv-manual-999  ")
     await ctx.app.renderOnce()
     ctx.app.mockInput.pressEnter()
 
     await waitFor(() => openedRequests.length === 1 && ctx.route.data.type === "session")
-    expect(openedRequests).toEqual([{ backend: "antigravity", sessionId: "conv-manual-999" }])
+    expect(openedRequests).toEqual([{ sessionId: "  conv-manual-999  ", accountContext: "account-a" }])
     expect(ctx.route.data).toEqual({ type: "session", sessionID: "ses_manual_ext_1" })
   } finally {
+    await ctx.cleanup()
+  }
+})
+
+test.each(["changed", "rejected"])(
+  "a %s listing clears a manual draft entered while refresh is in flight",
+  async (scenario) => {
+    const directory = process.cwd()
+    const location = { directory, project: { id: "proj_ext", directory, canonical: directory } }
+    const page = (accountContext: string) =>
+      json({ location, data: { supportsList: true, sessions: [], accountContext } })
+    const pending = Promise.withResolvers<Response>()
+    let requests = 0
+    const ctx = await mountDialog(
+      (url) => {
+        if (url.pathname === "/api/location") return json(location)
+        if (url.pathname === "/api/experimental/acp/backends/codex/sessions")
+          return ++requests === 1 ? page("A") : pending.promise
+      },
+      () => <DialogExternalSessionList backends={[{ id: "codex", name: "Codex", providerID: "codex" }]} />,
+    )
+    try {
+      await ctx.app.waitForFrame((frame) => frame.includes("No saved sessions in this directory"))
+      ctx.app.mockInput.pressKey("r", { ctrl: true })
+      await ctx.app.waitForFrame((frame) => frame.includes("Loading Codex sessions"))
+      ctx.app.mockInput.pressEnter()
+      await ctx.app.waitForFrame(
+        (frame) =>
+          frame.includes("Open Codex session by ID") &&
+          ctx.app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+      )
+      await ctx.app.mockInput.typeText("draft-A")
+      await ctx.app.waitForFrame((frame) => frame.includes("draft-A"))
+      pending.resolve(scenario === "changed" ? page("B") : json({ message: "Reload failed" }, { status: 503 }))
+      await ctx.app.waitForFrame((frame) => frame.includes("Enter session ID"))
+      ctx.app.mockInput.pressEnter()
+      await ctx.app.waitForFrame((frame) => frame.includes("Open Codex session by ID"))
+      expect(ctx.app.captureCharFrame()).not.toContain("draft-A")
+      expect(requests).toBe(2)
+    } finally {
+      pending.resolve(page("B"))
+      await ctx.cleanup()
+    }
+  },
+)
+
+test("an account mismatch invalidates the manual draft and reloads the new account before retry", async () => {
+  const directory = process.cwd()
+  const location = { directory, project: { id: "proj_ext", directory, canonical: directory } }
+  const opened: unknown[] = []
+  let accountContext = "A"
+  const ctx = await mountDialog(
+    async (url, request) => {
+      if (url.pathname === "/api/location") return json(location)
+      if (url.pathname === "/api/experimental/acp/backends/codex/sessions")
+        return json({ location, data: { supportsList: true, sessions: [], accountContext } })
+      if (url.pathname !== "/api/experimental/acp/backends/codex/sessions/open") return
+      opened.push(await request.json())
+      accountContext = "B"
+      return json({ _tag: "InvalidRequestError", field: "accountContext", message: "Account changed" }, { status: 400 })
+    },
+    () => <DialogExternalSessionList backends={[{ id: "codex", name: "Codex", providerID: "codex" }]} />,
+  )
+  try {
+    for (const id of ["draft-A", "fresh-B"]) {
+      await ctx.app.waitForFrame((frame) => frame.includes("No saved sessions in this directory"))
+      ctx.app.mockInput.pressEnter()
+      await ctx.app.waitForFrame(
+        (frame) =>
+          frame.includes("Open Codex session by ID") &&
+          ctx.app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+      )
+      expect(ctx.app.captureCharFrame()).not.toContain("draft-A")
+      await ctx.app.mockInput.typeText(id)
+      ctx.app.mockInput.pressEnter()
+      await ctx.app.waitForFrame((frame) => frame.includes("Enter session ID"))
+    }
+    expect(opened).toEqual([
+      { sessionId: "draft-A", accountContext: "A" },
+      { sessionId: "fresh-B", accountContext: "B" },
+    ])
+  } finally {
+    await ctx.cleanup()
+  }
+})
+
+test.each(["rows", "draft", "opening"])("credential.switched clears %s before rediscovery finishes", async (mode) => {
+  const directory = process.cwd()
+  const location = { directory, project: { id: "proj_ext", directory, canonical: directory } }
+  const backends = [{ id: "codex", name: "Codex", providerID: "openai" }]
+  const discovery = Promise.withResolvers<Response>()
+  const opening = Promise.withResolvers<Response>()
+  const cursors: (string | null)[] = []
+  // Cover both handoff from the local picker and standalone discovery.
+  const standalone = mode === "rows"
+  let checks = 0
+  const ctx = await mountDialog(
+    (url) => {
+      if (url.pathname === "/api/location") return json(location)
+      if (url.pathname === "/api/experimental/acp/backends") {
+        checks++
+        if (standalone && checks === 1) return json({ location, data: backends })
+        return discovery.promise
+      }
+      if (url.pathname.endsWith("/codex/sessions/open")) return opening.promise
+      if (!url.pathname.endsWith("/codex/sessions")) return
+      cursors.push(url.searchParams.get("cursor"))
+      const account = cursors.length === 1 ? "A" : "B"
+      return json({
+        location,
+        data: {
+          supportsList: true,
+          accountContext: account,
+          nextCursor: account === "A" ? "cursor-A" : undefined,
+          sessions: [{ sessionId: account, cwd: directory, title: `Private ${account}` }],
+        },
+      })
+    },
+    () => <DialogExternalSessionList backends={standalone ? undefined : backends} />,
+  )
+  try {
+    await ctx.app.waitForFrame((frame) => frame.includes("Private A") && frame.includes("Load more sessions"))
+    if (mode === "draft") {
+      ctx.app.mockInput.pressArrow("down")
+      ctx.app.mockInput.pressArrow("down")
+      ctx.app.mockInput.pressEnter()
+      await ctx.app.waitForFrame(
+        (frame) =>
+          frame.includes("Open Codex session by ID") &&
+          ctx.app.renderer.currentFocusedRenderable instanceof TextareaRenderable,
+      )
+      await ctx.app.mockInput.typeText("draft-A")
+      await ctx.app.waitForFrame((frame) => frame.includes("draft-A"))
+    }
+    if (mode === "opening") {
+      ctx.app.mockInput.pressEnter()
+      await ctx.app.waitForFrame((frame) => frame.includes("Opening external session"))
+    }
+    ctx.events.emit({
+      id: "evt_switch",
+      type: "credential.switched",
+      created: 1,
+      data: { integrationID: "openai", credentialID: "cred_B" },
+    })
+    await waitFor(() => checks === (standalone ? 2 : 1))
+    await ctx.app.waitForFrame((frame) => frame.includes("Checking enabled ACP harnesses"))
+    const frame = ctx.app.captureCharFrame()
+    expect(frame).not.toContain("Private A")
+    expect(frame).not.toContain("Load more sessions")
+    expect(frame).not.toContain("draft-A")
+    opening.resolve(json({ session: { id: "stale", location } }))
+    discovery.resolve(json({ location, data: backends }))
+    await ctx.app.waitForFrame((frame) => frame.includes("Private B"))
+    expect(cursors).toEqual([null, null])
+    expect(ctx.route.data.type).not.toBe("session")
+    if (mode === "draft") {
+      ctx.app.mockInput.pressArrow("down")
+      ctx.app.mockInput.pressEnter()
+      await ctx.app.waitForFrame((frame) => frame.includes("Open Codex session by ID"))
+      expect(ctx.app.captureCharFrame()).not.toContain("draft-A")
+    }
+  } finally {
+    discovery.resolve(json({ location, data: backends }))
+    opening.resolve(json({ session: { id: "stale", location } }))
     await ctx.cleanup()
   }
 })
