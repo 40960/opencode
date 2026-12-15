@@ -1,6 +1,6 @@
 export * as SessionRunner from "./index.js"
 
-import type { TargetLease } from "../acp/external.js"
+import type { TargetLease } from "../acp/lease.js"
 import type { FileSystem } from "../../filesystem.js"
 import type { AIError } from "@opencode/ai/effect"
 import { Context, Data, Effect } from "effect"

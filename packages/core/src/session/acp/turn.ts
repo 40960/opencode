@@ -44,7 +44,7 @@ import {
   restorePendingSteer,
   unsentSteerKey,
 } from "./mapping.js"
-import { exitUnconfirmed, fenceExit, removeTargetIfOwned, type TargetLease, withTargetLease, withTargetLock } from "./external.js"
+import { exitUnconfirmed, fenceExit, removeTargetIfOwned, type TargetLease, withTargetLease, withTargetLock } from "./lease.js"
 import { snapshotScope } from "./snapshot.js"
 import { cancelled, output } from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
