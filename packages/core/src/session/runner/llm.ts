@@ -42,7 +42,7 @@ import { DrainResult, ExecutionIdle, reach, Service, type Interface, type Positi
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { aiClient } from "../../effect/app-node-platform.js"
-import { StepFailedError } from "../error.js"
+import { AcpLeaseBusy, StepFailedError } from "../error.js"
 import { SessionRunnerRetry } from "./retry.js"
 import { SessionStep } from "./step.js"
 import { PersistentPty } from "../../persistent-pty/index.js"
@@ -55,6 +55,7 @@ import { Model } from "../../model.js"
 import { Permission } from "../../permission.js"
 import { Instructions } from "../../instructions/index.js"
 import { Skill } from "../../skill.js"
+import { acquireTargetLease, writerTarget } from "../acp/lease.js"
 import { SessionAcpTurn } from "../acp/turn.js"
 import { pendingBatch, splitInput, transcript } from "../acp/history.js"
 import { AcpBackend } from "../acp/backend.js"
@@ -76,6 +77,7 @@ import {
   type SteerDispatchMeta,
   unsentSteerKey,
 } from "../acp/mapping.js"
+import { snapshotScope } from "../acp/snapshot.js"
 
 const AGENT_INSTRUCTION_KEY = "core/agent"
 const ACP_INSTRUCTION_KEYS = new Set(["core/instructions", "core/reference-guidance", AGENT_INSTRUCTION_KEY])
@@ -226,6 +228,38 @@ const layer = Layer.effect(
       let step = at._tag === "Continue" ? at.step : 1
       let entering = true
       let deferredCompaction = false
+      // Wait for preparation before competing for the target, then keep the
+      // same SQLite lease across recovery, promotion, dispatch and handoff.
+      const binding = Schema.decodeUnknownOption(ExternalBinding)(yield* kv.get(externalBindingKey(sessionID)))
+      const lease = yield* Effect.gen(function* () {
+        const execution = input.execution
+        if (Option.isNone(binding)) {
+          if (execution?.external || execution?.lease)
+            return yield* new AcpLeaseBusy("External ACP binding changed before recovery")
+          return
+        }
+        yield* plugins.awaitActivation
+        const { target, validate } = writerTarget(kv, sessionID, binding.value)
+        if (execution?.lease) {
+          if (execution.lease.target !== target || !(yield* execution.lease.owned) || !(yield* validate))
+            return yield* new AcpLeaseBusy("External ACP binding changed before recovery")
+          return execution.lease
+        }
+        const acquire = acquireTargetLease(db, target, (message) => new AcpLeaseBusy(message), {
+          validate,
+          adopt: execution ? store.claim(sessionID, execution.startedSeq, "adopt") : Effect.void,
+        })
+        if (!execution) return yield* Effect.acquireRelease(acquire, (lease) => lease.release)
+        // Register ownership before interruption can run the settlement hook.
+        return yield* acquire.pipe(
+          Effect.tap((lease) =>
+            Effect.sync(() => {
+              execution.lease = lease
+            }),
+          ),
+          Effect.uninterruptible,
+        )
+      })
       const unsentKey = unsentSteerKey(sessionID)
       const appendUnsentInTx = (id: SessionMessage.ID) => addPendingSteer(kv, unsentKey, [id])
       const initialHandoff = yield* loadSteerHandoff(kv, unsentKey)
@@ -235,7 +269,7 @@ const layer = Layer.effect(
         const pending = yield* SessionInbox.boundary(db, sessionID, reach(at, entering, promotable))
         if (pending._tag === "Empty" || pending._tag === "Parked") return DrainResult.Complete()
       }
-      yield* plugins.awaitActivation
+      if (!lease) yield* plugins.awaitActivation
       yield* settleStaleCompactions(sessionID)
       yield* settleStaleToolCalls(sessionID)
       const recoveredHandoff = yield* loadSteerHandoff(kv, unsentKey)
@@ -372,6 +406,14 @@ const layer = Layer.effect(
                 return DrainResult.Moved({ at: at._tag === "Fresh" ? { _tag: "Fresh", forced: false } : at })
               if (pending._tag === "Control") {
                 const inputID = pending.item.id
+                const failIfRunning = Effect.fnUntraced(function* (error: ReturnType<typeof toSessionError>) {
+                  // Cancellation can surface after the terminal event commits, once
+                  // the external writer finishes its uninterruptible shutdown.
+                  const row = yield* store.message(inputID)
+                  if (row?.sessionID !== sessionID) return
+                  if (row.message.type !== "compaction" || row.message.status !== "running") return
+                  yield* bus.publish(SessionEvent.Compaction.Failed, { sessionID, reason: "manual", inputID, error })
+                })
                 const compacted = yield* restore(
                   Effect.gen(function* () {
                     yield* plugins.awaitActivation
@@ -397,6 +439,8 @@ const layer = Layer.effect(
                       )
                       return yield* acp.compact({
                         sessionID,
+                        externalScope: externalCheck.scope,
+                        lease,
                         model: target.model,
                         backend,
                         modelID: target.modelID,
@@ -435,24 +479,16 @@ const layer = Layer.effect(
                     return result
                   }).pipe(
                     Effect.catch((error) =>
-                      bus.publish(SessionEvent.Compaction.Failed, {
-                        sessionID,
-                        reason: "manual",
-                        inputID,
-                        error: toSessionError(error),
-                      }),
+                      error instanceof AcpLeaseBusy ? Effect.fail(error) : failIfRunning(toSessionError(error)),
                     ),
                   ),
                 ).pipe(Effect.exit)
                 if (Exit.isFailure(compacted)) {
-                  yield* bus.publish(SessionEvent.Compaction.Failed, {
-                    sessionID,
-                    reason: "manual",
-                    error: Cause.hasInterruptsOnly(compacted.cause)
+                  yield* failIfRunning(
+                    Cause.hasInterruptsOnly(compacted.cause)
                       ? { type: "aborted", message: "Compaction cancelled" }
                       : { type: "compaction.failed", message: Cause.pretty(compacted.cause) },
-                    inputID,
-                  })
+                  )
                   return yield* Effect.failCause(compacted.cause)
                 }
                 if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }
@@ -954,6 +990,8 @@ const layer = Layer.effect(
                       _tag: "Acp" as const,
                       activeCwd: target.active,
                       input: {
+                        externalScope: externalCheck.scope,
+                        lease,
                         sessionID,
                         agent: selected.agent.id,
                         model: target.model,
@@ -1138,7 +1176,7 @@ const layer = Layer.effect(
           error: `External ${boundBackend.name} session ${binding.value.sessionId} cannot run on ${selectedDesc}; switch back to an ACP model for ${binding.value.providerID}`,
         }
       }
-      return { isExternal: true as const, error: undefined }
+      return { isExternal: true as const, error: undefined, scope: snapshotScope(binding.value) }
     })
 
     const resolveAcp = Effect.fnUntraced(function* (
@@ -1492,6 +1530,7 @@ const layer = Layer.effect(
     return Service.of({
       drain: (input) =>
         drain(input).pipe(
+          Effect.scoped,
           Effect.onExit((exit) =>
             Exit.isSuccess(exit) && exit.value._tag !== "Complete"
               ? Effect.void

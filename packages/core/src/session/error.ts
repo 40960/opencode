@@ -59,10 +59,25 @@ export class StepFailedError extends Schema.TaggedError<StepFailedError>()("Sess
   }
 }
 
+// A contender never owned the execution's recovery records or claim.
+export class AcpLeaseBusy extends StepFailedError {
+  constructor(message: string) {
+    super({ error: { type: "unknown", message } })
+  }
+}
+
 export class PromptConflictError extends Schema.TaggedError<PromptConflictError>()("Session.PromptConflictError", {
+  reason: Schema.optionalKey(Schema.Literals(["acp_busy", "acp_changed"])),
   sessionID: SessionSchema.ID,
   messageID: SessionMessage.ID,
-}) {}
+}) {
+  override get message() {
+    if (this.reason === "acp_changed") return "External ACP session binding changed; retry"
+    return this.reason === "acp_busy"
+      ? "External ACP target is busy"
+      : `Prompt message ID conflicts with an existing durable record: ${this.messageID}`
+  }
+}
 
 export class SyntheticConflictError extends Schema.TaggedError<SyntheticConflictError>()(
   "Session.SyntheticConflictError",

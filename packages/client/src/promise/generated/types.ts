@@ -518,6 +518,15 @@ export type ConfigShellOption = { path: string; name: string; acceptable: boolea
 
 export type AcpExternalSession = { sessionId: string; cwd: string; title?: string; updatedAt?: string }
 
+export type AcpHistoryEntry =
+  | { type: "user" | "assistant" | "thought"; text: string }
+  | {
+      type: "tool_call"
+      toolCallId: string
+      title: string
+      status?: "pending" | "in_progress" | "completed" | "failed"
+    }
+
 export type LocationPublicRef = { directory: AbsolutePath }
 
 export type FileSystemWrite = { path: AbsolutePath }
@@ -1313,6 +1322,8 @@ export type AcpExternalSessionList = {
   nextCursor?: string
   accountContext?: string
 }
+
+export type AcpHistorySnapshot = { version: 1; entries: Array<AcpHistoryEntry> }
 
 export type SessionMessageLocationSwitched = {
   id: SessionMessageID
@@ -2727,6 +2738,8 @@ export type PushDevice = {
   sessions: { [x: string]: PushBell }
   time: { created: number; updated: number }
 }
+
+export type AcpHistory = { supported: boolean | null; snapshot: AcpHistorySnapshot | null; syncedAt?: number }
 
 export type SessionInboxMove = {
   id: SessionMessageID
@@ -5776,6 +5789,18 @@ export type ExperimentalAcpOpenInput = {
 }
 
 export type ExperimentalAcpOpenOutput = AcpOpenExternalResponse
+
+export type ExperimentalAcpHistoryInput = { readonly sessionID: string }
+
+export type ExperimentalAcpHistoryOutput = AcpHistory
+
+export type ExperimentalAcpSyncHistoryInput = { readonly sessionID: string }
+
+export type ExperimentalAcpSyncHistoryOutput = AcpHistory
+
+export type ExperimentalAcpUnbindInput = { readonly sessionID: string }
+
+export type ExperimentalAcpUnbindOutput = { sessionID: SessionID; detached: true }
 
 /** @deprecated Use `ExperimentalSessionStatsInput`. Removed in the next minor. */
 export type SessionStatsInput = ExperimentalSessionStatsInput

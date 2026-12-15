@@ -174,24 +174,39 @@ export const make = Effect.fn("Session.make")(function* () {
           yield* requireOpen(session)
           const messageID = input.id ?? SessionMessage.ID.create()
           const admitted = yield* Effect.gen(function* () {
+            const expected = execution.promptTarget ? yield* execution.promptTarget(session, messageID) : undefined
+            const waking = <A, E>(effect: Effect.Effect<A, E>) =>
+              execution.withPromptLease ? execution.withPromptLease(session, messageID, expected, effect) : effect
             const existing = yield* admission.reconcile({
               id: messageID,
               sessionID: session.id,
               type: "user",
               delivery: input.delivery ?? "steer",
             })
-            if (existing) return existing
+            if (existing) {
+              if (input.resume !== false) yield* waking(execution.wake(sessionID))
+              return existing
+            }
             // Preparation, the staged revert commit and admission share one acquisition of the session's location
             // services, so projections see its config whoever called prompt.
             return yield* Effect.gen(function* () {
               const item = yield* restore(SessionPrompt.prepare({ session, messageID, input }))
-              // Commit a staged revert only after preparation succeeds, before admitting new work.
-              if (session.revert) yield* SessionRevert.commit(bus, session)
-              return yield* admission.admit({
-                id: messageID,
-                sessionID: session.id,
-                item,
+              // Admit-only input takes no writer lease. Check its route in the
+              // enqueue transaction so detachment cannot slip past validation.
+              const check = input.resume === false ? expected?.check : undefined
+              const admit = Effect.gen(function* () {
+                if (session.revert && check) yield* check()
+                const result = yield* admission.admit({
+                  id: messageID,
+                  sessionID,
+                  item,
+                  revertTo: session.revert?.messageID,
+                  commit: check,
+                })
+                if (input.resume !== false) yield* execution.wake(sessionID)
+                return result
               })
+              return yield* input.resume === false ? admit : waking(admit)
             }).pipe(
               instances.provide(session),
               Effect.provideService(Database.Service, database),
@@ -200,7 +215,6 @@ export const make = Effect.fn("Session.make")(function* () {
           }).pipe(
             Effect.catchTag("SessionInbox.LifecycleConflict", () => new PromptConflictError({ sessionID, messageID })),
           )
-          if (input.resume !== false) yield* execution.wake(sessionID)
           // Checkpoint an accepted handoff before observing cancellation. Prompt preparation above stays interruptible.
           if (onAccepted) yield* onAccepted
           return admitted

@@ -2,10 +2,14 @@ import { expect } from "bun:test"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { Context, Effect } from "effect"
+import { Database } from "@opencode/core/database/database"
+import { SessionAcpExternal } from "@opencode/core/session/acp/external"
+import { externalTargetKey } from "@opencode/core/session/acp/mapping"
 import { Session } from "@opencode/core/session"
+import { AbsolutePath } from "@opencode/core/schema"
 import { SessionSchema } from "@opencode/core/session/schema"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
-import { connect } from "@opencode/core/session/acp/connection"
+import { canonicalPath, connect } from "@opencode/core/session/acp/connection"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
 import { Provider } from "@opencode/schema/provider"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
@@ -15,7 +19,40 @@ import { serveRoutes } from "./fixture/routes"
 
 const test = process.platform === "win32" ? it.live.skip : it.live
 
-async function writeRecordingAcpAgent(dir: string, logPath: string, otherDir: string) {
+it.live("history and unbind use the wrapper's feature flag even if a different directory is supplied", () =>
+  Effect.gen(function* () {
+    const tmp = yield* tmpdirScoped()
+    const other = yield* tmpdirScoped()
+    for (const [directory, enabled] of [
+      [tmp.path, false],
+      [other.path, true],
+    ] as const) {
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(directory, "opencode.json"),
+          JSON.stringify({ experimental: { acp_external_sessions: enabled } }),
+        ),
+      )
+    }
+    const server = yield* serveRoutes({
+      database: { path: ":memory:" },
+      config: { directory: tmp.path, claude: false },
+      fs: { filewatcher: false },
+      models: { fetch: false },
+    })
+    const sessions = Context.get(server.context, Session.Service)
+    const session = yield* sessions.create({ location: { directory: AbsolutePath.make(tmp.path) } })
+    for (const action of ["history", "history/sync", "unbind"]) {
+      const url = new URL(`/api/experimental/acp/sessions/${session.id}/${action}`, "http://opencode.local")
+      url.searchParams.set("location[directory]", other.path)
+      const res = yield* Effect.promise(() => server.fetch(url, { method: action === "history" ? "GET" : "POST" }))
+      expect(res.status).toBe(403)
+      expect(yield* Effect.promise(() => res.text())).toContain("acp_external_sessions")
+    }
+  }),
+)
+
+async function writeRecordingAcpAgent(dir: string, logPath: string, otherDir: string, loadOnly = false) {
   const script = path.join(dir, "recording-acp-agent.mjs")
   await fs.writeFile(
     script,
@@ -32,7 +69,7 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
-  record({ method: msg.method, params: msg.params });
+  record({ pid: process.pid, method: msg.method, params: msg.params });
 
   if (msg.method === "initialize") {
     process.stdout.write(JSON.stringify({
@@ -40,12 +77,27 @@ rl.on("line", (line) => {
       id: msg.id,
       result: {
         protocolVersion: 1,
+        _meta: { sessionRead: { supported: fs.existsSync(logPath + ".invalid")
+          ? "true" : process.env.TEST_ACP_SECRET_SENTINEL === "do-not-expose-in-provider-api" } },
         agentCapabilities: {
-          sessionCapabilities: { list: {}, resume: {} },
+          sessionCapabilities: { list: {}, ...(${loadOnly} ? {} : { resume: {} }) },
+          loadSession: ${loadOnly},
         },
       },
     }) + "\\n");
     return;
+  }
+
+  if (msg.method === "_session/read") {
+    const sessionId = msg.params.sessionId
+    if (sessionId !== "ext-target-1" || msg.params.cwd !== fs.realpathSync(targetDir)) throw Error("wrong binding")
+    const update = update => process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", method: "session/update", params: { sessionId, update },
+    }) + "\\n")
+    update({sessionUpdate: "user_message_chunk", content: {type: "text", text: "prior"}})
+    update({sessionUpdate: "agent_message_chunk", content: {type: "text", text: "reply"}})
+    process.stdout.write(JSON.stringify({jsonrpc: "2.0", id: msg.id, result: {}}) + "\\n")
+    return
   }
 
   if (msg.method === "session/list") {
@@ -62,9 +114,9 @@ rl.on("line", (line) => {
     return;
   }
 
-  if (msg.method === "session/resume") {
+  if (msg.method === "session/resume" || msg.method === "session/load") {
     const id = msg.params?.sessionId;
-    if (id === "ext-busy") {
+    if (id === "ext-busy" || fs.existsSync(logPath + ".busy")) {
       process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",
         id: msg.id,
@@ -158,11 +210,13 @@ test(
     const logPath = path.join(tmp.path, "acp-rpc.jsonl")
     const script = yield* Effect.promise(() => writeRecordingAcpAgent(tmp.path, logPath, other.path))
 
+    let accountKey = "primary"
     const recordingBackend: AcpBackend.Descriptor = {
       id: "recording-acp",
       name: "Recording ACP",
       providerID: Provider.ID.make("recording-acp"),
       command: [process.execPath, script],
+      resolveAccount: () => ({ key: accountKey }),
       connect,
       loadTools: async () => unmappedTools,
       resolve: (catalog, model) =>
@@ -216,13 +270,13 @@ test(
     const readLog = () =>
       Effect.promise(async () => {
         const exists = await Bun.file(logPath).exists()
-        if (!exists) return [] as Array<{ method: string; params?: Record<string, unknown> }>
+        if (!exists) return [] as Array<{ pid: number; method: string; params?: Record<string, unknown> }>
         const content = await Bun.file(logPath).text()
         return content
           .trim()
           .split("\n")
           .filter(Boolean)
-          .map((line) => JSON.parse(line) as { method: string; params?: Record<string, unknown> })
+          .map((line) => JSON.parse(line) as { pid: number; method: string; params?: Record<string, unknown> })
       })
 
     // 1. Backends endpoint is passive and lists enabled ACP backends generically (clients wait for cold Location providers to load).
@@ -271,8 +325,29 @@ test(
     expect(open2.body.created).toBe(false)
     expect(open2.body.session.id).toBe(open1.body.session.id)
 
+    const history = "/api/experimental/acp/sessions/" + open1.body.session.id + "/history"
+    const unsupported = yield* request(history + "/sync", { method: "POST" })
+    expect(unsupported.status).toBe(200)
+    expect(unsupported.body).toEqual({ supported: false, snapshot: null })
+    expect((yield* request(history)).body).toEqual(unsupported.body)
+    accountKey = "secondary"
+    expect((yield* request(history)).status).toBe(400)
+    expect((yield* request(history + "/sync", { method: "POST" })).status).toBe(400)
+    accountKey = "primary"
+    expect((yield* request(history)).body).toEqual({ supported: null, snapshot: null })
+    expect((yield* readLog()).slice(logAfterList.length).map((entry) => entry.method)).toEqual(["initialize"])
+
     // 4. First real OpenCode prompt resumes ext-target-1 natively (zero session/new).
     const sessions = Context.get(server.context, Session.Service)
+    const conflict = yield* SessionAcpExternal.withTargetLease(
+      Context.get(server.context, Database.Service).db,
+      externalTargetKey(recordingBackend.id, canonicalPath(tmp.path), "ext-target-1", accountKey),
+      (message) => new Error(message),
+      () => request(`/api/session/${open1.body.session.id}/prompt`, { body: { text: "must not run" } }),
+    )
+    expect(conflict.status).toBe(409)
+    expect(JSON.stringify(conflict.body)).toContain("External ACP target is busy")
+    expect(yield* sessions.inbox(SessionSchema.ID.make(open1.body.session.id))).toEqual([])
     const promptRes = yield* request(`/api/session/${open1.body.session.id}/prompt`, {
       body: { text: "continue this thread" },
     })
@@ -291,11 +366,29 @@ test(
     expect(logAfterPrompt.some((e) => e.method === "session/new")).toBe(false)
     const promptsAfterFirst = logAfterPrompt.filter((e) => e.method === "session/prompt")
     expect(promptsAfterFirst.length).toBe(1)
+    expect(() => process.kill(promptsAfterFirst[0]!.pid, 0)).toThrow(/ESRCH|No such process/i)
 
-    // 4b. Even though turn 1 reported above-threshold context usage (195k / 200k), turn 2 skips
-    // ineffective automatic compaction and delivers the user prompt exactly once.
+    // A native writer takes over between prompts. The same server must restore again,
+    // retain the submitted text locally, and never try a replacement session.
+    yield* Effect.promise(() => Bun.write(logPath + ".busy", "busy"))
+    const draft = "second turn above compaction threshold"
+    const blocked = yield* request(`/api/session/${open1.body.session.id}/prompt`, { body: { text: draft } })
+    expect(blocked.status).toBe(200)
+    yield* sessions.wait(SessionSchema.ID.make(open1.body.session.id))
+    const blockedLog = (yield* readLog()).slice(logAfterPrompt.length)
+    expect(blockedLog.map((entry) => entry.method)).toEqual(["initialize", "session/resume"])
+    expect(blockedLog[1]!.params?.sessionId).toBe("ext-target-1")
+    expect(() => process.kill(blockedLog[1]!.pid, 0)).toThrow(/ESRCH|No such process/i)
+    const messages = yield* request<{ data: Array<{ type: string; text?: string; error?: { message?: string } }> }>(
+      `/api/session/${open1.body.session.id}/message`,
+    )
+    expect(messages.body.data.some((m) => m.type === "user" && m.text === draft)).toBe(true)
+    expect(messages.body.data.some((m) => m.error?.message?.includes("thread_active_writer"))).toBe(true)
+    yield* Effect.promise(() => fs.unlink(logPath + ".busy"))
+
+    // Despite the above-threshold usage, no automatic compaction or history replay.
     const secondPromptRes = yield* request(`/api/session/${open1.body.session.id}/prompt`, {
-      body: { text: "second turn above compaction threshold" },
+      body: { text: draft },
     })
     expect(secondPromptRes.status).toBe(200)
     yield* sessions.wait(SessionSchema.ID.make(open1.body.session.id))
@@ -303,7 +396,20 @@ test(
     const logAfterSecond = yield* readLog()
     const promptsAfterSecond = logAfterSecond.filter((e) => e.method === "session/prompt")
     expect(promptsAfterSecond.length).toBe(2)
+    expect(logAfterSecond.filter((e) => e.method === "session/resume").map((e) => e.params?.sessionId)).toEqual(
+      Array(3).fill("ext-target-1"),
+    )
+    expect(promptsAfterSecond[1]!.params?.sessionId).toBe("ext-target-1")
+    expect(JSON.stringify(promptsAfterSecond[1]!.params?.prompt).split(draft)).toHaveLength(2)
+    expect(() => process.kill(promptsAfterSecond[1]!.pid, 0)).toThrow(/ESRCH|No such process/i)
     expect(logAfterSecond.some((e) => e.method === "session/new")).toBe(false)
+
+    yield* sessions.compact({ sessionID: SessionSchema.ID.make(open1.body.session.id) })
+    yield* sessions.wait(SessionSchema.ID.make(open1.body.session.id))
+    const compactLog = (yield* readLog()).slice(logAfterSecond.length)
+    expect(compactLog.map((e) => e.method)).toEqual(["initialize", "session/resume", "session/prompt"])
+    expect(compactLog[1]!.params?.sessionId).toBe("ext-target-1")
+    expect(() => process.kill(compactLog[2]!.pid, 0)).toThrow(/ESRCH|No such process/i)
 
     // 5. Busy writer / bad ID on open + prompt fails cleanly without ever calling session/new.
     const openBusy = yield* request<{ session: { id: string } }>(
@@ -364,7 +470,7 @@ test(
             const tmp = yield* tmpdirScoped("opencode-acp-config-server-")
             const other = yield* tmpdirScoped("opencode-acp-config-other-")
             const logPath = path.join(tmp.path, "acp-config-rpc.jsonl")
-            const script = yield* Effect.promise(() => writeRecordingAcpAgent(tmp.path, logPath, other.path))
+            const script = yield* Effect.promise(() => writeRecordingAcpAgent(tmp.path, logPath, other.path, true))
 
             yield* Effect.promise(() =>
               Bun.write(
@@ -456,6 +562,37 @@ test(
             expect(opened.body.session.model).toMatchObject({ providerID: "custom-acp", id: "default" })
 
             const sessions = Context.get(server.context, Session.Service)
+            const route = "/api/experimental/acp/sessions/" + opened.body.session.id
+            const before = yield* request(route + "/history")
+            expect(before.status).toBe(200)
+            expect(before.body).toEqual({ supported: null, snapshot: null })
+            const synced = yield* request(route + "/history/sync", {
+              sessionId: "not-the-target",
+              cwd: other.path,
+              backendID: "other",
+              command: ["ignored"],
+            })
+            expect(synced.status).toBe(200)
+            expect(synced.body).toEqual({
+              supported: true,
+              snapshot: {
+                version: 1,
+                entries: [
+                  { type: "user", text: "prior" },
+                  { type: "assistant", text: "reply" },
+                ],
+              },
+              syncedAt: expect.any(Number),
+            })
+            expect((yield* request(route + "/history")).body).toEqual(synced.body)
+            yield* Effect.promise(() => Bun.write(logPath + ".invalid", "invalid capability"))
+            const malformed = yield* request(route + "/history/sync", {})
+            expect(malformed.status).toBe(503)
+            expect(malformed.body.message).toContain("capability")
+            expect((yield* request(route + "/history")).body).toEqual(synced.body)
+            yield* Effect.promise(() => fs.unlink(logPath + ".invalid"))
+            const empty = yield* request(`/api/session/${opened.body.session.id}/message`)
+            expect(empty.body.data).toEqual([])
             const promptRes = yield* request(`/api/session/${opened.body.session.id}/prompt`, {
               text: "hello config acp",
             })
@@ -468,14 +605,64 @@ test(
             const assistant = msgs.body.data.find((m) => m.type === "assistant")
             expect(assistant?.content?.some((p) => p.text?.includes("Resumed reply for ext-target-1"))).toBe(true)
 
+            const followUp = yield* request(`/api/session/${opened.body.session.id}/prompt`, { text: "continue" })
+            expect(followUp.status).toBe(200)
+            yield* sessions.wait(SessionSchema.ID.make(opened.body.session.id))
             const logContent = yield* Effect.promise(() => Bun.file(logPath).text())
             const methods = logContent
               .trim()
               .split("\n")
               .filter(Boolean)
               .map((line) => (JSON.parse(line) as { method: string }).method)
-            expect(methods).toContain("session/resume")
-            expect(methods).not.toContain("session/new")
+            expect(methods).toEqual([
+              "initialize", "session/list",
+              "initialize", "_session/read",
+              "initialize",
+              "initialize", "session/load", "session/prompt",
+              "initialize", "session/load", "session/prompt",
+            ])
+            const reader = JSON.parse(logContent.trim().split("\n")[3])
+            expect(() => process.kill(reader.pid, 0)).toThrow(/ESRCH|No such process/i)
+            const detached = yield* request(route + "/unbind", {})
+            expect(detached.status).toBe(200)
+            expect(detached.body).toEqual({ sessionID: opened.body.session.id, detached: true })
+            const id = SessionSchema.ID.make(opened.body.session.id)
+            expect((yield* sessions.get(id)).metadata).toEqual({ acpDetached: true })
+            expect((yield* request(route + "/history")).status).toBe(400)
+            expect((yield* request(route + "/history/sync", {})).status).toBe(400)
+            expect((yield* request(route + "/unbind", {})).status).toBe(400)
+            expect(yield* Effect.promise(() => Bun.file(logPath).text())).toBe(logContent)
+            const local = yield* request(`/api/session/${id}/prompt`, { text: "ordinary ACP" })
+            expect(local.status).toBe(200)
+            yield* sessions.wait(id)
+            const after = yield* Effect.promise(() => Bun.file(logPath).text())
+            const calls = after
+              .slice(logContent.length)
+              .trim()
+              .split("\n")
+              .map((line) => JSON.parse(line))
+            expect(calls.map((call) => call.method)).toEqual(["initialize", "session/new", "session/prompt"])
+            expect(calls[2].params.sessionId).not.toBe("ext-target-1")
+            yield* sessions.remove(id)
+            expect((yield* request(route + "/history")).status).toBe(404)
+            expect((yield* request(route + "/history/sync", {})).status).toBe(404)
+            expect((yield* request(route + "/unbind", {})).status).toBe(404)
+            const reopened = yield* request("/api/experimental/acp/backends/custom-acp/sessions/open", {
+              sessionId: "ext-target-1",
+            })
+            expect(reopened.body.created).toBe(true)
+            expect(reopened.body.session.id).not.toBe(opened.body.session.id)
+            const unlisted = yield* request("/api/experimental/acp/backends/custom-acp/sessions/open", {
+              sessionId: "ext-other-project",
+            })
+            const rejected = yield* request(
+              "/api/experimental/acp/sessions/" + unlisted.body.session.id + "/history/sync",
+              {},
+            )
+            expect(rejected.status).toBe(503)
+            expect(rejected.body.message).toContain("scope unconfirmed")
+            const end = yield* Effect.promise(() => Bun.file(logPath).text())
+            expect(JSON.parse(end.slice(after.length)).method).toBe("initialize")
           }),
       )
     }),

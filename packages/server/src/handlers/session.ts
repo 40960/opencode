@@ -342,8 +342,8 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
                 Effect.catchTag("Session.PromptConflictError", (error) =>
                   Effect.fail(
                     new ConflictError({
-                      message: `Prompt message ID conflicts with an existing durable record: ${error.messageID}`,
-                      resource: error.messageID,
+                      message: error.message,
+                      resource: error.reason ? error.sessionID : error.messageID,
                     }),
                   ),
                 ),

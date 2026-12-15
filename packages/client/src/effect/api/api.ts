@@ -3359,10 +3359,61 @@ export type ExperimentalAcpOpenOperation<E = never> = (
   input: ExperimentalAcpOpenInput,
 ) => Effect.Effect<ExperimentalAcpOpenOutput, E>
 
+export type ExperimentalAcpHistoryInput = { readonly sessionID: Session.ID }
+export type ExperimentalAcpHistoryOutput = {
+  readonly supported: boolean | null
+  readonly snapshot: {
+    readonly version: 1
+    readonly entries: ReadonlyArray<
+      | { readonly type: "user" | "assistant" | "thought"; readonly text: string }
+      | {
+          readonly type: "tool_call"
+          readonly toolCallId: string
+          readonly title: string
+          readonly status?: "pending" | "in_progress" | "completed" | "failed"
+        }
+    >
+  } | null
+  readonly syncedAt?: number
+}
+export type ExperimentalAcpHistoryOperation<E = never> = (
+  input: ExperimentalAcpHistoryInput,
+) => Effect.Effect<ExperimentalAcpHistoryOutput, E>
+
+export type ExperimentalAcpSyncHistoryInput = { readonly sessionID: Session.ID }
+export type ExperimentalAcpSyncHistoryOutput = {
+  readonly supported: boolean | null
+  readonly snapshot: {
+    readonly version: 1
+    readonly entries: ReadonlyArray<
+      | { readonly type: "user" | "assistant" | "thought"; readonly text: string }
+      | {
+          readonly type: "tool_call"
+          readonly toolCallId: string
+          readonly title: string
+          readonly status?: "pending" | "in_progress" | "completed" | "failed"
+        }
+    >
+  } | null
+  readonly syncedAt?: number
+}
+export type ExperimentalAcpSyncHistoryOperation<E = never> = (
+  input: ExperimentalAcpSyncHistoryInput,
+) => Effect.Effect<ExperimentalAcpSyncHistoryOutput, E>
+
+export type ExperimentalAcpUnbindInput = { readonly sessionID: Session.ID }
+export type ExperimentalAcpUnbindOutput = { readonly sessionID: Session.ID; readonly detached: true }
+export type ExperimentalAcpUnbindOperation<E = never> = (
+  input: ExperimentalAcpUnbindInput,
+) => Effect.Effect<ExperimentalAcpUnbindOutput, E>
+
 export interface ExperimentalAcpApi<E = never> {
   readonly backends: ExperimentalAcpBackendsOperation<E>
   readonly sessions: ExperimentalAcpSessionsOperation<E>
   readonly open: ExperimentalAcpOpenOperation<E>
+  readonly history: ExperimentalAcpHistoryOperation<E>
+  readonly syncHistory: ExperimentalAcpSyncHistoryOperation<E>
+  readonly unbind: ExperimentalAcpUnbindOperation<E>
 }
 
 /** @deprecated Use `ExperimentalSessionStatsInput`. Removed in the next minor. */

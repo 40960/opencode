@@ -21,8 +21,16 @@ import { unmappedTools, type ToolAdapter } from "./tool.js"
 
 export type Peer = Omit<
   Awaited<ReturnType<typeof connect>>,
-  "session" | "agentInfo" | "agentCapabilities" | "setConfig" | "extension" | "permissionPending" | "onPermissionDrained"
+  | "session"
+  | "agentInfo"
+  | "agentCapabilities"
+  | "setConfig"
+  | "extension"
+  | "permissionPending"
+  | "onPermissionDrained"
+  | "reaped"
 > & {
+  readonly reaped?: Promise<void>
   readonly selectTextMode?: () => Promise<void>
   readonly legacy?: boolean
   readonly select?: (id: string) => Promise<void>
@@ -61,6 +69,8 @@ export interface Descriptor {
   readonly flag?: Flag.Key
   readonly connect: (...args: Parameters<typeof connect>) => Promise<Peer>
   readonly listSessions?: typeof listSessions
+  /** Name of the negotiated passive-read capability in initialize._meta. */
+  readonly sessionReadCapability?: string
   readonly loadTools: () => Promise<ToolAdapter>
   readonly systemPromptMeta?: (initialized: InitializeResponse, text: string) => Record<string, unknown> | undefined
   readonly bridgeToolMeta?: (name: string, info?: { readonly direct: boolean }) => Record<string, unknown> | undefined
@@ -115,7 +125,7 @@ function configuredDescriptor(
     name: provider.name,
     providerID: provider.id,
     command: acp.command,
-    resolveAccount: () => ({ key: profileKey }),
+    resolveAccount: () => ({ key: profileKey, env: mergeEnv() }),
     connect: async (command, cwd, client, signal, resume, mcpServers, env, sessionMeta) => {
       const peer = await connect(command, cwd, client, signal, resume, mcpServers, mergeEnv(env), sessionMeta)
       const modelOption = peer.session.configOptions?.find((entry) => entry.category === "model")

@@ -192,11 +192,13 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     return existing
   })
 
-  const admit = Effect.fn("SessionInbox.admit")(function* <Type extends Item["type"]>(request: {
+  const admit = Effect.fn("SessionInbox.admit")(function* <Type extends Item["type"], E = never>(request: {
     readonly id: SessionMessage.ID
     readonly sessionID: SessionSchema.ID
     readonly item: Item & { readonly type: Type }
     readonly wake?: boolean
+    readonly revertTo?: SessionMessage.ID
+    readonly commit?: () => Effect.Effect<void, E>
   }) {
     const existing = yield* reconcile({ ...request, type: request.item.type, delivery: request.item.delivery })
     if (existing !== undefined) return existing
@@ -205,39 +207,48 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
       item.type === "synthetic" && request.wake !== undefined
         ? { ...encodeSynthetic(item.payload), wake: request.wake }
         : undefined
-    const admitted = yield* bus
-      .publish(
-        SessionEvent.InboxEnqueued,
-        { inboxID: request.id, sessionID: request.sessionID, item: request.item },
-        {
-          commit: payload
-            ? () =>
-                db
-                  .update(SessionInboxTable)
-                  .set({ payload })
-                  .where(eq(SessionInboxTable.id, request.id))
-                  .run()
-                  .pipe(Effect.orDie, Effect.asVoid)
-            : undefined,
-        },
-      )
-      .pipe(
-        Effect.map((event) =>
-          Info.make({
-            id: request.id,
-            sessionID: request.sessionID,
-            time: { created: DateTime.makeUnsafe(event.created) },
-            ...request.item,
-          }),
-        ),
-        Effect.catchDefect((defect) =>
-          defect instanceof LifecycleConflict
-            ? find(db, request.id).pipe(
-                Effect.flatMap((stored) => (stored === undefined ? Effect.fail(defect) : Effect.succeed(stored))),
-              )
-            : Effect.die(defect),
-        ),
-      )
+    const enqueue = [
+      SessionEvent.InboxEnqueued,
+      { inboxID: request.id, sessionID: request.sessionID, item: request.item },
+      {
+        commit: payload
+          ? () =>
+              db
+                .update(SessionInboxTable)
+                .set({ payload })
+                .where(eq(SessionInboxTable.id, request.id))
+                .run()
+                .pipe(Effect.orDie, Effect.asVoid)
+          : request.commit,
+      },
+    ] as const
+    // The enqueue commit hook can reject a changed route. Roll back the
+    // transcript truncation with it, before either event reaches observers.
+    const publish = request.revertTo
+      ? bus
+          .publishAll([
+            [SessionEvent.RevertEvent.Committed, { sessionID: request.sessionID, to: request.revertTo }],
+            enqueue,
+          ])
+          .pipe(Effect.map((events) => events[1]))
+      : bus.publish(...enqueue)
+    const admitted = yield* publish.pipe(
+      Effect.map((event) =>
+        Info.make({
+          id: request.id,
+          sessionID: request.sessionID,
+          time: { created: DateTime.makeUnsafe(event.created) },
+          ...request.item,
+        }),
+      ),
+      Effect.catchDefect((defect) =>
+        defect instanceof LifecycleConflict
+          ? find(db, request.id).pipe(
+              Effect.flatMap((stored) => (stored === undefined ? Effect.fail(defect) : Effect.succeed(stored))),
+            )
+          : Effect.die(defect),
+      ),
+    )
     if (!matches(admitted, { ...request, type: request.item.type }))
       return yield* new LifecycleConflict({ id: request.id })
     return admitted
