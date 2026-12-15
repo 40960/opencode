@@ -21,8 +21,16 @@ import { unmappedTools, type ToolAdapter } from "./tool.js"
 
 export type Peer = Omit<
   Awaited<ReturnType<typeof connect>>,
-  "session" | "agentInfo" | "agentCapabilities" | "setConfig" | "extension" | "permissionPending" | "onPermissionDrained"
+  | "session"
+  | "agentInfo"
+  | "agentCapabilities"
+  | "setConfig"
+  | "extension"
+  | "permissionPending"
+  | "onPermissionDrained"
+  | "reaped"
 > & {
+  readonly reaped?: Promise<void>
   readonly selectTextMode?: () => Promise<void>
   readonly legacy?: boolean
   readonly select?: (id: string) => Promise<void>

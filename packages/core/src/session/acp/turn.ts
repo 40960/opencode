@@ -44,7 +44,7 @@ import {
   restorePendingSteer,
   unsentSteerKey,
 } from "./mapping.js"
-import { removeTargetIfOwned } from "./external.js"
+import { removeTargetIfOwned, withTargetLock } from "./external.js"
 import { cancelled, output } from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
 import { Location } from "../../location.js"
@@ -210,8 +210,8 @@ const turnOutput = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_
 function cancelOnAbort(peer: Peer, signal: AbortSignal) {
   let kill: ReturnType<typeof setTimeout> | undefined
   const abort = () => {
-    void peer.cancel().catch(() => {})
-    kill = setTimeout(() => void peer.close().catch(() => {}), 1_000)
+    void Promise.try(() => peer.cancel()).catch(() => {})
+    kill = setTimeout(() => void Promise.try(() => peer.close()).catch(() => {}), 1_000)
   }
   signal.addEventListener("abort", abort, { once: true })
   return () => {
@@ -237,26 +237,23 @@ class LateRefusalDuringEnd extends Schema.TaggedError<LateRefusalDuringEnd>()(
   {},
 ) {}
 
-const activeExternalTargets = new Map<string, string>()
+// Like the target semaphore, this must outlive an individual runner or wrapper.
+// A timed-out close releases the semaphore, but not permission to spawn a writer.
+const unconfirmedExits = new Map<string, Promise<void> | undefined>()
 
-function acquireExternalTarget(binding: ExternalBinding, backendName: string, sessionID: string) {
-  const key = externalTargetKey(
-    binding.backendID,
-    canonicalPath(binding.cwd),
-    binding.sessionId,
-    binding.accountKey,
-    binding.workspaceID,
-  )
-  const holder = activeExternalTargets.get(key)
-  if (holder !== undefined && holder !== sessionID) {
-    throw new Error(
-      `External ${backendName} session ${binding.sessionId} already has an active turn in OpenCode session ${holder}`,
-    )
-  }
-  activeExternalTargets.set(key, sessionID)
-  return () => {
-    if (activeExternalTargets.get(key) === sessionID) activeExternalTargets.delete(key)
-  }
+function fenceExit(target: string, error: unknown, peer?: Peer) {
+  const reaped =
+    peer?.reaped ??
+    (error instanceof Error && "reaped" in error && error.reaped instanceof Promise ? error.reaped : undefined)
+  // Setup can fail before spawning. A failed close, however, always needs
+  // positive exit confirmation; peer.closed may only mean transport EOF.
+  if (!peer && !reaped) return
+  unconfirmedExits.set(target, reaped)
+  void reaped
+    ?.then(() => {
+      if (unconfirmedExits.get(target) === reaped) unconfirmedExits.delete(target)
+    })
+    .catch(() => {})
 }
 
 export const make = Effect.gen(function* () {
@@ -277,7 +274,7 @@ export const make = Effect.gen(function* () {
   )
   type SessionOwner = {
     cwd: string
-    backendID: string
+    invalidationKey: string
     providerID: string
     accountKey?: string
     peer: Peer
@@ -286,7 +283,8 @@ export const make = Effect.gen(function* () {
     routingOffered: boolean
     commands: () => ReadonlySet<string> | undefined
     closed: boolean
-    closing?: Promise<void>
+    closing?: Promise<PromiseSettledResult<void>>
+    external: boolean
     retiring?: boolean
     activeTurns: number
     retireAfterTurn?: boolean
@@ -295,9 +293,14 @@ export const make = Effect.gen(function* () {
   const sessions = new Map<SessionSchema.ID, SessionOwner>()
   const active = new Map<SessionSchema.ID, number>()
   const invalidatedSessions = new Set<string>()
-  const invalidateSession = (peerSessionId: string) => {
-    if (invalidatedSessions.has(peerSessionId)) return
-    invalidatedSessions.add(peerSessionId)
+  const invalidated = (owner: SessionOwner) =>
+    owner.retireAfterTurn || (!owner.external && invalidatedSessions.has(owner.invalidationKey))
+  const invalidateSession = (owner: SessionOwner) => {
+    owner.retireAfterTurn = true
+    // A refusal invalidates this writer and its checkpoint, not a native thread that
+    // must be restored by ID on the next explicit request.
+    if (owner.external) return
+    invalidatedSessions.add(owner.invalidationKey)
     if (invalidatedSessions.size > 512) {
       const oldest = invalidatedSessions.values().next().value
       if (oldest !== undefined) invalidatedSessions.delete(oldest)
@@ -341,11 +344,89 @@ export const make = Effect.gen(function* () {
     owner.closed = true
     clearTimeout(owner.idle)
     owner.idle = undefined
-    owner.closing ??= Promise.allSettled([owner.peer.close(), owner.bridge?.close()]).then(() => {
+    owner.closing ??= Promise.allSettled([
+      Promise.try(() => owner.peer.close()),
+      Promise.try(() => owner.bridge?.close()),
+    ]).then(([peer]) => {
       if (sessions.get(id) === owner) sessions.delete(id)
+      return peer
     })
-    await owner.closing
+    return owner.closing
   }
+  type Writer = {
+    readonly bindingRaw: unknown
+    readonly target?: string
+    readonly targetOwner?: unknown
+    readonly unavailable?: string
+    owner?: SessionOwner
+    manualCompactionSettled?: boolean
+    settle?: (abandon: boolean) => Promise<void>
+  }
+  const handoff = Effect.fnUntraced(function* (
+    sessionID: SessionSchema.ID,
+    writer: Writer,
+    exit: Exit.Exit<unknown, unknown>,
+  ) {
+    // peer.closed can fire before the process is reaped. Join the exact owner's
+    // close even if a transport listener already removed it from the cache.
+    if (!writer.owner || !writer.target) return
+    const closed = yield* Effect.promise(() => remove(sessionID, writer.owner))
+    if (closed?.status === "rejected") fenceExit(writer.target, closed.reason, writer.owner.peer)
+    // A superseded prompt can refuse while the terminal event is committing or the
+    // process is shutting down. Its correction still belongs to this target lease.
+    const settled = yield* Effect.tryPromise(() =>
+      writer.settle?.(closed?.status === "rejected" || Exit.hasInterrupts(exit)) ?? Promise.resolve(),
+    ).pipe(Effect.exit)
+    if (closed?.status !== "rejected" && Exit.isSuccess(settled)) return
+    const detail =
+      closed?.status === "rejected"
+        ? closed.reason instanceof Error
+          ? closed.reason.message
+          : String(closed.reason)
+        : "late terminal projection failed"
+    const message = `External ACP writer handoff failed: ${detail}`
+    yield* Effect.logError(message, { sessionID })
+    // Keep a committed reply intact and don't mask the original failure or interruption.
+    // The runner turns a manual compaction error into Compaction.Failed. Never
+    // project a second terminal event for an already settled control input.
+    if (Exit.isSuccess(exit) && !writer.manualCompactionSettled)
+      return yield* new StepFailedError({ error: { type: "unknown", message } })
+  })
+  // Serialize even two calls for the same wrapper. Read the reverse claim and checkpoint
+  // only after the previous writer has committed its terminal event and finished closing.
+  const withWriter = <A, E, R>(sessionID: SessionSchema.ID, use: (writer: Writer) => Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const bindingRaw = yield* kv.get(externalBindingKey(sessionID))
+      const binding = Schema.decodeUnknownOption(ExternalBinding)(bindingRaw)
+      if (Option.isNone(binding)) return yield* use({ bindingRaw })
+      const target = externalTargetKey(
+        binding.value.backendID,
+        canonicalPath(binding.value.cwd),
+        binding.value.sessionId,
+        binding.value.accountKey,
+        binding.value.workspaceID,
+      )
+      return yield* withTargetLock(
+        target,
+        Effect.acquireUseRelease(
+          Effect.gen(function* () {
+            // Let a reap already signalled in this tick clear the fence. Never
+            // await a still-live process while owning the target semaphore.
+            if (unconfirmedExits.has(target)) yield* Effect.promise(() => Promise.resolve())
+            return {
+              bindingRaw,
+              target,
+              targetOwner: yield* kv.get(target),
+              unavailable: unconfirmedExits.has(target)
+                ? "Previous external ACP writer exit is unconfirmed; refusing to start another writer"
+                : undefined,
+            }
+          }),
+          use,
+          (writer, exit) => handoff(sessionID, writer, exit),
+        ),
+      )
+    })
   const resolveExternal = (options: {
     readonly sessionID: SessionSchema.ID
     readonly metadata: unknown
@@ -381,7 +462,7 @@ export const make = Effect.gen(function* () {
         )
       }
     }
-    if (binding.value.backendID !== options.backend.id) {
+    if (binding.value.backendID !== options.backend.id || binding.value.providerID !== options.backend.providerID) {
       throw new Error(
         `External session ${binding.value.sessionId} is bound to ACP backend ${binding.value.backendID}, not ${options.backend.id}`,
       )
@@ -417,10 +498,12 @@ export const make = Effect.gen(function* () {
     sessionID: SessionSchema.ID
     backend: AcpBackend.Descriptor
     cwd: string
+    workspaceID?: string
     modelID?: string
     account?: AcpBackend.Account
     saved: ReturnType<typeof checkpoint>
     external?: ExternalBinding
+    writer: Writer
     signal: AbortSignal
     bridgeSelection?: AcpToolBridge.Selection
     matchBridge?: boolean
@@ -441,18 +524,19 @@ export const make = Effect.gen(function* () {
       agent,
       toolPolicy,
     } = options
-    const strict = external !== undefined
-    const isCheckpointValid = () => saved !== undefined && !invalidatedSessions.has(saved.value.sessionId)
-    const resumeTarget = isCheckpointValid() ? saved!.value : external ? { sessionId: external.sessionId } : undefined
+    const directory = canonicalPath(cwd)
+    const invalidationKey = (id: string) =>
+      JSON.stringify([backend.id, backend.providerID, account?.key, directory, options.workspaceID, id])
+    const isCheckpointValid = () => saved !== undefined && !invalidatedSessions.has(invalidationKey(saved.value.sessionId))
+    const resumeTarget = isCheckpointValid() ? saved!.value : undefined
     const targetSessionId = resumeTarget?.sessionId
     let owner = sessions.get(sessionID)
     if (
       owner &&
-      (owner.closed ||
-        owner.retireAfterTurn ||
-        invalidatedSessions.has(owner.peer.sessionId) ||
-        owner.backendID !== backend.id ||
-        owner.accountKey !== account?.key)
+      (external ||
+        owner.closed ||
+        invalidated(owner) ||
+        owner.invalidationKey !== invalidationKey(owner.peer.sessionId))
     ) {
       await remove(sessionID, owner)
       owner = undefined
@@ -503,15 +587,17 @@ export const make = Effect.gen(function* () {
             : undefined,
         )
       } catch (error) {
+        if (options.writer.target) fenceExit(options.writer.target, error)
         await bridge?.close()
         throw error
       }
       const routingOffered = metadataSent && !!bridge && peer.mcpServers.includes(bridge.name)
       const entry: SessionOwner = {
         cwd,
-        backendID: backend.id,
+        invalidationKey: invalidationKey(peer.sessionId),
         providerID: backend.providerID,
         accountKey: account?.key,
+        external: external !== undefined,
         peer,
         client,
         bridge,
@@ -521,6 +607,7 @@ export const make = Effect.gen(function* () {
         activeTurns: 0,
       }
       sessions.set(sessionID, entry)
+      if (external) options.writer.owner = entry
       void peer.closed
         .then(() => {
           entry.closed = true
@@ -537,26 +624,20 @@ export const make = Effect.gen(function* () {
       return open()
     }
     const restorePeer = async () => {
-      if (!resumeTarget) {
-        if (strict) throw new Error("External ACP session target is unavailable")
-        return rebuild()
-      }
+      if (!resumeTarget) return rebuild()
       let restored: Awaited<ReturnType<typeof open>>
       try {
         restored = await open(resumeTarget)
-      } catch (error) {
-        if (strict) throw error
+      } catch {
         return rebuild()
       }
-      if ((!strict && !isCheckpointValid()) || restored.retireAfterTurn || invalidatedSessions.has(restored.peer.sessionId)) {
+      if (!isCheckpointValid() || invalidated(restored)) {
         await remove(sessionID, restored)
-        if (strict) throw new Error("External ACP session was invalidated; refusing to create a replacement session")
         return rebuild()
       }
       // A checkpoint from a mode-capable session cannot continue on a peer that lost its mode selector.
       if (saved?.value.agentMode === true && restored.peer.selectAgent === undefined) {
         await remove(sessionID, restored)
-        if (strict) throw new Error("ACP agent lost mode selection support for resumed session")
         return rebuild()
       }
       return restored
@@ -571,7 +652,7 @@ export const make = Effect.gen(function* () {
           new Promise<never>((_, reject) => {
             onAbort = () => {
               if (signal.aborted) {
-                void peer.close().catch(() => {})
+                void Promise.try(() => peer.close()).catch(() => {})
                 reject(signal.reason)
                 return
               }
@@ -603,10 +684,21 @@ export const make = Effect.gen(function* () {
         await bounded(peer, () => selectAgent(agent, toolPolicy), `Timed out selecting ACP agent ${agent}`)
       }
     }
+    // Native history belongs to the external harness. Never enter the warm-cache,
+    // reconnect or session/new recovery paths, even if no local checkpoint survived.
+    if (external) {
+      const restored = await open(saved?.value ?? { sessionId: external.sessionId })
+      if (restored.peer.sessionId !== external.sessionId)
+        throw new Error("ACP agent restored a different external session")
+      if (saved?.value.agentMode === true && restored.peer.selectAgent === undefined)
+        throw new Error("ACP agent lost mode selection support for resumed session")
+      await configure(restored.peer)
+      if (restored.closed) throw new Error("External ACP session closed during setup")
+      restored.activeTurns++
+      return { owner: restored, offset: saved?.offset ?? 0 }
+    }
     const invalidatedOwner = (candidate: NonNullable<typeof owner>) =>
-      candidate.retireAfterTurn === true ||
-      invalidatedSessions.has(candidate.peer.sessionId) ||
-      (offset > 0 && !isCheckpointValid())
+      invalidated(candidate) || (offset > 0 && !isCheckpointValid())
     if (!owner) owner = resumeTarget ? await restorePeer() : await rebuild()
     clearTimeout(owner.idle)
     owner.idle = undefined
@@ -615,7 +707,6 @@ export const make = Effect.gen(function* () {
       await configure(owner.peer)
       if (invalidatedOwner(owner)) {
         await remove(sessionID, owner)
-        if (strict) throw new Error("External ACP session was invalidated during setup")
         owner = await rebuild()
         await configure(owner.peer)
       }
@@ -625,20 +716,18 @@ export const make = Effect.gen(function* () {
         // The reused peer's checkpoint was invalidated during setup (for example by a late
         // refusal from a prior steered RPC). Rebuild fresh from history without session/resume.
         await remove(sessionID, owner)
-        if (strict) throw new Error("External ACP session was invalidated during setup")
         owner = await rebuild()
         await configure(owner.peer)
       } else {
-        if ((!offset && !strict) || !invalidSession(error)) throw error
+        if (!offset || !invalidSession(error)) throw error
         // The saved ACP session may have outlived this process. Reconnect first, and only
-        // rebuild from OpenCode history when the peer no longer knows the session (never for strict external sessions).
+        // rebuild from OpenCode history when the peer no longer knows the session.
         await remove(sessionID, owner)
         owner = await restorePeer()
         try {
           await configure(owner.peer)
           if (invalidatedOwner(owner)) {
             await remove(sessionID, owner)
-            if (strict) throw new Error("External ACP session was invalidated during setup")
             owner = await rebuild()
             await configure(owner.peer)
           }
@@ -646,11 +735,10 @@ export const make = Effect.gen(function* () {
           if (signal.aborted) throw again
           if (invalidatedOwner(owner)) {
             await remove(sessionID, owner)
-            if (strict) throw new Error("External ACP session was invalidated during setup")
             owner = await rebuild()
             await configure(owner.peer)
           } else {
-            if (strict || !offset || !invalidSession(again)) throw again
+            if (!offset || !invalidSession(again)) throw again
             await remove(sessionID, owner)
             owner = await rebuild()
             await configure(owner.peer)
@@ -705,7 +793,7 @@ export const make = Effect.gen(function* () {
     }),
     Effect.forkScoped({ startImmediately: true }),
   )
-  const run = Effect.fn("SessionAcpTurn.run")(function* (input: Input) {
+  const run = Effect.fn("SessionAcpTurn.run")(function* (input: Input, writer: Writer) {
     const fragmentScope = yield* Effect.scope
     const initialAssistantMessageID = SessionMessage.ID.create()
     const initialStarted = yield* Clock.currentTimeMillis
@@ -713,19 +801,6 @@ export const make = Effect.gen(function* () {
     const key = mappingKey(input.sessionID, input.backend.id)
     const pending = pendingKey(input.sessionID)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
-    const externalBindingRaw = yield* kv.get(externalBindingKey(input.sessionID))
-    const externalBindingDecoded = Schema.decodeUnknownOption(ExternalBinding)(externalBindingRaw)
-    const externalTargetOwner = Option.isSome(externalBindingDecoded)
-      ? yield* kv.get(
-          externalTargetKey(
-            externalBindingDecoded.value.backendID,
-            canonicalPath(externalBindingDecoded.value.cwd),
-            externalBindingDecoded.value.sessionId,
-            externalBindingDecoded.value.accountKey,
-            externalBindingDecoded.value.workspaceID,
-          ),
-        )
-      : undefined
     const saved = checkpoint(
       input.prior,
       input.backend.id,
@@ -848,11 +923,18 @@ export const make = Effect.gen(function* () {
         : undefined
     const writes = orderedWrites()
     const enqueue = (effect: Effect.Effect<unknown>) => writes.enqueue(() => runEffect(effect))
-    const drainWrites = async () => {
-      while (true) {
-        const pending = writes.drain()
-        await pending
-        if (writes.drain() === pending) return
+    const terminalCallbacks: Promise<void>[] = []
+    let detached = false
+    if (writer.target) {
+      writer.settle = async (abandon) => {
+        // No new dispatch is possible after the steer controller has stopped. If
+        // cancellation or failed shutdown left a dead RPC, revoke its callbacks
+        // instead of waiting forever, but always join writes already in flight.
+        detached = abandon
+        const callbacks = abandon ? [] : await Promise.allSettled(terminalCallbacks)
+        await writes.drain()
+        const failure = callbacks.find((result) => result.status === "rejected")
+        if (failure) throw failure.reason
       }
     }
     const snapshotDiff = (from: Snapshot.ID | undefined, to: Snapshot.ID | undefined) =>
@@ -888,33 +970,32 @@ export const make = Effect.gen(function* () {
               // Interactive ACP turns run multi-step tool loops and wait on user permissions, so they have
               // no wall-clock cap; user cancellation and child-process exit remain the terminal bounds.
               const signal = AbortSignal.any([interrupt, writes.signal])
-              let releaseExternalTarget: (() => void) | undefined
               task = (async () => {
+                if (writer.unavailable) throw new Error(writer.unavailable)
                 if (input.unavailable) throw new Error(input.unavailable)
                 const external = resolveExternal({
                   sessionID: input.sessionID,
                   metadata: currentSession?.metadata?.acpExternal,
-                  bindingRaw: externalBindingRaw,
-                  targetOwner: externalTargetOwner,
+                  bindingRaw: writer.bindingRaw,
+                  targetOwner: writer.targetOwner,
                   backend: input.backend,
                   cwd: input.cwd,
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   account: input.account,
                   saved,
                 })
-                releaseExternalTarget = external
-                  ? acquireExternalTarget(external, input.backend.name, input.sessionID)
-                  : undefined
                 const tools = await input.backend.loadTools()
                 signal.throwIfAborted()
                 const { owner: selectedOwner, offset } = await preparePeer({
                   sessionID: input.sessionID,
                   backend: input.backend,
                   cwd: input.cwd,
+                  workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   modelID: input.modelID,
                   account: input.account,
                   saved,
                   external,
+                  writer,
                   signal,
                   bridgeSelection,
                   matchBridge: true,
@@ -1069,7 +1150,7 @@ export const make = Effect.gen(function* () {
                     tools,
                     (event) => enqueue(segment.publisher.publish(event)),
                     async (request, tool, id, askSignal) => {
-                      await drainWrites()
+                      await writes.drain()
                       if (request.action === "bridge")
                         return (
                           selectedOwner.bridge?.name === request.server &&
@@ -1326,7 +1407,7 @@ export const make = Effect.gen(function* () {
                   segmentPreSteerSnapshot = undefined
                   segmentOverlappedSteer = false
                   prev.output?.end()
-                  await drainWrites()
+                  await writes.drain()
                   const clearDispatchingIDs = [...steeredIDsSinceLastRollover]
                   const nextSegment = await runEffect(
                     Effect.uninterruptible(
@@ -1672,8 +1753,9 @@ export const make = Effect.gen(function* () {
                 }
 
                 const watchRpc = (seq: number, promise: Promise<PromptResponse>) => {
-                  promise.then(
+                  const callback = promise.then(
                     (response) => {
+                      if (detached) return
                       const record = rpcRecords.get(seq)
                       if (record) record.settled = true
                       const owner = record?.owner
@@ -1698,8 +1780,7 @@ export const make = Effect.gen(function* () {
                           }
                           if (response.stopReason === "refusal") {
                             orderReconcilable = false
-                            invalidateSession(peer.sessionId)
-                            selectedOwner.retireAfterTurn = true
+                            invalidateSession(selectedOwner)
                             if (!owner.terminalPublished) {
                               owner.refused = true
                             } else if (owner.provisionalTerminal && !owner.refused) {
@@ -1724,14 +1805,16 @@ export const make = Effect.gen(function* () {
                                           const currentMapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
                                           if (
                                             Option.isSome(currentMapping) &&
-                                            currentMapping.value.sessionId === peer.sessionId
+                                            currentMapping.value.sessionId === peer.sessionId &&
+                                            currentMapping.value.accountKey === selectedOwner.accountKey &&
+                                            (!external || currentMapping.value.cursor === currentSegment.assistantMessageID)
                                           ) {
                                             yield* kv.set(key, { sessionId: "", cursor: "" })
                                           }
                                         }),
                                     },
                                   )
-                                  if (selectedOwner.activeTurns === 0) {
+                                  if (!external && selectedOwner.activeTurns === 0) {
                                     yield* Effect.promise(() => remove(input.sessionID, selectedOwner))
                                   }
                                 }),
@@ -1759,8 +1842,7 @@ export const make = Effect.gen(function* () {
                           if (response.stopReason === "refusal") {
                             record.refused = true
                             orderReconcilable = false
-                            invalidateSession(peer.sessionId)
-                            selectedOwner.retireAfterTurn = true
+                            invalidateSession(selectedOwner)
                           } else if (response.stopReason === "cancelled" && !signal.aborted) {
                             finishTurn({ ok: false, error: new Error("ACP agent cancelled the turn") })
                           }
@@ -1775,6 +1857,7 @@ export const make = Effect.gen(function* () {
                       finishTurn({ ok: true, response })
                     },
                     (error) => {
+                      if (detached) return
                       const record = rpcRecords.get(seq)
                       if (record) record.settled = true
                       record?.owner?.outstandingRpcs.delete(seq)
@@ -1790,6 +1873,7 @@ export const make = Effect.gen(function* () {
                       finishTurn({ ok: false, error })
                     },
                   )
+                  if (external) terminalCallbacks.push(callback)
                 }
 
                 const readSettled = (): typeof settledCurrent => settledCurrent
@@ -2204,7 +2288,7 @@ export const make = Effect.gen(function* () {
                   const quota = currentSegment.output?.end(
                     response.stopReason === "end_turn" ? input.backend.detectQuotaBanner : undefined,
                   )
-                  await drainWrites()
+                  await writes.drain()
                   if (quota) throw new QuotaError(quota)
                   const finalUsage = addUsage(currentSegment.rpcUsage, response.usage)
                   currentSegment.rpcUsage = undefined
@@ -2262,13 +2346,12 @@ export const make = Effect.gen(function* () {
                   unlistenCommitted?.()
                   if (unlistenConfig) await runEffect(unlistenConfig).catch(() => {})
                   selectedOwner.activeTurns = Math.max(0, selectedOwner.activeTurns - 1)
-                  if (selectedOwner.activeTurns === 0 && selectedOwner.retireAfterTurn) {
-                    void remove(input.sessionID, selectedOwner).catch(() => {})
-                  } else if (selectedOwner.activeTurns === 0 && !selectedOwner.closed) {
-                    armIdle(input.sessionID, selectedOwner)
+                  if (!external && selectedOwner.activeTurns === 0) {
+                    if (selectedOwner.retireAfterTurn) void remove(input.sessionID, selectedOwner).catch(() => {})
+                    else if (!selectedOwner.closed) armIdle(input.sessionID, selectedOwner)
                   }
                 }
-              })().finally(() => releaseExternalTarget?.())
+              })()
               return task.catch((cause) => {
                 writes.signal.throwIfAborted()
                 throw cause
@@ -2290,8 +2373,8 @@ export const make = Effect.gen(function* () {
           trace?.(aborted ? "interrupted" : "failed")
           yield* Effect.promise(async () => {
             await task?.catch(() => {})
-            await remove(input.sessionID)
-            await drainWrites().catch(() => {})
+            if (!writer.owner) await remove(input.sessionID)
+            await writes.drain().catch(() => {})
           })
         }
         if (Exit.isFailure(result) && shuttingDown && !assistantStarted) {
@@ -2391,6 +2474,7 @@ export const make = Effect.gen(function* () {
           if (
             !aborted &&
             !shuttingDown &&
+            writer.bindingRaw === undefined &&
             error.type.startsWith("provider.") &&
             input.retryAttempt !== undefined &&
             input.retryProviderFailure &&
@@ -2492,9 +2576,8 @@ export const make = Effect.gen(function* () {
           Effect.gen(function* () {
             currentSegment.refused = true
             currentSegment.provisionalTerminal = false
-            invalidateSession(peer.sessionId)
-            completedOwner.retireAfterTurn = true
-            if (completedOwner.activeTurns === 0) {
+            invalidateSession(completedOwner)
+            if (!completedOwner.external && completedOwner.activeTurns === 0) {
               yield* Effect.promise(() => remove(input.sessionID, completedOwner))
             }
             const error = contentFilterError(`${input.backend.name} refused the response`, undefined)
@@ -2575,8 +2658,7 @@ export const make = Effect.gen(function* () {
           return yield* publishFinalRefusal()
         }
         const canCheckpoint =
-          !completedOwner.retireAfterTurn &&
-          !invalidatedSessions.has(peer.sessionId) &&
+          !invalidated(completedOwner) &&
           recorded?.type === "assistant" &&
           checkpointPrefix !== undefined
         const endedOrRefused = yield* bus
@@ -2622,7 +2704,7 @@ export const make = Effect.gen(function* () {
               commit: () =>
                 Effect.gen(function* () {
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
-                  if (canCheckpoint && !completedOwner.retireAfterTurn && !invalidatedSessions.has(peer.sessionId)) {
+                  if (canCheckpoint && !invalidated(completedOwner)) {
                     yield* kv.set(key, {
                       sessionId: peer.sessionId,
                       cursor: currentSegment.assistantMessageID,
@@ -2631,7 +2713,7 @@ export const make = Effect.gen(function* () {
                   }
                   if (clearDispatchedCommit) yield* clearDispatchedCommit()
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
-                  if (canCheckpoint && (completedOwner.retireAfterTurn || invalidatedSessions.has(peer.sessionId))) {
+                  if (canCheckpoint && invalidated(completedOwner)) {
                     yield* kv.set(key, { sessionId: "", cursor: "" })
                     if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
                   }
@@ -2647,16 +2729,16 @@ export const make = Effect.gen(function* () {
         if (endedOrRefused === "refused") {
           return yield* publishFinalRefusal()
         }
-        if (!canCheckpoint && didSteer) {
+        if (!completedOwner.external && !canCheckpoint && didSteer) {
           if (completedOwner.activeTurns > 0) completedOwner.retireAfterTurn = true
           else yield* Effect.promise(() => remove(input.sessionID, completedOwner))
         }
         return resolvedUnsentIDs && resolvedUnsentIDs.length > 0 ? { unsentSteer: resolvedUnsentIDs } : undefined
       }),
     )
-  }, (effect, input) => withActive(input.sessionID, Effect.scoped(effect)))
+  })
 
-  const compact = Effect.fn("SessionAcpTurn.compact")(function* (input: CompactInput) {
+  const compact = Effect.fn("SessionAcpTurn.compact")(function* (input: CompactInput, writer: Writer) {
     const key = mappingKey(input.sessionID, input.backend.id)
     const history = input.history.filter((message) => message.type !== "compaction" || message.status !== "running")
     const hasHistory = history.some(
@@ -2678,21 +2760,8 @@ export const make = Effect.gen(function* () {
       return { status: "failed" as const, error, recoverable: false as const }
     }
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
-    const externalBindingRaw = yield* kv.get(externalBindingKey(input.sessionID))
-    const externalBindingDecoded = Schema.decodeUnknownOption(ExternalBinding)(externalBindingRaw)
-    const externalTargetOwner = Option.isSome(externalBindingDecoded)
-      ? yield* kv.get(
-          externalTargetKey(
-            externalBindingDecoded.value.backendID,
-            canonicalPath(externalBindingDecoded.value.cwd),
-            externalBindingDecoded.value.sessionId,
-            externalBindingDecoded.value.accountKey,
-            externalBindingDecoded.value.workspaceID,
-          ),
-        )
-      : undefined
     const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
-    const isExternalSession = currentSession?.metadata?.acpExternal !== undefined || externalBindingRaw !== undefined
+    const isExternalSession = currentSession?.metadata?.acpExternal !== undefined || writer.bindingRaw !== undefined
     const saved = checkpoint(
       history,
       input.backend.id,
@@ -2718,39 +2787,40 @@ export const make = Effect.gen(function* () {
             reason: "auto",
           })
         }
-        if (!input.unavailable) yield* kv.set(key, { sessionId: "", cursor: "" })
+        if (!input.unavailable && !writer.unavailable) yield* kv.set(key, { sessionId: "", cursor: "" })
         const result = yield* restore(
           Effect.tryPromise({
             try: (interrupt) => {
               const signal = AbortSignal.any([interrupt, writes.signal])
-              let releaseExternalTarget: (() => void) | undefined
               task = (async () => {
+                if (writer.unavailable) throw new Error(writer.unavailable)
                 if (input.unavailable) throw new Error(input.unavailable)
                 const external = resolveExternal({
                   sessionID: input.sessionID,
                   metadata: currentSession?.metadata?.acpExternal,
-                  bindingRaw: externalBindingRaw,
-                  targetOwner: externalTargetOwner,
+                  bindingRaw: writer.bindingRaw,
+                  targetOwner: writer.targetOwner,
                   backend: input.backend,
                   cwd: input.cwd,
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   account: input.account,
                   saved,
                 })
-                releaseExternalTarget = external
-                  ? acquireExternalTarget(external, input.backend.name, input.sessionID)
-                  : undefined
                 const { owner, offset } = await preparePeer({
                   sessionID: input.sessionID,
                   backend: input.backend,
                   cwd: input.cwd,
+                  workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   modelID: input.modelID,
                   account: input.account,
                   saved,
                   external,
+                  writer,
                   signal,
                 })
                 let stopListening: (() => void) | undefined
+                const interrupted = Promise.withResolvers<never>()
+                const abort = () => interrupted.reject(signal.reason)
                 try {
                   const peer = owner.peer
                   let summary = ""
@@ -2775,7 +2845,13 @@ export const make = Effect.gen(function* () {
                         backendID: input.backend.id,
                       }).blocks
                   // A failed request may already have run tools, even if the agent never streamed text.
-                  const response = await peer.prompt([...priorBlocks, { type: "text", text: instruction }])
+                  // Never depend on session/cancel, prompt completion or process exit
+                  // to leave this task. Handoff owns bounded shutdown and exit fencing.
+                  signal.addEventListener("abort", abort, { once: true })
+                  const response = await Promise.race([
+                    peer.prompt([...priorBlocks, { type: "text", text: instruction }]),
+                    interrupted.promise,
+                  ])
                   compactionUsage = response.usage
                   signal.throwIfAborted()
                   if (response.stopReason !== "end_turn")
@@ -2787,11 +2863,12 @@ export const make = Effect.gen(function* () {
                   if (error) throw new Error(error)
                   return { text: summary.trim(), response }
                 } finally {
+                  signal.removeEventListener("abort", abort)
                   stopListening?.()
                   owner.client.sessionUpdate = () => {}
                   owner.activeTurns = Math.max(0, owner.activeTurns - 1)
                 }
-              })().finally(() => releaseExternalTarget?.())
+              })()
               return task.catch((cause) => {
                 writes.signal.throwIfAborted()
                 throw cause
@@ -2804,7 +2881,7 @@ export const make = Effect.gen(function* () {
         ).pipe(Effect.exit)
         yield* Effect.promise(async () => {
           await task?.catch(() => {})
-          await remove(input.sessionID)
+          if (!writer.owner) await remove(input.sessionID)
           await writes.drain().catch(() => {})
         })
         if (Exit.isFailure(result)) {
@@ -2831,6 +2908,7 @@ export const make = Effect.gen(function* () {
             error,
             ...(tokens ? { cost: Money.USD.zero, tokens } : {}),
           })
+          writer.manualCompactionSettled = input.reason === "manual"
           if (tokens) {
             yield* bus.publish(SessionEvent.UsageRecorded, {
               sessionID: input.sessionID,
@@ -2850,6 +2928,7 @@ export const make = Effect.gen(function* () {
           cost: Money.USD.zero,
           tokens,
         })
+        writer.manualCompactionSettled = input.reason === "manual"
         if (result.value.response.usage != null) {
           yield* bus.publish(SessionEvent.UsageRecorded, {
             sessionID: input.sessionID,
@@ -2861,7 +2940,7 @@ export const make = Effect.gen(function* () {
         return { status: "completed" as const }
       }),
     )
-  }, (effect, input) => withActive(input.sessionID, Effect.scoped(effect)))
+  })
 
   const hasPeer = (sessionID: SessionSchema.ID) => {
     const owner = sessions.get(sessionID)
@@ -2905,5 +2984,14 @@ export const make = Effect.gen(function* () {
       )
   })
 
-  return { run, compact, title, hasPeer, idlePeers, retire }
+  return {
+    run: (input: Input) =>
+      withActive(input.sessionID, withWriter(input.sessionID, (writer) => Effect.scoped(run(input, writer)))),
+    compact: (input: CompactInput) =>
+      withActive(input.sessionID, withWriter(input.sessionID, (writer) => Effect.scoped(compact(input, writer)))),
+    title,
+    hasPeer,
+    idlePeers,
+    retire,
+  }
 })

@@ -372,6 +372,14 @@ const layer = Layer.effect(
                 return DrainResult.Moved({ at: at._tag === "Fresh" ? { _tag: "Fresh", forced: false } : at })
               if (pending._tag === "Control") {
                 const inputID = pending.item.id
+                const failIfRunning = Effect.fnUntraced(function* (error: ReturnType<typeof toSessionError>) {
+                  // Cancellation can surface after the terminal event commits, once
+                  // the external writer finishes its uninterruptible shutdown.
+                  const row = yield* store.message(inputID)
+                  if (row?.sessionID !== sessionID) return
+                  if (row.message.type !== "compaction" || row.message.status !== "running") return
+                  yield* bus.publish(SessionEvent.Compaction.Failed, { sessionID, reason: "manual", inputID, error })
+                })
                 const compacted = yield* restore(
                   Effect.gen(function* () {
                     yield* plugins.awaitActivation
@@ -433,26 +441,14 @@ const layer = Layer.effect(
                     })
                     if (result.status === "completed") mediaLimits.clearSession(sessionID)
                     return result
-                  }).pipe(
-                    Effect.catch((error) =>
-                      bus.publish(SessionEvent.Compaction.Failed, {
-                        sessionID,
-                        reason: "manual",
-                        inputID,
-                        error: toSessionError(error),
-                      }),
-                    ),
-                  ),
+                  }).pipe(Effect.catch((error) => failIfRunning(toSessionError(error)))),
                 ).pipe(Effect.exit)
                 if (Exit.isFailure(compacted)) {
-                  yield* bus.publish(SessionEvent.Compaction.Failed, {
-                    sessionID,
-                    reason: "manual",
-                    error: Cause.hasInterruptsOnly(compacted.cause)
+                  yield* failIfRunning(
+                    Cause.hasInterruptsOnly(compacted.cause)
                       ? { type: "aborted", message: "Compaction cancelled" }
                       : { type: "compaction.failed", message: Cause.pretty(compacted.cause) },
-                    inputID,
-                  })
+                  )
                   return yield* Effect.failCause(compacted.cause)
                 }
                 if (at._tag === "Fresh") at = { _tag: "Fresh", forced: false }

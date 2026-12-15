@@ -15,7 +15,7 @@ import { serveRoutes } from "./fixture/routes"
 
 const test = process.platform === "win32" ? it.live.skip : it.live
 
-async function writeRecordingAcpAgent(dir: string, logPath: string, otherDir: string) {
+async function writeRecordingAcpAgent(dir: string, logPath: string, otherDir: string, loadOnly = false) {
   const script = path.join(dir, "recording-acp-agent.mjs")
   await fs.writeFile(
     script,
@@ -32,7 +32,7 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
-  record({ method: msg.method, params: msg.params });
+  record({ pid: process.pid, method: msg.method, params: msg.params });
 
   if (msg.method === "initialize") {
     process.stdout.write(JSON.stringify({
@@ -41,7 +41,8 @@ rl.on("line", (line) => {
       result: {
         protocolVersion: 1,
         agentCapabilities: {
-          sessionCapabilities: { list: {}, resume: {} },
+          sessionCapabilities: { list: {}, ...(${loadOnly} ? {} : { resume: {} }) },
+          loadSession: ${loadOnly},
         },
       },
     }) + "\\n");
@@ -62,9 +63,9 @@ rl.on("line", (line) => {
     return;
   }
 
-  if (msg.method === "session/resume") {
+  if (msg.method === "session/resume" || msg.method === "session/load") {
     const id = msg.params?.sessionId;
-    if (id === "ext-busy") {
+    if (id === "ext-busy" || fs.existsSync(logPath + ".busy")) {
       process.stdout.write(JSON.stringify({
         jsonrpc: "2.0",
         id: msg.id,
@@ -216,13 +217,13 @@ test(
     const readLog = () =>
       Effect.promise(async () => {
         const exists = await Bun.file(logPath).exists()
-        if (!exists) return [] as Array<{ method: string; params?: Record<string, unknown> }>
+        if (!exists) return [] as Array<{ pid: number; method: string; params?: Record<string, unknown> }>
         const content = await Bun.file(logPath).text()
         return content
           .trim()
           .split("\n")
           .filter(Boolean)
-          .map((line) => JSON.parse(line) as { method: string; params?: Record<string, unknown> })
+          .map((line) => JSON.parse(line) as { pid: number; method: string; params?: Record<string, unknown> })
       })
 
     // 1. Backends endpoint is passive and lists enabled ACP backends generically (clients wait for cold Location providers to load).
@@ -291,11 +292,29 @@ test(
     expect(logAfterPrompt.some((e) => e.method === "session/new")).toBe(false)
     const promptsAfterFirst = logAfterPrompt.filter((e) => e.method === "session/prompt")
     expect(promptsAfterFirst.length).toBe(1)
+    expect(() => process.kill(promptsAfterFirst[0]!.pid, 0)).toThrow(/ESRCH|No such process/i)
 
-    // 4b. Even though turn 1 reported above-threshold context usage (195k / 200k), turn 2 skips
-    // ineffective automatic compaction and delivers the user prompt exactly once.
+    // A native writer takes over between prompts. The same server must restore again,
+    // retain the submitted text locally, and never try a replacement session.
+    yield* Effect.promise(() => Bun.write(logPath + ".busy", "busy"))
+    const draft = "second turn above compaction threshold"
+    const blocked = yield* request(`/api/session/${open1.body.session.id}/prompt`, { body: { text: draft } })
+    expect(blocked.status).toBe(200)
+    yield* sessions.wait(SessionSchema.ID.make(open1.body.session.id))
+    const blockedLog = (yield* readLog()).slice(logAfterPrompt.length)
+    expect(blockedLog.map((entry) => entry.method)).toEqual(["initialize", "session/resume"])
+    expect(blockedLog[1]!.params?.sessionId).toBe("ext-target-1")
+    expect(() => process.kill(blockedLog[1]!.pid, 0)).toThrow(/ESRCH|No such process/i)
+    const messages = yield* request<{ data: Array<{ type: string; text?: string; error?: { message?: string } }> }>(
+      `/api/session/${open1.body.session.id}/message`,
+    )
+    expect(messages.body.data.some((m) => m.type === "user" && m.text === draft)).toBe(true)
+    expect(messages.body.data.some((m) => m.error?.message?.includes("thread_active_writer"))).toBe(true)
+    yield* Effect.promise(() => fs.unlink(logPath + ".busy"))
+
+    // Despite the above-threshold usage, no automatic compaction or history replay.
     const secondPromptRes = yield* request(`/api/session/${open1.body.session.id}/prompt`, {
-      body: { text: "second turn above compaction threshold" },
+      body: { text: draft },
     })
     expect(secondPromptRes.status).toBe(200)
     yield* sessions.wait(SessionSchema.ID.make(open1.body.session.id))
@@ -303,7 +322,20 @@ test(
     const logAfterSecond = yield* readLog()
     const promptsAfterSecond = logAfterSecond.filter((e) => e.method === "session/prompt")
     expect(promptsAfterSecond.length).toBe(2)
+    expect(logAfterSecond.filter((e) => e.method === "session/resume").map((e) => e.params?.sessionId)).toEqual(
+      Array(3).fill("ext-target-1"),
+    )
+    expect(promptsAfterSecond[1]!.params?.sessionId).toBe("ext-target-1")
+    expect(JSON.stringify(promptsAfterSecond[1]!.params?.prompt).split(draft)).toHaveLength(2)
+    expect(() => process.kill(promptsAfterSecond[1]!.pid, 0)).toThrow(/ESRCH|No such process/i)
     expect(logAfterSecond.some((e) => e.method === "session/new")).toBe(false)
+
+    yield* sessions.compact({ sessionID: SessionSchema.ID.make(open1.body.session.id) })
+    yield* sessions.wait(SessionSchema.ID.make(open1.body.session.id))
+    const compactLog = (yield* readLog()).slice(logAfterSecond.length)
+    expect(compactLog.map((e) => e.method)).toEqual(["initialize", "session/resume", "session/prompt"])
+    expect(compactLog[1]!.params?.sessionId).toBe("ext-target-1")
+    expect(() => process.kill(compactLog[2]!.pid, 0)).toThrow(/ESRCH|No such process/i)
 
     // 5. Busy writer / bad ID on open + prompt fails cleanly without ever calling session/new.
     const openBusy = yield* request<{ session: { id: string } }>(
@@ -364,7 +396,7 @@ test(
             const tmp = yield* tmpdirScoped("opencode-acp-config-server-")
             const other = yield* tmpdirScoped("opencode-acp-config-other-")
             const logPath = path.join(tmp.path, "acp-config-rpc.jsonl")
-            const script = yield* Effect.promise(() => writeRecordingAcpAgent(tmp.path, logPath, other.path))
+            const script = yield* Effect.promise(() => writeRecordingAcpAgent(tmp.path, logPath, other.path, true))
 
             yield* Effect.promise(() =>
               Bun.write(
@@ -468,14 +500,20 @@ test(
             const assistant = msgs.body.data.find((m) => m.type === "assistant")
             expect(assistant?.content?.some((p) => p.text?.includes("Resumed reply for ext-target-1"))).toBe(true)
 
+            const followUp = yield* request(`/api/session/${opened.body.session.id}/prompt`, { text: "continue" })
+            expect(followUp.status).toBe(200)
+            yield* sessions.wait(SessionSchema.ID.make(opened.body.session.id))
             const logContent = yield* Effect.promise(() => Bun.file(logPath).text())
             const methods = logContent
               .trim()
               .split("\n")
               .filter(Boolean)
               .map((line) => (JSON.parse(line) as { method: string }).method)
-            expect(methods).toContain("session/resume")
-            expect(methods).not.toContain("session/new")
+            expect(methods).toEqual([
+              "initialize", "session/list",
+              "initialize", "session/load", "session/prompt",
+              "initialize", "session/load", "session/prompt",
+            ])
           }),
       )
     }),
