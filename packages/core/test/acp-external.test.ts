@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Model as ModelSchema } from "@opencode/schema/model"
 import { Provider as ProviderSchema } from "@opencode/schema/provider"
+import { Workspace } from "@opencode/schema/workspace"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { DateTime, Effect, Exit, Fiber, Layer } from "effect"
 import fs from "node:fs/promises"
@@ -276,6 +277,162 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
       ]),
       [Location.node.replace(Location.boundNode({ directory: AbsolutePath.make("/project") }))],
     ),
+  )
+
+  it.live("isolates refusals across backends and accounts sharing an external session ID", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const kv = yield* KV.Service
+      const prompts: string[] = []
+      let active = "alpha"
+      const backend = (id: string): AcpBackend.Descriptor => ({
+        ...antigravityBackend,
+        id,
+        providerID: ProviderSchema.ID.make(id),
+        flag: undefined,
+        resolveAccount: () => ({ key: active }),
+        loadTools: async () => antigravityTools,
+        listSessions: async () => ({ supportsList: true, sessions: [{ sessionId: "shared", cwd: dir }] }),
+        connect: async (_command, _cwd, client, _signal, resume) => {
+          const account = active
+          const sessionId = resume?.sessionId ?? "unexpected-new"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            close: async () => {},
+            cancel: async () => {},
+            select: async () => {},
+            prompt: async (_blocks, written) => {
+              written?.()
+              prompts.push(`${id}:${account}:${sessionId}`)
+              if (id === "first" && account === "alpha") return { stopReason: "refusal" }
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "continued" } },
+              })
+              return { stopReason: "end_turn" }
+            },
+          }
+        },
+      })
+      const first = backend("first")
+      const second = backend("second")
+      const layer = Layer.mergeAll(
+        Layer.succeed(Location.Service, { ...(yield* Location.Service), directory: AbsolutePath.make(dir) }),
+        AcpBackend.layer([first, second]),
+      )
+      const turn = yield* SessionAcpTurn.make.pipe(Effect.provide(layer))
+      for (const [target, account] of [[first, "alpha"], [second, "alpha"], [first, "beta"]] as const) {
+        active = account
+        const { session } = yield* SessionAcpExternal.openExternalSession({
+          backendID: target.id,
+          sessionId: "shared",
+        }).pipe(Effect.provide(layer))
+        const result = yield* turn.run({
+          backend: target,
+          account: { key: account },
+          cwd: dir,
+          sessionID: session.id,
+          agent: Agent.ID.make("build"),
+          model: ModelSchema.Ref.make({ providerID: target.providerID, id: model.id }),
+          prior: [],
+          current: [userMessage("continue")],
+        }).pipe(Effect.exit)
+        if (target === first && account === "alpha") {
+          expect(Exit.isFailure(result)).toBe(true)
+          const store = yield* SessionStore.Service
+          expect((yield* store.context(session.id, "local")).at(-1)).toMatchObject({ finish: "content-filter" })
+        } else {
+          yield* result
+          expect(yield* kv.get(mappingKey(session.id, target.id))).toMatchObject({ sessionId: "shared" })
+        }
+      }
+      expect(prompts).toEqual(["first:alpha:shared", "second:alpha:shared", "first:beta:shared"])
+    }),
+  )
+
+  it.live("scopes refusals for legacy checkpoints without targetKey across same-directory workspaces", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const sessions = yield* Session.Service
+      const store = yield* SessionStore.Service
+      const kv = yield* KV.Service
+      const prompts: { resume?: string; text: string }[] = []
+      const input = Effect.fnUntraced(function* (id: string, account: string, workspace: string) {
+        const location = { directory: AbsolutePath.make(dir), workspaceID: Workspace.ID.make(workspace) }
+        const session = yield* sessions.create({ location })
+        const backend: AcpBackend.Descriptor = {
+          ...antigravityBackend,
+          id,
+          providerID: ProviderSchema.ID.make(id),
+          loadTools: async () => antigravityTools,
+          connect: async (_command, _cwd, client, _signal, resume) => ({
+            sessionId: "shared",
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            close: async () => {},
+            cancel: async () => {},
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              prompts.push({ resume: resume?.sessionId, text })
+              if (text.includes("trigger refusal")) return { stopReason: "refusal" }
+              await client.sessionUpdate({
+                sessionId: "shared",
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "continued" } },
+              })
+              return { stopReason: "end_turn" }
+            },
+          }),
+        }
+        return {
+          backend,
+          account: { key: account },
+          cwd: dir,
+          sessionID: session.id,
+          agent: Agent.ID.make("build"),
+          model: ModelSchema.Ref.make({ providerID: backend.providerID, id: model.id }),
+        }
+      })
+      const turn = yield* SessionAcpTurn.make
+      const refused = yield* input("first", "alpha", "wrk_a")
+      const result = yield* turn
+        .run({ ...refused, prior: [], current: [userMessage("trigger refusal")] })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(result)).toBe(true)
+      expect((yield* store.context(refused.sessionID, "local")).at(-1)).toMatchObject({ finish: "content-filter" })
+
+      for (const [id, account, workspace, resume] of [
+        ["first", "alpha", "wrk_b", true],
+        ["second", "alpha", "wrk_a", true],
+        ["first", "beta", "wrk_a", true],
+        ["first", "alpha", "wrk_a", false],
+      ] as const) {
+        const target = yield* input(id, account, workspace)
+        const user = userMessage("checkpoint history")
+        // Seed a real transcript in a separate runner, then restore the pre-targetKey KV shape.
+        yield* SessionAcpTurn.make.pipe(
+          Effect.flatMap((seed) => seed.run({ ...target, prior: [], current: [user] })),
+          Effect.scoped,
+        )
+        const reply = (yield* store.context(target.sessionID, "local")).at(-1)!
+        const key = mappingKey(target.sessionID, id)
+        yield* kv.set(key, { sessionId: "shared", cursor: reply.id, accountKey: account })
+        yield* turn.run({ ...target, prior: [user, reply], current: [userMessage("follow up")] })
+        const prompt = prompts.at(-1)!
+        expect(prompt.resume).toBe(resume ? "shared" : undefined)
+        expect(prompt.text).toContain("follow up")
+        expect(prompt.text.includes("checkpoint history")).toBe(!resume)
+        if (resume) {
+          expect(yield* kv.get(key)).toMatchObject({
+            targetKey: externalTargetKey(id, canonicalPath(dir), "shared", account, workspace),
+          })
+        }
+      }
+    }),
   )
 
   it.live("lazily binds without spawning ACP, reopens idempotently, and strictly resumes without session/new fallback", () =>

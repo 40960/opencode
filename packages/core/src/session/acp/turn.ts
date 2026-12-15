@@ -44,7 +44,6 @@ import {
   restorePendingSteer,
   unsentSteerKey,
 } from "./mapping.js"
-import { removeTargetIfOwned } from "./external.js"
 import { cancelled, output } from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
 import { Location } from "../../location.js"
@@ -57,6 +56,15 @@ import { McpInstructions } from "../../mcp/instructions.js"
 import { generateTitle } from "./title.js"
 
 export { generateTitle } from "./title.js"
+
+export type RetryAssistant = {
+  readonly id: SessionMessage.ID
+  readonly started: number
+  readonly start: Snapshot.ID | undefined
+  readonly end: Snapshot.ID | undefined
+  readonly files: readonly RelativePath[] | undefined
+  readonly backoffFiles: readonly RelativePath[]
+}
 
 type Input = {
   readonly backend: AcpBackend.Descriptor
@@ -75,6 +83,7 @@ type Input = {
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
   readonly retryAttempt?: number
+  readonly retryAssistant?: RetryAssistant
   /** Asks whether a provider failure should be retried, for example after a plugin switched accounts. */
   readonly retryProviderFailure?: (
     attempt: number,
@@ -86,18 +95,23 @@ type Input = {
   readonly interruption?: () => "user" | "shutdown" | undefined
   /** Consumes and returns the next eligible mid-turn steer batch when the session is still compatible. */
   readonly steer?: (
+    accountKey: string | undefined,
     getUsage: () => UsageSnapshot | undefined,
     canDispatch: () => boolean,
     onDelivered?: (id: SessionMessage.ID) => void,
   ) => Effect.Effect<readonly SessionMessage.Info[] | undefined>
   /** Re-checks session configuration and compaction occupancy before sending an already-promoted batch. */
-  readonly revalidateSteer?: (getUsage: () => UsageSnapshot | undefined) => Effect.Effect<boolean>
+  readonly revalidateSteer?: (
+    accountKey: string | undefined,
+    getUsage: () => UsageSnapshot | undefined,
+  ) => Effect.Effect<boolean>
   /** Synchronous occupancy ceiling check immediately before writing to the peer. */
   readonly steerUsageAllowed?: (usage: UsageSnapshot | undefined) => boolean
   /** Synchronous session-row config check immediately before writing to the peer. */
   readonly steerConfigAllowed?: () => boolean
   /** Atomically verifies committed session policy/state, transitions pending -> dispatching, and runs synchronous dispatch. */
   readonly commitSteerDispatch?: (
+    accountKey: string | undefined,
     steeredIDs: readonly SessionMessage.ID[],
     getUsage: () => UsageSnapshot | undefined,
     dispatchSync: () => "dispatched" | "retry" | "ineligible" | "aborted" | "settled-carry" | "settled-fail",
@@ -276,10 +290,9 @@ export const make = Effect.gen(function* () {
     Location.Ref.make({ directory: location.directory, workspaceID: location.workspaceID }),
   )
   type SessionOwner = {
+    targetKey: string
     cwd: string
-    backendID: string
     providerID: string
-    accountKey?: string
     peer: Peer
     client: Client
     bridge?: AcpToolBridge.Instance
@@ -295,9 +308,9 @@ export const make = Effect.gen(function* () {
   const sessions = new Map<SessionSchema.ID, SessionOwner>()
   const active = new Map<SessionSchema.ID, number>()
   const invalidatedSessions = new Set<string>()
-  const invalidateSession = (peerSessionId: string) => {
-    if (invalidatedSessions.has(peerSessionId)) return
-    invalidatedSessions.add(peerSessionId)
+  const invalidateSession = (owner: SessionOwner) => {
+    if (invalidatedSessions.has(owner.targetKey)) return
+    invalidatedSessions.add(owner.targetKey)
     if (invalidatedSessions.size > 512) {
       const oldest = invalidatedSessions.values().next().value
       if (oldest !== undefined) invalidatedSessions.delete(oldest)
@@ -414,6 +427,7 @@ export const make = Effect.gen(function* () {
     return binding.value
   }
   const preparePeer = async (options: {
+    workspaceID?: string
     sessionID: SessionSchema.ID
     backend: AcpBackend.Descriptor
     cwd: string
@@ -442,7 +456,13 @@ export const make = Effect.gen(function* () {
       toolPolicy,
     } = options
     const strict = external !== undefined
-    const isCheckpointValid = () => saved !== undefined && !invalidatedSessions.has(saved.value.sessionId)
+    const directory = canonicalPath(cwd)
+    const targetKey = (id: string) => externalTargetKey(backend.id, directory, id, account?.key, options.workspaceID)
+    const savedKey = saved && targetKey(saved.value.sessionId)
+    const isCheckpointValid = () =>
+      savedKey !== undefined &&
+      (saved?.targetKey === undefined || saved.targetKey === savedKey) &&
+      !invalidatedSessions.has(savedKey)
     const resumeTarget = isCheckpointValid() ? saved!.value : external ? { sessionId: external.sessionId } : undefined
     const targetSessionId = resumeTarget?.sessionId
     let owner = sessions.get(sessionID)
@@ -450,9 +470,8 @@ export const make = Effect.gen(function* () {
       owner &&
       (owner.closed ||
         owner.retireAfterTurn ||
-        invalidatedSessions.has(owner.peer.sessionId) ||
-        owner.backendID !== backend.id ||
-        owner.accountKey !== account?.key)
+        invalidatedSessions.has(owner.targetKey) ||
+        owner.targetKey !== targetKey(owner.peer.sessionId))
     ) {
       await remove(sessionID, owner)
       owner = undefined
@@ -508,10 +527,9 @@ export const make = Effect.gen(function* () {
       }
       const routingOffered = metadataSent && !!bridge && peer.mcpServers.includes(bridge.name)
       const entry: SessionOwner = {
+        targetKey: targetKey(peer.sessionId),
         cwd,
-        backendID: backend.id,
         providerID: backend.providerID,
-        accountKey: account?.key,
         peer,
         client,
         bridge,
@@ -548,7 +566,7 @@ export const make = Effect.gen(function* () {
         if (strict) throw error
         return rebuild()
       }
-      if ((!strict && !isCheckpointValid()) || restored.retireAfterTurn || invalidatedSessions.has(restored.peer.sessionId)) {
+      if ((!strict && !isCheckpointValid()) || restored.retireAfterTurn || invalidatedSessions.has(restored.targetKey)) {
         await remove(sessionID, restored)
         if (strict) throw new Error("External ACP session was invalidated; refusing to create a replacement session")
         return rebuild()
@@ -605,7 +623,7 @@ export const make = Effect.gen(function* () {
     }
     const invalidatedOwner = (candidate: NonNullable<typeof owner>) =>
       candidate.retireAfterTurn === true ||
-      invalidatedSessions.has(candidate.peer.sessionId) ||
+      invalidatedSessions.has(candidate.targetKey) ||
       (offset > 0 && !isCheckpointValid())
     if (!owner) owner = resumeTarget ? await restorePeer() : await rebuild()
     clearTimeout(owner.idle)
@@ -662,22 +680,6 @@ export const make = Effect.gen(function* () {
     owner.activeTurns += 1
     return { owner, offset }
   }
-  const clearExternalReverseTarget = Effect.fnUntraced(function* (sessionID: string) {
-    const binding = Schema.decodeUnknownOption(ExternalBinding)(yield* kv.get(externalBindingKey(sessionID)))
-    if (Option.isNone(binding)) return
-    const targetKey = externalTargetKey(
-      binding.value.backendID,
-      canonicalPath(binding.value.cwd),
-      binding.value.sessionId,
-      binding.value.accountKey,
-      binding.value.workspaceID,
-    )
-    yield* removeTargetIfOwned(targetKey, sessionID)
-  })
-  const clearExternalBinding = Effect.fnUntraced(function* (sessionID: string) {
-    yield* clearExternalReverseTarget(sessionID)
-    yield* kv.remove(externalBindingKey(sessionID))
-  })
   yield* Effect.addFinalizer(() => {
     closing = true
     return Effect.promise(() => Promise.all([...sessions.keys()].map((id) => remove(id))))
@@ -687,13 +689,9 @@ export const make = Effect.gen(function* () {
       if (event.type === "session.moved") {
         const destination = LocationServiceMap.canonical(event.data.location)
         if (destination.directory === self.directory && destination.workspaceID === self.workspaceID) return Effect.void
-        // Reverse-index ownership on move is maintained synchronously by SessionProjector;
-        // here we only close any live peer bound to the old location.
-        return Effect.promise(() => remove(event.data.sessionID))
       }
-      return Effect.promise(() => remove(event.data.sessionID)).pipe(
-        Effect.andThen(clearExternalBinding(event.data.sessionID)),
-      )
+      // SessionProjector updates bindings and reverse claims transactionally. Only close the live peer here.
+      return Effect.promise(() => remove(event.data.sessionID))
     }),
     Effect.forkScoped({ startImmediately: true }),
   )
@@ -707,9 +705,14 @@ export const make = Effect.gen(function* () {
   )
   const run = Effect.fn("SessionAcpTurn.run")(function* (input: Input) {
     const fragmentScope = yield* Effect.scope
-    const initialAssistantMessageID = SessionMessage.ID.create()
-    const initialStarted = yield* Clock.currentTimeMillis
-    const initialStart = yield* snapshots.capture()
+    // A retry reuses the assistant, but never attributes edits during backoff to the peer.
+    const retry = input.retryAssistant
+    const initialAssistantMessageID = retry?.id ?? SessionMessage.ID.create()
+    const initialStarted = retry?.started ?? (yield* Clock.currentTimeMillis)
+    const attemptStart = yield* snapshots.capture()
+    // If earlier attempts owned nothing, the fresh tree is also the restore point.
+    const previous = retry?.start && (!attemptStart || retry.files?.length !== 0) ? retry : undefined
+    const initialStart = previous?.start ?? attemptStart
     const key = mappingKey(input.sessionID, input.backend.id)
     const pending = pendingKey(input.sessionID)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
@@ -807,7 +810,7 @@ export const make = Effect.gen(function* () {
     const initialSegment: Segment = {
       assistantMessageID: initialAssistantMessageID,
       started: initialStarted,
-      startSnapshot: initialStart,
+      startSnapshot: attemptStart,
       publisher: makePublisher(initialAssistantMessageID, initialStarted, initialStart),
       activeBridgeCalls: new Set(),
       outstandingRpcs: new Set([1]),
@@ -861,6 +864,20 @@ export const make = Effect.gen(function* () {
         if (from === to) return []
         return yield* snapshots.files({ from, to }).pipe(Effect.orElseSucceed(() => undefined))
       })
+    const gap = previous ? yield* snapshotDiff(previous.end, attemptStart) : []
+    const backoffFiles = new Set([...(previous?.backoffFiles ?? []), ...(gap ?? [])])
+    const segmentBoundary = (segment: Segment, end: Snapshot.ID | undefined) =>
+      Effect.gen(function* () {
+        const files = yield* snapshotDiff(segment.startSnapshot, end)
+        if (!previous || segment !== initialSegment) return { end, files }
+        // Revert restores every owned path from one tree. If a path also changed between
+        // attempts (or a diff failed), leave the boundary incomplete so it cannot fall
+        // back to an unsafe diff across the entire retry interval.
+        if (!gap || !previous.files || !files) return { end: undefined, files: undefined }
+        const owned = [...new Set([...previous.files, ...files])]
+        if (owned.some((file) => backoffFiles.has(file))) return { end: undefined, files: undefined }
+        return { end, files: owned }
+      })
     let task:
       | Promise<{
           peer: Peer
@@ -908,6 +925,7 @@ export const make = Effect.gen(function* () {
                 const tools = await input.backend.loadTools()
                 signal.throwIfAborted()
                 const { owner: selectedOwner, offset } = await preparePeer({
+                  workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   sessionID: input.sessionID,
                   backend: input.backend,
                   cwd: input.cwd,
@@ -1333,9 +1351,9 @@ export const make = Effect.gen(function* () {
                       Effect.gen(function* () {
                         yield* prev.publisher.flush()
                         if (prev.produced) yield* prev.publisher.streamed()
-                        const boundarySnapshot = boundaryOverride ?? (yield* snapshots.capture())
-                        const nextStartSnapshot = ambiguousBoundary ? initialStart : boundarySnapshot
-                        const prevFiles = yield* snapshotDiff(prev.startSnapshot, boundarySnapshot)
+                        const captured = boundaryOverride ?? (yield* snapshots.capture())
+                        const nextStartSnapshot = ambiguousBoundary ? attemptStart : captured
+                        const { end: boundarySnapshot, files: prevFiles } = yield* segmentBoundary(prev, captured)
                         // prev owns only its own originating RPC(s); steered RPCs stay unclaimed until
                         // claimed by their incoming segment so held steers never bill A1.
                         const prevHasPendingRpc = prev.outstandingRpcs.size > 0
@@ -1698,7 +1716,7 @@ export const make = Effect.gen(function* () {
                           }
                           if (response.stopReason === "refusal") {
                             orderReconcilable = false
-                            invalidateSession(peer.sessionId)
+                            invalidateSession(selectedOwner)
                             selectedOwner.retireAfterTurn = true
                             if (!owner.terminalPublished) {
                               owner.refused = true
@@ -1724,7 +1742,10 @@ export const make = Effect.gen(function* () {
                                           const currentMapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
                                           if (
                                             Option.isSome(currentMapping) &&
-                                            currentMapping.value.sessionId === peer.sessionId
+                                            (currentMapping.value.targetKey !== undefined
+                                              ? currentMapping.value.targetKey === selectedOwner.targetKey
+                                              : currentMapping.value.sessionId === peer.sessionId &&
+                                                (currentMapping.value.accountKey ?? undefined) === input.account?.key)
                                           ) {
                                             yield* kv.set(key, { sessionId: "", cursor: "" })
                                           }
@@ -1759,7 +1780,7 @@ export const make = Effect.gen(function* () {
                           if (response.stopReason === "refusal") {
                             record.refused = true
                             orderReconcilable = false
-                            invalidateSession(peer.sessionId)
+                            invalidateSession(selectedOwner)
                             selectedOwner.retireAfterTurn = true
                           } else if (response.stopReason === "cancelled" && !signal.aborted) {
                             finishTurn({ ok: false, error: new Error("ACP agent cancelled the turn") })
@@ -1836,7 +1857,7 @@ export const make = Effect.gen(function* () {
                     }
                     try {
                       const steered = await runEffect(
-                        input.steer(getLatestUsage, canDispatchSteer, (id) => trackUnwritten(id)),
+                        input.steer(input.account?.key, getLatestUsage, canDispatchSteer, (id) => trackUnwritten(id)),
                         { signal: steerSignal },
                       ).catch(() => undefined)
                       if (!steered || steered.length === 0) {
@@ -1873,7 +1894,7 @@ export const make = Effect.gen(function* () {
                           return
                         }
                         if (input.revalidateSteer) {
-                          const stillValid = await runEffect(input.revalidateSteer(getLatestUsage), {
+                          const stillValid = await runEffect(input.revalidateSteer(input.account?.key, getLatestUsage), {
                             signal: steerSignal,
                           }).catch(() => false)
                           const outcomeAfterReval = readSettled()
@@ -2033,7 +2054,7 @@ export const make = Effect.gen(function* () {
                           return "dispatched"
                         }
                         const commitEffect = input.commitSteerDispatch
-                          ? input.commitSteerDispatch(steeredIDs, getLatestUsage, dispatchSync)
+                          ? input.commitSteerDispatch(input.account?.key, steeredIDs, getLatestUsage, dispatchSync)
                           : Effect.uninterruptible(
                               Effect.gen(function* () {
                                 yield* markDispatchingSteer(kv, unsentKey, steeredIDs, {
@@ -2304,8 +2325,8 @@ export const make = Effect.gen(function* () {
         }
         yield* currentSegment.publisher.flush()
         if (Exit.isSuccess(result) || currentSegment.produced) yield* currentSegment.publisher.streamed()
-        const end = yield* snapshots.capture()
-        const files = yield* snapshotDiff(currentSegment.startSnapshot, end)
+        const captured = yield* snapshots.capture()
+        const { end, files } = yield* segmentBoundary(currentSegment, captured)
         const persistedHandoff = yield* loadSteerHandoff(kv, unsentKey)
         const currentInputIDs = new Set(currentInputIDsList)
         const filteredPersisted = persistedHandoff.pending.filter((id) => !currentInputIDs.has(id))
@@ -2343,7 +2364,7 @@ export const make = Effect.gen(function* () {
                   agent: input.agent,
                   model: input.model,
                   assistantMessageID: unsentID,
-                  snapshot: end,
+                  snapshot: captured,
                   started: unsentStarted,
                 },
                 { metadata: { acpBackend: input.backend.id } },
@@ -2355,7 +2376,7 @@ export const make = Effect.gen(function* () {
                   assistantMessageID: unsentID,
                   error: unsentError,
                   native: { acpBackend: input.backend.id },
-                  snapshot: end,
+                  snapshot: captured,
                   files: [],
                 },
                 { commit: () => clearPendingSteer(kv, unsentKey, resolvedUnsentIDs) },
@@ -2399,14 +2420,46 @@ export const make = Effect.gen(function* () {
           ) {
             const decision = yield* input.retryProviderFailure(input.retryAttempt, error)
             if (decision.retry) {
-              yield* bus.publish(SessionEvent.RetryScheduled, {
-                sessionID: input.sessionID,
-                assistantMessageID: currentSegment.assistantMessageID,
-                attempt: input.retryAttempt,
-                at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
-                error,
-              })
-              return { retry: decision.delay ?? 0 }
+              yield* bus.publish(
+                SessionEvent.RetryScheduled,
+                {
+                  sessionID: input.sessionID,
+                  assistantMessageID: currentSegment.assistantMessageID,
+                  attempt: input.retryAttempt,
+                  at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
+                  error,
+                },
+                initialStart && end
+                  ? { metadata: { $acpRetrySnapshot: { start: initialStart, end, files } } }
+                  : undefined,
+              )
+              return {
+                retry: decision.delay ?? 0,
+                cancelRetry: Effect.gen(function* () {
+                  if (input.interruption?.() !== "user" || !initialStart || !end || files?.length === 0) return
+                  // No next attempt will check the backoff gap. Retain the completed boundary
+                  // only if we can prove that none of its paths changed during the wait.
+                  const changed = yield* snapshotDiff(end, yield* snapshots.capture())
+                  if (changed && files) {
+                    const owned = new Set(files)
+                    if (!changed.some((file) => owned.has(file))) return
+                  }
+                  yield* bus.publish(SessionEvent.Step.Failed, {
+                    sessionID: input.sessionID,
+                    assistantMessageID: initialAssistantMessageID,
+                    error: { type: "aborted", message: "Step interrupted" },
+                    native: { acpBackend: input.backend.id },
+                  })
+                }),
+                retryAssistant: {
+                  id: initialAssistantMessageID,
+                  started: initialStarted,
+                  start: initialStart,
+                  end,
+                  files,
+                  backoffFiles: [...backoffFiles],
+                },
+              }
             }
           }
           const unsentDetail = aborted
@@ -2492,7 +2545,7 @@ export const make = Effect.gen(function* () {
           Effect.gen(function* () {
             currentSegment.refused = true
             currentSegment.provisionalTerminal = false
-            invalidateSession(peer.sessionId)
+            invalidateSession(completedOwner)
             completedOwner.retireAfterTurn = true
             if (completedOwner.activeTurns === 0) {
               yield* Effect.promise(() => remove(input.sessionID, completedOwner))
@@ -2574,11 +2627,8 @@ export const make = Effect.gen(function* () {
         if (currentSegment.refused) {
           return yield* publishFinalRefusal()
         }
-        const canCheckpoint =
-          !completedOwner.retireAfterTurn &&
-          !invalidatedSessions.has(peer.sessionId) &&
-          recorded?.type === "assistant" &&
-          checkpointPrefix !== undefined
+        const invalidated = () => completedOwner.retireAfterTurn || invalidatedSessions.has(completedOwner.targetKey)
+        const canCheckpoint = !invalidated() && recorded?.type === "assistant" && checkpointPrefix !== undefined
         const endedOrRefused = yield* bus
           .publish(
             SessionEvent.Step.Ended,
@@ -2622,8 +2672,9 @@ export const make = Effect.gen(function* () {
               commit: () =>
                 Effect.gen(function* () {
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
-                  if (canCheckpoint && !completedOwner.retireAfterTurn && !invalidatedSessions.has(peer.sessionId)) {
+                  if (canCheckpoint && !invalidated()) {
                     yield* kv.set(key, {
+                      targetKey: completedOwner.targetKey,
                       sessionId: peer.sessionId,
                       cursor: currentSegment.assistantMessageID,
                       ...(input.account?.key ? { accountKey: input.account.key } : {}),
@@ -2631,7 +2682,7 @@ export const make = Effect.gen(function* () {
                   }
                   if (clearDispatchedCommit) yield* clearDispatchedCommit()
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
-                  if (canCheckpoint && (completedOwner.retireAfterTurn || invalidatedSessions.has(peer.sessionId))) {
+                  if (canCheckpoint && invalidated()) {
                     yield* kv.set(key, { sessionId: "", cursor: "" })
                     if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
                   }
@@ -2741,6 +2792,7 @@ export const make = Effect.gen(function* () {
                   ? acquireExternalTarget(external, input.backend.name, input.sessionID)
                   : undefined
                 const { owner, offset } = await preparePeer({
+                  workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   sessionID: input.sessionID,
                   backend: input.backend,
                   cwd: input.cwd,

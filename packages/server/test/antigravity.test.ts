@@ -819,14 +819,17 @@ test("switches providers through the session API and preserves ACP context", () 
       const fixedReply = yield* assistant()
       if (!fixedReply) throw new Error("Expected the fixed ACP agent reply")
       expect(fixedReply.native?.acpBackend).toBe(fixedAgent.id)
-      expect(yield* fixedMapping).toEqual({ sessionId: remembered, cursor: fixedReply.id })
+      expect(yield* fixedMapping).toMatchObject({ sessionId: remembered, cursor: fixedReply.id })
+      expect((yield* fixedMapping) as { targetKey?: string }).toEqual(
+        expect.objectContaining({ targetKey: expect.stringContaining(fixedAgent.id) }),
+      )
       expect(yield* savedMapping).toEqual(agyBeforeSwitch)
 
       yield* send("antigravity", "gemini-two", "recall")
       yield* wait()
       expect(yield* acpSession()).toBe(remembered)
       expect(yield* last()).toContain("remember acp-pineapple")
-      expect(yield* fixedMapping).toEqual({ sessionId: remembered, cursor: fixedReply.id })
+      expect(yield* fixedMapping).toMatchObject({ sessionId: remembered, cursor: fixedReply.id })
 
       yield* send(fixedAgent.providerID, "fixed", "second fixed prompt")
       yield* wait()

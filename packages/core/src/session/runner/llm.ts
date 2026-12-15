@@ -770,6 +770,7 @@ const layer = Layer.effect(
                       return isDeepStrictEqual(candidatePolicy, toolPolicy)
                     }
                     const checkSteerEligible = (
+                      accountKey: string | undefined,
                       getUsage: () => { readonly used: number; readonly size: number } | undefined,
                     ) =>
                       Effect.gen(function* () {
@@ -788,7 +789,7 @@ const layer = Layer.effect(
                           currentTarget.unavailable ||
                           currentTarget.modelID !== target.modelID ||
                           currentTarget.cwd !== target.cwd ||
-                          currentTarget.account?.key !== target.account?.key
+                          currentTarget.account?.key !== accountKey
                         )
                           return undefined
                         const configuredLimit = yield* acpConfiguredLimit(
@@ -854,6 +855,7 @@ const layer = Layer.effect(
                     const commitSteerDispatch = !midTurnSteerEnabled
                       ? undefined
                       : (
+                          accountKey: string | undefined,
                           steeredIDs: readonly SessionMessage.ID[],
                           getUsage: () => { readonly used: number; readonly size: number } | undefined,
                           dispatchSync: () =>
@@ -869,7 +871,7 @@ const layer = Layer.effect(
                               const currentAccount = yield* backends
                                 .account(backend)
                                 .pipe(Effect.orElseSucceed(() => undefined))
-                              if (currentAccount?.key !== target.account?.key) return "ineligible" as const
+                              if (currentAccount?.key !== accountKey) return "ineligible" as const
                               const dispatchMeta: SteerDispatchMeta = {
                                 agent: selected.agent.id,
                                 model: target.model,
@@ -914,13 +916,14 @@ const layer = Layer.effect(
                     const steer = !midTurnSteerEnabled
                       ? undefined
                       : (
+                          accountKey: string | undefined,
                           getUsage: () => { readonly used: number; readonly size: number } | undefined,
                           canDispatch: () => boolean,
                           onDelivered?: (id: SessionMessage.ID) => void,
                         ) =>
                           Effect.gen(function* () {
                             if (lifecycle.isClosed() || !canDispatch()) return
-                            const checked = yield* checkSteerEligible(getUsage)
+                            const checked = yield* checkSteerEligible(accountKey, getUsage)
                             if (!checked || !canDispatch()) return
                             // Commit KV unsent-steer ownership atomically inside each InboxDelivered
                             // SQLite transaction so SIGKILL or interrupt never leaves a gap.
@@ -945,8 +948,11 @@ const layer = Layer.effect(
                           }).pipe(Effect.catch(() => Effect.succeed(undefined)))
                     const revalidateSteer = !midTurnSteerEnabled
                       ? undefined
-                      : (getUsage: () => { readonly used: number; readonly size: number } | undefined) =>
-                          checkSteerEligible(getUsage).pipe(
+                      : (
+                          accountKey: string | undefined,
+                          getUsage: () => { readonly used: number; readonly size: number } | undefined,
+                        ) =>
+                          checkSteerEligible(accountKey, getUsage).pipe(
                             Effect.map((checked) => checked !== undefined),
                             Effect.catch(() => Effect.succeed(false)),
                           )
@@ -1031,18 +1037,22 @@ const layer = Layer.effect(
           const next = yield* advanceToStep()
           if (next._tag === "Acp") {
             let attempt = next
+            let retryAssistant: SessionAcpTurn.RetryAssistant | undefined
             let retries = 0
             while (true) {
               const outcome = yield* acp
-                .run({ ...attempt.input, retryAttempt: retries < 2 ? retries + 1 : undefined })
+                .run({ ...attempt.input, retryAssistant, retryAttempt: retries < 2 ? retries + 1 : undefined })
                 .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, attempt.activeCwd))
               if (outcome?.unsentSteer?.length) carriedInputIDs = outcome.unsentSteer
               if (outcome?.retry === undefined) break
+              retryAssistant = outcome.retryAssistant
               retries++
               // A retry usually follows a plugin switching the active account. The failed peer is
               // retired, so resolve again to dispatch the same input on whatever is active now.
-              if (outcome.retry > 0) yield* Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000)))
-              const account = yield* backends.account(attempt.input.backend)
+              const account = yield* Effect.gen(function* () {
+                if (outcome.retry > 0) yield* Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000)))
+                return yield* backends.account(attempt.input.backend)
+              }).pipe(Effect.onInterrupt(() => outcome.cancelRetry))
               attempt = { ...attempt, input: { ...attempt.input, account } }
             }
             at = { _tag: "BetweenTurns" }

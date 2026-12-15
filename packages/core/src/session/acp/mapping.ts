@@ -10,6 +10,7 @@ export const Mapping = Schema.Struct({
   sessionId: Schema.String,
   cursor: Schema.String,
   accountKey: Schema.optionalKey(Schema.String),
+  targetKey: Schema.optionalKey(Schema.String),
 })
 export type Mapping = typeof Mapping.Type
 

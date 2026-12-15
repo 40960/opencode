@@ -1,6 +1,7 @@
 import { describe, expect } from "bun:test"
+import { eq } from "drizzle-orm"
 import path from "path"
-import { Context, Effect, Exit, Layer, Scope } from "effect"
+import { Context, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
@@ -10,6 +11,7 @@ import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Environment } from "@opencode/core/environment/index"
+import { Flag } from "@opencode/core/flag"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { KV } from "@opencode/core/kv"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -19,17 +21,20 @@ import { PersistentPty } from "@opencode/core/persistent-pty"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Provider } from "@opencode/core/provider"
-import { AbsolutePath } from "@opencode/core/schema"
+import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
+import { SessionEvent } from "@opencode/core/session/event"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { SessionTable } from "@opencode/core/session/sql"
 import { Shell } from "@opencode/core/shell"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { recordingEnvironmentLayer } from "./fixture/environment"
+import { git, initGit } from "./fixture/git"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { fakeDaemon } from "./fixture/persistent-pty-daemon"
@@ -91,6 +96,7 @@ const makeWorld = Effect.gen(function* () {
           LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
           PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
           Environment.node.replace(recordingEnvironmentLayer(spawns)),
+          Flag.node.replace(Flag.testLayer([], { overrides: "acp_mid_turn_steer" })),
           Permission.node.replace(permissionLayer()),
           Watcher.node.replace(Watcher.configured({ enabled: false })),
           AcpBackend.node.replace(AcpBackend.layer([backend])),
@@ -99,19 +105,43 @@ const makeWorld = Effect.gen(function* () {
       ),
       scope,
     )
-  return { project, server }
+  return { database: Context.get(database, Database.Service), project, server }
 })
 
 describe("ACP provider retry", () => {
-  for (const exhausted of [false, true])
+  for (const [scenario, title] of [
+    ["success", "resumes the successful retry and restores only files edited during attempts"],
+    ["clean", "restores the post-backoff tree when the failed attempt edited nothing"],
+    ["overlap", "declines file restore when a retry edits a file also changed during backoff"],
+    ["cancel", "preserves the completed attempt's file boundary when interrupted during backoff"],
+    ["cancel-overlap", "protects edits to an owned file when interrupted during backoff"],
+    ["shutdown", "protects edits across shutdown and restart during retry backoff"],
+    ["steer", "steers the switched account while its retry prompt is in flight"],
+    ["exhausted", "settles the last quota failure after two retries"],
+  ] as const)
     it.live(
-      exhausted
-        ? "settles the last quota failure after two retries"
-        : "retries the same input on the account a plugin switches to",
+      title,
       () =>
         Effect.gen(function* () {
-          const { project, server } = yield* makeWorld
+          const { database, project, server } = yield* makeWorld
           let active = "a"
+          const file = Bun.file(path.join(project, "first.txt"))
+          const manual = Bun.file(path.join(project, "manual.txt"))
+          const last = Bun.file(path.join(project, "last.txt"))
+          const withFiles = scenario !== "steer" && scenario !== "exhausted"
+          const cancel = scenario === "cancel" || scenario === "cancel-overlap"
+          if (withFiles) {
+            yield* Effect.promise(async () => {
+              await initGit(project)
+              for (const entry of [file, manual, last]) await Bun.write(entry, "original")
+              await git(project, "add", ".")
+              await git(project, "commit", "-m", "initial")
+            })
+          }
+          const connections: string[] = []
+          const started = Promise.withResolvers<void>()
+          const release = Promise.withResolvers<void>()
+          const steered = Promise.withResolvers<{ account: string; text: string }>()
           const calls: Array<{ account: string; text: string }> = []
           const backend: AcpBackend.Descriptor = {
             id: PROVIDER_ID,
@@ -125,23 +155,35 @@ describe("ACP provider retry", () => {
             detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
             connect: async (_command, _cwd, client, _signal, _resume, _mcp, env) => {
               const account = env?.TEST_ACP_ACCOUNT ?? "a"
+              connections.push(account)
               const sessionId = `peer-${account}`
               return {
                 sessionId,
                 image: false,
                 mcpServers: [],
                 closed: new Promise<void>(() => {}),
+                steer: async (blocks, written) => {
+                  written?.()
+                  steered.resolve({ account, text: blocks.map((b) => (b.type === "text" ? b.text : "")).join("") })
+                  return { stopReason: "end_turn" as const }
+                },
                 prompt: async (blocks, written) => {
                   written?.()
                   const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
                   calls.push({ account, text })
+                  if (withFiles && scenario !== "clean" && account === "a") await Bun.write(file, "changed")
+                  if (withFiles && account === "b") await Bun.write(last, "retry")
+                  if (scenario === "steer" && account === "b") {
+                    started.resolve()
+                    await release.promise
+                  }
                   client.sessionUpdate({
                     sessionId,
                     update: {
                       sessionUpdate: "agent_message_chunk",
                       content: {
                         type: "text",
-                        text: exhausted || account === "a" ? "⚠ quota reached" : "answer from b",
+                        text: scenario === "exhausted" || account === "a" ? "⚠ quota reached" : "answer from b",
                       },
                     },
                   } as never)
@@ -173,26 +215,158 @@ describe("ACP provider retry", () => {
                 seen.push(`${event.error.type}:${event.attempt}`)
                 if (event.decision.retry) return
                 active = event.attempt === 1 ? "b" : "c"
-                event.decision = { retry: true, delay: 0 }
+                event.decision = { retry: true, delay: cancel || scenario === "shutdown" ? 60_000 : withFiles ? 500 : 0 }
               }),
             )
           }).pipe(Effect.provide(services))
+          const scheduled = yield* Context.get(one, Bus.Service).subscribe(SessionEvent.RetryScheduled).pipe(
+            Stream.filter((event) => event.data.sessionID === session.id),
+            Stream.runHead,
+            Effect.forkIn(scope, { startImmediately: true }),
+          )
           yield* sessions.prompt({ sessionID: session.id, text: "hello" })
+          if (withFiles) {
+            yield* Fiber.join(scheduled)
+            const edited =
+              scenario === "cancel-overlap" || scenario === "shutdown"
+                ? file
+                : scenario === "overlap" || scenario === "clean"
+                  ? last
+                  : manual
+            yield* Effect.promise(() => Bun.write(edited, "user edit"))
+            if (cancel) yield* sessions.interrupt(session.id)
+          }
+          if (scenario === "shutdown") {
+            const claim = () =>
+              database.db
+                .select({ suspended: SessionTable.time_suspended })
+                .from(SessionTable)
+                .where(eq(SessionTable.id, session.id))
+                .get()
+            yield* Context.get(one, SessionExecution.Service).beginShutdown ?? Effect.void
+            yield* Scope.close(scope, Exit.void)
+            expect((yield* claim())!.suspended).not.toBeNull()
+            expect(yield* Effect.promise(() => file.text())).toBe("user edit")
+            yield* Effect.promise(() => Bun.write(file, "offline edit"))
+            const second = yield* Scope.make()
+            yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+            const two = yield* server(second, backend)
+            const resumed = Context.get(two, Session.Service)
+            const location = Context.get(two, LocationServiceMap.Service).get(session.location)
+            yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(location))
+            yield* registerAcpModel(location, second)
+            const before = yield* resumed.context(session.id)
+            const pending = before.find((message) => message.type === "assistant")!
+            expect(pending.time.completed).toBeUndefined()
+            expect(pending.retry).toBeUndefined()
+            expect(pending.snapshot?.start).toBeDefined()
+            expect(pending.snapshot?.end).toBeUndefined()
+            expect(pending.snapshot?.files).toBeUndefined()
+            yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+            yield* Effect.yieldNow
+            yield* resumed.wait(session.id)
+            expect((yield* claim())!.suspended).toBeNull()
+            expect(calls.map((call) => call.account)).toEqual(["a"])
+            const after = yield* resumed.context(session.id)
+            expect(after.find((message) => message.id === pending.id)).toMatchObject({ error: { type: "aborted" } })
+            const messageID = before.find((message) => message.type === "user")!.id
+            const result = yield* resumed.revert
+              .stage({ sessionID: session.id, messageID, files: true })
+              .pipe(Effect.exit)
+            expect(Exit.isFailure(result)).toBe(true)
+            expect(yield* Effect.promise(() => file.text())).toBe("offline edit")
+            yield* resumed.revert.stage({ sessionID: session.id, messageID, files: false })
+            expect(yield* Effect.promise(() => file.text())).toBe("offline edit")
+            return
+          }
+          if (scenario === "steer") {
+            yield* Effect.gen(function* () {
+              yield* Effect.promise(() => started.promise)
+              yield* sessions.prompt({ sessionID: session.id, text: "change direction", delivery: "steer" })
+              const received = yield* Effect.promise(() => steered.promise)
+              expect(received.account).toBe("b")
+              expect(received.text).toContain("change direction")
+            }).pipe(Effect.timeout("5 seconds"), Effect.ensuring(Effect.sync(() => release.resolve())))
+            yield* sessions.wait(session.id)
+            return
+          }
           yield* sessions.wait(session.id)
           const messages = yield* sessions.context(session.id)
           const assistant = messages.findLast((message) => message.type === "assistant")
-          if (exhausted) {
+          if (scenario === "exhausted") {
+            expect(messages.filter((message) => message.type === "assistant")).toHaveLength(1)
             expect(seen).toEqual(["provider.quota:1", "provider.quota:2"])
             expect(calls.map((call) => call.account)).toEqual(["a", "b", "c"])
             expect(assistant).toMatchObject({ error: { type: "provider.quota" } })
             return
           }
           expect(seen).toEqual(["provider.quota:1"])
+          const first = messages.find((message) => message.type === "user")!
+          if (cancel) {
+            expect(calls.map((call) => call.account)).toEqual(["a"])
+            expect(messages.filter((message) => message.type === "assistant")).toHaveLength(1)
+            expect(assistant).toMatchObject({ error: { type: "aborted" }, finish: "error" })
+            expect(assistant?.time.completed).toBeDefined()
+            expect(assistant?.retry).toBeUndefined()
+            expect(assistant?.snapshot?.start).toBeDefined()
+            if (scenario === "cancel-overlap") {
+              const result = yield* sessions.revert
+                .stage({ sessionID: session.id, messageID: first.id, files: true })
+                .pipe(Effect.exit)
+              expect(Exit.isFailure(result)).toBe(true)
+              expect(yield* Effect.promise(() => file.text())).toBe("user edit")
+              yield* sessions.revert.stage({ sessionID: session.id, messageID: first.id, files: false })
+              expect(yield* Effect.promise(() => file.text())).toBe("user edit")
+              return
+            }
+            expect(assistant?.snapshot?.end).toBeDefined()
+            expect(assistant?.snapshot?.files).toEqual([RelativePath.make("first.txt")])
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: first.id, files: true })
+            expect(yield* Effect.promise(() => file.text())).toBe("original")
+            expect(yield* Effect.promise(() => manual.text())).toBe("user edit")
+            return
+          }
           expect(assistant?.type === "assistant" ? assistant.error : undefined).toBeUndefined()
           expect(calls.map((call) => call.account)).toEqual(["a", "b"])
           expect(calls[1]?.text).toContain("hello")
           expect(JSON.stringify(assistant)).toContain("answer from b")
           expect(JSON.stringify(assistant)).not.toContain("quota reached")
+          if (scenario === "clean") {
+            expect(yield* Effect.promise(() => last.text())).toBe("retry")
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: first.id, files: true })
+            expect(yield* Effect.promise(() => last.text())).toBe("user edit")
+            return
+          }
+          if (scenario === "overlap") {
+            const result = yield* sessions.revert
+              .stage({ sessionID: session.id, messageID: first.id, files: true })
+              .pipe(Effect.exit)
+            expect(Exit.isFailure(result)).toBe(true)
+            expect(yield* Effect.promise(() => file.text())).toBe("changed")
+            expect(yield* Effect.promise(() => last.text())).toBe("retry")
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: first.id, files: false })
+            return
+          }
+          yield* sessions.prompt({ sessionID: session.id, text: "follow up" })
+          yield* sessions.wait(session.id)
+          expect(connections).toEqual(["a", "b"])
+          expect(calls.map((call) => call.account)).toEqual(["a", "b", "b"])
+          expect(calls[2]!.text).toContain("follow up")
+          expect(calls[2]!.text).not.toContain("answer from b")
+          const rows = (yield* sessions.context(session.id)).filter((message) => message.type === "assistant")
+          expect(rows).toHaveLength(2)
+          for (const row of rows) {
+            expect(row.snapshot?.start).toBeDefined()
+            expect(row.snapshot?.end).toBeDefined()
+            expect(row.snapshot?.files).toBeDefined()
+          }
+          expect(yield* Effect.promise(() => file.text())).toBe("changed")
+          expect(yield* Effect.promise(() => last.text())).toBe("retry")
+          yield* sessions.revert.stage({ sessionID: session.id, messageID: first.id, files: true })
+          expect(yield* Effect.promise(() => file.text())).toBe("original")
+          expect(yield* Effect.promise(() => manual.text())).toBe("user edit")
+          expect(yield* Effect.promise(() => last.text())).toBe("original")
         }),
+      30_000,
     )
 })
