@@ -7,13 +7,88 @@ import { promisify } from "node:util"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
-import { generateText, QuotaError } from "../src/session/acp/generate.js"
+import { generateText, QuotaError, type Target } from "../src/session/acp/generate.js"
+import { generateTitle } from "../src/session/acp/title.js"
 import { withTextProfile } from "../src/plugin/provider/antigravity/text.js"
 import { tmpdir, tmpdirScoped } from "./fixture/tmpdir.js"
 
 function unexpectedCleanupFailure() {
   throw new Error("Unexpected cleanup failure")
 }
+
+function target(answer: string, setup?: "permission" | "tool_call" | "tool_call_update"): Target {
+  return {
+    cwd: "/mock",
+    modelID: "model",
+    backend: {
+      ...antigravityBackend,
+      withTextProfile: async (command, _account, _warn, run) => run({ command, cwd: "/mock" }),
+      connect: async (_command, _cwd, client) => {
+        const sessionId = "text"
+        const chunk = (text: string) =>
+          client.sessionUpdate({
+            sessionId,
+            update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+          })
+        return {
+          sessionId,
+          image: false,
+          mcpServers: [],
+          closed: Promise.resolve(),
+          cancel: async () => {},
+          close: async () => {},
+          select: async () => {
+            await chunk("Selecting model\n")
+            if (setup === "permission")
+              await client.requestPermission({ sessionId, toolCall: { toolCallId: "1" }, options: [] })
+          },
+          selectTextMode: async () => {
+            await chunk("Selecting mode\n")
+            if (setup === "tool_call" || setup === "tool_call_update")
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: setup, toolCallId: "1", title: "Tool" },
+              })
+          },
+          prompt: async (_, written) => {
+            await chunk("Before write\n")
+            written?.()
+            await chunk(answer)
+            return { stopReason: "end_turn" }
+          },
+        }
+      },
+    },
+  }
+}
+
+it.effect("text and titles ignore setup chunks until the prompt is written", () =>
+  Effect.gen(function* () {
+    const input = { ...target("Answer"), prompt: "Question" }
+    expect(yield* generateText(input)).toBe("Answer")
+    expect(yield* generateTitle(input)).toBe("Answer")
+  }),
+)
+
+it.effect("setup chunks cannot satisfy an empty response", () =>
+  Effect.gen(function* () {
+    const input = target("")
+    const backend = { ...input.backend, withTextProfile: undefined }
+    expect((yield* Effect.flip(generateText({ ...input, backend, prompt: "Question" }))).message).toBe(
+      "ACP returned no text",
+    )
+    expect(yield* generateTitle({ ...input, prompt: "Question" })).toBeUndefined()
+  }),
+)
+
+it.effect("permissions and tool calls are rejected during setup", () =>
+  Effect.gen(function* () {
+    for (const setup of ["permission", "tool_call", "tool_call_update"] as const) {
+      const error = yield* Effect.flip(generateText({ ...target("Answer", setup), prompt: "Question" }))
+      expect(error.message).toBe("ACP text generation attempted a tool call")
+    }
+  }),
+)
 
 test("only the chosen application directory is linked and failure cleanup preserves the account", async () => {
   await using account = await tmpdir()
@@ -181,7 +256,8 @@ it.effect(
               close: async () => {
                 throw new Error("private path and peer message")
               },
-              prompt: async () => {
+              prompt: async (_, written) => {
+                written?.()
                 await handlers.sessionUpdate({
                   sessionId: "text",
                   update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },

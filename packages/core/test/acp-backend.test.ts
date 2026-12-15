@@ -116,7 +116,8 @@ describe("AcpBackend provider ownership", () => {
           image: false,
           mcpServers: [],
           closed: Promise.resolve(),
-          prompt: async () => {
+          prompt: async (_, written) => {
+            written?.()
             await handlers.sessionUpdate({
               sessionId: "acp-session-1",
               update: {
