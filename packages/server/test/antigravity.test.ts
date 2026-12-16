@@ -63,6 +63,7 @@ test("switches providers through the session API and preserves ACP context", () 
     DBUS_SESSION_BUS_ADDRESS: undefined,
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: undefined,
     OPENCODE_ACP_TRACE: undefined,
+    OPENROUTER_API_KEY: undefined,
     AGY_TEST_SECRET: "sentinel",
   }, () =>
     Effect.gen(function* () {

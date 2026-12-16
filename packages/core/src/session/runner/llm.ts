@@ -1037,7 +1037,7 @@ const layer = Layer.effect(
           const next = yield* advanceToStep()
           if (next._tag === "Acp") {
             let attempt = next
-            let retryAssistant: SessionAcpTurn.RetryAssistant | undefined
+            let retryAssistant: Parameters<typeof acp.run>[0]["retryAssistant"]
             let retries = 0
             while (true) {
               const outcome = yield* acp
@@ -1052,8 +1052,19 @@ const layer = Layer.effect(
               const account = yield* Effect.gen(function* () {
                 if (outcome.retry > 0) yield* Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000)))
                 return yield* backends.account(attempt.input.backend)
-              }).pipe(Effect.onInterrupt(() => outcome.cancelRetry))
-              attempt = { ...attempt, input: { ...attempt.input, account } }
+              }).pipe(
+                Effect.onInterrupt(() =>
+                  retryAssistant && input.interruption?.() !== "shutdown"
+                    ? settleAssistant(sessionID, retryAssistant.id, attempt.input.backend.id)
+                    : Effect.void,
+                ),
+              )
+              // The failed row belongs in the checkpoint prefix, but isn't replayed as prompt input.
+              const failed = outcome.failedAssistantMessageID
+                ? (yield* store.message(outcome.failedAssistantMessageID))?.message
+                : undefined
+              const current = failed ? [...attempt.input.current, failed] : attempt.input.current
+              attempt = { ...attempt, input: { ...attempt.input, account, current } }
             }
             at = { _tag: "BetweenTurns" }
             entering = false

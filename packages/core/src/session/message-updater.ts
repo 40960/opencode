@@ -38,14 +38,6 @@ export interface Adapter {
 type DraftAssistant = WritableDraft<SessionMessage.Assistant>
 
 const decodeAssistantContent = Schema.decodeUnknownSync(Schema.Array(SessionMessage.AssistantContent))
-const decodeRetrySnapshot = Schema.decodeUnknownOption(SessionMessage.Assistant.fields.snapshot)
-
-// An owned file may change while the server is down. Keep only the start so revert
-// cannot reconstruct an unsafe file list from the pre-shutdown endpoints.
-const invalidateRetrySnapshot = (draft: DraftAssistant) => {
-  if (draft.retry && draft.metadata?.acpBackend && draft.snapshot?.start && draft.snapshot.files?.length !== 0)
-    draft.snapshot = { start: draft.snapshot.start }
-}
 
 const settleAssistant = (draft: DraftAssistant, completed: DateTime.Utc, error?: SessionMessage.Idle["error"]) => {
   if (draft.time.completed !== undefined) return
@@ -79,8 +71,6 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
     if (!assistant?.retry) return
     yield* adapter.updateAssistant(
       produce(assistant, (draft) => {
-        if (event.type === "session.execution.interrupted" && event.data.reason === "shutdown")
-          invalidateRetrySnapshot(draft)
         draft.retry = undefined
       }),
     )
@@ -244,10 +234,7 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
               draft.time.firstToken = undefined
               draft.time.streamed = undefined
               draft.time.completed = undefined
-              // The completed attempt's boundary is valid only until the next ACP attempt starts.
-              if (event.metadata?.acpBackend)
-                draft.snapshot = event.data.snapshot ? { start: event.data.snapshot } : undefined
-              else if (event.data.snapshot) draft.snapshot = { ...draft.snapshot, start: event.data.snapshot }
+              if (event.data.snapshot) draft.snapshot = { ...draft.snapshot, start: event.data.snapshot }
             }),
           )
           return
@@ -362,8 +349,6 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
               draft.native = castDraft(event.data.native)
             }
             draft.error = castDraft(event.data.error)
-            // Also covers restart settlement after a crash with no shutdown event.
-            if (event.data.error.type === "aborted") invalidateRetrySnapshot(draft)
             draft.retry = undefined
             if (event.data.cost !== undefined && event.data.tokens !== undefined) {
               draft.cost = event.data.cost
@@ -490,12 +475,6 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
       )
     case "session.retry.scheduled":
       return updateOwnedAssistant(event.data.assistantMessageID, (draft) => {
-        // An interrupt during backoff settles this assistant without a terminal step event.
-        if (event.metadata?.$acpRetrySnapshot) {
-          const snapshot = decodeRetrySnapshot(event.metadata.$acpRetrySnapshot)
-          if (snapshot._tag === "Some" && snapshot.value?.end && snapshot.value.start === draft.snapshot?.start)
-            draft.snapshot = castDraft(snapshot.value)
-        }
         draft.retry = {
           attempt: event.data.attempt,
           at: DateTime.makeUnsafe(event.data.at),

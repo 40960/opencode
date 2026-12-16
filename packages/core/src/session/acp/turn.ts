@@ -57,15 +57,6 @@ import { generateTitle } from "./title.js"
 
 export { generateTitle } from "./title.js"
 
-export type RetryAssistant = {
-  readonly id: SessionMessage.ID
-  readonly started: number
-  readonly start: Snapshot.ID | undefined
-  readonly end: Snapshot.ID | undefined
-  readonly files: readonly RelativePath[] | undefined
-  readonly backoffFiles: readonly RelativePath[]
-}
-
 type Input = {
   readonly backend: AcpBackend.Descriptor
   readonly cwd: string
@@ -83,7 +74,7 @@ type Input = {
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
   readonly retryAttempt?: number
-  readonly retryAssistant?: RetryAssistant
+  readonly retryAssistant?: { readonly id: SessionMessage.ID; readonly started: number }
   /** Asks whether a provider failure should be retried, for example after a plugin switched accounts. */
   readonly retryProviderFailure?: (
     attempt: number,
@@ -705,14 +696,9 @@ export const make = Effect.gen(function* () {
   )
   const run = Effect.fn("SessionAcpTurn.run")(function* (input: Input) {
     const fragmentScope = yield* Effect.scope
-    // A retry reuses the assistant, but never attributes edits during backoff to the peer.
-    const retry = input.retryAssistant
-    const initialAssistantMessageID = retry?.id ?? SessionMessage.ID.create()
-    const initialStarted = retry?.started ?? (yield* Clock.currentTimeMillis)
-    const attemptStart = yield* snapshots.capture()
-    // If earlier attempts owned nothing, the fresh tree is also the restore point.
-    const previous = retry?.start && (!attemptStart || retry.files?.length !== 0) ? retry : undefined
-    const initialStart = previous?.start ?? attemptStart
+    const initialAssistantMessageID = input.retryAssistant?.id ?? SessionMessage.ID.create()
+    const initialStarted = input.retryAssistant?.started ?? (yield* Clock.currentTimeMillis)
+    const initialStart = yield* snapshots.capture()
     const key = mappingKey(input.sessionID, input.backend.id)
     const pending = pendingKey(input.sessionID)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
@@ -810,7 +796,7 @@ export const make = Effect.gen(function* () {
     const initialSegment: Segment = {
       assistantMessageID: initialAssistantMessageID,
       started: initialStarted,
-      startSnapshot: attemptStart,
+      startSnapshot: initialStart,
       publisher: makePublisher(initialAssistantMessageID, initialStarted, initialStart),
       activeBridgeCalls: new Set(),
       outstandingRpcs: new Set([1]),
@@ -863,20 +849,6 @@ export const make = Effect.gen(function* () {
         if (!from || !to) return undefined
         if (from === to) return []
         return yield* snapshots.files({ from, to }).pipe(Effect.orElseSucceed(() => undefined))
-      })
-    const gap = previous ? yield* snapshotDiff(previous.end, attemptStart) : []
-    const backoffFiles = new Set([...(previous?.backoffFiles ?? []), ...(gap ?? [])])
-    const segmentBoundary = (segment: Segment, end: Snapshot.ID | undefined) =>
-      Effect.gen(function* () {
-        const files = yield* snapshotDiff(segment.startSnapshot, end)
-        if (!previous || segment !== initialSegment) return { end, files }
-        // Revert restores every owned path from one tree. If a path also changed between
-        // attempts (or a diff failed), leave the boundary incomplete so it cannot fall
-        // back to an unsafe diff across the entire retry interval.
-        if (!gap || !previous.files || !files) return { end: undefined, files: undefined }
-        const owned = [...new Set([...previous.files, ...files])]
-        if (owned.some((file) => backoffFiles.has(file))) return { end: undefined, files: undefined }
-        return { end, files: owned }
       })
     let task:
       | Promise<{
@@ -1351,9 +1323,9 @@ export const make = Effect.gen(function* () {
                       Effect.gen(function* () {
                         yield* prev.publisher.flush()
                         if (prev.produced) yield* prev.publisher.streamed()
-                        const captured = boundaryOverride ?? (yield* snapshots.capture())
-                        const nextStartSnapshot = ambiguousBoundary ? attemptStart : captured
-                        const { end: boundarySnapshot, files: prevFiles } = yield* segmentBoundary(prev, captured)
+                        const boundarySnapshot = boundaryOverride ?? (yield* snapshots.capture())
+                        const nextStartSnapshot = ambiguousBoundary ? initialStart : boundarySnapshot
+                        const prevFiles = yield* snapshotDiff(prev.startSnapshot, boundarySnapshot)
                         // prev owns only its own originating RPC(s); steered RPCs stay unclaimed until
                         // claimed by their incoming segment so held steers never bill A1.
                         const prevHasPendingRpc = prev.outstandingRpcs.size > 0
@@ -2325,8 +2297,8 @@ export const make = Effect.gen(function* () {
         }
         yield* currentSegment.publisher.flush()
         if (Exit.isSuccess(result) || currentSegment.produced) yield* currentSegment.publisher.streamed()
-        const captured = yield* snapshots.capture()
-        const { end, files } = yield* segmentBoundary(currentSegment, captured)
+        const end = yield* snapshots.capture()
+        const files = yield* snapshotDiff(currentSegment.startSnapshot, end)
         const persistedHandoff = yield* loadSteerHandoff(kv, unsentKey)
         const currentInputIDs = new Set(currentInputIDsList)
         const filteredPersisted = persistedHandoff.pending.filter((id) => !currentInputIDs.has(id))
@@ -2364,7 +2336,7 @@ export const make = Effect.gen(function* () {
                   agent: input.agent,
                   model: input.model,
                   assistantMessageID: unsentID,
-                  snapshot: captured,
+                  snapshot: end,
                   started: unsentStarted,
                 },
                 { metadata: { acpBackend: input.backend.id } },
@@ -2376,7 +2348,7 @@ export const make = Effect.gen(function* () {
                   assistantMessageID: unsentID,
                   error: unsentError,
                   native: { acpBackend: input.backend.id },
-                  snapshot: captured,
+                  snapshot: end,
                   files: [],
                 },
                 { commit: () => clearPendingSteer(kv, unsentKey, resolvedUnsentIDs) },
@@ -2409,7 +2381,7 @@ export const make = Effect.gen(function* () {
                 type: "unknown" as const,
                 message: `${input.backend.name}: ${Cause.pretty(result.cause)}`,
               }))
-          if (
+          const decision =
             !aborted &&
             !shuttingDown &&
             error.type.startsWith("provider.") &&
@@ -2417,50 +2389,26 @@ export const make = Effect.gen(function* () {
             input.retryProviderFailure &&
             dispatchedSteerIDs.length === 0 &&
             !currentSegment.output?.wrote()
-          ) {
-            const decision = yield* input.retryProviderFailure(input.retryAttempt, error)
-            if (decision.retry) {
-              yield* bus.publish(
-                SessionEvent.RetryScheduled,
-                {
-                  sessionID: input.sessionID,
-                  assistantMessageID: currentSegment.assistantMessageID,
-                  attempt: input.retryAttempt,
-                  at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
-                  error,
-                },
-                initialStart && end
-                  ? { metadata: { $acpRetrySnapshot: { start: initialStart, end, files } } }
-                  : undefined,
-              )
+              ? yield* input.retryProviderFailure(input.retryAttempt, error)
+              : undefined
+          if (decision?.retry && input.retryAttempt !== undefined) {
+            const attemptFiles =
+              currentSegment === initialSegment ? files : yield* snapshotDiff(initialSegment.startSnapshot, end)
+            if (attemptFiles?.length === 0) {
+              yield* bus.publish(SessionEvent.RetryScheduled, {
+                sessionID: input.sessionID,
+                assistantMessageID: currentSegment.assistantMessageID,
+                attempt: input.retryAttempt,
+                at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
+                error,
+              })
               return {
                 retry: decision.delay ?? 0,
-                cancelRetry: Effect.gen(function* () {
-                  if (input.interruption?.() !== "user" || !initialStart || !end || files?.length === 0) return
-                  // No next attempt will check the backoff gap. Retain the completed boundary
-                  // only if we can prove that none of its paths changed during the wait.
-                  const changed = yield* snapshotDiff(end, yield* snapshots.capture())
-                  if (changed && files) {
-                    const owned = new Set(files)
-                    if (!changed.some((file) => owned.has(file))) return
-                  }
-                  yield* bus.publish(SessionEvent.Step.Failed, {
-                    sessionID: input.sessionID,
-                    assistantMessageID: initialAssistantMessageID,
-                    error: { type: "aborted", message: "Step interrupted" },
-                    native: { acpBackend: input.backend.id },
-                  })
-                }),
-                retryAssistant: {
-                  id: initialAssistantMessageID,
-                  started: initialStarted,
-                  start: initialStart,
-                  end,
-                  files,
-                  backoffFiles: [...backoffFiles],
-                },
+                retryAssistant: { id: initialAssistantMessageID, started: initialStarted },
               }
             }
+            // Settle this attempt before retrying with a fresh assistant. Publishing a retry on
+            // the failed row would put it back into the projected retry state.
           }
           const unsentDetail = aborted
             ? "Mid-turn steer was not sent because the turn was interrupted"
@@ -2502,6 +2450,9 @@ export const make = Effect.gen(function* () {
             ])
           } else if (clearDispatchedCommit) {
             yield* clearDispatchedCommit()
+          }
+          if (decision?.retry) {
+            return { retry: decision.delay ?? 0, failedAssistantMessageID: currentSegment.assistantMessageID }
           }
           if (aborted) return yield* Effect.interrupt
           return yield* new StepFailedError({ error })
