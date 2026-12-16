@@ -388,31 +388,33 @@ test("legacy Antigravity inherits ACP unless the server explicitly disables the 
   expect(composer.current()?.id).toBe("a")
 })
 
-test("implicit choices skip custom ACP routes even in recents, but keep native models on the same provider", () => {
+test.each([
+  { providerID: "antigravity", acp: true },
+  { providerID: "local", acp: true },
+  { providerID: "antigravity" },
+])("ACP route %p is eligible in recents but not as a cold default", (route) => {
   const f = fixture()
   f.set("route", "id", undefined)
-  f.set("providers", (providers) => [{ id: "local", name: "Local", package: "", activation: "enabled" }, ...providers])
-  const acp = { ...f.state.models[0], providerID: "local", package: "", acp: true }
-  const native = { ...f.state.models[1], providerID: "local", package: "@ai-sdk/test" }
-  const ordinary = f.state.models[2]
-  f.set("models", [acp, ordinary])
-  f.setPreferences("recent", [{ providerID: "local", modelID: "a" }])
+  f.set("providers", (providers) => [
+    { id: route.providerID, name: route.providerID, package: "", activation: "enabled" },
+    ...providers,
+  ])
+  const [first, ordinary] = f.state.models
+  const recent = { providerID: route.providerID, modelID: first.id }
+  f.set("models", [{ ...first, ...route }, ordinary])
   const { composer, local } = f.mount(true)
 
   if (!composer) throw new Error("missing draft composer")
-  expect(composer.key()).toEqual(key("c"))
-  expect(local.model.key()).toEqual(key("c"))
-  f.set("models", [acp, native, ordinary])
-  expect(composer.key()).toEqual({ providerID: "local", modelID: "b" })
-  f.set("models", [acp])
-  expect(composer.current()).toBeUndefined()
-  expect(local.model.current()).toBeUndefined()
-  composer.set({ providerID: "local", modelID: "a" })
-  expect(composer.current()?.id).toBe("a")
-  f.set("models", [acp, ordinary])
-  expect(composer.current()?.id).toBe("a")
-  composer.set(undefined)
-  expect(composer.key()).toEqual(key("c"))
+  expect(composer.key()).toEqual(key("b"))
+  expect(local.model.key()).toEqual(key("b"))
+
+  f.setPreferences("recent", [key("removed"), { ...recent }])
+  expect(composer.key()).toEqual(recent)
+  expect(local.model.key()).toEqual(recent)
+
+  f.set("models", [ordinary])
+  expect(composer.key()).toEqual(key("b"))
+  expect(local.model.key()).toEqual(key("b"))
 })
 
 test("configured ACP choices win over native fallback while unrelated empty packages remain eligible", () => {

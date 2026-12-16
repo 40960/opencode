@@ -215,9 +215,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           }
         }
 
-        // Model packages inherit the provider route; an omitted package is not a native override.
+        // Catalog order alone should not start a local ACP process.
+        // Older servers only identified Antigravity ACP by its lack of provider and model packages.
         const nativeAntigravity = providers()?.some((provider) => provider.id === "antigravity" && !!provider.package)
-        const model = models()?.find((item) => item.providerID !== "antigravity" || nativeAntigravity || !!item.package)
+        const model = models()?.find(
+          (item) => !(item.acp ?? (item.providerID === "antigravity" && !nativeAntigravity && !item.package)),
+        )
         if (!model) return undefined
         return {
           providerID: model.providerID,

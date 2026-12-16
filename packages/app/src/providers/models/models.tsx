@@ -161,14 +161,12 @@ const createModelsController = (directory: Accessor<string | undefined>) => {
   const recent = createMemo(() => uniqueModels(models.recent().map(standard)))
   const favorite = createMemo(() => uniqueModels(models.favorite().map(standard)))
 
-  // A recent entry alone must not opt a new conversation into a local ACP process.
   const fallback = createMemo(() => {
     for (const key of recent()) {
-      const model = find(key)
-
-      if (model && !model.acp) return key
+      if (find(key)) return key
     }
 
+    // Catalog order alone should not start a local ACP process.
     const model = available().find((item) => !item.acp)
 
     return model && { providerID: model.provider.id, modelID: model.id }

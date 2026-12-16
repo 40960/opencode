@@ -2,27 +2,49 @@ import { expect, test } from "bun:test"
 import { agent, model, renderLocal, session } from "../fixture/local"
 import { json } from "../fixture/tui-client"
 
-test("automatic fallback excludes inherited ACP models without disabling explicit or native selections", async () => {
+function legacyAntigravity(url: URL) {
+  if (url.pathname !== "/api/provider") return
+  return json({
+    location: { directory: url.searchParams.get("location[directory]") },
+    data: [{ id: "antigravity", name: "Antigravity", package: "", activation: "enabled" }],
+  })
+}
+
+test.each([
+  { providerID: "antigravity", acp: true },
+  { providerID: "local", acp: true },
+  { providerID: "antigravity" },
+])("ACP route %p is eligible in recents but not as a cold default", async (route) => {
+  const models = [{ ...model("acp"), ...route }, model("native")]
+  const recent = { providerID: route.providerID, modelID: "acp" }
+  {
+    await using setup = await renderLocal({ models, fetch: legacyAntigravity })
+    expect(setup.local.model.selection()).toEqual({ providerID: "provider", modelID: "native", variant: undefined })
+  }
+  await using setup = await renderLocal({ models, fetch: legacyAntigravity, preferences: { recent: [recent] } })
+  expect(setup.local.model.selection()).toEqual({ ...recent, variant: undefined })
+})
+
+test("cold fallback leaves a legacy ACP-only catalog unselected without disabling manual selection", async () => {
   await using setup = await renderLocal({
     models: [{ ...model("acp"), providerID: "antigravity" }],
-    fetch: (url) =>
-      url.pathname === "/api/provider"
-        ? json({ location: { directory: url.searchParams.get("location[directory]") }, data: [{ id: "antigravity", name: "ACP", package: "", activation: "enabled" }] })
-        : undefined,
+    fetch: legacyAntigravity,
   })
   expect(setup.local.model.current()).toBeUndefined()
   setup.local.model.set({ providerID: "antigravity", modelID: "acp" })
   expect(setup.local.model.current()?.modelID).toBe("acp")
-
-  await using override = await renderLocal({
-    models: [{ ...model("native"), providerID: "antigravity", package: "@ai-sdk/test" }],
-    fetch: (url) =>
-      url.pathname === "/api/provider"
-        ? json({ location: { directory: url.searchParams.get("location[directory]") }, data: [{ id: "antigravity", name: "ACP", package: "", activation: "enabled" }] })
-        : undefined,
-  })
-  expect(override.local.model.current()?.modelID).toBe("native")
 })
+
+test.each([{ package: "@ai-sdk/test" }, { acp: false }])(
+  "cold fallback accepts an Antigravity model with a native override %p",
+  async (override) => {
+    await using setup = await renderLocal({
+      models: [{ ...model("native"), providerID: "antigravity", ...override }],
+      fetch: legacyAntigravity,
+    })
+    expect(setup.local.model.current()?.modelID).toBe("native")
+  },
+)
 
 test("cycles all recent models in a stable order in both directions", async () => {
   await using setup = await renderLocal({
