@@ -75,6 +75,15 @@ test("exposes every standard HTTP API group", () => {
     "usage",
     "flag",
     "config",
+    "acp",
+  ])
+  expect(Object.keys(client.experimental.acp)).toEqual([
+    "backends",
+    "sessions",
+    "open",
+    "history",
+    "syncHistory",
+    "unbind",
   ])
   expect(Object.keys(client.experimental.job)).toEqual(["list", "cancel"])
   expect(Object.keys(client.experimental.machine)).toEqual(["list", "add", "remove", "update", "file"])
@@ -279,6 +288,25 @@ test("vcs.diff exposes unavailable comparisons as errors, not empty diffs", asyn
     service: "vcs",
     message: "No review base available",
   })
+})
+
+test("concurrent ACP reads can distinguish identical untagged error bodies by wire status", async () => {
+  const delayed = Promise.withResolvers<Response>()
+  const api = OpenCode.make({
+    baseUrl: "http://localhost:3000",
+    fetch: async (input) => (String(input).includes("ses_a") ? delayed.promise : Response.json({}, { status: 503 })),
+  })
+  const read = async (sessionID: string) => {
+    const signal = new AbortController().signal
+    const status = OpenCode.observeStatus(signal)
+    const result = await api.experimental.acp.history({ sessionID }, { signal }).catch((error) => error)
+    expect(result).toBeInstanceOf(Error)
+    return status()
+  }
+  const a = read("ses_a")
+  expect(await read("ses_b")).toBe(503)
+  delayed.resolve(Response.json({}, { status: 404 }))
+  expect(await a).toBe(404)
 })
 
 test("declared errors are thrown as Error instances that keep the body", async () => {

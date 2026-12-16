@@ -9,7 +9,7 @@ import { AbsolutePath, PositiveInt, RelativePath } from "@opencode/schema/schema
 import { Database } from "../database/database.js"
 import { KVTable } from "../kv/sql.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
-import { pendingKey } from "./acp/mapping.js"
+import { externalBindingKey, pendingKey } from "./acp/mapping.js"
 import { SessionHistory } from "./history.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionMessage } from "./message.js"
@@ -19,6 +19,29 @@ import { SessionInbox } from "./inbox.js"
 import { fromRow } from "./info.js"
 import { LiveText } from "./runner/live-text.js"
 import { LiveToolMetadata } from "./runner/live-tool-metadata.js"
+
+export const claimKey = (sessionID: Session.ID) => `session-claim:${sessionID}`
+
+export const hasExternalBinding = (db: Database.Interface["db"], sessionID: Session.ID) =>
+  db
+    .select({ key: KVTable.key })
+    .from(KVTable)
+    .where(eq(KVTable.key, externalBindingKey(sessionID)))
+    .get()
+    .pipe(Effect.orDie, Effect.map(Boolean))
+
+// A claim can appear after boot's first scan. Later scans and bulk orphan
+// cleanup must not pick up an external session the sweep never reserved.
+type Recovery = { readonly leased: readonly Session.ID[]; readonly busy: ReadonlySet<Session.ID> }
+const recoverable = ({ leased, busy }: Recovery) => sql`${SessionTable.id} NOT IN (
+  WITH RECURSIVE protected(id) AS (
+    SELECT value FROM json_each(${JSON.stringify([...busy])})
+    UNION SELECT substr(${KVTable.key}, length('acp-external:') + 1) FROM ${KVTable}
+      WHERE ${KVTable.key} GLOB 'acp-external:*'
+      AND ${KVTable.key} NOT IN (SELECT 'acp-external:' || value FROM json_each(${JSON.stringify(leased)}))
+    UNION SELECT child.id FROM ${SessionTable} child JOIN protected ON child.parent_id = protected.id
+  ) SELECT id FROM protected
+)`
 
 const ListInputBase = {
   workspaceID: Workspace.ID.pipe(Schema.optional),
@@ -88,20 +111,22 @@ export interface Interface {
   /**
    * Sessions holding an execution claim, including directly driven children.
    */
-  readonly listSuspended: () => Effect.Effect<ReadonlyArray<Session.ID>>
+  readonly listSuspended: (recovery?: Recovery) => Effect.Effect<ReadonlyArray<Session.ID>>
   /**
    * Records the execution claim: the durable write-ahead intent that a turn is
    * (or was) in flight. Set when execution starts; a claim that survives to the
    * next boot marks a turn that never completed — its process crashed or shut
-   * down mid-turn.
+   * down mid-turn. Returns whether this session requires an external lease.
    */
-  readonly claim: (sessionID: Session.ID) => Effect.Effect<void>
+  readonly claim: (sessionID: Session.ID, startedSeq?: number, mode?: "adopt") => Effect.Effect<boolean>
+  /** Release only this execution's fresh claim, never another writer's inputs. */
+  readonly releaseContended: (sessionID: Session.ID, startedSeq: number) => Effect.Effect<void>
   /** Releases the claim and resets resume accounting. Terminal events call this on commit. */
   readonly release: (sessionID: Session.ID, wakeThroughSeq?: number) => Effect.Effect<void>
   /**
    * Release abandoned claims when the child's parent was deleted.
    */
-  readonly releaseOrphanedChildClaims: () => Effect.Effect<void>
+  readonly releaseOrphanedChildClaims: (recovery: Recovery) => Effect.Effect<void>
   /**
    * Durably counts one more resume of an orphaned claim, returning the new
    * total — or undefined when the Session no longer exists.
@@ -267,26 +292,53 @@ const layer = Layer.effect(
         const [message] = yield* SessionHistory.decodeMessageRowsWithRefs(db, [row]).pipe(Effect.orDie)
         return message && { sessionID: row.session_id, message: LiveText.overlay(LiveToolMetadata.overlay(message)) }
       }),
-      listSuspended: Effect.fn("SessionStore.listSuspended")(function* () {
+      listSuspended: Effect.fn("SessionStore.listSuspended")(function* (recovery) {
         return yield* db
           .select({ sessionID: SessionTable.id })
           .from(SessionTable)
-          .where(isNotNull(SessionTable.time_suspended))
+          .where(and(isNotNull(SessionTable.time_suspended), recovery && recoverable(recovery)))
           .all()
           .pipe(
             Effect.orDie,
             Effect.map((rows) => rows.map((row) => row.sessionID)),
           )
       }),
-      claim: Effect.fn("SessionStore.claim")(function* (sessionID) {
-        // The null guard makes re-claiming a still-claimed Session a zero-row
-        // no-op (a resumed turn re-claims through the same started hook).
-        // Claim bookkeeping never counts as user activity: time_updated is
-        // pinned so session ordering only moves on real changes.
+      claim: Effect.fn("SessionStore.claim")(function* (sessionID, startedSeq, mode) {
+        // A start records provisional ownership only for a fresh suspension. The
+        // SQLite lease winner adopts even a previous process's recovery claim.
+        const adopt = mode === "adopt"
+        const external = adopt || (yield* hasExternalBinding(db, sessionID))
+        const acquired = yield* db
+          .update(SessionTable)
+          .set({
+            time_suspended: sql`coalesce(${SessionTable.time_suspended}, ${Date.now()})`,
+            time_updated: sql`${SessionTable.time_updated}`,
+          })
+          .where(and(eq(SessionTable.id, sessionID), adopt ? undefined : isNull(SessionTable.time_suspended)))
+          .returning({ id: SessionTable.id })
+          .get()
+          .pipe(Effect.orDie)
+        if (!external || !acquired || startedSeq === undefined) return external
+        yield* db
+          .insert(KVTable)
+          .values({ key: claimKey(sessionID), value: startedSeq })
+          .onConflictDoUpdate({ target: KVTable.key, set: { value: startedSeq } })
+          .run()
+          .pipe(Effect.orDie)
+        return external
+      }),
+      releaseContended: Effect.fn("SessionStore.releaseContended")(function* (sessionID, startedSeq) {
+        const owned = yield* db
+          .delete(KVTable)
+          .where(and(eq(KVTable.key, claimKey(sessionID)), eq(KVTable.value, startedSeq)))
+          .returning({ key: KVTable.key })
+          .get()
+          .pipe(Effect.orDie)
+        if (!owned) return
         yield* db
           .update(SessionTable)
-          .set({ time_suspended: Date.now(), time_updated: sql`${SessionTable.time_updated}` })
-          .where(and(eq(SessionTable.id, sessionID), isNull(SessionTable.time_suspended)))
+          .set({ time_suspended: null, time_updated: sql`${SessionTable.time_updated}` })
+          .where(eq(SessionTable.id, sessionID))
           .run()
           .pipe(Effect.orDie)
       }),
@@ -294,7 +346,11 @@ const layer = Layer.effect(
         // A terminal retires wakes this execution started with. A later admission may
         // have rung the doorbell during settlement and still need a successor.
         if (wakeThroughSeq !== undefined) yield* SessionInbox.retireWakes(db, sessionID, wakeThroughSeq)
-        yield* db.delete(KVTable).where(eq(KVTable.key, pendingKey(sessionID))).run().pipe(Effect.orDie)
+        yield* db
+          .delete(KVTable)
+          .where(inArray(KVTable.key, [pendingKey(sessionID), claimKey(sessionID)]))
+          .run()
+          .pipe(Effect.orDie)
         yield* db
           .update(SessionTable)
           .set({ time_suspended: null, resume_attempts: 0, time_updated: sql`${SessionTable.time_updated}` })
@@ -302,11 +358,12 @@ const layer = Layer.effect(
           .run()
           .pipe(Effect.orDie)
       }),
-      releaseOrphanedChildClaims: Effect.fn("SessionStore.releaseOrphanedChildClaims")(() =>
+      releaseOrphanedChildClaims: Effect.fn("SessionStore.releaseOrphanedChildClaims")((recovery) =>
         db
           .transaction(() =>
             Effect.gen(function* () {
               const orphaned = and(
+                recoverable(recovery),
                 isNotNull(SessionTable.time_suspended),
                 notInArray(SessionTable.parent_id, db.select({ id: SessionTable.id }).from(SessionTable)),
               )
@@ -315,12 +372,21 @@ const layer = Layer.effect(
               yield* db
                 .delete(KVTable)
                 .where(
-                  inArray(
-                    KVTable.key,
-                    db
-                      .select({ key: sql<string>`'acp:' || json_quote(${SessionTable.id}) || ':$pending'` })
-                      .from(SessionTable)
-                      .where(orphaned),
+                  or(
+                    inArray(
+                      KVTable.key,
+                      db
+                        .select({ key: sql<string>`'acp:' || json_quote(${SessionTable.id}) || ':$pending'` })
+                        .from(SessionTable)
+                        .where(orphaned),
+                    ),
+                    inArray(
+                      KVTable.key,
+                      db
+                        .select({ key: sql<string>`'session-claim:' || ${SessionTable.id}` })
+                        .from(SessionTable)
+                        .where(orphaned),
+                    ),
                   ),
                 )
                 .run()

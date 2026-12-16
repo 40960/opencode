@@ -19,6 +19,7 @@ import { InstructionState } from "./instruction-state.js"
 import { SessionBlob } from "./blob.js"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable, SessionTable, type SessionPartData } from "./sql.js"
 import { canonicalPath } from "#acp-connection"
+import { snapshotKey } from "./acp/snapshot.js"
 import {
   ExternalBinding,
   externalBindingKey,
@@ -27,6 +28,7 @@ import {
   mappingPrefix,
   withoutExternalMetadata,
 } from "./acp/mapping.js"
+import { claimKey } from "./store.js"
 import { SessionStored } from "./stored.js"
 import { InstructionEntry } from "./instruction-entry.js"
 import type { SQLiteUpdateSetSource } from "drizzle-orm/sqlite-core/query-builders/update"
@@ -54,6 +56,45 @@ const encodeMessage = Schema.encodeSync(SessionMessage.Info)
 const encodeStoredUser = Schema.encodeSync(SessionStored.User)
 
 export class SessionAlreadyProjected extends Error {}
+
+/** Called in the event transaction for both deletion and explicit detachment. */
+export const releaseAcpState = Effect.fnUntraced(function* (db: DatabaseService, sessionID: SessionSchema.ID) {
+  const prefix = mappingPrefix(sessionID)
+  const end = prefixEnd(prefix)
+  const bindingRow = yield* db
+    .select({ value: KVTable.value })
+    .from(KVTable)
+    .where(eq(KVTable.key, externalBindingKey(sessionID)))
+    .get()
+    .pipe(Effect.orDie)
+  const binding = Schema.decodeUnknownOption(ExternalBinding)(bindingRow?.value)
+  if (Option.isSome(binding)) {
+    const targetKey = externalTargetKey(
+      binding.value.backendID,
+      canonicalPath(binding.value.cwd),
+      binding.value.sessionId,
+      binding.value.accountKey,
+      binding.value.workspaceID,
+    )
+    yield* db
+      .delete(KVTable)
+      .where(and(eq(KVTable.key, targetKey), eq(KVTable.value, sessionID)))
+      .run()
+      .pipe(Effect.orDie)
+  }
+  yield* db
+    .delete(KVTable)
+    .where(
+      or(
+        eq(KVTable.key, legacyMappingKey(sessionID)),
+        eq(KVTable.key, externalBindingKey(sessionID)),
+        eq(KVTable.key, snapshotKey(sessionID)),
+        and(gte(KVTable.key, prefix), end === undefined ? undefined : lt(KVTable.key, end)),
+      ),
+    )
+    .run()
+    .pipe(Effect.orDie)
+})
 
 type Usage = {
   cost: number
@@ -1132,6 +1173,7 @@ function projectSession(
               .run()
               .pipe(Effect.orDie)
           } else {
+            yield* db.delete(KVTable).where(eq(KVTable.key, snapshotKey(event.data.sessionID))).run().pipe(Effect.orDie)
             yield* db
               .delete(KVTable)
               .where(and(eq(KVTable.key, targetKey), eq(KVTable.value, event.data.sessionID)))
@@ -1143,42 +1185,10 @@ function projectSession(
     case SessionEvent.Deleted.type:
       return Effect.gen(function* () {
         SessionCwdStore.clearRevision(event.data.sessionID)
-        const prefix = mappingPrefix(event.data.sessionID)
-        const end = prefixEnd(prefix)
         yield* SessionBlob.releaseSession(db, event.data.sessionID)
         yield* repl.releaseSession(db, event.data.sessionID)
-        const bindingRow = yield* db
-          .select({ value: KVTable.value })
-          .from(KVTable)
-          .where(eq(KVTable.key, externalBindingKey(event.data.sessionID)))
-          .get()
-          .pipe(Effect.orDie)
-        const binding = Schema.decodeUnknownOption(ExternalBinding)(bindingRow?.value)
-        if (Option.isSome(binding)) {
-          const targetKey = externalTargetKey(
-            binding.value.backendID,
-            canonicalPath(binding.value.cwd),
-            binding.value.sessionId,
-            binding.value.accountKey,
-            binding.value.workspaceID,
-          )
-          yield* db
-            .delete(KVTable)
-            .where(and(eq(KVTable.key, targetKey), eq(KVTable.value, event.data.sessionID)))
-            .run()
-            .pipe(Effect.orDie)
-        }
-        yield* db
-          .delete(KVTable)
-          .where(
-            or(
-              eq(KVTable.key, legacyMappingKey(event.data.sessionID)),
-              eq(KVTable.key, externalBindingKey(event.data.sessionID)),
-              and(gte(KVTable.key, prefix), end === undefined ? undefined : lt(KVTable.key, end)),
-            ),
-          )
-          .run()
-          .pipe(Effect.orDie)
+        yield* releaseAcpState(db, event.data.sessionID)
+        yield* db.delete(KVTable).where(eq(KVTable.key, claimKey(event.data.sessionID))).run().pipe(Effect.orDie)
         yield* db.delete(SessionTable).where(eq(SessionTable.id, event.data.sessionID)).run().pipe(Effect.orDie)
       })
     case SessionEvent.AgentSelected.type:

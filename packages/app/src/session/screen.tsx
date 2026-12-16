@@ -17,6 +17,7 @@ import { createStore } from "solid-js/store"
 import { ResizeHandle } from "@opencode/ui/resize-handle"
 import type { BackgroundTask, MountedSession, SessionScreen } from "@opencode/plugin/gui"
 import { MessageTimeline } from "@/session/timeline/message-timeline"
+import { ExternalHistoryPanel } from "./external-history"
 import { ComposerDropzone } from "@/composer/dropzone"
 import { useSettings } from "@/settings/model"
 import type { SessionModel } from "@/session/model"
@@ -163,6 +164,7 @@ function SessionScreenContent(props: {
   // The chat keeps its open width as the far end of a close's travel.
   const chatOpenWidth = createMemo<string>((previous) => (sideVisible() ? screen.panel.width() : previous), "100%")
   let chat: HTMLDivElement | undefined
+  let timelinePane: HTMLDivElement | undefined
   let sidePresence: HTMLDivElement | undefined
 
   // Once opened, the side region stays mounted and is skipped by content-visibility when a close settles, so neither
@@ -404,13 +406,16 @@ function SessionScreenContent(props: {
           />
         </div>
       </Show>
+      <Show when={conversationVisible()}>
+        <ExternalHistoryPanel model={session.external} />
+      </Show>
       {/* Surface query errors without suspending session metadata while messages load. */}
       <Show when={timeline.resource.error}>
         {(error) => {
           throw error()
         }}
       </Show>
-      <div class="relative isolate flex-1 min-h-0 overflow-hidden">
+      <div ref={timelinePane} class="relative isolate flex-1 min-h-0 overflow-hidden">
         <Show when={!isDesktop() && session.identity.params.id}>
           <For each={cachedViews()}>
             {(entry) => (
@@ -496,7 +501,7 @@ function SessionScreenContent(props: {
               </SessionPanelFrame>
             </Show>
             <Show when={windowDragEnabled(platform)}>
-              <SessionHeaderDrag pane={chat} gap={headerGap()} />
+              <SessionHeaderDrag pane={chat} timeline={timelinePane} gap={headerGap()} />
             </Show>
 
             {/* Hidden rather than unmounted: removing it makes the transcript frame the last child, and structural

@@ -25,6 +25,7 @@ export const ExternalBinding = Schema.Struct({
   cwd: Schema.String,
   workspaceID: Schema.optionalKey(Schema.String),
   accountKey: Schema.optionalKey(Schema.String),
+  listed: Schema.optionalKey(Schema.Boolean),
   title: Schema.optionalKey(Schema.String),
 })
 export type ExternalBinding = typeof ExternalBinding.Type
@@ -65,8 +66,8 @@ export const accountContextToken = (backendID: string, accountKey?: string) =>
 export function withoutExternalMetadata(
   metadata: Record<string, Schema.Json> | undefined,
 ): Record<string, Schema.Json> | undefined {
-  if (!metadata || !("acpExternal" in metadata)) return metadata
-  const { acpExternal: _, ...rest } = metadata
+  if (!metadata || !("acpExternal" in metadata || "acpDetached" in metadata)) return metadata
+  const { acpExternal: _, acpDetached: __, ...rest } = metadata
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 

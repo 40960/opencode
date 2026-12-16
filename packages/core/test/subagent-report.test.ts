@@ -8,6 +8,7 @@ import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Instance } from "@opencode/core/instance/service"
+import { KV } from "@opencode/core/kv"
 import { Job } from "@opencode/core/job"
 import { JobTable } from "@opencode/core/job/sql"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
@@ -34,7 +35,15 @@ import { testEffect } from "./lib/effect"
 
 const it = testEffect(
   AppNodeBuilder.build(
-    LayerNode.group([Database.node, Bus.node, SessionStore.node, SessionInbox.node, SessionProjector.node, Job.node]),
+    LayerNode.group([
+      Database.node,
+      KV.node,
+      Bus.node,
+      SessionStore.node,
+      SessionInbox.node,
+      SessionProjector.node,
+      Job.node,
+    ]),
   ),
 )
 

@@ -7,6 +7,7 @@ import type { Job } from "../../job.js"
 import { SessionBackground } from "../background.js"
 import { SessionInbox } from "../inbox.js"
 import { SessionMessage } from "../message.js"
+import type { SessionRunner } from "../runner/index.js"
 import type { SessionSchema } from "../schema.js"
 import type { SessionStore } from "../store.js"
 import { SubagentCompletion } from "../subagent-completion.js"
@@ -16,8 +17,7 @@ export type Outcome =
   | { readonly type: "failed"; readonly error: { readonly message: string } }
   | { readonly type: "interrupted"; readonly reason: "user" | "shutdown" }
 
-export type Period = {
-  readonly startedSeq: number
+export type Period = SessionRunner.Execution & {
   readonly boundGeneration?: number
 }
 
@@ -230,5 +230,5 @@ export const make = (deps: Deps) => {
     return { commit, deliver }
   })
 
-  return { started, clear, prepare }
+  return { started, clear, prepare, current: (sessionID: SessionSchema.ID) => periods.get(sessionID) }
 }

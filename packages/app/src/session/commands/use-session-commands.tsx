@@ -42,6 +42,7 @@ const FOCUS_IN: CloseTabGuardEvent = { type: "focus.in" }
 const WINDOW_BLUR: CloseTabGuardEvent = { type: "window.blur" }
 
 type SessionCommandSource = {
+  external: SessionModel["external"]
   identity: SessionModel["identity"]
   data: Pick<SessionModel["data"], "info">
   history: Pick<SessionModel["history"], "visibleUserMessages">
@@ -544,6 +545,13 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
   const blocking = createMemo(actions.background.blocking)
 
   const sessionCmds = () => [
+    ...actions.session.external.commands().map((action) =>
+      sessionCommand({
+        ...action,
+        title: language.t(`command.${action.id}`),
+        description: action.id === "session.external.unbind" ? language.t("session.external.detach") : undefined,
+      }),
+    ),
     sessionCommand({
       id: "session.new",
       title: language.t("command.session.new"),

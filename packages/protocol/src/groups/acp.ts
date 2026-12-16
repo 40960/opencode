@@ -1,10 +1,17 @@
+import { AcpHistory } from "@opencode/schema/acp-history"
 import { Location } from "@opencode/schema/location"
 import { Provider } from "@opencode/schema/provider"
 import { Session } from "@opencode/schema/session"
 import { optional } from "@opencode/schema/schema"
-import { Schema, Struct } from "effect"
-import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api"
-import { ForbiddenError, InvalidRequestError, ProviderNotFoundError, ServiceUnavailableError } from "../errors.js"
+import { Context, Schema, Struct } from "effect"
+import { HttpApiEndpoint, HttpApiGroup, HttpApiMiddleware, OpenApi } from "effect/http-api"
+import {
+  ForbiddenError,
+  InvalidRequestError,
+  ProviderNotFoundError,
+  ServiceUnavailableError,
+  SessionNotFoundError,
+} from "../errors.js"
 import { LocationQuery, locationQueryOpenApi } from "./location.js"
 
 const PublicSessionInfo = Schema.Struct({
@@ -105,3 +112,60 @@ export const AcpGroup = HttpApiGroup.make("server.acp")
       ),
   )
   .annotateMerge(OpenApi.annotations({ title: "experimental" }))
+
+const history = {
+  params: { sessionID: Session.ID },
+  success: AcpHistory,
+  error: [ForbiddenError, InvalidRequestError, SessionNotFoundError, ProviderNotFoundError, ServiceUnavailableError],
+} as const
+
+export const makeAcpGroup = <
+  LocationId extends HttpApiMiddleware.AnyId,
+  LocationService,
+  SessionLocationId extends HttpApiMiddleware.AnyId,
+  SessionLocationService,
+>(
+  locationMiddleware: Context.Key<LocationId, LocationService>,
+  sessionLocationMiddleware: Context.Key<SessionLocationId, SessionLocationService>,
+) =>
+  AcpGroup.middleware(locationMiddleware)
+    .add(
+      HttpApiEndpoint.get("acp.history", "/api/experimental/acp/sessions/:sessionID/history", history)
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.acp.history",
+            summary: "Get cached external ACP history",
+            description:
+              "Read the authorized display snapshot without starting the harness. Support is null until negotiated. Experimental: may change without compatibility guarantees.",
+          }),
+        ),
+    )
+    .add(
+      HttpApiEndpoint.post("acp.syncHistory", "/api/experimental/acp/sessions/:sessionID/history/sync", history)
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.acp.syncHistory",
+            summary: "Refresh external ACP history",
+            description:
+              "Replace the display snapshot using passive read only. List sessions first to confirm the project. Experimental: may change without compatibility guarantees.",
+          }),
+        ),
+    )
+    .add(
+      HttpApiEndpoint.post("acp.unbind", "/api/experimental/acp/sessions/:sessionID/unbind", {
+        params: { sessionID: Session.ID },
+        success: Schema.Struct({ sessionID: Session.ID, detached: Schema.Literal(true) }),
+        error: [ForbiddenError, InvalidRequestError, SessionNotFoundError, ServiceUnavailableError],
+      })
+        .middleware(sessionLocationMiddleware)
+        .annotateMerge(
+          OpenApi.annotations({
+            identifier: "experimental.acp.unbind",
+            summary: "Detach an external ACP session",
+            description:
+              "Wait for the external writer to exit, then remove the local association without changing the harness conversation. Experimental: may change without compatibility guarantees.",
+          }),
+        ),
+    )

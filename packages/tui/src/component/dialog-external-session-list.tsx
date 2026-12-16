@@ -1,5 +1,6 @@
-import { createEffect, createMemo, createResource, createSignal, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createResource, createSignal, onCleanup, onMount, Show, untrack } from "solid-js"
 import { TextAttributes } from "@opentui/core"
+import { isInvalidRequestError } from "@opencode/client"
 import type {
   ExperimentalAcpBackendsOutput,
   ExperimentalAcpSessionsOutput,
@@ -124,8 +125,10 @@ export function DialogExternalSessionList(props: {
       data.location.default(),
   )
 
+  // A backend list handed off by the session picker is valid only for the original account.
+  const [initialBackends, setInitialBackends] = createSignal(props.backends)
   const [fetchedBackends, { refetch: refetchBackends }] = createResource(
-    () => (props.backends ? undefined : pickerLocation()),
+    () => (initialBackends() ? undefined : pickerLocation()),
     async (location) => {
       try {
         const res = await client.api.experimental.acp.backends({ location })
@@ -136,8 +139,10 @@ export function DialogExternalSessionList(props: {
     },
   )
 
-  const backends = createMemo<readonly BackendInfo[]>(() => props.backends ?? fetchedBackends()?.backends ?? [])
-  const discoveryError = createMemo<string | undefined>(() => (props.backends ? undefined : fetchedBackends()?.error))
+  const backends = createMemo<readonly BackendInfo[]>(() =>
+    fetchedBackends.loading ? [] : initialBackends() ?? fetchedBackends()?.backends ?? [],
+  )
+  const discoveryError = createMemo(() => fetchedBackends()?.error)
   const [selectedBackendID, setSelectedBackendID] = createSignal<string | undefined>(props.backends?.[0]?.id)
   const activeBackend = createMemo(() => {
     const list = backends()
@@ -157,7 +162,7 @@ export function DialogExternalSessionList(props: {
   let requestSeq = 0
   let openToken = 0
   let disposed = false
-  let accountContext: string | undefined
+  let listing: { accountContext?: string } | undefined
   let seenCursors = new Set<string>()
 
   onCleanup(() => {
@@ -165,6 +170,31 @@ export function DialogExternalSessionList(props: {
     requestSeq++
     openToken++
   })
+
+  function resetListing() {
+    listing = undefined
+    seenCursors.clear()
+    setSessions([])
+    setNextCursor(undefined)
+    if (untrack(manualBackend)) {
+      setManualBackend(undefined)
+      setFilter("")
+      dialog.setSize("large")
+    }
+    openToken++
+    setOpening(false)
+  }
+
+  onCleanup(
+    data.on("credential.switched", () => {
+      // Invalidate both tokens before discovery: old pages and opens may still resolve.
+      requestSeq++
+      resetListing()
+      setLoading(false)
+      if (initialBackends()) setInitialBackends(undefined)
+      else void refetchBackends()
+    }),
+  )
 
   async function fetchPage(backend: BackendInfo, cursor?: string) {
     const seq = ++requestSeq
@@ -183,14 +213,14 @@ export function DialogExternalSessionList(props: {
       })
       if (disposed || seq !== requestSeq) return
       const pageAccountContext = res.data.accountContext
-      if (cursor && pageAccountContext !== accountContext) {
+      if (cursor && pageAccountContext !== listing?.accountContext) {
         // A cursor from the previous account may skip the new account's first page.
-        setSessions([])
-        setNextCursor(undefined)
+        resetListing()
         await fetchPage(backend)
         return
       }
-      accountContext = pageAccountContext
+      if (listing && pageAccountContext !== listing.accountContext) resetListing()
+      listing = { accountContext: pageAccountContext }
       setSupportsList(res.data.supportsList)
       const returnedCursor =
         res.data.nextCursor && !seenCursors.has(res.data.nextCursor) ? res.data.nextCursor : undefined
@@ -222,8 +252,7 @@ export function DialogExternalSessionList(props: {
     } catch (error) {
       if (disposed || seq !== requestSeq) return
       // A rejected cursor can also mean the active account changed.
-      setSessions([])
-      setNextCursor(undefined)
+      resetListing()
       setLoadError(cursor ? `ctrl+r to reload from the first page: ${errorMessage(error)}` : errorMessage(error))
     } finally {
       if (!disposed && seq === requestSeq) setLoading(false)
@@ -232,9 +261,9 @@ export function DialogExternalSessionList(props: {
 
   createEffect(() => {
     const backend = activeBackend()
+    requestSeq++
+    resetListing()
     if (!backend) return
-    setSessions([])
-    setNextCursor(undefined)
     setSupportsList(true)
     setLoadError(undefined)
     void fetchPage(backend)
@@ -242,11 +271,10 @@ export function DialogExternalSessionList(props: {
 
   async function openSession(
     backend: BackendInfo,
-    rawSessionId: string,
-    options?: { readonly title?: string; readonly accountContext?: string; readonly trim?: boolean },
+    sessionId: string,
+    options?: { readonly title?: string; readonly accountContext?: string },
   ) {
     if (opening()) return
-    const sessionId = options?.trim ? rawSessionId.trim() : rawSessionId
     if (!sessionId.trim()) return
     const token = ++openToken
     setOpening(true)
@@ -264,6 +292,10 @@ export function DialogExternalSessionList(props: {
       dialog.clear()
     } catch (error) {
       if (disposed || token !== openToken) return
+      if (isInvalidRequestError(error) && error.field === "accountContext") {
+        resetListing()
+        void fetchPage(backend)
+      }
       toast.show({
         message: `Failed to open external session: ${errorMessage(error)}`,
         variant: "error",
@@ -337,7 +369,7 @@ export function DialogExternalSessionList(props: {
 
   const statusInfo = createMemo<{ readonly message: string; readonly isError: boolean } | undefined>(() => {
     if (opening()) return { message: "Opening external session…", isError: false }
-    if (!props.backends && fetchedBackends.loading) {
+    if (fetchedBackends.loading) {
       return { message: "Checking enabled ACP harnesses…", isError: false }
     }
     if (discoveryError()) {
@@ -438,7 +470,7 @@ export function DialogExternalSessionList(props: {
               group: "Dialog",
               run: () => {
                 if (opening()) return
-                if (!props.backends && (!activeBackend() || discoveryError())) {
+                if (!initialBackends() && (!activeBackend() || discoveryError())) {
                   void refetchBackends()
                   return
                 }
@@ -487,7 +519,6 @@ export function DialogExternalSessionList(props: {
             void openSession(backend, row.session.sessionId, {
               title: row.session.title,
               accountContext: row.session.accountContext,
-              trim: false,
             })
           }}
           footerHints={[
@@ -506,7 +537,11 @@ export function DialogExternalSessionList(props: {
           busy={opening()}
           busyText={`Opening ${backend().name} session…`}
           onConfirm={(value) => {
-            void openSession(backend(), value, { trim: true })
+            if (loading()) {
+              toast.show({ message: "Wait for the external session list to finish loading", variant: "info" })
+              return
+            }
+            void openSession(backend(), value, listing)
           }}
           onCancel={() => {
             if (opening()) return

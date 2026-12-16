@@ -1,11 +1,14 @@
 import type { Client, InitializeResponse, McpServer } from "@agentclientprotocol/sdk"
 import { execFile, spawn } from "node:child_process"
 import { realpathSync } from "node:fs"
+import { readFile } from "node:fs/promises"
 import path from "node:path"
 import { Writable } from "node:stream"
 
 export type Connect = typeof connect
 export type ListSessions = typeof listSessions
+export type SpawnProcess = typeof spawnProcess
+export type ShutdownProcess = typeof shutdownProcess
 
 export interface ExternalSessionSummary {
   readonly sessionId: string
@@ -25,6 +28,75 @@ const MAX_FILTERED_LIST_PAGES = 5
 
 export const supported = true
 
+// A PID alone can identify a different process after a restart. Use boot ID
+// plus field 22 (start ticks) on Linux. The parenthesized name may contain
+// spaces and closing parentheses, so count from the last one.
+export async function processStart(pid: number): Promise<string | undefined> {
+  if (process.platform === "linux") {
+    const [boot, stat] = await Promise.all([
+      readFile("/proc/sys/kernel/random/boot_id", "utf8"),
+      readFile(`/proc/${pid}/stat`, "utf8"),
+    ]).catch(() => [])
+    const ticks = stat?.slice(stat.lastIndexOf(")") + 2).split(" ")[19]
+    if (boot && ticks) return `${boot.trim()}:${ticks}`
+    return
+  }
+  const windows = process.platform === "win32"
+  return new Promise((resolve) => {
+    execFile(
+      windows ? "powershell.exe" : "ps",
+      windows
+        ? ["-NoProfile", "-NonInteractive", "-Command", `(Get-Process -Id ${pid}).StartTime.ToUniversalTime().Ticks`]
+        : ["-p", String(pid), "-o", "lstart="],
+      { timeout: 3000, windowsHide: true, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } },
+      (error, stdout) => resolve(error ? undefined : stdout.trim() || undefined),
+    )
+  })
+}
+
+// Transport EOF alone doesn't release a native writer. Only the child's close
+// event confirms that the process has exited and its stdio has closed.
+export async function shutdownProcess(
+  reaped: Promise<void>,
+  stop: (signal: "SIGTERM" | "SIGKILL") => void,
+  timeout = CLOSE_TIMEOUT_MS,
+) {
+  const wait = async (ms: number) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      return await Promise.race([
+        reaped.then(() => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), ms)
+          timer.unref()
+        }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+  const grace = Math.min(250, Math.floor(timeout / 2))
+  const errors: unknown[] = []
+  const send = (signal: "SIGTERM" | "SIGKILL") => {
+    try {
+      stop(signal)
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  send("SIGTERM")
+  const exited = await wait(grace)
+  // A detached group can still contain descendants after its leader exits.
+  send("SIGKILL")
+  if (!exited && !(await wait(timeout - grace))) {
+    // Keep the actual exit observation even when setup failed before returning a peer.
+    // connection.closed may already have resolved just from destroying the pipes.
+    const message = `ACP agent shutdown timed out after ${timeout}ms; process exit was not confirmed`
+    throw Object.assign(new Error(message, { cause: errors }), { reaped })
+  }
+  if (errors.length) throw Object.assign(new AggregateError(errors, "ACP agent signaling failed"), { reaped })
+}
+
 export function canonicalPath(directory: string) {
   const resolved = path.resolve(directory)
   try {
@@ -34,14 +106,12 @@ export function canonicalPath(directory: string) {
   }
 }
 
-async function openProcess(
+export function spawnProcess(
   command: readonly [string, ...string[]],
   cwd: string,
-  client: Client,
   signal: AbortSignal,
   env?: NodeJS.ProcessEnv,
 ) {
-  const { ClientSideConnection, ndJsonStream } = await import("@agentclientprotocol/sdk")
   signal.throwIfAborted()
   const child = spawn(command[0], command.slice(1), {
     cwd,
@@ -56,25 +126,40 @@ async function openProcess(
   child.once("exit", (code, signal) => exited.reject(new Error(`ACP agent exited (${code ?? signal})`)))
   // The child can exit while no request is outstanding.
   void exited.promise.catch(() => {})
-  const stop = () => {
+  const stop = (signal: "SIGTERM" | "SIGKILL") => {
     child.stdin.destroy()
     child.stdout.destroy()
     if (!child.pid) return
     if (process.platform === "win32") {
       if (child.exitCode !== null || child.signalCode !== null) return
-      execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true }, (error) => {
-        if (error && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
-      })
+      if (signal === "SIGKILL") {
+        child.kill("SIGKILL")
+        return
+      }
+      // shutdownProcess owns the bounded fallback if taskkill fails.
+      execFile("taskkill", ["/pid", String(child.pid), "/T", "/F"], { windowsHide: true })
       return
     }
-    // The detached group can still contain descendants after its leader exits.
     try {
-      process.kill(-child.pid, "SIGKILL")
+      process.kill(-child.pid, signal)
     } catch (error) {
       // macOS can report EPERM for a group whose leader exited but has not yet been reaped.
-      if (!(error instanceof Error && "code" in error && (error.code === "ESRCH" || error.code === "EPERM"))) throw error
+      if (!(error instanceof Error && "code" in error && (error.code === "ESRCH" || error.code === "EPERM")))
+        throw error
     }
   }
+  return { child, exited, reaped, stop }
+}
+
+async function openProcess(
+  command: readonly [string, ...string[]],
+  cwd: string,
+  client: Client,
+  signal: AbortSignal,
+  env?: NodeJS.ProcessEnv,
+) {
+  const { ClientSideConnection, ndJsonStream } = await import("@agentclientprotocol/sdk")
+  const { child, exited, reaped, stop } = spawnProcess(command, cwd, signal, env)
   const promptWritten: Array<(() => void) | undefined> = []
   const pendingPermissions = new Set<string | number>()
   const permissionDrained = new Set<() => void>()
@@ -84,28 +169,14 @@ async function openProcess(
     permissionDrained.clear()
   }
   let closing: Promise<void> | undefined
-  const close = () =>
-    (closing ??= (async () => {
-      clearTrackers()
-      stop()
-      let timer: ReturnType<typeof setTimeout> | undefined
-      try {
-        await Promise.race([
-          reaped,
-          new Promise<void>((resolve) => {
-            timer = setTimeout(() => {
-              if (process.platform === "win32" && child.exitCode === null && child.signalCode === null) {
-                child.kill("SIGKILL")
-              }
-              resolve()
-            }, CLOSE_TIMEOUT_MS)
-            timer.unref()
-          }),
-        ])
-      } finally {
-        clearTimeout(timer)
-      }
-    })())
+  const close = () => {
+    clearTrackers()
+    return (closing ??= shutdownProcess(reaped, stop).catch((error) => {
+      // A failed kill must still terminate local RPC waits; this is NOT proof of exit.
+      exited.reject(error)
+      throw error
+    }))
+  }
   const stdout = new ReadableStream<Uint8Array>({
     start(controller) {
       child.stdout.on("data", (chunk: Buffer) => controller.enqueue(chunk))
@@ -169,7 +240,23 @@ async function openProcess(
   })
   void exited.promise.catch(() => clearTrackers())
   const rpc = <T>(request: Promise<T>) => Promise.race([exited.promise, request])
-  return { connection, rpc, stop, close, reaped, promptWritten, pendingPermissions, permissionDrained }
+  const interrupt = () => {
+    // Break the RPC race even if destroying the pipes never produces EOF.
+    // Both setup callers join this same shutdown before releasing their lease.
+    exited.reject(signal.reason)
+    void close().catch(() => {})
+  }
+  return {
+    pid: child.pid,
+    connection,
+    rpc,
+    interrupt,
+    close,
+    reaped,
+    promptWritten,
+    pendingPermissions,
+    permissionDrained,
+  }
 }
 
 export async function listSessions(
@@ -185,10 +272,10 @@ export async function listSessions(
     requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
     sessionUpdate: async () => {},
   }
-  const { connection, rpc, stop, close } = await openProcess(command, cwd, client, signal, options?.env)
-  const interrupt = () => stop()
+  const { connection, rpc, interrupt, close } = await openProcess(command, cwd, client, signal, options?.env)
   signal.addEventListener("abort", interrupt, { once: true })
   try {
+    signal.throwIfAborted()
     const initialized = await rpc(connection.initialize({ protocolVersion: 1, clientCapabilities: {} }))
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent does not support ACP protocol version 1")
     if (!initialized.agentCapabilities?.sessionCapabilities?.list) {
@@ -251,16 +338,17 @@ export async function connect(
   cwd: string,
   client: Client,
   signal: AbortSignal,
-  resume?: { sessionId: string; legacy?: boolean },
+  resume?: { sessionId: string; legacy?: boolean; onSpawn?: (pid: number) => Promise<void> },
   mcpServers?: readonly McpServer[],
   env?: NodeJS.ProcessEnv,
   sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
 ) {
-  const { connection, rpc, stop, close, reaped, promptWritten, pendingPermissions, permissionDrained } =
+  const { pid, connection, rpc, interrupt, close, reaped, promptWritten, pendingPermissions, permissionDrained } =
     await openProcess(command, cwd, client, signal, env)
-  const interrupt = () => stop()
   signal.addEventListener("abort", interrupt, { once: true })
   try {
+    if (pid && resume?.onSpawn) await resume.onSpawn(pid)
+    signal.throwIfAborted()
     const initialized = await rpc(connection.initialize({ protocolVersion: 1, clientCapabilities: {} }))
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent does not support ACP protocol version 1")
     const meta = sessionMeta?.(initialized)
@@ -296,6 +384,7 @@ export async function connect(
     const sessionId = session.sessionId
     return {
       close,
+      reaped,
       closed: Promise.race([connection.closed, reaped]),
       session,
       agentInfo: initialized.agentInfo,

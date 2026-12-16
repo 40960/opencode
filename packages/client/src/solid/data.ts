@@ -1024,7 +1024,8 @@ export function createData(config: CreateDataInput) {
             projectID: current.projectID,
             subpath: current.subpath,
           }
-          setStore("session", "info", event.data.sessionID, "location", event.data.location)
+          // A move out of a workspace omits workspaceID; merging would keep the old scope.
+          setStore("session", "info", event.data.sessionID, "location", reconcile(event.data.location))
           setStore("session", "info", event.data.sessionID, "projectID", event.data.projectID)
           setStore("session", "info", event.data.sessionID, "subpath", event.data.subpath)
           message.insert(event.data.sessionID, {
@@ -2134,6 +2135,12 @@ export function createData(config: CreateDataInput) {
       },
       invalidate(sessionID: string) {
         sync.invalidate(`session:${sessionID}`)
+      },
+      detachExternal(sessionID: string) {
+        const info = store.session.info[sessionID]
+        if (!info?.metadata?.acpExternal) return
+        const { acpExternal: _, ...metadata } = info.metadata
+        setStore("session", "info", sessionID, "metadata", reconcile({ ...metadata, acpDetached: true }))
       },
       message: {
         list(sessionID: string) {

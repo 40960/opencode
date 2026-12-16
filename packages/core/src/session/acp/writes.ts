@@ -10,6 +10,13 @@ export function orderedWrites() {
       })
       void pending.catch((cause) => failure.abort(cause))
     },
-    drain: () => pending,
+    async drain() {
+      // A terminal callback or a projector may append another write during this await.
+      while (true) {
+        const tail = pending
+        await tail
+        if (pending === tail) return
+      }
+    },
   }
 }
