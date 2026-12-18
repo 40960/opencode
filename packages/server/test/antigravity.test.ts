@@ -606,10 +606,13 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* call(`/api/experimental/session/${inflightSession.id}/wait`, {})
       const inflightMessages = yield* call<SessionMessage.Info[]>(`${inflightRoot}/message?order=asc&limit=200`)
       const inflightReplies = inflightMessages.filter((item) => item.type === "assistant")
-      expect(inflightReplies).toHaveLength(2)
-      expect(JSON.stringify(inflightReplies[1]?.content)).toContain("inflight result")
+      expect(inflightReplies).toHaveLength(3)
+      expect(inflightReplies[0]?.finish).toBe("tool-calls")
+      expect(inflightReplies[1]?.finish).toBe("stop")
+      expect(JSON.stringify(inflightReplies[2]?.content)).toContain("inflight result")
       expect(JSON.stringify(inflightReplies[0]?.content)).not.toContain("inflight result")
-      const inflightNative = inflightReplies[1]?.native?.acp
+      expect(JSON.stringify(inflightReplies[1]?.content)).not.toContain("inflight result")
+      const inflightNative = inflightReplies[2]?.native?.acp
       if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(inflightNative)) throw new Error("No ACP checkpoint")
       const inflightTranscript = yield* Effect.promise(async () =>
         Schema.decodeUnknownSync(Schema.Array(Schema.String))(
@@ -665,15 +668,25 @@ test("switches providers through the session API and preserves ACP context", () 
       const review = yield* last()
       expect(review).not.toContain("write initial code")
       expect(review).toContain("permission:true")
-      const reviewMessage = (yield* messages()).findLast((message) => message.type === "assistant")
-      const reviewTools = reviewMessage?.content.filter((part) => part.type === "tool")
+      const reviewItems = yield* messages()
+      const reviewMessage = reviewItems.findLast((message) => message.type === "assistant")
+      expect(reviewMessage?.content.filter((part) => part.type === "tool")).toHaveLength(0)
+      const reviewToolMessage = reviewItems.findLast(
+        (message): message is SessionMessage.Assistant =>
+          message.type === "assistant" && message.finish === "tool-calls",
+      )
+      const reviewTools = reviewToolMessage?.content.filter((part) => part.type === "tool")
       expect(reviewTools).toHaveLength(1)
       expect(reviewTools?.[0]).toMatchObject({
         name: "read",
         state: { status: "completed", input: { path: path.join(tmp.path, ".env") } },
       })
-      const acp = review.split(":")[1]!
-      expect(review).toStartWith(`gemini-two:${acp}:`)
+      const reviewPrefix =
+        reviewToolMessage?.type === "assistant"
+          ? reviewToolMessage.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
+          : ""
+      const acp = reviewPrefix.split(":")[1]!
+      expect(reviewPrefix).toStartWith(`gemini-two:${acp}:`)
       yield* send("regular", "ordinary", "make the fix")
       yield* wait()
       expect(yield* last()).toBe("ORDINARY_REPLY")
@@ -964,7 +977,12 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(questionText.slice(questionText.lastIndexOf("bridge:unpaired:"))).toContain(
         'User has answered your questions: \\"Which layout?\\"=\\"B\\".',
       )
-      const questionEntry = questionReply.content.find((part) => part.type === "tool" && part.name === "question")
+      const guardedAfterQuestion = yield* call<SessionMessage.Info[]>(`${guardedRoot}/message?order=asc&limit=200`)
+      const questionEntry = guardedAfterQuestion
+        .findLast(
+          (item): item is SessionMessage.Assistant => item.type === "assistant" && item.finish === "tool-calls",
+        )
+        ?.content.find((part) => part.type === "tool" && part.name === "question")
       expect(questionEntry).toMatchObject({
         id: (nativeQuestion.metadata as { tool?: { id?: string } }).tool?.id,
         state: { status: "completed", metadata: { answers: [["B"]] } },
@@ -1001,9 +1019,12 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(cancelledQuestionText.slice(cancelledQuestionText.lastIndexOf("bridge:unpaired:"))).toContain(
         '"isError":true',
       )
-      const cancelledQuestionEntry = cancelledQuestionReply.content.find(
-        (part) => part.type === "tool" && part.name === "question",
-      )
+      const guardedAfterCancel = yield* call<SessionMessage.Info[]>(`${guardedRoot}/message?order=asc&limit=200`)
+      const cancelledQuestionEntry = guardedAfterCancel
+        .findLast(
+          (item): item is SessionMessage.Assistant => item.type === "assistant" && item.finish === "tool-calls",
+        )
+        ?.content.find((part) => part.type === "tool" && part.name === "question")
       expect(cancelledQuestionEntry).toMatchObject({
         id: (cancelledQuestion.metadata as { tool?: { id?: string } }).tool?.id,
       })
@@ -1119,7 +1140,11 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(reply(autoCodeReply).slice(reply(autoCodeReply).lastIndexOf("bridge:unpaired:"))).toContain(
         "fixture-result",
       )
-      const autoCodePart = autoCodeReply.content.find((part) => part.type === "tool" && part.name === "execute")
+      const autoCodePart = autoCodeMessages
+        .findLast(
+          (item): item is SessionMessage.Assistant => item.type === "assistant" && item.finish === "tool-calls",
+        )
+        ?.content.find((part) => part.type === "tool" && part.name === "execute")
       expect(autoCodePart).toMatchObject({ state: { status: "completed" } })
 
       const work = yield* call<{ id: string }>("/api/session", {
@@ -1194,11 +1219,21 @@ test("switches providers through the session API and preserves ACP context", () 
         text: `bridge case:${JSON.stringify({ tool: "shell", direct: true, arguments: { command: "echo direct-ok" } })}`,
       })
       yield* workWait()
-      const directShell = (yield* workMessages()).findLast((item) => item.type === "assistant")
+      const turnTool = (items: readonly SessionMessage.Info[], endIndex: number, name: string) => {
+        for (let index = endIndex; index >= 0; index--) {
+          const item = items[index]
+          if (!item || item.type !== "assistant") break
+          const part = item.content.find((entry) => entry.type === "tool" && entry.name === name)
+          if (part) return part
+        }
+      }
+      const directShellItems = yield* workMessages()
+      const directShellIndex = directShellItems.findLastIndex((item) => item.type === "assistant")
+      const directShell = directShellIndex >= 0 ? directShellItems[directShellIndex] : undefined
       if (!directShell) throw new Error("No direct shell reply")
       expect(reply(directShell).slice(reply(directShell).lastIndexOf("bridge:true:"))).toContain("direct-ok")
       if (directShell.type !== "assistant") throw new Error("Not an assistant message")
-      const directPart = directShell.content.find((part) => part.type === "tool" && part.name === "shell")
+      const directPart = turnTool(directShellItems, directShellIndex, "shell")
       if (!directPart || directPart.type !== "tool" || directPart.state.status !== "completed")
         throw new Error("No completed direct shell")
       expect(directPart.state.metadata?.exit).toBe(0)
@@ -1209,17 +1244,19 @@ test("switches providers through the session API and preserves ACP context", () 
         text: `bridge case:${JSON.stringify({ tool: "shell", direct: true, arguments: { command: `while [ ! -f "${releaseShell}" ]; do sleep 0.05; done; sleep 1; echo bg-ok`, background: true } })}`,
       })
       yield* workWait()
-      const background = (yield* workMessages()).findLast(
+      const backgroundItems = yield* workMessages()
+      const backgroundIndex = backgroundItems.findLastIndex(
         (item) =>
           item.type === "assistant" &&
           reply(item).includes("bridge case:") &&
           reply(item).includes("sleep 1; echo bg-ok"),
       )
+      const background = backgroundIndex >= 0 ? backgroundItems[backgroundIndex] : undefined
       if (!background) throw new Error("No background reply")
       expect(reply(background)).toContain("shell ID: sh_")
       const shellID = reply(background).match(/shell ID: (sh_[\w-]+)/)?.[1]
       if (!shellID || background.type !== "assistant") throw new Error("No background shell ID")
-      const backgroundPart = background.content.find((part) => part.type === "tool" && part.name === "shell")
+      const backgroundPart = turnTool(backgroundItems, backgroundIndex, "shell")
       if (!backgroundPart || backgroundPart.type !== "tool" || backgroundPart.state.status !== "completed")
         throw new Error("No completed background shell")
       expect(backgroundPart.state.metadata?.status).toBe("running")
@@ -1248,12 +1285,14 @@ test("switches providers through the session API and preserves ACP context", () 
         })}`,
       })
       yield* workWait()
-      const directAutoShell = (yield* workMessages()).findLast((item) => item.type === "assistant")
+      const directAutoItems = yield* workMessages()
+      const directAutoIndex = directAutoItems.findLastIndex((item) => item.type === "assistant")
+      const directAutoShell = directAutoIndex >= 0 ? directAutoItems[directAutoIndex] : undefined
       if (!directAutoShell || directAutoShell.type !== "assistant") throw new Error("No auto-approved direct shell")
       expect(reply(directAutoShell).slice(reply(directAutoShell).lastIndexOf("bridge:unpaired:"))).toContain(
         "direct-auto-ok",
       )
-      const directAutoPart = directAutoShell.content.find((part) => part.type === "tool" && part.name === "shell")
+      const directAutoPart = turnTool(directAutoItems, directAutoIndex, "shell")
       if (!directAutoPart || directAutoPart.type !== "tool" || directAutoPart.state.status !== "completed")
         throw new Error("No completed auto-approved direct shell")
       expect(directAutoPart.state.metadata?.exit).toBe(0)
@@ -1271,13 +1310,15 @@ test("switches providers through the session API and preserves ACP context", () 
         })}`,
       })
       yield* workWait()
-      const autoBg = (yield* workMessages()).findLast(
-        (item) => item.type === "assistant" && reply(item).includes("bg-auto-ok") && reply(item).includes("shell ID: sh_"),
+      const autoBgItems = yield* workMessages()
+      const autoBgIndex = autoBgItems.findLastIndex(
+        (item) => item.type === "assistant" && reply(item).includes("shell ID: sh_"),
       )
+      const autoBg = autoBgIndex >= 0 ? autoBgItems[autoBgIndex] : undefined
       if (!autoBg || autoBg.type !== "assistant") throw new Error("No auto-approved background shell reply")
       const autoShellID = reply(autoBg).match(/shell ID: (sh_[\w-]+)/)?.[1]
       if (!autoShellID) throw new Error("No auto-approved background shell ID")
-      const autoBgPart = autoBg.content.find((part) => part.type === "tool" && part.name === "shell")
+      const autoBgPart = turnTool(autoBgItems, autoBgIndex, "shell")
       if (!autoBgPart || autoBgPart.type !== "tool" || autoBgPart.state.status !== "completed")
         throw new Error("No completed auto-approved background shell")
       expect(autoBgPart.state.metadata?.status).toBe("running")
@@ -1306,12 +1347,12 @@ test("switches providers through the session API and preserves ACP context", () 
         })}`,
       })
       yield* workWait()
-      const autoChildStart = (yield* workMessages()).findLast(
-        (item) => item.type === "assistant" && reply(item).includes("auto-child-marker"),
-      )
+      const autoChildItems = yield* workMessages()
+      const autoChildIndex = autoChildItems.findLastIndex((item) => item.type === "assistant")
+      const autoChildStart = autoChildIndex >= 0 ? autoChildItems[autoChildIndex] : undefined
       if (!autoChildStart || autoChildStart.type !== "assistant") throw new Error("No auto-approved child start reply")
       expect(reply(autoChildStart)).toContain("sessionID")
-      const autoChildPart = autoChildStart.content.find((part) => part.type === "tool" && part.name === "subagent")
+      const autoChildPart = turnTool(autoChildItems, autoChildIndex, "subagent")
       expect(autoChildPart).toMatchObject({ state: { status: "completed" } })
       expect((yield* call<{ id: string }[]>(`/api/session?parentID=${work.id}`)).length).toBeGreaterThan(
         childrenBeforeAutoSubagent.length,
@@ -1833,7 +1874,11 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* ask({ toolCallId: "delete", kind: "delete", title: "Delete a.ts", locations: [{ path: "a.ts" }] })
       const unsupported = yield* settled()
       expect(reply(unsupported)).toEndWith("permission:false")
-      expect(JSON.stringify(unsupported.content)).toContain("no matching OpenCode permission")
+      const guardedAfterUnsupported = yield* call<SessionMessage.Info[]>(`${guardedRoot}/message?order=asc&limit=200`)
+      const unsupportedToolMessage = guardedAfterUnsupported.findLast(
+        (item): item is SessionMessage.Assistant => item.type === "assistant" && item.finish === "tool-calls",
+      )
+      expect(JSON.stringify(unsupportedToolMessage?.content)).toContain("no matching OpenCode permission")
       expect(yield* call(`${guardedRoot}/permission`)).toEqual([])
       yield* ask({
         toolCallId: "external-interrupt",

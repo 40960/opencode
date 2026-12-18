@@ -796,7 +796,7 @@ export const make = Effect.gen(function* () {
       deferredClose?: {
         readonly boundarySnapshot: Snapshot.ID | undefined
         readonly prevFiles: readonly RelativePath[] | undefined
-        readonly finish?: "stop" | "length" | "content-filter"
+        readonly finish?: "stop" | "length" | "content-filter" | "tool-calls"
         readonly rawFinish?: string
       }
       finalHash?: string
@@ -821,6 +821,7 @@ export const make = Effect.gen(function* () {
       hasLateOutput: false,
     }
     let currentSegment: Segment = initialSegment
+    let initialRpcSegment: Segment = initialSegment
     const openSegments: Segment[] = [initialSegment]
     let unsentSteer: readonly SessionMessage.Info[] | undefined
     const dispatchedSteerIDs: SessionMessage.ID[] = []
@@ -1205,7 +1206,7 @@ export const make = Effect.gen(function* () {
                   seg: Segment,
                   boundarySnapshot: Snapshot.ID | undefined,
                   prevFiles: readonly RelativePath[] | undefined,
-                  finish?: "stop" | "length" | "content-filter",
+                  finish?: "stop" | "length" | "content-filter" | "tool-calls",
                   rawFinish?: string,
                 ) =>
                   Effect.uninterruptible(
@@ -1221,7 +1222,7 @@ export const make = Effect.gen(function* () {
                       const resolvedRawFinish = rawFinish ?? (seg.refused ? "refusal" : "end_turn")
                       const segHasPendingRpc = seg.outstandingRpcs.size > 0
                       const useOccupancyFallback =
-                        seg === initialSegment && !segHasPendingRpc && !segUsage && seg.usageUpdate != null
+                        seg === initialRpcSegment && !segHasPendingRpc && !segUsage && seg.usageUpdate != null
                       const segTokens = segUsage
                         ? contextTokens(segUsage, seg.usageUpdate)
                         : useOccupancyFallback
@@ -1433,10 +1434,90 @@ export const make = Effect.gen(function* () {
                   steeredIDsSinceLastRolloverOuter.length = 0
                 }
 
+                const splitToolBatch = async () => {
+                  const prev = currentSegment
+                  prev.output?.end()
+                  await drainWrites()
+                  if (signal.aborted) return
+                  const nextSegment = await runEffect(
+                    Effect.uninterruptible(
+                      Effect.gen(function* () {
+                        yield* prev.publisher.flush()
+                        if (prev.produced) yield* prev.publisher.streamed()
+                        const nextID = SessionMessage.ID.create()
+                        const nextStarted = yield* Clock.currentTimeMillis
+                        const nextMetadata = prev.ambiguousRunStartMessageID
+                          ? {
+                              acpFileBoundary: {
+                                ambiguous: true as const,
+                                runStartMessageID: prev.ambiguousRunStartMessageID,
+                              },
+                            }
+                          : undefined
+                        const created: Segment = {
+                          assistantMessageID: nextID,
+                          started: nextStarted,
+                          startSnapshot: prev.startSnapshot,
+                          publisher: makePublisher(nextID, nextStarted, prev.startSnapshot, nextMetadata),
+                          activeBridgeCalls: new Set(),
+                          outstandingRpcs: new Set(),
+                          activityVersion: 0,
+                          produced: false,
+                          ended: false,
+                          usageFinalized: false,
+                          terminalPublished: false,
+                          provisionalTerminal: false,
+                          refused: prev.refused,
+                          hasLateOutput: false,
+                          usageUpdate: prev.usageUpdate,
+                          rpcUsage: prev.rpcUsage,
+                          ambiguousRunStartMessageID: prev.ambiguousRunStartMessageID,
+                        }
+                        // Move in-flight RPC ownership, usage, and occupancy-fallback eligibility to the
+                        // new segment so the closed tool-calls segment never double-counts or loses usage.
+                        for (const seq of prev.outstandingRpcs) {
+                          const record = rpcRecords.get(seq)
+                          if (record) record.owner = created
+                          created.outstandingRpcs.add(seq)
+                        }
+                        prev.outstandingRpcs.clear()
+                        prev.rpcUsage = undefined
+                        prev.refused = false
+                        if (initialRpcSegment === prev) initialRpcSegment = created
+                        for (const [id, owner] of messageIdOwner) {
+                          if (owner === prev) messageIdOwner.delete(id)
+                        }
+                        yield* finalizeSegment(
+                          prev,
+                          prev.startSnapshot,
+                          prev.startSnapshot ? [] : undefined,
+                          "tool-calls",
+                          "tool_calls",
+                        )
+                        expectedEntries.push({ id: nextID, segment: created })
+                        yield* created.publisher.startAssistant()
+                        return created
+                      }),
+                    ),
+                  )
+                  attachOutput(nextSegment)
+                  openSegments.push(nextSegment)
+                  currentSegment = nextSegment
+                }
+
                 const hasMeaningfulChunkText = (update: SessionUpdate) =>
                   (update.sessionUpdate === "agent_message_chunk" || update.sessionUpdate === "agent_thought_chunk") &&
                   update.content.type === "text" &&
                   update.content.text.length > 0
+
+                const shouldSplitAfterTools = (update: SessionUpdate) => {
+                  if (steeredSinceSegmentStart || segmentBusy(currentSegment)) return false
+                  if (currentSegment.output?.hasTools() !== true) return false
+                  if (!hasMeaningfulChunkText(update)) return false
+                  const msgId = updateMessageId(update)
+                  if (msgId && messageIdOwner.get(msgId)?.ended) return false
+                  return true
+                }
 
                 const shouldRolloverForUpdate = (update: SessionUpdate) => {
                   if (!steeredSinceSegmentStart || segmentBusy(currentSegment)) return false
@@ -1488,6 +1569,9 @@ export const make = Effect.gen(function* () {
                   }
                   if (shouldRolloverForUpdate(update))
                     await rollover(undefined, undefined, undefined, arrivedUnwrittenIDs, arrivedWrittenSeqs)
+                  else if (shouldSplitAfterTools(update))
+                    await splitToolBatch()
+                  if (signal.aborted) return
                   let target = currentSegment
                   if (kind === "tool_call" || kind === "tool_call_update") {
                     const existing = toolOwner.get(update.toolCallId)
@@ -2395,7 +2479,7 @@ export const make = Effect.gen(function* () {
             input.retryAttempt !== undefined &&
             input.retryProviderFailure &&
             dispatchedSteerIDs.length === 0 &&
-            !currentSegment.output?.wrote()
+            !openSegments.some((segment) => segment.output?.wrote())
           ) {
             const decision = yield* input.retryProviderFailure(input.retryAttempt, error)
             if (decision.retry) {
@@ -2476,7 +2560,7 @@ export const make = Effect.gen(function* () {
         // Fall back to cumulative occupancy ONLY on the initial segment once ALL RPCs targeting it
         // have settled without reporting usage; never double-count occupancy against a pending late RPC.
         const useFinalOccupancyFallback =
-          currentSegment === initialSegment &&
+          currentSegment === initialRpcSegment &&
           currentSegment.outstandingRpcs.size === 0 &&
           !usage &&
           segmentUsageUpdate != null
@@ -2542,7 +2626,7 @@ export const make = Effect.gen(function* () {
         }
         let recorded: SessionMessage.Info | undefined
         let checkpointPrefix: string | undefined
-        if (didSteer) {
+        if (didSteer || openSegments.length > 1) {
           const unsentIDs = new Set(resolvedUnsentIDs ?? [])
           const settledMessages = transcript(yield* store.context(input.sessionID, "local")).filter(
             (message) => !unsentIDs.has(message.id),
@@ -2647,7 +2731,7 @@ export const make = Effect.gen(function* () {
         if (endedOrRefused === "refused") {
           return yield* publishFinalRefusal()
         }
-        if (!canCheckpoint && didSteer) {
+        if (!canCheckpoint && (didSteer || openSegments.length > 1)) {
           if (completedOwner.activeTurns > 0) completedOwner.retireAfterTurn = true
           else yield* Effect.promise(() => remove(input.sessionID, completedOwner))
         }

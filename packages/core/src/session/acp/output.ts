@@ -115,6 +115,7 @@ export function output(
   let notice = prefix ? "" : undefined
   let active: { type: "text" | "reasoning"; id: string } | undefined
   let wrote = false
+  let hadTool = false
   const endActive = () => {
     if (!active) return
     emit(active.type === "text" ? StreamEvent.textEnd({ id: active.id }) : StreamEvent.reasoningEnd({ id: active.id }))
@@ -167,6 +168,7 @@ export function output(
           adapter.waitForInput?.(translated.name, translated.input) === true)
       if (!terminal && !request && incomplete) return entry
       Object.assign(entry, translated, { published: true, publishedUpdate: entry.update })
+      hadTool = true
       emit(StreamEvent.toolCall({ id: entry.id, name: entry.name, providerExecuted: true, input: entry.input }))
     } else if (!entry.review && !entry.permission) {
       // Keep approval targets locked once published, while allowing non-permission display fields
@@ -293,6 +295,7 @@ export function output(
         if (!todos) return
         endActive()
         const id = crypto.randomUUID()
+        hadTool = true
         emit(StreamEvent.toolCall({ id, name: TodoTool.name, providerExecuted: true, input: { todos } }))
         const summary = TodoTool.summarize(todos)
         if (options?.complete) {
@@ -371,6 +374,9 @@ export function output(
       if (approved.permission.action === "bridge") entry.bridgeApproved = true
       return { outcome: { outcome: "selected" as const, optionId: allow.optionId } }
     },
+    hasTools() {
+      return hadTool
+    },
     hasUnsettledTools() {
       for (const entry of tools.values()) {
         if (!entry.settled) return true
@@ -390,6 +396,7 @@ export function output(
         const translated = adapter.normalize(entry.update, options?.cwd)
         if (adapter.waitForInput?.(translated.name, translated.input) !== true) continue
         Object.assign(entry, translated, { published: true })
+        hadTool = true
         emit(StreamEvent.toolCall({ id: entry.id, name: entry.name, providerExecuted: true, input: entry.input }))
       }
       return quota
