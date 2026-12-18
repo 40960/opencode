@@ -891,19 +891,30 @@ const layer = Layer.effect(
                                 model: target.model,
                                 backendID: backend.id,
                               }
-                              // Read committed SessionTable state, active credential/account, and effective cwd
+                              // Validate account availability (including profile directory checks) outside the
+                              // SQLite write transaction so slow filesystems never stall BEGIN IMMEDIATE.
+                              if (lifecycle.isClosed() || !steerUsageAllowed(getUsage())) return "ineligible" as const
+                              const preflightAccount = yield* backends.account(backend, "dispatch")
+                              if (
+                                preflightAccount?.unavailable ||
+                                preflightAccount?.key !== attemptAccount.account?.key ||
+                                acp.accountEpoch(backend.providerID) !== attemptAccount.accountEpoch
+                              )
+                                return "ineligible" as const
+                              // Read committed SessionTable state, persisted credential identity, and effective cwd
                               // and transition pending -> dispatching in one immediate SQLite transaction so
                               // dispatch observes committed account switches, policy, and cwd regardless of bus
-                              // listener ordering.
+                              // listener ordering without performing filesystem I/O inside the write lock.
                               const committed = yield* db
                                 .transaction(
                                   () =>
                                     Effect.gen(function* () {
                                       if (lifecycle.isClosed() || !steerUsageAllowed(getUsage())) return undefined
-                                      const currentAccount = yield* backends.account(backend, "dispatch")
+                                      const committedKey = backends.persistedAccountKey
+                                        ? yield* backends.persistedAccountKey(backend)
+                                        : (yield* backends.account(backend, "dispatch"))?.key
                                       if (
-                                        currentAccount?.unavailable ||
-                                        currentAccount?.key !== attemptAccount.account?.key ||
+                                        committedKey !== attemptAccount.account?.key ||
                                         acp.accountEpoch(backend.providerID) !== attemptAccount.accountEpoch
                                       )
                                         return undefined

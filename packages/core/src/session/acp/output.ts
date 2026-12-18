@@ -420,14 +420,13 @@ export function output(
       const decision = await pending.finally(() => {
         if (entry.pending === pending) entry.pending = undefined
       })
-      if (permSignal.aborted) return cancelled()
+      if (permSignal.aborted || entry.settled) return cancelled()
       if (typeof decision === "boolean") {
         if (!decision) return denied()
       } else if (!decision.allowed) {
         if (decision.denial) denials.set(entry.id, decision.denial)
         return denied()
       }
-      if (entry.settled) return cancelled()
       const current = adapter.normalize(entry.update, options?.cwd)
       if (!isDeepStrictEqual(current, approved) || !isDeepStrictEqual(entry.update.rawInput, rawInput)) {
         unsupported.add(entry.id)

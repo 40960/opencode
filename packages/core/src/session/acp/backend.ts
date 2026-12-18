@@ -90,6 +90,8 @@ export interface Interface {
   /** Recognizes an ACP route without requiring a registered, enabled, or runnable backend. */
   readonly owns: (providerID: Provider.ID, modelPackage?: string) => Effect.Effect<boolean>
   readonly account: (backend: Descriptor, purpose?: "text" | "dispatch") => Effect.Effect<Account | undefined>
+  /** Reads only persisted SQLite/in-memory active account key without filesystem I/O. */
+  readonly persistedAccountKey?: (backend: Descriptor) => Effect.Effect<string | undefined>
   /** Serializes a dispatch that depends on the selected account with persisted credential switches. */
   readonly withAccountLock: <A, E, R>(
     providerID: Provider.ID,
@@ -291,6 +293,14 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
         if (!resolved) return { key: active.id, unavailable: true }
         return resolved
       })
+      const persistedAccountKey = Effect.fnUntraced(function* (backend: Descriptor) {
+        if (!backend.resolveAccount) return undefined
+        if (Option.isNone(integrations)) return backend.resolveAccount(undefined)?.key
+        const active = yield* integrations.value.connection.active(Integration.ID.make(backend.providerID))
+        if (!active || active.type !== "credential") return backend.resolveAccount(undefined)?.key
+        const row = Option.isSome(credentials) ? yield* credentials.value.get(active.id) : undefined
+        return row ? active.id : undefined
+      })
       return Service.of({
         get,
         getById,
@@ -299,6 +309,7 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
           get(providerID, flags, modelPackage).pipe(Effect.map((backend) => backend !== undefined)),
         owns,
         account,
+        persistedAccountKey,
         withAccountLock: <A, E, R>(providerID: Provider.ID, effect: Effect.Effect<A, E, R>) =>
           Option.isSome(credentials) && credentials.value.lockSwitch
             ? credentials.value.lockSwitch(Integration.ID.make(providerID), effect)

@@ -713,6 +713,17 @@ describe("AcpBackend account resolution and manual switching", () => {
       )
       expect(file).toBeInstanceOf(SessionAcpExternal.BackendUnavailableError)
       expect(yield* sessions.list()).toHaveLength(1)
+
+      let resolveCalls = 0
+      const trackingBackend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        resolveAccount: (cred) => {
+          resolveCalls += 1
+          return antigravityBackend.resolveAccount?.(cred)
+        },
+      }
+      expect(yield* backends.persistedAccountKey!(trackingBackend)).toBe(credential.id)
+      expect(resolveCalls).toBe(0)
       yield* Scope.close(scope, Exit.void)
     }),
   )

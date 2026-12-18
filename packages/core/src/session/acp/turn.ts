@@ -1015,7 +1015,8 @@ export const make = Effect.gen(function* () {
     let assistantStarted = false
     let retainedRetryBoundary = input.retryBoundary
     const priorRanges = priorRetryRanges()
-    const publishedRetryRanges = () => (retainedRetryBoundary ? (retainedRetryBoundary.ranges ?? []) : priorRanges)
+    const publishedRetryRanges = (segment: Segment) =>
+      segment !== initialSegment ? [] : retainedRetryBoundary ? (retainedRetryBoundary.ranges ?? []) : priorRanges
     let scheduledRetry: RetryBoundary | undefined
     yield* Effect.addFinalizer((exit) =>
       scheduledRetry && Exit.isFailure(exit) && Exit.hasInterrupts(exit) && input.interruption?.() !== "shutdown"
@@ -1455,9 +1456,11 @@ export const make = Effect.gen(function* () {
                         : useOccupancyFallback
                           ? contextTokens(undefined, seg.usageUpdate)
                           : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+                      const segRanges = publishedRetryRanges(seg)
                       const segNative = {
                         acpBackend: input.backend.id,
                         usageReported: segUsage != null || useOccupancyFallback,
+                        ...(segRanges.length > 0 ? { acpFileRanges: segRanges } : {}),
                         ...(seg.ambiguousRunStartMessageID
                           ? {
                               acpFileBoundary: {
@@ -1562,7 +1565,7 @@ export const make = Effect.gen(function* () {
                         yield* prev.publisher.flush()
                         if (prev.produced) yield* prev.publisher.streamed()
                         const boundarySnapshot = boundaryOverride ?? (yield* snapshots.capture())
-                        const nextStartSnapshot = ambiguousBoundary ? initialStart : boundarySnapshot
+                        const nextStartSnapshot = ambiguousBoundary ? initialSegment.startSnapshot : boundarySnapshot
                         const prevFiles = yield* snapshotDiff(prev.startSnapshot, boundarySnapshot)
                         // prev owns only its own originating RPC(s); steered RPCs stay unclaimed until
                         // claimed by their incoming segment so held steers never bill A1.
@@ -2494,7 +2497,27 @@ export const make = Effect.gen(function* () {
                               if (outcome === "dispatched" && nextWritten) {
                                 const pendingWrite = nextWritten
                                 yield* Effect.callback<void>((resume) => {
-                                  void pendingWrite.then(() => resume(Effect.void))
+                                  let done = false
+                                  const finish = () => {
+                                    if (done) return
+                                    done = true
+                                    steerSignal.removeEventListener("abort", onAbort)
+                                    resume(Effect.void)
+                                  }
+                                  const onAbort = () => {
+                                    // Turn is ending while the steer frame is still unwritten: close the peer before
+                                    // releasing the account lock so the queued frame cannot be written after a switch.
+                                    void remove(input.sessionID, selectedOwner).finally(finish)
+                                  }
+                                  if (steerSignal.aborted) {
+                                    onAbort()
+                                    return
+                                  }
+                                  steerSignal.addEventListener("abort", onAbort, { once: true })
+                                  void pendingWrite.then(finish)
+                                  return Effect.sync(() => {
+                                    steerSignal.removeEventListener("abort", onAbort)
+                                  })
                                 })
                               }
                               return outcome
@@ -2964,7 +2987,9 @@ export const make = Effect.gen(function* () {
                   native: {
                     acpBackend: input.backend.id,
                     ...(failureFileBoundary ? { acpFileBoundary: failureFileBoundary } : {}),
-                    ...(publishedRetryRanges().length > 0 ? { acpFileRanges: publishedRetryRanges() } : {}),
+                    ...(publishedRetryRanges(currentSegment).length > 0
+                      ? { acpFileRanges: publishedRetryRanges(currentSegment) }
+                      : {}),
                   },
                   snapshot: end,
                   files,
@@ -3048,7 +3073,9 @@ export const make = Effect.gen(function* () {
                   acpBackend: input.backend.id,
                   usageReported: usage != null || useFinalOccupancyFallback,
                   ...(fileBoundary ? { acpFileBoundary: fileBoundary } : {}),
-                  ...(publishedRetryRanges().length > 0 ? { acpFileRanges: publishedRetryRanges() } : {}),
+                  ...(publishedRetryRanges(currentSegment).length > 0
+                    ? { acpFileRanges: publishedRetryRanges(currentSegment) }
+                    : {}),
                 },
                 cost: Money.USD.zero,
                 tokens,
@@ -3128,7 +3155,9 @@ export const make = Effect.gen(function* () {
               native: {
                 acpBackend: input.backend.id,
                 ...(fileBoundary ? { acpFileBoundary: fileBoundary } : {}),
-                ...(publishedRetryRanges().length > 0 ? { acpFileRanges: publishedRetryRanges() } : {}),
+                ...(publishedRetryRanges(currentSegment).length > 0
+                  ? { acpFileRanges: publishedRetryRanges(currentSegment) }
+                  : {}),
                 acp:
                   canCheckpoint && recorded?.type === "assistant" && checkpointPrefix !== undefined
                     ? {

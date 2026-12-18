@@ -2403,5 +2403,36 @@ describe("ACP output translation", () => {
     turn.appendText("Visible fallback notice.")
     expect(turn.wroteText()).toBe(true)
     expect(events.some((event) => event.type === "text-delta" && event.text === "Visible fallback notice.")).toBe(true)
+
+    // When the peer settles a tool before the pending permission reply returns, do not record an orphaned denial.
+    const lateReply = Promise.withResolvers<{ allowed: false; denial: { kind: "declined" } }>()
+    const lateTurn = output(
+      antigravityTools,
+      () => {},
+      () => lateReply.promise,
+      () => {},
+      new AbortController().signal,
+    )
+    const pendingPermission = lateTurn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "settled-early",
+        name: "run_command",
+        kind: "execute",
+        title: "run_command",
+        status: "pending",
+        rawInput: { CommandLine: "echo late" },
+      },
+      options,
+    })
+    lateTurn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "settled-early",
+      status: "failed",
+      content: [{ type: "content", content: { type: "text", text: "timed out" } }],
+    })
+    lateReply.resolve({ allowed: false, denial: { kind: "declined" } })
+    expect(await pendingPermission).toEqual({ outcome: { outcome: "cancelled" } })
+    expect(lateTurn.permissionDenials()).toEqual([])
   })
 })

@@ -94,3 +94,96 @@ test("a home startup prompt is submitted once and not refilled by a later home v
   await setup.waitForFrame(() => run.prompts.length === 2)
   expect(run.prompts.map((item) => item.text)).toEqual(["HOME_ONCE", "NEXT_PROMPT"])
 })
+
+test("cold-start --prompt waits for config before skipping configured ACP, while explicit --model does not wait", async () => {
+  const launchWithSlowConfig = async (args: TuiInput["args"]) => {
+    takeDraft(undefined)
+    const configGate = Promise.withResolvers<void>()
+    const sessions: SessionInput[] = []
+    const prompts: { sessionID: string; text: string; model?: { providerID: string; id: string } }[] = []
+    const modelsBySession = new Map<string, { providerID: string; id: string }>()
+    const setup = await createAppFixture({
+      args,
+      config: { animations: false },
+      fetch: async (url, request) => {
+        if (url.pathname === "/api/config") {
+          await configGate.promise
+          return json([
+            {
+              type: "document",
+              info: {
+                animations: false,
+                providers: { "custom-acp": { acp: { command: ["custom-acp"] } } },
+              },
+            },
+          ])
+        }
+        if (url.pathname === "/api/agent")
+          return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+        if (url.pathname === "/api/provider")
+          return json({
+            location,
+            data: [
+              { id: "custom-acp", name: "Custom ACP", package: "" },
+              { id: "demo", name: "Demo", package: "@ai-sdk/test" },
+            ],
+          })
+        if (url.pathname === "/api/model")
+          return json({
+            location,
+            data: [
+              { id: "acp-model", providerID: "custom-acp", name: "ACP Model", variants: [] },
+              { id: "model", providerID: "demo", name: "Demo Model", variants: [] },
+            ],
+          })
+        if (url.pathname === "/api/session" && request.method === "POST") {
+          const record: SessionInput & { model?: { providerID: string; id: string } } = await request.json()
+          sessions.push(record)
+          if (record.id && record.model) modelsBySession.set(record.id, record.model)
+          return json({ data: sessionInfo(record) })
+        }
+        if (/^\/api\/session\/[^/]+\/model$/.test(url.pathname)) {
+          const body: { model?: { providerID: string; id: string } } = await request.json()
+          const id = url.pathname.split("/")[3] ?? ""
+          if (body.model) modelsBySession.set(id, body.model)
+          return new Response(null, { status: 204 })
+        }
+        if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
+          const body: { text: string } = await request.json()
+          const sessionID = url.pathname.split("/")[3] ?? ""
+          prompts.push({ sessionID, text: body.text, model: modelsBySession.get(sessionID) })
+          return json({ data: {} })
+        }
+        if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
+          return json({ data: [], cursor: {} })
+        if (/^\/api\/session\/[^/]+\/agent$/.test(url.pathname)) return new Response(null, { status: 204 })
+        if (/^\/api\/session\/[^/]+$/.test(url.pathname)) {
+          const record = sessions.find((item) => item.id === url.pathname.split("/")[3])
+          if (!record) return json({ message: "not found" }, { status: 404 })
+          return json({ data: sessionInfo(record) })
+        }
+        return undefined
+      },
+    })
+    return { setup, prompts, configGate }
+  }
+
+  // Cold-start fallback without explicit/recent preference waits for config and skips custom-acp.
+  const cold = await launchWithSlowConfig({ prompt: "COLD_START" })
+  await using coldSetup = cold.setup
+  await coldSetup.waitForFrame((frame) => frame.includes("COLD_START"), { maxPasses: 60 })
+  expect(cold.prompts).toHaveLength(0)
+
+  cold.configGate.resolve()
+  await coldSetup.waitForFrame(() => cold.prompts.length === 1, { maxPasses: 120 })
+  expect(cold.prompts[0]?.text).toBe("COLD_START")
+  expect(cold.prompts[0]?.model).toEqual({ providerID: "demo", id: "model" })
+
+  // Explicit --model does not wait for config to arrive.
+  const explicit = await launchWithSlowConfig({ prompt: "EXPLICIT_ACP", model: "custom-acp/acp-model" })
+  await using explicitSetup = explicit.setup
+  await explicitSetup.waitForFrame(() => explicit.prompts.length === 1, { maxPasses: 120 })
+  expect(explicit.prompts[0]?.text).toBe("EXPLICIT_ACP")
+  expect(explicit.prompts[0]?.model).toEqual({ providerID: "custom-acp", id: "acp-model" })
+  explicit.configGate.resolve()
+})
