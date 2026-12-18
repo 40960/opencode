@@ -27,12 +27,12 @@ export function profilesRoot(dataDir = Global.Path.data) {
   return path.join(dataDir, "antigravity-profiles")
 }
 
-export function resolveHome(raw: unknown): string | undefined {
+export function resolveHome(raw: unknown, base: NodeJS.ProcessEnv = process.env): string | undefined {
   if (typeof raw !== "string") return undefined
   const trimmed = raw.trim()
   if (!trimmed) return undefined
-  if (trimmed === "~") return os.homedir()
-  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return path.join(os.homedir(), trimmed.slice(2))
+  if (trimmed === "~") return defaultHome(base)
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) return path.join(defaultHome(base), trimmed.slice(2))
   return path.resolve(trimmed)
 }
 
@@ -56,7 +56,7 @@ function canonicalDir(dir: string): string {
 
 export function isDefaultHome(home: string | undefined, base: NodeJS.ProcessEnv = process.env): boolean {
   if (!home || home.trim() === "~") return true
-  const resolved = resolveHome(home)
+  const resolved = resolveHome(home, base)
   if (!resolved) return true
   const target = canonicalDir(resolved)
   const current = canonicalDir(defaultHome(base))
@@ -68,7 +68,7 @@ export function profileEnv(
   home: string | undefined,
   base: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv | undefined {
-  const resolved = resolveHome(home)
+  const resolved = resolveHome(home, base)
   if (!resolved || isDefaultHome(resolved, base)) return undefined
   return {
     ...base,
@@ -199,7 +199,7 @@ function shellQuote(value: string) {
 }
 
 export function loginCommand(home: string | undefined, base: NodeJS.ProcessEnv = process.env) {
-  const resolved = resolveHome(home)
+  const resolved = resolveHome(home, base)
   if (!resolved || isDefaultHome(resolved, base)) return "agy login"
   if (process.platform === "win32")
     return `set "USERPROFILE=${resolved}" && set "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true" && agy login`
