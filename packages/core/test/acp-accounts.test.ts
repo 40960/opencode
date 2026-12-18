@@ -239,6 +239,45 @@ describe("Antigravity profile helpers", () => {
     expect(status.signedIn).toBe(false)
     expect(status.message).toContain("not a regular file")
 
+    // Legacy unified marker + missing unified token + leftover plain token must fail closed (never select plain account),
+    // while re-login with forced marker + unified token recovers cleanly.
+    await using ambiguous = await tmpdir()
+    const ambGemini = path.join(ambiguous.path, ".gemini")
+    const ambApp = path.join(ambGemini, "antigravity-cli")
+    await fs.mkdir(ambApp, { recursive: true })
+    await fs.writeFile(path.join(ambGemini, "antigravity-unified-session"), "")
+    await fs.writeFile(path.join(ambApp, "antigravity-oauth-token"), "stale-plain-token")
+    const ambEnv = profileEnv(ambiguous.path)
+    const ambNeverRun = [path.join(ambiguous.path, "nonexistent-agy")] as const
+
+    await expect(ensureForcedFileStorageMarkerForEnv(ambEnv)).rejects.toThrow("conflicting storage markers")
+    await expect(
+      connectAntigravity(
+        ambNeverRun,
+        ambiguous.path,
+        {
+          requestPermission: async () => ({ outcome: { outcome: "cancelled" as const } }),
+          sessionUpdate: async () => {},
+        },
+        controller.signal,
+        undefined,
+        undefined,
+        ambEnv,
+      ),
+    ).rejects.toThrow("conflicting storage markers")
+    await expect(
+      listAntigravitySessions(ambNeverRun, ambiguous.path, controller.signal, { env: ambEnv }),
+    ).rejects.toThrow("conflicting storage markers")
+    const ambStatus = await checkAuthStatus(ambNeverRun, ambEnv, controller.signal)
+    expect(ambStatus.signedIn).toBe(false)
+    expect(ambStatus.message).toContain("conflicting storage markers")
+    expect(await Bun.file(path.join(ambApp, "antigravity-oauth-token-unified-session")).exists()).toBe(false)
+
+    // Re-login under forced file storage writes the forced marker + unified token and unblocks the profile.
+    await fs.writeFile(path.join(ambApp, "antigravity-oauth-token-unified-session"), "")
+    await fs.writeFile(path.join(ambApp, "antigravity-oauth-token-unified"), "fresh-unified-token")
+    await ensureForcedFileStorageMarkerForEnv(ambEnv)
+
     // Read-only application directory with dual tokens must fail closed instead of falling back to plain token.
     if (process.platform !== "win32" && process.getuid?.() !== 0) {
       await using readonly = await tmpdir()

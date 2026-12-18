@@ -366,6 +366,39 @@ test("dual-token migration failure in text profile throws ProfileError (503) and
   expect(launched).toBe(false)
   expect(error).toBeInstanceOf(ProfileError)
 
+  // Legacy unified marker + missing unified token + leftover plain token must fail closed with ProfileError
+  // instead of selecting the plain token, while a normal plain-token profile without the legacy marker still works.
+  await using ambiguous = await tmpdir()
+  const ambSource = path.join(ambiguous.path, ".gemini")
+  const ambApp = path.join(ambSource, "antigravity-cli")
+  await fs.mkdir(ambApp, { recursive: true })
+  await fs.writeFile(path.join(ambSource, "antigravity-unified-session"), "")
+  await fs.writeFile(path.join(ambApp, "antigravity-oauth-token"), "stale-plain")
+  let ambLaunched = false
+  const ambError = await withTextProfile(
+    ["mock-agy", "acp"],
+    { key: "ambiguous-plain", env: profileEnv(ambiguous.path, { PATH: "/test" }) },
+    unexpectedCleanupFailure,
+    async () => {
+      ambLaunched = true
+      return "wrong-account"
+    },
+  ).catch((cause: unknown) => cause)
+  expect(ambLaunched).toBe(false)
+  expect(ambError).toBeInstanceOf(ProfileError)
+
+  await fs.unlink(path.join(ambSource, "antigravity-unified-session"))
+  const plainResult = await withTextProfile(
+    ["mock-agy", "acp"],
+    { key: "normal-plain", env: profileEnv(ambiguous.path, { PATH: "/test" }) },
+    unexpectedCleanupFailure,
+    async (profile) => {
+      expect(profile.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+      return "plain-ok"
+    },
+  )
+  expect(plainResult).toBe("plain-ok")
+
   // Also verify read-only directory failure with dual tokens maps to ProfileError without launching.
   if (process.platform !== "win32" && process.getuid?.() !== 0) {
     await using readonly = await tmpdir()

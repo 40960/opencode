@@ -16,6 +16,7 @@ export const METHOD_ID = IntegrationMethodID.make("antigravity-profile")
 const NORMAL_UNIFIED_MARKER = "antigravity-unified-session"
 const FORCED_UNIFIED_MARKER = "antigravity-oauth-token-unified-session"
 const UNIFIED_TOKEN_FILE = "antigravity-oauth-token-unified"
+const PLAIN_TOKEN_FILE = "antigravity-oauth-token"
 
 const AUTH_STATUS_TIMEOUT_MS = 10_000
 const LOGIN_START_TIMEOUT_MS = 15_000
@@ -140,7 +141,12 @@ export async function ensureForcedFileStorageMarker(home: string | undefined): P
   const forcedMarker = path.join(app, FORCED_UNIFIED_MARKER)
   if ((await inspectFile(forcedMarker)) === "file") return
   if ((await inspectFile(path.join(gemini, NORMAL_UNIFIED_MARKER))) === "missing") return
-  if ((await inspectFile(path.join(app, UNIFIED_TOKEN_FILE))) === "missing") return
+  if ((await inspectFile(path.join(app, UNIFIED_TOKEN_FILE))) === "missing") {
+    if ((await inspectFile(path.join(app, PLAIN_TOKEN_FILE))) === "file") {
+      throw new Error("Cannot safely select Antigravity login with conflicting storage markers")
+    }
+    return
+  }
   await fs
     .writeFile(forcedMarker, "", { flag: "wx", mode: 0o600 })
     .catch(async (error: NodeJS.ErrnoException) => {

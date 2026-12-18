@@ -581,9 +581,11 @@ only when `.gemini` and `.gemini/antigravity-cli` are real directories and both
 Explicit paths that resolve to the default `HOME` (`~`, its absolute path, or a
 realpath alias) keep the default login without forcing file storage or mutating
 the default `HOME`. Migration fails closed before launching `agy` on invalid or
-symlinked markers, permission errors, or read-only directories (and maps to
-`ProfileError` / HTTP 503 on the text generation path) so a dual-token profile
-cannot silently fall back to the plain token.
+symlinked markers, permission errors, read-only directories, or a legacy unified
+marker with a missing unified token and leftover plain token (mapping to
+`ProfileError` / HTTP 503 on the text generation path) so a profile cannot
+silently fall back to the plain token; normal plain-token profiles without the
+legacy unified marker and re-login recovery remain supported.
 Only the normal marker is reproduced in
 the temporary root. The forced marker stays in the shared directory. Explicit
 profiles use forced file storage when its selector agrees with the source.
