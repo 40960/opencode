@@ -90,6 +90,11 @@ export interface Interface {
   /** Recognizes an ACP route without requiring a registered, enabled, or runnable backend. */
   readonly owns: (providerID: Provider.ID, modelPackage?: string) => Effect.Effect<boolean>
   readonly account: (backend: Descriptor, purpose?: "text" | "dispatch") => Effect.Effect<Account | undefined>
+  /** Serializes a dispatch that depends on the selected account with persisted credential switches. */
+  readonly withAccountLock: <A, E, R>(
+    providerID: Provider.ID,
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>
 }
 
 function configuredProfileKey(providerID: Provider.ID, acp: ConfigProvider.Acp): string {
@@ -294,6 +299,10 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
           get(providerID, flags, modelPackage).pipe(Effect.map((backend) => backend !== undefined)),
         owns,
         account,
+        withAccountLock: <A, E, R>(providerID: Provider.ID, effect: Effect.Effect<A, E, R>) =>
+          Option.isSome(credentials) && credentials.value.lockSwitch
+            ? credentials.value.lockSwitch(Integration.ID.make(providerID), effect)
+            : effect,
       })
     }),
   )

@@ -110,10 +110,21 @@ export const mappingKey = (sessionID: string, backend: string) =>
 // Uses the same prefix so deleting a session removes any pending ACP recovery marker automatically.
 export const pendingKey = (sessionID: string) => `${mappingPrefix(sessionID)}$pending`
 
-export const RetryBoundary = Schema.Struct({
-  assistantMessageID: SessionMessage.ID,
+export const AcpFileRange = Schema.Struct({
+  start: Schema.optionalKey(Snapshot.ID),
   snapshot: Schema.optionalKey(Snapshot.ID),
   files: Schema.optionalKey(Schema.Array(RelativePath)),
+})
+export type AcpFileRange = typeof AcpFileRange.Type
+export const AcpFileRanges = Schema.Array(AcpFileRange)
+export type AcpFileRanges = typeof AcpFileRanges.Type
+
+export const RetryBoundary = Schema.Struct({
+  assistantMessageID: SessionMessage.ID,
+  start: Schema.optionalKey(Snapshot.ID),
+  snapshot: Schema.optionalKey(Snapshot.ID),
+  files: Schema.optionalKey(Schema.Array(RelativePath)),
+  ranges: Schema.optionalKey(AcpFileRanges),
 })
 export type RetryBoundary = typeof RetryBoundary.Type
 export const retryBoundaryKey = (sessionID: string) => `${mappingPrefix(sessionID)}$retry-boundary`

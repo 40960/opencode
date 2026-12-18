@@ -12,7 +12,7 @@ import { MessageNotFoundError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { SessionSchema } from "./schema.js"
 import { SessionHistory } from "./history.js"
-import { backendOf } from "./acp/mapping.js"
+import { AcpFileRanges, backendOf } from "./acp/mapping.js"
 import { SessionMessageTable } from "./sql.js"
 
 interface BoundaryInput {
@@ -135,9 +135,15 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
         }
       }
     }
-    if (!message.snapshot?.start) continue
-    if (message.snapshot.files !== undefined) {
-      for (const file of message.snapshot.files) if (!files.has(file)) files.set(file, message.snapshot.start)
+    const decodedRanges = [message.native?.acpFileRanges, message.metadata?.acpFileRanges]
+      .map((raw) => Schema.decodeUnknownOption(AcpFileRanges)(raw))
+      .find((value) => value._tag === "Some")
+    if (!message.snapshot?.start) {
+      if (input.restoreFiles && decodedRanges?._tag === "Some" && decodedRanges.value.length > 0)
+        return yield* new Snapshot.Error({
+          operation: "restore",
+          message: "Cannot restore files across an incomplete retried ACP turn; pass files: false",
+        })
       continue
     }
     if (!input.restoreFiles) continue
@@ -146,21 +152,59 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       backendOf(message) !== undefined ||
       message.native?.acpFileBoundary !== undefined ||
       message.metadata?.acpFileBoundary !== undefined
-    if (!isAcpAssistant) continue
-    // If both endpoints of THIS step are durably known, diff strictly within [start, end]
-    // (equal endpoints mean zero edits). Never infer ownership from a later turn or the live
-    // working tree, which could include unrelated manual edits; decline before touching disk.
-    if (message.snapshot.end !== undefined) {
-      if (message.snapshot.end === message.snapshot.start) continue
-      const bounded = yield* snapshot.files({ from: message.snapshot.start, to: message.snapshot.end })
-      for (const file of bounded) if (!files.has(file)) files.set(file, message.snapshot.start)
+    if (!isAcpAssistant) {
+      if (message.snapshot.files !== undefined)
+        for (const file of message.snapshot.files) if (!files.has(file)) files.set(file, message.snapshot.start)
       continue
     }
-    return yield* new Snapshot.Error({
-      operation: "restore",
-      message:
-        "Cannot restore files across an interrupted or incomplete turn whose file boundary was not recorded; pass files: false",
-    })
+    const ranges = [
+      ...(decodedRanges?._tag === "Some" ? decodedRanges.value : []),
+      { start: message.snapshot.start, snapshot: message.snapshot.end, files: message.snapshot.files },
+    ]
+    for (const range of ranges) {
+      if (range.files !== undefined && range.snapshot === undefined) {
+        if (range.start === undefined) {
+          return yield* new Snapshot.Error({
+            operation: "restore",
+            message:
+              "Cannot restore files across an interrupted or incomplete turn whose file boundary was not recorded; pass files: false",
+          })
+        }
+        for (const file of range.files) if (!files.has(file)) files.set(file, range.start)
+        continue
+      }
+      // Every attempt owns only its own [dispatch start, terminal end] tree. A retry's fresh dispatch
+      // start keeps manual edits made during backoff outside both attempts' owned paths.
+      if (range.start === undefined || range.snapshot === undefined) {
+        return yield* new Snapshot.Error({
+          operation: "restore",
+          message:
+            "Cannot restore files across an interrupted or incomplete turn whose file boundary was not recorded; pass files: false",
+        })
+      }
+      if (range.snapshot === range.start) continue
+      const bounded = yield* snapshot.files({ from: range.start, to: range.snapshot })
+      for (const file of bounded) if (!files.has(file)) files.set(file, range.start)
+    }
+    const ownedRanges = ranges.filter(
+      (range): range is { readonly start: Snapshot.ID; readonly snapshot: Snapshot.ID } =>
+        range.start !== undefined && range.snapshot !== undefined,
+    )
+    for (let index = 1; index < ownedRanges.length; index++) {
+      const previous = ownedRanges[index - 1]!
+      const next = ownedRanges[index]!
+      if (previous.snapshot === next.start) continue
+      // Changes between attempts belong to the user during backoff/setup. If one touches a path
+      // either attempt owns, restoring that path would overwrite the user's edit: decline first.
+      const intervening = yield* snapshot.files({ from: previous.snapshot, to: next.start })
+      if (intervening.some((file) => files.has(file))) {
+        return yield* new Snapshot.Error({
+          operation: "restore",
+          message:
+            "Cannot restore files because a retried ACP attempt overlaps manual edits made between attempts; pass files: false",
+        })
+      }
+    }
   }
   if (input.restoreFiles) {
     if (overlappingRunStarts.size > 0) {

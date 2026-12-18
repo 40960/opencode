@@ -2,7 +2,7 @@ import { describe, expect } from "bun:test"
 import fs from "node:fs/promises"
 import path from "path"
 import { eq } from "drizzle-orm"
-import { Context, Deferred, Effect, Exit, Layer, Scope, Stream } from "effect"
+import { Context, Deferred, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
@@ -13,6 +13,7 @@ import { CredentialTable } from "@opencode/core/credential/sql"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
+import { EffectFlock } from "@opencode/util/effect-flock"
 import { Environment } from "@opencode/core/environment/index"
 import { Flag } from "@opencode/core/flag"
 import { Watcher } from "@opencode/core/filesystem/watcher"
@@ -34,6 +35,7 @@ import { unmappedTools } from "@opencode/core/session/acp/tool"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { Snapshot } from "@opencode/core/snapshot"
 import { Shell } from "@opencode/core/shell"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
@@ -238,9 +240,12 @@ describe("ACP provider retry", () => {
       const { project, server } = yield* makeWorld
       yield* Effect.promise(() => initRepo(project))
       const notePath = path.join(project, "note.txt")
+      const firstPath = path.join(project, "first.txt")
+      const manualPath = path.join(project, "manual.txt")
       yield* Effect.promise(() => fs.writeFile(notePath, "before\n"))
+      yield* Effect.promise(() => fs.writeFile(firstPath, "first-before\n"))
       yield* Effect.promise(async () => {
-        const proc = Bun.spawn(["git", "add", "note.txt"], { cwd: project })
+        const proc = Bun.spawn(["git", "add", "note.txt", "first.txt"], { cwd: project })
         await proc.exited
         const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
         await commit.exited
@@ -268,6 +273,7 @@ describe("ACP provider retry", () => {
             prompt: async (_blocks, written) => {
               written?.()
               if (account === "a") {
+                await fs.writeFile(firstPath, "first-after\n")
                 client.sessionUpdate({
                   sessionId,
                   update: {
@@ -306,24 +312,34 @@ describe("ACP provider retry", () => {
       const services = Context.get(one, LocationServiceMap.Service).get(session.location)
       yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
       yield* registerAcpModel(services, scope)
+      const retryScheduled = yield* Deferred.make<void>()
+      yield* Context.get(one, Bus.Service).subscribe(SessionEvent.RetryScheduled).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.take(1),
+        Stream.runForEach(() => Deferred.succeed(retryScheduled, undefined)),
+        Effect.forkScoped({ startImmediately: true }),
+      )
       yield* Effect.gen(function* () {
         const hooks = yield* PluginHooks.Service
         yield* hooks.register("session", "retry", (event) =>
           Effect.sync(() => {
             if (event.decision.retry) return
             active = "b"
-            event.decision = { retry: true, delay: 0 }
+            event.decision = { retry: true, delay: 100 }
           }),
         )
       }).pipe(Effect.provide(services))
 
       const prompt = yield* sessions.prompt({ sessionID: session.id, text: "update note" })
+      yield* Deferred.await(retryScheduled)
+      yield* Effect.promise(() => fs.writeFile(manualPath, "manual edit during backoff\n"))
       yield* sessions.wait(session.id)
 
       const messages = yield* sessions.context(session.id)
       const assistants = messages.filter((message) => message.type === "assistant")
       expect(assistants).toHaveLength(1)
       expect(yield* Effect.promise(() => fs.readFile(notePath, "utf8"))).toBe("after\n")
+      expect(yield* Effect.promise(() => fs.readFile(firstPath, "utf8"))).toBe("first-after\n")
 
       const reverted = yield* sessions.revert.stage({
         sessionID: session.id,
@@ -332,8 +348,125 @@ describe("ACP provider retry", () => {
       })
       expect(reverted.messageID).toBe(prompt.id)
       expect(yield* Effect.promise(() => fs.readFile(notePath, "utf8"))).toBe("before\n")
+      expect(yield* Effect.promise(() => fs.readFile(firstPath, "utf8"))).toBe("first-before\n")
+      expect(yield* Effect.promise(() => fs.readFile(manualPath, "utf8"))).toBe("manual edit during backoff\n")
     }),
   )
+
+
+  for (const conflict of [false, true])
+    it.live(
+      conflict
+        ? "refuses same-path retry revert when the path was manually edited between attempts"
+        : "reverts the same path across non-overlapping retry attempts",
+      () =>
+        Effect.gen(function* () {
+          const { project, server } = yield* makeWorld
+          yield* Effect.promise(() => initRepo(project))
+          const sharedPath = path.join(project, "shared.txt")
+          const retryPath = path.join(project, "retry.txt")
+          yield* Effect.promise(() => fs.writeFile(sharedPath, "before\n"))
+          yield* Effect.promise(async () => {
+            const proc = Bun.spawn(["git", "add", "shared.txt"], { cwd: project })
+            await proc.exited
+            const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+            await commit.exited
+          })
+          let active = "a"
+          const backend: AcpBackend.Descriptor = {
+            id: PROVIDER_ID,
+            name: "Test ACP",
+            providerID: PROVIDER_ID,
+            command: ["test-acp"],
+            loadTools: async () => unmappedTools,
+            resolve: () => ({}),
+            resolveAccount: () => ({ key: active, env: { TEST_ACP_ACCOUNT: active } }),
+            noticePrefix: "⚠",
+            detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+            connect: async (_command, _cwd, client) => {
+              const sessionId = `retry-range-${active}`
+              return {
+                sessionId,
+                image: false,
+                mcpServers: [],
+                closed: new Promise<void>(() => {}),
+                prompt: async (_blocks, written) => {
+                  written?.()
+                  if (active === "a") {
+                    await fs.writeFile(sharedPath, "attempt-one\n")
+                    await client.sessionUpdate({
+                      sessionId,
+                      update: {
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "⚠ quota reached" },
+                      },
+                    })
+                    return { stopReason: "end_turn" as const }
+                  }
+                  if (conflict) await fs.writeFile(retryPath, "attempt-two\n")
+                  else await fs.writeFile(sharedPath, "attempt-two\n")
+                  await client.sessionUpdate({
+                    sessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "finished retry" },
+                    },
+                  })
+                  return { stopReason: "end_turn" as const }
+                },
+                cancel: async () => {},
+                close: async () => {},
+              }
+            },
+          }
+          const scope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+          const one = yield* server(scope, backend)
+          const sessions = Context.get(one, Session.Service)
+          const session = yield* sessions.create({
+            location: { directory: AbsolutePath.make(project) },
+            title: "Retry file range ownership",
+            agent: Agent.ID.make("build"),
+            model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+          })
+          const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+          yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+          yield* registerAcpModel(services, scope)
+          const retryScheduled = yield* Deferred.make<void>()
+          yield* Context.get(one, Bus.Service).subscribe(SessionEvent.RetryScheduled).pipe(
+            Stream.filter((event) => event.data.sessionID === session.id),
+            Stream.take(1),
+            Stream.runForEach(() => Deferred.succeed(retryScheduled, undefined)),
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          yield* PluginHooks.Service.use((hooks) =>
+            hooks.register("session", "retry", (event) =>
+              Effect.sync(() => {
+                if (event.decision.retry) return
+                active = "b"
+                event.decision = { retry: true, delay: 100 }
+              }),
+            ),
+          ).pipe(Effect.provide(services))
+          const prompt = yield* sessions.prompt({ sessionID: session.id, text: "edit across retry" })
+          yield* Deferred.await(retryScheduled)
+          if (conflict) yield* Effect.promise(() => fs.writeFile(sharedPath, "manual-backoff\n"))
+          yield* sessions.wait(session.id)
+
+          if (conflict) {
+            const failure = yield* Effect.flip(
+              sessions.revert.stage({ sessionID: session.id, messageID: prompt.id, files: true }),
+            )
+            expect(failure).toBeInstanceOf(Snapshot.Error)
+            expect(yield* Effect.promise(() => fs.readFile(sharedPath, "utf8"))).toBe("manual-backoff\n")
+            expect(yield* Effect.promise(() => fs.readFile(retryPath, "utf8"))).toBe("attempt-two\n")
+            return
+          }
+          const reverted = yield* sessions.revert.stage({ sessionID: session.id, messageID: prompt.id, files: true })
+          expect(reverted.messageID).toBe(prompt.id)
+          expect(yield* Effect.promise(() => fs.readFile(sharedPath, "utf8"))).toBe("before\n")
+        }),
+    )
 
   for (const restart of [false, true])
     it.live(
@@ -884,4 +1017,137 @@ describe("ACP provider retry", () => {
           expect(promptAccounts).toEqual([oldID, newID])
         }),
     )
+
+  it.live("serializes a queued steer write with a persisted account switch from another Credential instance", () =>
+    Effect.gen(function* () {
+      const { project, server, db } = yield* makeWorld
+      const global = yield* Global.Service
+      const integrationID = Integration.ID.make(PROVIDER_ID)
+      const oldID = Credential.ID.make("cred_write_old")
+      const newID = Credential.ID.make("cred_write_new")
+      const key = Credential.Key.make({ type: "key", key: "shared-test" })
+      const promptStarted = yield* Deferred.make<void>()
+      const steerQueued = yield* Deferred.make<void>()
+      const allowSteerWrite = yield* Deferred.make<void>()
+      const releaseTurn = yield* Deferred.make<void>()
+      const activationStarted = yield* Deferred.make<void>()
+      const promptAccounts: string[] = []
+      const steerAccounts: string[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: (credential) =>
+          credential ? { key: credential.id, env: { TEST_ACP_ACCOUNT: credential.id } } : undefined,
+        connect: async (_command, _cwd, client, signal, _resume, _mcp, env) => {
+          const account = env?.TEST_ACP_ACCOUNT ?? "default"
+          const sessionId = `write-${account}`
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              promptAccounts.push(account)
+              if (account === oldID) {
+                Effect.runSync(Deferred.succeed(promptStarted, undefined))
+                await Effect.runPromise(Deferred.await(releaseTurn), { signal })
+              }
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Finished" },
+                },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            steer: async (_blocks, written) => {
+              steerAccounts.push(account)
+              Effect.runSync(Deferred.succeed(steerQueued, undefined))
+              await Effect.runPromise(Deferred.await(allowSteerWrite), { signal })
+              written?.()
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const shared = { db, path: path.join(project, "shared-lock-boundary.db") }
+      const one = yield* server(scope, backend, { steerFlag: true, database: shared })
+      const bus = Context.get(one, Bus.Service)
+      // A second process with its own event bus and lock service, sharing persisted rows and the lock directory.
+      const flockLayer = LayerNode.compile(EffectFlock.node, {
+        replacements: [Global.node.replace(Layer.succeed(Global.Service, global))],
+      })
+      const otherProcess = yield* Layer.buildWithScope(
+        Credential.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(Database.Service, shared),
+              Layer.succeed(
+                Bus.Service,
+                Bus.Service.of({ publish: () => Effect.void } as never),
+              ),
+              flockLayer,
+            ),
+          ),
+        ),
+        scope,
+      )
+      const credentials = Context.get(one, Credential.Service)
+      const credentialsOther = Context.get(otherProcess, Credential.Service)
+      yield* credentials.create({ id: oldID, integrationID, value: key })
+      yield* credentials.create({ id: newID, integrationID, value: key, activate: false })
+      const readActive = db
+        .select({ active: CredentialTable.active, id: CredentialTable.id })
+        .from(CredentialTable)
+        .where(eq(CredentialTable.integration_id, integrationID))
+        .all()
+        .pipe(
+          Effect.orDie,
+          Effect.map((rows) => rows.filter((row) => row.active).map((row) => row.id)),
+        )
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Write queue account serialization",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      expect(bus).toBeDefined()
+
+      yield* sessions.prompt({ sessionID: session.id, text: "Start on old account" })
+      yield* Deferred.await(promptStarted)
+      yield* sessions.prompt({ sessionID: session.id, text: "Steer frame waits in the write queue", delivery: "steer" })
+      yield* Deferred.await(steerQueued).pipe(Effect.timeout("5 seconds"))
+
+      const switching = yield* Effect.forkChild(
+        Deferred.succeed(activationStarted, undefined).pipe(Effect.andThen(credentialsOther.activate(newID))),
+      )
+      yield* Deferred.await(activationStarted)
+      // The second Credential's persisted switch waits for the queued write to complete.
+      yield* Effect.sleep("50 millis")
+      expect(yield* readActive).toEqual([oldID])
+
+      yield* Deferred.succeed(allowSteerWrite, undefined)
+      yield* Fiber.join(switching)
+      expect(yield* readActive).toEqual([newID])
+      expect(steerAccounts).toEqual([oldID])
+      yield* Deferred.succeed(releaseTurn, undefined)
+      yield* sessions.wait(session.id)
+      expect(promptAccounts).toEqual([oldID])
+    }),
+  )
 })

@@ -176,9 +176,21 @@ export function createComposerModelSelection(input: {
   const fallback = () => {
     const location = { directory: sdk().directory }
 
-    const acp = data.location.provider
-      .list(location)
-      ?.some((provider) => provider.id === "antigravity" && provider.package === "")
+    const configuredAcp = new Set(
+      (data.location.config.list(location) ?? []).flatMap((entry) =>
+        entry.type === "document"
+          ? Object.entries(entry.info.providers ?? {}).flatMap(([id, item]) => (item.acp ? [id] : []))
+          : [],
+      ),
+    )
+
+    const acpProviders = new Set(
+      (data.location.provider.list(location) ?? []).flatMap((provider) =>
+        provider.package === "" && (provider.id === "antigravity" || configuredAcp.has(provider.id))
+          ? [provider.id]
+          : [],
+      ),
+    )
 
     const catalog = data.location.model.list(location)
 
@@ -186,8 +198,7 @@ export function createComposerModelSelection(input: {
       // Model packages inherit the provider route; an omitted package is not a native override.
       const modelID = Object.values(provider.models).find(
         (model) =>
-          !acp ||
-          provider.id !== "antigravity" ||
+          !acpProviders.has(provider.id) ||
           !!catalog?.find((item) => item.providerID === provider.id && item.id === model.id)?.package,
       )?.id
 

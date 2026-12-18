@@ -186,11 +186,23 @@ const layer = Layer.effect(
       bus.publish(
         SessionEvent.Step.Failed,
         {
-          ...boundary,
+          ...(boundary
+            ? {
+                assistantMessageID: boundary.assistantMessageID,
+                ...(boundary.snapshot === undefined ? {} : { snapshot: boundary.snapshot }),
+                ...(boundary.files === undefined ? {} : { files: boundary.files }),
+              }
+            : { assistantMessageID }),
           sessionID,
-          assistantMessageID,
           error: { type: "aborted", message: "Step interrupted" },
-          ...(backend === undefined ? {} : { native: { acpBackend: backend } }),
+          ...(backend === undefined && !(boundary?.ranges?.length)
+            ? {}
+            : {
+                native: {
+                  ...(backend === undefined ? {} : { acpBackend: backend }),
+                  ...(boundary?.ranges?.length ? { acpFileRanges: boundary.ranges } : {}),
+                },
+              }),
         },
         boundary ? { commit: () => kv.remove(retryBoundaryKey(sessionID)) } : undefined,
       )
@@ -988,6 +1000,8 @@ const layer = Layer.effect(
                         steerUsageAllowed,
                         steerConfigAllowed,
                         commitSteerDispatch,
+                        withAccountLock: <A, E>(effect: Effect.Effect<A, E>) =>
+                          backends.withAccountLock(backend.providerID, effect),
                         carriedUnsent: Boolean(carriedBatchIDs),
                         ...batch,
                         unavailable: target.unavailable,

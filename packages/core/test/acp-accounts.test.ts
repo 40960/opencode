@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Model } from "@opencode/schema/model"
-import { Provider } from "@opencode/schema/provider"
+import { Provider } from "../src/provider.js"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { DateTime, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
 import fs from "node:fs/promises"
@@ -40,6 +40,7 @@ import { checkpoint, fingerprint } from "../src/session/acp/history.js"
 import { Mapping, mappingKey } from "../src/session/acp/mapping.js"
 import { Session } from "../src/session.js"
 import { SessionAcpTurn } from "../src/session/acp/turn.js"
+import { SessionAcpExternal } from "../src/session/acp/external.js"
 import { SessionMessage } from "../src/session/message.js"
 import { SessionStore } from "../src/session/store.js"
 import { Snapshot } from "../src/snapshot.js"
@@ -622,6 +623,96 @@ describe("AcpBackend account resolution and manual switching", () => {
       yield* integrations.connection.activate(firstCred.id)
       expect(yield* backends.account(antigravityBackend)).toEqual({ key: firstCred.id })
 
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.live("rejects an external profile removed or replaced by a file before binding an external session", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const profile = path.join(dir, "existing-external-profile")
+      yield* Effect.promise(() => fs.mkdir(profile))
+      const integrations = yield* Integration.Service
+      const backends = yield* AcpBackend.Service
+      const sessions = yield* SessionStore.Service
+      const scope = yield* Scope.fork(yield* Scope.Scope)
+      const antigravity = Integration.ID.make(Provider.ID.antigravity)
+      yield* integrations
+        .transform((editor) => {
+          editor.update(antigravity, (integration) => {
+            integration.name = "Google Antigravity"
+          })
+          editor.method.update({
+            integrationID: antigravity,
+            method: {
+              id: METHOD_ID,
+              type: "external",
+              label: "Existing profile",
+              form: [{ key: "home", type: "string", title: "Profile home directory", required: false }],
+            },
+          })
+        })
+        .pipe(Scope.provide(scope))
+      yield* integrations.connection.external({
+        integrationID: antigravity,
+        methodID: METHOD_ID,
+        label: "Live external profile",
+        answer: { home: profile },
+      })
+      const credential = (yield* (yield* Credential.Service).list(antigravity))[0]!
+      expect(yield* backends.account(antigravityBackend)).toMatchObject({
+        key: credential.id,
+        env: { HOME: profile },
+      })
+      const before = yield* sessions.list()
+      expect(before).toHaveLength(0)
+
+      const openBackend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        id: "antigravity-external-profile",
+        flag: undefined,
+      }
+      const openLayer = AcpBackend.layer([openBackend])
+      const opened = yield* SessionAcpExternal.openExternalSession({
+        backendID: openBackend.id,
+        sessionId: "valid-profile-session",
+      }).pipe(Effect.provide(openLayer))
+      expect(opened.created).toBe(true)
+      expect(yield* sessions.list()).toHaveLength(1)
+
+      yield* Effect.promise(() => fs.rmdir(profile))
+      const missingExisting = yield* Effect.flip(
+        SessionAcpExternal.openExternalSession({
+          backendID: openBackend.id,
+          sessionId: "valid-profile-session",
+        }).pipe(Effect.provide(openLayer)),
+      )
+      expect(missingExisting).toBeInstanceOf(SessionAcpExternal.BackendUnavailableError)
+      const missing = yield* Effect.flip(
+        SessionAcpExternal.openExternalSession({
+          backendID: openBackend.id,
+          sessionId: "removed-profile-session",
+        }).pipe(Effect.provide(openLayer)),
+      )
+      expect(missing).toBeInstanceOf(SessionAcpExternal.BackendUnavailableError)
+      expect(yield* sessions.list()).toHaveLength(1)
+
+      yield* Effect.promise(() => fs.writeFile(profile, "not a directory"))
+      const fileExisting = yield* Effect.flip(
+        SessionAcpExternal.openExternalSession({
+          backendID: openBackend.id,
+          sessionId: "valid-profile-session",
+        }).pipe(Effect.provide(openLayer)),
+      )
+      expect(fileExisting).toBeInstanceOf(SessionAcpExternal.BackendUnavailableError)
+      const file = yield* Effect.flip(
+        SessionAcpExternal.openExternalSession({
+          backendID: openBackend.id,
+          sessionId: "file-profile-session",
+        }).pipe(Effect.provide(openLayer)),
+      )
+      expect(file).toBeInstanceOf(SessionAcpExternal.BackendUnavailableError)
+      expect(yield* sessions.list()).toHaveLength(1)
       yield* Scope.close(scope, Exit.void)
     }),
   )

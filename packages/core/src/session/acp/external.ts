@@ -1,6 +1,7 @@
 export * as SessionAcpExternal from "./external.js"
 
 import { Model as ModelSchema } from "@opencode/schema/model"
+import { statSync } from "node:fs"
 import { Provider } from "@opencode/schema/provider"
 import { and, eq } from "drizzle-orm"
 import { Effect, Option, Schema, Semaphore } from "effect"
@@ -235,6 +236,23 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
       backendID: backend.id,
       message: `Selected ${backend.name} account is unavailable`,
     })
+  }
+  const profileHome =
+    process.platform === "win32" ? (account?.env?.USERPROFILE ?? account?.env?.HOME) : account?.env?.HOME
+  if (profileHome) {
+    const directory = (() => {
+      try {
+        return statSync(profileHome).isDirectory()
+      } catch {
+        return false
+      }
+    })()
+    if (!directory) {
+      return yield* new BackendUnavailableError({
+        backendID: backend.id,
+        message: `Selected ${backend.name} profile directory is unavailable`,
+      })
+    }
   }
   const currentAccountContext = accountContextToken(backend.id, account?.key)
   if (input.accountContext !== undefined && input.accountContext !== currentAccountContext) {

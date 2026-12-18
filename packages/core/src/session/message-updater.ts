@@ -2,6 +2,7 @@ import { castDraft, produce, type WritableDraft } from "immer"
 import { absurd, DateTime, Effect, Schema } from "effect"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
+import { AcpFileRanges } from "./acp/mapping.js"
 
 export interface Adapter {
   readonly getAgent: () => Effect.Effect<SessionMessage.AgentSelected["agent"] | undefined>
@@ -234,7 +235,9 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
               draft.time.firstToken = undefined
               draft.time.streamed = undefined
               draft.time.completed = undefined
-              if (event.data.snapshot) draft.snapshot = { ...draft.snapshot, start: event.data.snapshot }
+              if (event.data.snapshot) draft.snapshot = { start: event.data.snapshot }
+              const ranges = Schema.decodeUnknownOption(AcpFileRanges)(event.metadata?.acpFileRanges)
+              if (ranges._tag === "Some") draft.metadata = { ...draft.metadata, acpFileRanges: ranges.value }
             }),
           )
           return

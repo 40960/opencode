@@ -43,6 +43,7 @@ import {
   markDispatchingSteer,
   pendingKey,
   restorePendingSteer,
+  type AcpFileRange,
   type RetryBoundary,
   retryBoundaryKey,
   unsentSteerKey,
@@ -106,6 +107,7 @@ type Input = {
   /** Synchronous session-row config check immediately before writing to the peer. */
   readonly steerConfigAllowed?: () => boolean
   /** Atomically verifies committed session policy/state, transitions pending -> dispatching, and runs synchronous dispatch. */
+  readonly withAccountLock?: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>
   readonly commitSteerDispatch?: (
     steeredIDs: readonly SessionMessage.ID[],
     getUsage: () => UsageSnapshot | undefined,
@@ -804,6 +806,15 @@ export const make = Effect.gen(function* () {
     const initialAssistantMessageID = input.retryBoundary?.assistantMessageID ?? SessionMessage.ID.create()
     const initialStarted = yield* Clock.currentTimeMillis
     const initialStart = input.retryBoundary ? input.startSnapshot : yield* snapshots.capture()
+    const initialSnapshot = { value: initialStart as Snapshot.ID | undefined }
+    const initialAssistantMetadata: Record<string, unknown> = { acpBackend: input.backend.id }
+    const retryRange = (boundary: Pick<RetryBoundary, "start" | "snapshot" | "files">): AcpFileRange => ({
+      ...(boundary.start === undefined ? {} : { start: boundary.start }),
+      ...(boundary.snapshot === undefined ? {} : { snapshot: boundary.snapshot }),
+      ...(boundary.files === undefined ? {} : { files: boundary.files }),
+    })
+    const priorRetryRanges = () =>
+      input.retryBoundary ? [...(input.retryBoundary.ranges ?? []), retryRange(input.retryBoundary)] : []
     const key = mappingKey(input.sessionID, input.backend.id)
     const pending = pendingKey(input.sessionID)
     const retryKey = retryBoundaryKey(input.sessionID)
@@ -861,20 +872,22 @@ export const make = Effect.gen(function* () {
       started: number,
       startSnapshot: Snapshot.ID | undefined,
       extraMetadata?: Record<string, unknown>,
+      pendingSnapshot?: Effect.Effect<Snapshot.ID | undefined>,
+      assistantMetadata?: Record<string, unknown>,
     ) =>
       createStreamEventPublisher(bus, {
         ...input,
         assistantMessageID,
         started,
         metadataKey: input.backend.providerID,
-        assistantMetadata: { acpBackend: input.backend.id, ...extraMetadata },
-        pendingSnapshot: Effect.succeed(startSnapshot),
+        assistantMetadata: assistantMetadata ?? { acpBackend: input.backend.id, ...extraMetadata },
+        pendingSnapshot: pendingSnapshot ?? Effect.succeed(startSnapshot),
         fragmentScope,
       })
     type Segment = {
       readonly assistantMessageID: SessionMessage.ID
       readonly started: number
-      readonly startSnapshot: Snapshot.ID | undefined
+      startSnapshot: Snapshot.ID | undefined
       originRpcSeq: number
       readonly publisher: ReturnType<typeof createStreamEventPublisher>
       output?: ReturnType<typeof output>
@@ -909,7 +922,14 @@ export const make = Effect.gen(function* () {
       started: initialStarted,
       startSnapshot: initialStart,
       originRpcSeq: 1,
-      publisher: makePublisher(initialAssistantMessageID, initialStarted, initialStart),
+      publisher: makePublisher(
+        initialAssistantMessageID,
+        initialStarted,
+        initialStart,
+        undefined,
+        Effect.sync(() => initialSnapshot.value),
+        initialAssistantMetadata,
+      ),
       activeBridgeCalls: new Set(),
       outstandingRpcs: new Set([1]),
       activityVersion: 0,
@@ -988,6 +1008,8 @@ export const make = Effect.gen(function* () {
       | undefined
     let assistantStarted = false
     let retainedRetryBoundary = input.retryBoundary
+    const priorRanges = priorRetryRanges()
+    const publishedRetryRanges = () => (retainedRetryBoundary ? (retainedRetryBoundary.ranges ?? []) : priorRanges)
     let scheduledRetry: RetryBoundary | undefined
     yield* Effect.addFinalizer((exit) =>
       scheduledRetry && Exit.isFailure(exit) && Exit.hasInterrupts(exit) && input.interruption?.() !== "shutdown"
@@ -997,7 +1019,10 @@ export const make = Effect.gen(function* () {
               sessionID: input.sessionID,
               ...scheduledRetry,
               error: { type: "aborted", message: "Step interrupted" },
-              native: { acpBackend: input.backend.id },
+              native: {
+                acpBackend: input.backend.id,
+                ...((scheduledRetry.ranges ?? []).length > 0 ? { acpFileRanges: scheduledRetry.ranges } : {}),
+              },
             },
             { commit: () => kv.remove(retryKey) },
           )
@@ -1132,8 +1157,28 @@ export const make = Effect.gen(function* () {
                 await runEffect(
                   Effect.uninterruptible(
                     Effect.gen(function* () {
+                      let freshBoundary: RetryBoundary | undefined
+                      if (retainedRetryBoundary) {
+                        const fresh = yield* snapshots.capture()
+                        initialSnapshot.value = fresh
+                        initialSegment.startSnapshot = fresh
+                        if (priorRanges.length > 0) initialAssistantMetadata.acpFileRanges = priorRanges
+                        freshBoundary = {
+                          assistantMessageID: initialAssistantMessageID,
+                          ...(fresh === undefined ? {} : { start: fresh, snapshot: fresh }),
+                          files: [],
+                          ...(priorRanges.length === 0 ? {} : { ranges: priorRanges }),
+                        }
+                        retainedRetryBoundary = freshBoundary
+                      }
                       yield* initialSegment.publisher.startAssistant(
-                        input.carriedUnsent ? () => clearPendingSteer(kv, unsentKey, currentInputIDsList) : undefined,
+                        input.carriedUnsent || freshBoundary
+                          ? () =>
+                              Effect.gen(function* () {
+                                if (input.carriedUnsent) yield* clearPendingSteer(kv, unsentKey, currentInputIDsList)
+                                if (freshBoundary) yield* kv.set(retryKey, freshBoundary)
+                              })
+                          : undefined,
                       )
                       yield* kv.set(key, { sessionId: "", cursor: "" })
                       yield* kv.remove(pending)
@@ -2389,7 +2434,11 @@ export const make = Effect.gen(function* () {
                             written.resolve()
                             trace?.("prompt.steer.written")
                           })
-                          nextWritten = written.promise
+                          nextWritten = Promise.race([written.promise, peer.closed.catch(() => undefined)])
+                          void nextRpc.then(
+                            () => written.resolve(),
+                            () => written.resolve(),
+                          )
                           watchRpc(nextSeq, nextRpc)
                           return "dispatched"
                         }
@@ -2413,7 +2462,22 @@ export const make = Effect.gen(function* () {
                                 return outcome
                               }),
                             )
-                        const dispatchOutcome = await runEffect(commitEffect)
+                        const dispatchEffect = input.commitSteerDispatch
+                          ? Effect.gen(function* () {
+                              const outcome = yield* commitEffect
+                              if (outcome === "dispatched" && nextWritten) {
+                                const pendingWrite = nextWritten
+                                yield* Effect.callback<void>((resume) => {
+                                  void pendingWrite.then(() => resume(Effect.void))
+                                })
+                              }
+                              return outcome
+                            })
+                          : commitEffect
+                        // Hold the account transition lock until the queued steer frame is actually written.
+                        const dispatchOutcome = await runEffect(
+                          input.withAccountLock ? input.withAccountLock(dispatchEffect) : dispatchEffect,
+                        )
                         if (dispatchOutcome === "dispatched") break
                         if (dispatchOutcome === "retry") {
                           candidateSnapshot = undefined
@@ -2815,10 +2879,12 @@ export const make = Effect.gen(function* () {
           ) {
             const decision = yield* input.retryProviderFailure(input.retryAttempt, error)
             if (decision.retry) {
-              const boundary: RetryBoundary = {
+              const boundary: RetryBoundary = retainedRetryBoundary ?? {
                 assistantMessageID: currentSegment.assistantMessageID,
+                ...(currentSegment.startSnapshot === undefined ? {} : { start: currentSegment.startSnapshot }),
                 ...(end === undefined ? {} : { snapshot: end }),
                 ...(files === undefined ? {} : { files }),
+                ...(priorRanges.length === 0 ? {} : { ranges: priorRanges }),
               }
               yield* bus.publish(
                 SessionEvent.RetryScheduled,
@@ -2859,6 +2925,7 @@ export const make = Effect.gen(function* () {
                   native: {
                     acpBackend: input.backend.id,
                     ...(failureFileBoundary ? { acpFileBoundary: failureFileBoundary } : {}),
+                    ...(publishedRetryRanges().length > 0 ? { acpFileRanges: publishedRetryRanges() } : {}),
                   },
                   snapshot: end,
                   files,
@@ -2942,6 +3009,7 @@ export const make = Effect.gen(function* () {
                   acpBackend: input.backend.id,
                   usageReported: usage != null || useFinalOccupancyFallback,
                   ...(fileBoundary ? { acpFileBoundary: fileBoundary } : {}),
+                  ...(publishedRetryRanges().length > 0 ? { acpFileRanges: publishedRetryRanges() } : {}),
                 },
                 cost: Money.USD.zero,
                 tokens,
@@ -3021,6 +3089,7 @@ export const make = Effect.gen(function* () {
               native: {
                 acpBackend: input.backend.id,
                 ...(fileBoundary ? { acpFileBoundary: fileBoundary } : {}),
+                ...(publishedRetryRanges().length > 0 ? { acpFileRanges: publishedRetryRanges() } : {}),
                 acp:
                   canCheckpoint && recorded?.type === "assistant" && checkpointPrefix !== undefined
                     ? {

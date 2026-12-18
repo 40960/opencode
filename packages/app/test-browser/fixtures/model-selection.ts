@@ -121,7 +121,15 @@ afterEach(() =>
     .forEach((dispose) => dispose()),
 )
 
-function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigModel; preferred?: string } = {}) {
+function fixture(
+  input: {
+    session?: Commit
+    agents?: Agent[]
+    config?: ConfigModel
+    configProviders?: Record<string, { acp?: { command: [string, ...string[]] } }>
+    preferred?: string
+  } = {},
+) {
   const directory = `/selection-test/${crypto.randomUUID()}`
 
   // SAFETY: fixture transitions clear the route as well as selecting session IDs.
@@ -133,6 +141,7 @@ function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigMod
     route: { id: "ses_a" as string | undefined },
     agents: input.agents ?? [agent("build"), agent("plan")],
     config: input.config,
+    configProviders: input.configProviders,
     sessions: Object.fromEntries([["ses_a", input.session]]),
     providers: [
       { id: "provider", name: "Provider", package: "@ai-sdk/test", activation: "enabled" },
@@ -189,7 +198,18 @@ function fixture(input: { session?: Commit; agents?: Agent[]; config?: ConfigMod
       location: {
         agent: { list: () => state.agents, sync: async () => undefined },
         config: {
-          list: () => (state.configLoaded ? [{ type: "document", info: { model: state.config } }] : undefined),
+          list: () =>
+            state.configLoaded
+              ? [
+                  {
+                    type: "document",
+                    info: {
+                      model: state.config,
+                      ...(state.configProviders ? { providers: state.configProviders } : {}),
+                    },
+                  },
+                ]
+              : undefined,
           sync: async () => {
             configLoads.push(state.connection)
           },
@@ -372,6 +392,21 @@ test("composer fallback excludes inherited ACP models but keeps explicit selecti
       .map((model) => ({ ...model, providerID: "antigravity", package: "@ai-sdk/test" })),
   )
   expect(override.mount(true).composer?.current()?.id).toBe("a")
+
+  const configured = fixture({
+    configProviders: { "custom-acp": { acp: { command: ["custom-acp"] } } },
+  })
+  configured.set("route", "id", undefined)
+  configured.set("providers", [{ id: "custom-acp", name: "Custom ACP", package: "", activation: "enabled" }])
+  configured.set(
+    "models",
+    configured.state.models.slice(0, 1).map((model) => ({ ...model, providerID: "custom-acp" })),
+  )
+  const configuredComposer = configured.mount(true).composer
+  if (!configuredComposer) throw new Error("missing draft composer")
+  expect(configuredComposer.current()).toBeUndefined()
+  configuredComposer.set({ providerID: "custom-acp", modelID: "a" })
+  expect(configuredComposer.current()?.id).toBe("a")
 })
 
 test("a draft speed switch uses the target's legacy variant instead of its sibling's", () => {
