@@ -257,7 +257,7 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
         }
         return enabled
       })
-      const account = Effect.fnUntraced(function* (backend: Descriptor, purpose?: "text") {
+      const account = Effect.fnUntraced(function* (backend: Descriptor, _purpose?: "text") {
         if (!backend.resolveAccount) return undefined
         if (Option.isNone(integrations)) return backend.resolveAccount(undefined)
         const active = yield* integrations.value.connection.active(Integration.ID.make(backend.providerID))
@@ -266,7 +266,7 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
           .resolve(active)
           .pipe(Effect.orElseSucceed(() => undefined))
         const resolved = value ? backend.resolveAccount({ id: active.id, value }) : backend.resolveAccount(undefined)
-        if (!resolved && purpose === "text" && backend.withTextProfile) return { key: active.id, unavailable: true }
+        if (!resolved) return { key: active.id, unavailable: true }
         return resolved
       })
       return Service.of({

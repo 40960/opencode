@@ -2,7 +2,7 @@ export * as SessionTitle from "./title.js"
 
 import { isDeepStrictEqual } from "node:util"
 import { AI, Message, SystemPart } from "@opencode/ai/effect"
-import type { Agent } from "@opencode/schema/agent"
+import { Agent } from "../agent.js"
 import { Context, Data, DateTime, Effect, Layer, Option, Stream } from "effect"
 import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
@@ -59,6 +59,7 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
+    const agents = yield* Agent.Service
     const llm = yield* AI.Service
     const context = yield* SessionContext.Service
     const store = yield* SessionStore.Service
@@ -142,14 +143,16 @@ export const layer = Layer.effect(
     })
 
     const acpTitle = Effect.fnUntraced(function* (session: SessionSchema.Info, prompt: string) {
-      const model = session.model
-      if (!model || session.parentID || !environment.local) return
+      if (session.parentID || !environment.local) return
+      const titleAgent = yield* agents.get(Agent.ID.make("title"))
+      const model = titleAgent?.model ?? session.model
+      if (!model) return
       const active = yield* cwd.current(session.id)
       if (active && !active.environment.local) return
       const available = yield* models.available()
       const info = yield* models.get(model.providerID, model.id)
       const backend = yield* backends.get(model.providerID, Option.some(flags), info?.package)
-      if (!backend) return
+      if (!backend?.withTextProfile) return
       const target = backend.resolve(
         available.filter((item) => !item.package),
         model,
@@ -238,6 +241,7 @@ export const node = makeLocationNode({
   service: Service,
   layer,
   deps: [
+    Agent.node,
     Bus.node,
     aiClient,
     SessionContext.node,

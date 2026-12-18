@@ -3,7 +3,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { DateTime, Effect, Exit, Scope } from "effect"
+import { DateTime, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -707,6 +707,191 @@ describe("AcpBackend account resolution and manual switching", () => {
         sessionId: "acp-2",
         accountKey: "cred_b",
       })
+    }),
+  )
+
+  it.live("aborts in-flight connect() on credential switch and never sends session/prompt to the stale peer", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const bus = yield* Bus.Service
+      const sessions = yield* Session.Service
+      const turn = yield* SessionAcpTurn.make
+      const created = yield* sessions.create({
+        title: "Connect race test",
+        location: { directory: AbsolutePath.make(dir) },
+      })
+      const sessionID = created.id
+
+      const connectEntered = yield* Deferred.make<void>()
+      const releaseFirstConnect = Promise.withResolvers<void>()
+      let firstConnectSignal: AbortSignal | undefined
+      const connects: Array<{
+        sessionId: string
+        home?: string
+        closed: boolean
+        prompts: string[]
+      }> = []
+      let seq = 0
+
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        loadTools: async () => antigravityTools,
+        connect: async (_command, _cwd, client, signal, _resume, _mcpServers, env) => {
+          const index = ++seq
+          const record = {
+            sessionId: `acp-race-${index}`,
+            home: env?.HOME,
+            closed: false,
+            prompts: [] as string[],
+          }
+          connects.push(record)
+          if (index === 1) {
+            firstConnectSignal = signal
+            await Effect.runPromise(Deferred.succeed(connectEntered, undefined))
+            // Simulate a slow connect() that finishes right after the switch even though signal aborted.
+            await releaseFirstConnect.promise
+          }
+          const closed = Promise.withResolvers<void>()
+          const peer: Peer = {
+            sessionId: record.sessionId,
+            mcpServers: [],
+            image: false,
+            legacy: false,
+            closed: closed.promise,
+            close: async () => {
+              record.closed = true
+              closed.resolve()
+            },
+            cancel: async () => {},
+            select: async () => {},
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.map((block) => (block.type === "text" ? block.text : "")).join("\n")
+              record.prompts.push(text)
+              await client.sessionUpdate({
+                sessionId: record.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `reply from ${record.home}` },
+                },
+              })
+              return { stopReason: "end_turn" }
+            },
+          }
+          return peer
+        },
+      }
+
+      const accountA: AcpBackend.Account = { key: "cred_a", env: { ...process.env, HOME: "/profiles/a" } }
+      const accountB: AcpBackend.Account = { key: "cred_b", env: { ...process.env, HOME: "/profiles/b" } }
+
+      const fiber = yield* Effect.forkChild(
+        turn.run({
+          backend,
+          cwd: dir,
+          sessionID,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          account: accountA,
+          prior: [],
+          current: [userMessage("sensitive prompt for B, must not go to A")],
+        }),
+        { startImmediately: true },
+      )
+
+      yield* Deferred.await(connectEntered)
+      expect(firstConnectSignal?.aborted).toBe(false)
+
+      // Switch from account A to account B while backend.connect() is still in flight.
+      yield* bus.publish(Credential.Event.Switched, {
+        integrationID: Integration.ID.make(Provider.ID.antigravity),
+        credentialID: Credential.ID.make("cred_b"),
+      })
+      expect(firstConnectSignal?.aborted).toBe(true)
+
+      releaseFirstConnect.resolve()
+      const exit = yield* Fiber.await(fiber)
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(connects).toHaveLength(1)
+      expect(connects[0]!.home).toBe("/profiles/a")
+      expect(connects[0]!.prompts).toEqual([])
+      expect(connects[0]!.closed).toBe(true)
+      expect(turn.hasPeer(sessionID)).toBe(false)
+
+      // Follow-up turn on account B connects cleanly and receives the prompt.
+      yield* turn.run({
+        backend,
+        cwd: dir,
+        sessionID,
+        agent: Agent.ID.make("build"),
+        model,
+        modelID: "gemini-4-neon",
+        account: accountB,
+        prior: [],
+        current: [userMessage("run on account B")],
+      })
+      expect(connects).toHaveLength(2)
+      expect(connects[1]!.home).toBe("/profiles/b")
+      expect(connects[1]!.prompts).toHaveLength(1)
+      expect(connects[1]!.prompts[0]).toContain("run on account B")
+    }),
+  )
+
+  it.live("fails explicitly when an active credential cannot be resolved instead of falling back to default HOME", () =>
+    Effect.gen(function* () {
+      const brokenIntegration = Layer.succeed(
+        Integration.Service,
+        Integration.Service.of({
+          connection: {
+            active: () =>
+              Effect.succeed({
+                type: "credential",
+                id: Credential.ID.make("cred_unavailable"),
+              }),
+            resolve: () => Effect.fail(new Error("keychain locked")),
+          },
+        } as never),
+      )
+
+      const resolved = yield* AcpBackend.Service.use((backends) => backends.account(antigravityBackend)).pipe(
+        Effect.provide(AcpBackend.layer([antigravityBackend]).pipe(Layer.provide(brokenIntegration))),
+      )
+      expect(resolved).toEqual({ key: "cred_unavailable", unavailable: true })
+
+      const dir = (yield* tmpdirScoped()).path
+      const sessions = yield* Session.Service
+      const turn = yield* SessionAcpTurn.make
+      const created = yield* sessions.create({
+        title: "Unavailable account test",
+        location: { directory: AbsolutePath.make(dir) },
+      })
+
+      let connects = 0
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        loadTools: async () => antigravityTools,
+        connect: async () => {
+          connects += 1
+          throw new Error("must not connect with default HOME")
+        },
+      }
+
+      const error = yield* Effect.flip(
+        turn.run({
+          backend,
+          cwd: dir,
+          sessionID: created.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          account: resolved,
+          prior: [],
+          current: [userMessage("hello")],
+        }),
+      )
+      expect(error.message).toContain("Selected Antigravity account is unavailable")
+      expect(connects).toBe(0)
     }),
   )
 })

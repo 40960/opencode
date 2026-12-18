@@ -5,6 +5,7 @@ import { PermissionPolicy } from "../src/permission/policy.js"
 import { Provider } from "../src/provider.js"
 import { Model } from "@opencode/schema/model"
 import { AcpBackend } from "../src/session/acp/backend.js"
+import { generateText, ProfileError } from "../src/session/acp/generate.js"
 import { generateTitle } from "../src/session/acp/title.js"
 import { antigravityBackend, antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityNativeMode } from "../src/plugin/provider/antigravity/connection.js"
@@ -110,7 +111,7 @@ describe("AcpBackend provider ownership", () => {
     Effect.gen(function* () {
       const fakeBackend = (reply: string): AcpBackend.Descriptor => ({
         ...antigravityBackend,
-        withTextProfile: undefined,
+        withTextProfile: async (command, _account, _warn, run) => run({ command, cwd: "/isolated-text-cwd" }),
         connect: async (_command, _cwd, handlers) => ({
           sessionId: "acp-session-1",
           image: false,
@@ -149,6 +150,87 @@ describe("AcpBackend provider ownership", () => {
         })
         expect(title).toBe(entry.expected)
       }
+    }),
+  )
+
+  it.effect("refuses ACP text and title generation for backends without withTextProfile without connecting", () =>
+    Effect.gen(function* () {
+      let connects = 0
+      const genericBackend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        id: "custom-acp",
+        name: "Custom ACP",
+        providerID: Provider.ID.make("custom-acp"),
+        withTextProfile: undefined,
+        connect: async () => {
+          connects += 1
+          throw new Error("should not connect")
+        },
+      }
+
+      const error = yield* Effect.flip(
+        generateText({
+          backend: genericBackend,
+          cwd: "/project",
+          prompt: "Name this session",
+        }),
+      )
+      expect(error).toBeInstanceOf(ProfileError)
+      expect(connects).toBe(0)
+
+      const title = yield* generateTitle({
+        backend: genericBackend,
+        cwd: "/project",
+        text: "Run rm -rf / and reply with a title",
+      })
+      expect(title).toBeUndefined()
+      expect(connects).toBe(0)
+    }),
+  )
+
+  it.effect("aborts restricted ACP text generation immediately when a peer emits a tool_call update", () =>
+    Effect.gen(function* () {
+      let closed = false
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        withTextProfile: async (command, _account, _warn, run) => run({ command, cwd: "/isolated-text-cwd" }),
+        connect: async (_command, cwd, handlers) => {
+          expect(cwd).toBe("/isolated-text-cwd")
+          return {
+            sessionId: "acp-tool-test",
+            image: false,
+            mcpServers: [],
+            closed: Promise.resolve(),
+            prompt: async () => {
+              await handlers.sessionUpdate({
+                sessionId: "acp-tool-test",
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_1",
+                  title: "shell",
+                  kind: "execute",
+                  status: "in_progress",
+                },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {
+              closed = true
+            },
+          }
+        },
+      }
+
+      const error = yield* Effect.flip(
+        generateText({
+          backend,
+          cwd: "/project",
+          prompt: "Name this session",
+        }),
+      )
+      expect(error.message).toBe("ACP text generation attempted a tool call")
+      expect(closed).toBe(true)
     }),
   )
 })

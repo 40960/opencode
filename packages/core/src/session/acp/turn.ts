@@ -67,6 +67,8 @@ type Input = {
   readonly model: Model.Ref
   readonly modelID?: string
   readonly account?: AcpBackend.Account
+  readonly accountEpoch?: number
+  readonly verifyAccount?: () => Effect.Effect<void, Error>
   readonly prior: readonly SessionMessage.Info[]
   readonly current: readonly SessionMessage.Info[]
   readonly instructions?: string
@@ -114,6 +116,8 @@ type CompactInput = {
   readonly model: Model.Ref
   readonly modelID?: string
   readonly account?: AcpBackend.Account
+  readonly accountEpoch?: number
+  readonly verifyAccount?: () => Effect.Effect<void, Error>
   readonly history: readonly SessionMessage.Info[]
   readonly reason: "manual" | "auto"
   readonly inputID?: SessionMessage.ID
@@ -296,6 +300,16 @@ export const make = Effect.gen(function* () {
   }
   const sessions = new Map<SessionSchema.ID, SessionOwner>()
   const active = new Map<SessionSchema.ID, number>()
+  const providerEpoch = new Map<string, number>()
+  const accountEpoch = (providerID: string) => providerEpoch.get(providerID) ?? 0
+  const pendingConnects = new Set<{ readonly providerID: string; readonly controller: AbortController }>()
+  const handleAccountSwitch = (integrationID: string) => {
+    providerEpoch.set(integrationID, accountEpoch(integrationID) + 1)
+    for (const pending of [...pendingConnects]) {
+      if (pending.providerID !== integrationID) continue
+      pending.controller.abort(new Error(`Active ${integrationID} account changed`))
+    }
+  }
   const invalidatedSessions = new Set<string>()
   const invalidateSession = (peerSessionId: string) => {
     if (invalidatedSessions.has(peerSessionId)) return
@@ -421,6 +435,8 @@ export const make = Effect.gen(function* () {
     cwd: string
     modelID?: string
     account?: AcpBackend.Account
+    expectedEpoch: number
+    verifyAccount?: () => Promise<void>
     saved: ReturnType<typeof checkpoint>
     external?: ExternalBinding
     signal: AbortSignal
@@ -435,6 +451,8 @@ export const make = Effect.gen(function* () {
       cwd,
       modelID,
       account,
+      expectedEpoch,
+      verifyAccount,
       saved,
       external,
       signal,
@@ -444,6 +462,15 @@ export const make = Effect.gen(function* () {
       toolPolicy,
     } = options
     const strict = external !== undefined
+    const accountChanged = () => accountEpoch(backend.providerID) !== expectedEpoch
+    const accountChangedError = () => new Error(`Active ${backend.name} account changed`)
+    const setupAbort = new AbortController()
+    const pendingConnect = { providerID: backend.providerID, controller: setupAbort }
+    pendingConnects.add(pendingConnect)
+    const setupSignal = AbortSignal.any([signal, setupAbort.signal])
+    try {
+    if (accountChanged()) throw accountChangedError()
+    if (verifyAccount) await verifyAccount()
     const isCheckpointValid = () => saved !== undefined && !invalidatedSessions.has(saved.value.sessionId)
     const resumeTarget = isCheckpointValid() ? saved!.value : external ? { sessionId: external.sessionId } : undefined
     const targetSessionId = resumeTarget?.sessionId
@@ -469,7 +496,8 @@ export const make = Effect.gen(function* () {
     }
     const client: Client = { requestPermission: cancelled, sessionUpdate: () => {} }
     const open = async (resume?: { sessionId: string; legacy?: boolean }) => {
-      signal.throwIfAborted()
+      setupSignal.throwIfAborted()
+      if (accountChanged()) throw accountChangedError()
       const bridge = bridgeSelection ? await AcpToolBridge.start(bridgeSelection, backend.bridgeToolMeta) : undefined
       const instructions = bridge && AcpToolBridge.routingInstructions(bridge.toolNames)
       const systemPromptMeta = backend.systemPromptMeta
@@ -491,7 +519,7 @@ export const make = Effect.gen(function* () {
               return client.sessionUpdate(event)
             },
           },
-          AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)]),
+          AbortSignal.any([setupSignal, AbortSignal.timeout(SETUP_MS)]),
           resume,
           bridge ? [bridge.mcpServer] : undefined,
           account?.env,
@@ -507,6 +535,18 @@ export const make = Effect.gen(function* () {
       } catch (error) {
         await bridge?.close()
         throw error
+      }
+      if (setupSignal.aborted || accountChanged()) {
+        await Promise.allSettled([peer.close(), bridge?.close()])
+        throw accountChanged() ? accountChangedError() : (setupSignal.reason ?? new Error("ACP connection aborted"))
+      }
+      if (verifyAccount) {
+        try {
+          await verifyAccount()
+        } catch (error) {
+          await Promise.allSettled([peer.close(), bridge?.close()])
+          throw error
+        }
       }
       const routingOffered = metadataSent && !!bridge && peer.mcpServers.includes(bridge.name)
       const entry: SessionOwner = {
@@ -533,7 +573,8 @@ export const make = Effect.gen(function* () {
     }
     let offset = isCheckpointValid() ? saved!.offset : 0
     const rebuild = () => {
-      signal.throwIfAborted()
+      setupSignal.throwIfAborted()
+      if (accountChanged()) throw accountChangedError()
       // Restoration has not sent a prompt or enabled tools, so rebuilding is safe.
       offset = 0
       return open()
@@ -547,7 +588,7 @@ export const make = Effect.gen(function* () {
       try {
         restored = await open(resumeTarget)
       } catch (error) {
-        if (strict) throw error
+        if (strict || setupSignal.aborted || accountChanged()) throw error
         return rebuild()
       }
       if ((!strict && !isCheckpointValid()) || restored.retireAfterTurn || invalidatedSessions.has(restored.peer.sessionId)) {
@@ -564,17 +605,17 @@ export const make = Effect.gen(function* () {
       return restored
     }
     const bounded = async (peer: Peer, action: () => Promise<void>, timeout: string) => {
-      signal.throwIfAborted()
-      const limit = AbortSignal.any([signal, AbortSignal.timeout(SETUP_MS)])
+      setupSignal.throwIfAborted()
+      const limit = AbortSignal.any([setupSignal, AbortSignal.timeout(SETUP_MS)])
       let onAbort: (() => void) | undefined
       try {
         await Promise.race([
           action(),
           new Promise<never>((_, reject) => {
             onAbort = () => {
-              if (signal.aborted) {
+              if (setupSignal.aborted) {
                 void peer.close().catch(() => {})
-                reject(signal.reason)
+                reject(accountChanged() ? accountChangedError() : setupSignal.reason)
                 return
               }
               reject(new Error(timeout))
@@ -588,7 +629,7 @@ export const make = Effect.gen(function* () {
     }
     // The model is configured first, so the agent's mode is never applied to a peer that rejected the model.
     const configure = async (peer: Peer) => {
-      signal.throwIfAborted()
+      setupSignal.throwIfAborted()
       if (modelID !== undefined) {
         await bounded(
           peer,
@@ -622,7 +663,7 @@ export const make = Effect.gen(function* () {
         await configure(owner.peer)
       }
     } catch (error) {
-      if (signal.aborted) throw error
+      if (setupSignal.aborted || accountChanged()) throw error
       if (invalidatedOwner(owner)) {
         // The reused peer's checkpoint was invalidated during setup (for example by a late
         // refusal from a prior steered RPC). Rebuild fresh from history without session/resume.
@@ -645,7 +686,7 @@ export const make = Effect.gen(function* () {
             await configure(owner.peer)
           }
         } catch (again) {
-          if (signal.aborted) throw again
+          if (setupSignal.aborted || accountChanged()) throw again
           if (invalidatedOwner(owner)) {
             await remove(sessionID, owner)
             if (strict) throw new Error("External ACP session was invalidated during setup")
@@ -660,9 +701,24 @@ export const make = Effect.gen(function* () {
         }
       }
     }
+    if (owner.closed || setupSignal.aborted || accountChanged()) {
+      await remove(sessionID, owner)
+      throw accountChanged() ? accountChangedError() : (setupSignal.reason ?? new Error("ACP setup aborted"))
+    }
+    if (verifyAccount) {
+      try {
+        await verifyAccount()
+      } catch (error) {
+        await remove(sessionID, owner)
+        throw error
+      }
+    }
     clearTimeout(owner.idle)
     owner.activeTurns += 1
     return { owner, offset }
+    } finally {
+      pendingConnects.delete(pendingConnect)
+    }
   }
   const clearExternalReverseTarget = Effect.fnUntraced(function* (sessionID: string) {
     const binding = Schema.decodeUnknownOption(ExternalBinding)(yield* kv.get(externalBindingKey(sessionID)))
@@ -682,6 +738,9 @@ export const make = Effect.gen(function* () {
   })
   yield* Effect.addFinalizer(() => {
     closing = true
+    for (const pending of [...pendingConnects]) {
+      pending.controller.abort(new Error("ACP runtime closed"))
+    }
     return Effect.promise(() => Promise.all([...sessions.keys()].map((id) => remove(id))))
   })
   yield* bus.subscribe([SessionEvent.Deleted, SessionEvent.Moved]).pipe(
@@ -699,6 +758,13 @@ export const make = Effect.gen(function* () {
     }),
     Effect.forkScoped({ startImmediately: true }),
   )
+  const unlistenSwitch = yield* bus.listen((event) => {
+    if (event.type !== Credential.Event.Switched.type) return Effect.void
+    const integrationID = (event.data as { readonly integrationID?: string }).integrationID
+    if (typeof integrationID === "string") handleAccountSwitch(integrationID)
+    return Effect.void
+  })
+  yield* Effect.addFinalizer(() => unlistenSwitch)
   yield* bus.subscribe(Credential.Event.Switched).pipe(
     Stream.runForEach((event) => {
       const targets = [...sessions.entries()].filter(([, owner]) => owner.providerID === event.data.integrationID)
@@ -901,6 +967,9 @@ export const make = Effect.gen(function* () {
               let releaseExternalTarget: (() => void) | undefined
               task = (async () => {
                 if (input.unavailable) throw new Error(input.unavailable)
+                if (input.account?.unavailable) throw new Error(`Selected ${input.backend.name} account is unavailable`)
+                const startEpoch = input.accountEpoch ?? accountEpoch(input.backend.providerID)
+                const verifyAccount = input.verifyAccount ? () => runEffect(input.verifyAccount!()) : undefined
                 const external = resolveExternal({
                   sessionID: input.sessionID,
                   metadata: currentSession?.metadata?.acpExternal,
@@ -923,6 +992,8 @@ export const make = Effect.gen(function* () {
                   cwd: input.cwd,
                   modelID: input.modelID,
                   account: input.account,
+                  expectedEpoch: startEpoch,
+                  verifyAccount,
                   saved,
                   external,
                   signal,
@@ -931,6 +1002,19 @@ export const make = Effect.gen(function* () {
                   agent: input.agent,
                   toolPolicy: input.toolPolicy,
                 })
+                const assertAccountCurrent = async () => {
+                  if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
+                    await remove(input.sessionID, selectedOwner)
+                    throw new Error(`Active ${input.backend.name} account changed`)
+                  }
+                  if (!verifyAccount) return
+                  try {
+                    await verifyAccount()
+                  } catch (error) {
+                    await remove(input.sessionID, selectedOwner)
+                    throw error
+                  }
+                }
                 let unlistenCommitted: (() => void) | undefined
                 let unlistenConfig: Effect.Effect<void> | undefined
                 try {
@@ -985,6 +1069,7 @@ export const make = Effect.gen(function* () {
                 })
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
+                await assertAccountCurrent()
                 // Write the durable assistant marker, retire the previous checkpoint, and clear the
                 // pending-input marker right before dispatch: a shutdown or crash before this cutoff
                 // leaves the prior checkpoint and pending marker intact for safe boot recovery, while
@@ -2337,6 +2422,7 @@ export const make = Effect.gen(function* () {
 
                 try {
                   signal.throwIfAborted()
+                  await assertAccountCurrent()
                   if (trace) {
                     const current = prompt.blocks.slice(prompt.currentOffset)
                     trace("prompt.assembled", {
@@ -2924,6 +3010,9 @@ export const make = Effect.gen(function* () {
               let releaseExternalTarget: (() => void) | undefined
               task = (async () => {
                 if (input.unavailable) throw new Error(input.unavailable)
+                if (input.account?.unavailable) throw new Error(`Selected ${input.backend.name} account is unavailable`)
+                const startEpoch = input.accountEpoch ?? accountEpoch(input.backend.providerID)
+                const verifyAccount = input.verifyAccount ? () => runEffect(input.verifyAccount!()) : undefined
                 const external = resolveExternal({
                   sessionID: input.sessionID,
                   metadata: currentSession?.metadata?.acpExternal,
@@ -2944,6 +3033,8 @@ export const make = Effect.gen(function* () {
                   cwd: input.cwd,
                   modelID: input.modelID,
                   account: input.account,
+                  expectedEpoch: startEpoch,
+                  verifyAccount,
                   saved,
                   external,
                   signal,
@@ -2967,6 +3058,18 @@ export const make = Effect.gen(function* () {
                   }
                   stopListening = cancelOnAbort(peer, signal)
                   signal.throwIfAborted()
+                  if (owner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
+                    await remove(input.sessionID, owner)
+                    throw new Error(`Active ${input.backend.name} account changed`)
+                  }
+                  if (verifyAccount) {
+                    try {
+                      await verifyAccount()
+                    } catch (error) {
+                      await remove(input.sessionID, owner)
+                      throw error
+                    }
+                  }
                   const priorBlocks = external
                     ? []
                     : content(history.slice(offset), [], input.model, false, {
@@ -3103,5 +3206,5 @@ export const make = Effect.gen(function* () {
       )
   })
 
-  return { run, compact, title, hasPeer, idlePeers, retire }
+  return { run, compact, title, hasPeer, idlePeers, retire, accountEpoch }
 })

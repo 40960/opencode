@@ -8,6 +8,7 @@ const TITLE_MAX_INPUT = 2_000
 export const generateTitle = Effect.fn("SessionAcpTurn.generateTitle")(function* (
   input: Target & ({ text: string } | { prompt: string }),
 ) {
+  if (!input.backend.withTextProfile) return
   const prompt =
     "prompt" in input
       ? input.prompt

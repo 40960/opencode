@@ -401,6 +401,8 @@ const layer = Layer.effect(
                         backend,
                         modelID: target.modelID,
                         account: target.account,
+                        accountEpoch: target.accountEpoch,
+                        verifyAccount: target.verifyAccount,
                         cwd: target.cwd,
                         history,
                         reason: "manual",
@@ -653,6 +655,8 @@ const layer = Layer.effect(
                       backend,
                       modelID: autoCompact.target.modelID,
                       account: autoCompact.target.account,
+                      accountEpoch: autoCompact.target.accountEpoch,
+                      verifyAccount: autoCompact.target.verifyAccount,
                       cwd: autoCompact.target.cwd,
                       history: (promoted
                         ? transcript(yield* store.context(sessionID, "local"))
@@ -730,22 +734,9 @@ const layer = Layer.effect(
                       SessionTitle.isUntitled(selected.session) &&
                       !target.unavailable
                     ) {
-                      const firstUser = batch.current.find((message) => message.type === "user")
-                      if (firstUser?.type === "user" && firstUser.text.trim()) {
-                        yield* FiberMap.run(
-                          titles,
-                          sessionID,
-                          acp.title({
-                            sessionID,
-                            backend,
-                            cwd: target.cwd,
-                            modelID: target.modelID,
-                            account: target.titleAccount,
-                            text: firstUser.text,
-                          }),
-                          { onlyIfMissing: true },
-                        )
-                      }
+                      yield* FiberMap.run(titles, sessionID, title.generate(sessionID), {
+                        onlyIfMissing: true,
+                      })
                     }
                     const toolPolicy = Permission.Policy.fromRules(
                       selected.agent.info.permissions,
@@ -869,7 +860,8 @@ const layer = Layer.effect(
                               const currentAccount = yield* backends
                                 .account(backend)
                                 .pipe(Effect.orElseSucceed(() => undefined))
-                              if (currentAccount?.key !== target.account?.key) return "ineligible" as const
+                              if (currentAccount?.unavailable || currentAccount?.key !== target.account?.key)
+                                return "ineligible" as const
                               const dispatchMeta: SteerDispatchMeta = {
                                 agent: selected.agent.id,
                                 model: target.model,
@@ -959,6 +951,8 @@ const layer = Layer.effect(
                         model: target.model,
                         modelID: target.modelID,
                         account: target.account,
+                        accountEpoch: target.accountEpoch,
+                        verifyAccount: target.verifyAccount,
                         backend,
                         cwd: target.cwd,
                         onContextLimit: target.onContextLimit,
@@ -1042,8 +1036,22 @@ const layer = Layer.effect(
               // A retry usually follows a plugin switching the active account. The failed peer is
               // retired, so resolve again to dispatch the same input on whatever is active now.
               if (outcome.retry > 0) yield* Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000)))
+              const accountEpoch = acp.accountEpoch(attempt.input.backend.providerID)
               const account = yield* backends.account(attempt.input.backend)
-              attempt = { ...attempt, input: { ...attempt.input, account } }
+              attempt = {
+                ...attempt,
+                input: {
+                  ...attempt.input,
+                  account: account?.unavailable ? undefined : account,
+                  accountEpoch,
+                  verifyAccount: account?.unavailable
+                    ? undefined
+                    : makeVerifyAccount(attempt.input.backend, account),
+                  unavailable: account?.unavailable
+                    ? `Selected ${attempt.input.backend.name} account is unavailable`
+                    : attempt.input.unavailable,
+                },
+              }
             }
             at = { _tag: "BetweenTurns" }
             entering = false
@@ -1141,6 +1149,18 @@ const layer = Layer.effect(
       return { isExternal: true as const, error: undefined }
     })
 
+    const makeVerifyAccount =
+      (activeBackend: AcpBackend.Descriptor, expectedAccount: AcpBackend.Account | undefined) => () =>
+        Effect.gen(function* () {
+          const current = yield* backends.account(activeBackend)
+          if (current?.unavailable) {
+            return yield* Effect.fail(new Error(`Selected ${activeBackend.name} account is unavailable`))
+          }
+          if (current?.key !== expectedAccount?.key) {
+            return yield* Effect.fail(new Error(`Active ${activeBackend.name} account changed`))
+          }
+        })
+
     const resolveAcp = Effect.fnUntraced(function* (
       selected: Effect.Success<ReturnType<typeof context.select>>,
       sessionID: SessionSchema.ID,
@@ -1170,19 +1190,24 @@ const layer = Layer.effect(
               selected.session.location.directory,
             )
           : undefined
-      const account = target ? yield* backends.account(backend, "text") : undefined
+      const accountEpoch = acp.accountEpoch(backend.providerID)
+      const account = target ? yield* backends.account(backend) : undefined
+      const accountUnavailable = account?.unavailable
+        ? `Selected ${backend.name} account is unavailable`
+        : undefined
       return {
         ...target,
-        titleAccount: account,
         account: account?.unavailable ? undefined : account,
+        accountEpoch,
+        verifyAccount: target && !account?.unavailable ? makeVerifyAccount(backend, account) : undefined,
         model: resolved,
         active,
         cwd: active?.absolute ?? selected.session.location.directory,
-        unavailable: target
-          ? undefined
-          : enabled
+        unavailable: !target
+          ? enabled
             ? (backend.unavailable?.(resolved) ?? `Model ${resolved.id} is unavailable for ${backend.name}`)
-            : "ACP is only available for enabled, local Sessions",
+            : "ACP is only available for enabled, local Sessions"
+          : accountUnavailable,
       }
     })
 

@@ -34,17 +34,18 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
 
   function generate(signal: AbortSignal) {
     const backend = input.backend
-    if (backend.withTextProfile)
-      return backend.withTextProfile(
-        backend.command,
-        input.account,
-        (directory) =>
-          warnings.push(
-            `ACP text cleanup failed: check temporary directory ${directory} for residual settings or an account link`,
-          ),
-        (profile) => request(signal, profile),
-      )
-    return request(signal, { command: backend.command, cwd: input.cwd, env: input.account?.env })
+    if (!backend.withTextProfile) {
+      return Promise.reject(new ProfileError(`${backend.name} does not support restricted ACP text generation`))
+    }
+    return backend.withTextProfile(
+      backend.command,
+      input.account,
+      (directory) =>
+        warnings.push(
+          `ACP text cleanup failed: check temporary directory ${directory} for residual settings or an account link`,
+        ),
+      (profile) => request(signal, profile),
+    )
   }
 
   async function request(
@@ -66,7 +67,7 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
     const close = () => peer && (closing ??= peer.close())
     const abort = () => void close()?.catch(() => {})
     const block = () => {
-      if (input.backend.withTextProfile) controller.abort(denied)
+      controller.abort(denied)
       return { outcome: { outcome: "cancelled" as const } }
     }
     const client: Client = {
@@ -100,7 +101,7 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
       }
       active.throwIfAborted()
       stage = "permission mode selection"
-      if (input.backend.withTextProfile) await peer.selectTextMode?.()
+      await peer.selectTextMode?.()
       active.throwIfAborted()
       stage = "prompt"
       const response = await peer.prompt([{ type: "text", text: `${input.prompt}\n\nDo not invoke any tools.` }])
@@ -113,7 +114,7 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
       return outputText
     } catch (cause) {
       if (controller.signal.aborted) throw denied
-      if (cause instanceof QuotaError || !input.backend.withTextProfile) throw cause
+      if (cause instanceof QuotaError) throw cause
       const rpc = cause instanceof Error && cause.cause instanceof Error ? cause.cause : cause
       if (rpc instanceof Error && "code" in rpc && rpc.code === -32000)
         throw new AuthenticationError("ACP authentication required")

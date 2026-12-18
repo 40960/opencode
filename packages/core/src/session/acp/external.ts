@@ -168,6 +168,12 @@ export const listExternalSessions = Effect.fn("SessionAcpExternal.listExternalSe
   const backend = yield* backends.getById(input.backendID, flags)
   if (!backend) return yield* new BackendNotFoundError({ backendID: input.backendID })
   const account = yield* backends.account(backend)
+  if (account?.unavailable) {
+    return yield* new ListFailedError({
+      backendID: backend.id,
+      message: `Selected ${backend.name} account is unavailable`,
+    })
+  }
   const list = backend.listSessions ?? listSessions
   const result = yield* Effect.tryPromise({
     try: (signal) =>
