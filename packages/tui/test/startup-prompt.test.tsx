@@ -292,4 +292,78 @@ test("cold-start --prompt surfaces a config error instead of hanging, while rece
   })
   await failedSetup.waitForFrame((frame) => frame.includes("Failed to load project configuration"), { maxPasses: 200 })
   expect(failedPrompts).toHaveLength(0)
+
+  // A failure in a sibling endpoint (/api/skill) must not falsely mark /api/config failed or lock out --prompt.
+  const slowConfigGate = Promise.withResolvers<void>()
+  const siblingPrompts: { sessionID: string; text: string; model?: { providerID: string; id: string } }[] = []
+  const siblingModels = new Map<string, { providerID: string; id: string }>()
+  const siblingSessions: SessionInput[] = []
+  takeDraft(undefined)
+  await using siblingSetup = await createAppFixture({
+    args: { prompt: "SIBLING_FAIL_OK" },
+    config: { animations: false },
+    fetch: async (url, request) => {
+      if (url.pathname === "/api/skill") return new Response("skill boom", { status: 500 })
+      if (url.pathname === "/api/config") {
+        await slowConfigGate.promise
+        return json([
+          {
+            type: "document",
+            info: { animations: false, providers: { "custom-acp": { acp: { command: ["custom-acp"] } } } },
+          },
+        ])
+      }
+      if (url.pathname === "/api/agent")
+        return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+      if (url.pathname === "/api/provider")
+        return json({
+          location,
+          data: [
+            { id: "custom-acp", name: "Custom ACP", package: "" },
+            { id: "demo", name: "Demo", package: "@ai-sdk/test" },
+          ],
+        })
+      if (url.pathname === "/api/model")
+        return json({
+          location,
+          data: [
+            { id: "acp-model", providerID: "custom-acp", name: "ACP Model", variants: [] },
+            { id: "model", providerID: "demo", name: "Demo Model", variants: [] },
+          ],
+        })
+      if (url.pathname === "/api/session" && request.method === "POST") {
+        const record: SessionInput & { model?: { providerID: string; id: string } } = await request.json()
+        siblingSessions.push(record)
+        if (record.id && record.model) siblingModels.set(record.id, record.model)
+        return json({ data: sessionInfo(record) })
+      }
+      if (/^\/api\/session\/[^/]+\/model$/.test(url.pathname)) {
+        const body: { model?: { providerID: string; id: string } } = await request.json()
+        const id = url.pathname.split("/")[3] ?? ""
+        if (body.model) siblingModels.set(id, body.model)
+        return new Response(null, { status: 204 })
+      }
+      if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
+        const body: { text: string } = await request.json()
+        const sessionID = url.pathname.split("/")[3] ?? ""
+        siblingPrompts.push({ sessionID, text: body.text, model: siblingModels.get(sessionID) })
+        return json({ data: {} })
+      }
+      if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
+        return json({ data: [], cursor: {} })
+      if (/^\/api\/session\/[^/]+\/agent$/.test(url.pathname)) return new Response(null, { status: 204 })
+      if (/^\/api\/session\/[^/]+$/.test(url.pathname)) {
+        const record = siblingSessions.find((item) => item.id === url.pathname.split("/")[3])
+        if (!record) return json({ message: "not found" }, { status: 404 })
+        return json({ data: sessionInfo(record) })
+      }
+      return undefined
+    },
+  })
+  await siblingSetup.waitForFrame((frame) => frame.includes("SIBLING_FAIL_OK"), { maxPasses: 60 })
+  expect(siblingPrompts).toHaveLength(0)
+  slowConfigGate.resolve()
+  await siblingSetup.waitForFrame(() => siblingPrompts.length === 1, { maxPasses: 120 })
+  expect(siblingPrompts[0]?.text).toBe("SIBLING_FAIL_OK")
+  expect(siblingPrompts[0]?.model).toEqual({ providerID: "demo", id: "model" })
 })

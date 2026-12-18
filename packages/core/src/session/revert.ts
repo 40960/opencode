@@ -205,6 +205,20 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
         })
       }
     }
+    const settledSnapshot = Schema.decodeUnknownOption(Snapshot.ID)(
+      message.native?.acpSettledSnapshot ?? message.metadata?.acpSettledSnapshot,
+    )
+    const lastOwned = ownedRanges[ownedRanges.length - 1]
+    if (settledSnapshot._tag === "Some" && lastOwned && lastOwned.snapshot !== settledSnapshot.value) {
+      const intervening = yield* snapshot.files({ from: lastOwned.snapshot, to: settledSnapshot.value })
+      if (intervening.some((file) => files.has(file))) {
+        return yield* new Snapshot.Error({
+          operation: "restore",
+          message:
+            "Cannot restore files because manual edits after a retried ACP attempt overlap paths owned by that attempt; pass files: false",
+        })
+      }
+    }
   }
   if (input.restoreFiles) {
     if (overlappingRunStarts.size > 0) {

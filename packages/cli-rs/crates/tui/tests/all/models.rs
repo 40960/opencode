@@ -1093,6 +1093,60 @@ fn a_closed_go_upsell_is_freed() {
     assert_eq!(Rc::strong_count(&marker), 1);
 }
 
+#[test]
+fn fallback_skips_acp_models_but_keeps_explicit_and_recent_acp_selections() {
+    let dir = "/tmp/opencode/acp-fallback";
+    let agy = support::model("antigravity", "agy-1", "AGY 1");
+    let custom = support::model("custom-acp", "acp-1", "ACP 1");
+    let demo = support::model("demo", "demo-1", "Demo 1");
+    let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/api/location") => (200, support::location(dir)),
+        ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
+        ("GET", "/api/config") => (
+            200,
+            json!([{
+                "type": "document",
+                "info": {
+                    "providers": {
+                        "custom-acp": { "acp": { "command": ["custom-acp"] } }
+                    }
+                }
+            }]),
+        ),
+        ("GET", "/api/provider") => (
+            200,
+            support::list(
+                dir,
+                json!([
+                    { "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" },
+                    { "id": "custom-acp", "name": "Custom ACP", "activation": "enabled", "package": "" },
+                    { "id": "demo", "name": "Demo", "activation": "enabled", "package": "@ai-sdk/test" }
+                ]),
+            ),
+        ),
+        ("GET", "/api/model") => (200, support::list(dir, json!([agy.clone(), custom.clone(), demo.clone()]))),
+        _ => support::base(seen, dir),
+    });
+    let home = opencode_util::temp::tempdir().unwrap();
+    let deps = Deps {
+        directory: dir.into(),
+        roots: support::roots(support::home_paths(home.path()), "test"),
+        route: Route::Home,
+        ..support::deps(Arc::new(fake))
+    };
+    let h = support::mount(100, 34, deps);
+    let local = h.tui.local.clone();
+    assert!(h.app.wait_until(WAIT, || {
+        local.ready() && local.catalog_ready() && !local.providers(|providers| providers.is_empty())
+    }));
+    assert_eq!(local.current(), Some(Model::new("demo", "demo-1")));
+
+    // Explicit selection still picks ACP and records it in recent.
+    let explicit = Model::new("custom-acp", "acp-1");
+    local.set(&explicit, true);
+    assert_eq!(local.current(), Some(explicit));
+}
+
 fn assert_no_writes(fixture: &Server) {
     let seen = fixture.seen();
     assert!(seen.iter().all(|(method, _)| method == "GET"), "a dialog sent a mutating request: {seen:?}");

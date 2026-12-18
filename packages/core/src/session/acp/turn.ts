@@ -78,6 +78,7 @@ type Input = {
   readonly account?: AcpBackend.Account
   readonly accountEpoch?: number
   readonly verifyAccount?: () => Effect.Effect<void, Error>
+  readonly verifySession?: () => Effect.Effect<boolean>
   readonly prior: readonly SessionMessage.Info[]
   readonly current: readonly SessionMessage.Info[]
   readonly instructions?: string
@@ -1101,6 +1102,14 @@ export const make = Effect.gen(function* () {
                     throw new Error(`Active ${input.backend.name} account changed`)
                   }
                 }
+                const assertSessionCurrent = async () => {
+                  if (!input.verifySession) return
+                  const ok = await runEffect(input.verifySession()).catch(() => false)
+                  if (!ok) {
+                    await remove(input.sessionID, selectedOwner)
+                    throw new Error("Retry cancelled because session configuration changed")
+                  }
+                }
                 let unlistenCommitted: (() => void) | undefined
                 let unlistenConfig: Effect.Effect<void> | undefined
                 try {
@@ -1156,6 +1165,7 @@ export const make = Effect.gen(function* () {
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
                 await assertAccountCurrent()
+                await assertSessionCurrent()
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
                 // Write the durable assistant marker, retire the previous checkpoint, and clear the
@@ -1376,7 +1386,9 @@ export const make = Effect.gen(function* () {
                   hasOtherPendingPermissions(ignorePermission) ||
                   (!ignorePermission && peer.permissionPending?.() === true)
 
+                let lockWaitAbort: AbortController | undefined
                 const notifySteerWaiters = () => {
+                  if (settledCurrent) lockWaitAbort?.abort()
                   for (const notify of [...permissionFenceWaiters]) notify()
                   permissionFenceWaiters.clear()
                 }
@@ -2467,7 +2479,10 @@ export const make = Effect.gen(function* () {
                           })
                           nextWritten = Promise.race([written.promise, peer.closed.catch(() => undefined)])
                           void nextRpc.then(
-                            () => written.resolve(),
+                            () => {
+                              for (const id of steeredIDs) confirmedSteerIDs.add(id)
+                              written.resolve()
+                            },
                             () => written.resolve(),
                           )
                           watchRpc(nextSeq, nextRpc)
@@ -2536,12 +2551,20 @@ export const make = Effect.gen(function* () {
                               }),
                             )
                           : commitEffect
-                        // Waiting to acquire the account lock responds to steerSignal abort, while once
-                        // acquired dispatchEffect runs uninterruptibly until written or peer close.
+                        // Waiting to acquire the account lock responds to steerSignal abort or current RPC
+                        // settlement, while once acquired dispatchEffect runs uninterruptibly until written or peer close.
+                        const attemptLockAbort = new AbortController()
+                        lockWaitAbort = attemptLockAbort
+                        if (settledCurrent) attemptLockAbort.abort()
+                        const lockSignal = AbortSignal.any([steerSignal, attemptLockAbort.signal])
                         const dispatchOutcome = await runEffect(
                           input.withAccountLock ? input.withAccountLock(dispatchEffect) : dispatchEffect,
-                          { signal: steerSignal },
-                        ).catch(() => lockedOutcome ?? ("aborted" as const))
+                          { signal: lockSignal },
+                        )
+                          .catch(() => lockedOutcome ?? ("aborted" as const))
+                          .finally(() => {
+                            if (lockWaitAbort === attemptLockAbort) lockWaitAbort = undefined
+                          })
                         if (dispatchOutcome === "dispatched") break
                         if (dispatchOutcome === "retry") {
                           candidateSnapshot = undefined
@@ -2629,6 +2652,7 @@ export const make = Effect.gen(function* () {
                 try {
                   signal.throwIfAborted()
                   await assertAccountCurrent()
+                  await assertSessionCurrent()
                   signal.throwIfAborted()
                   if (closing || input.interruption?.() !== undefined) throw new Error("Step interrupted")
                   if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
@@ -2818,6 +2842,7 @@ export const make = Effect.gen(function* () {
         if (Exit.isSuccess(result) || currentSegment.produced) yield* currentSegment.publisher.streamed()
         // Until the next prompt is confirmed written, the prior attempt owns the file boundary.
         // Capturing now would include unrelated edits made during backoff or peer setup.
+        const settledSnapshot = retainedRetryBoundary ? yield* snapshots.capture() : undefined
         const end = retainedRetryBoundary ? retainedRetryBoundary.snapshot : yield* snapshots.capture()
         const files = retainedRetryBoundary
           ? retainedRetryBoundary.files
@@ -3049,6 +3074,7 @@ export const make = Effect.gen(function* () {
                     ...(publishedRetryRanges(currentSegment).length > 0
                       ? { acpFileRanges: publishedRetryRanges(currentSegment) }
                       : {}),
+                    ...(settledSnapshot && settledSnapshot !== end ? { acpSettledSnapshot: settledSnapshot } : {}),
                   },
                   snapshot: end,
                   files,

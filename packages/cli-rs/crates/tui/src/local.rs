@@ -586,7 +586,38 @@ impl Local {
         if let Some(model) = recent.into_iter().find(|item| self.is_valid(item)) {
             return Some(model);
         }
-        self.models(|models| models.first().map(|first| Model::new(&first.provider_id.0, &first.id)))
+        self.catalog(|data| {
+            let data = data?;
+            let models = data.model.as_deref()?;
+            let providers = data.provider.as_deref().unwrap_or_default();
+            let config = data.config.as_deref().unwrap_or_default();
+            let native_providers: std::collections::HashSet<&str> = providers
+                .iter()
+                .filter(|provider| !provider.package.is_empty())
+                .map(|provider| provider.id.0.as_str())
+                .collect();
+            let mut acp_candidates: std::collections::HashSet<&str> =
+                std::collections::HashSet::from(["antigravity"]);
+            for entry in config {
+                if let opencode_api::generated::ConfigEntry::Document(document) = entry
+                    && let Some(configured) = document.info.providers.as_ref()
+                {
+                    for (id, item) in configured {
+                        if item.acp.is_some() {
+                            acp_candidates.insert(id.as_str());
+                        }
+                    }
+                }
+            }
+            models
+                .iter()
+                .find(|item| {
+                    !acp_candidates.contains(item.provider_id.0.as_str())
+                        || native_providers.contains(item.provider_id.0.as_str())
+                        || item.package.as_deref().is_some_and(|pkg| !pkg.is_empty())
+                })
+                .map(|first| Model::new(&first.provider_id.0, &first.id))
+        })
     }
 
     fn new_session_model(&self) -> Option<Model> {

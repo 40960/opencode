@@ -696,11 +696,23 @@ export function Session(props: {
     restore()
   }
 
+  let configErrorShown = false
   createEffect(() => {
     const current = prompt()
-    if (sent || !current || !synced() || !local.model.ready || !local.model.catalogReady) return
-    if (!local.agent.current() || !local.model.current()) return
+    if (sent || !current || !synced() || !local.model.ready) return
     if (!args.prompt || route.prompt?.text !== args.prompt || current.current.text !== args.prompt) return
+    if (!local.model.current() && currentLocation.configError) {
+      if (!configErrorShown) {
+        configErrorShown = true
+        toast.show({
+          variant: "error",
+          message: "Failed to load project configuration; select a model manually or retry.",
+        })
+      }
+      return
+    }
+    if (!local.model.catalogReady) return
+    if (!local.agent.current() || !local.model.current()) return
     sent = true
     current.submit()
   })

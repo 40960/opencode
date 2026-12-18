@@ -39,15 +39,26 @@ export function LocationProvider(props: ParentProps) {
     }).catch((cause) => {
       const current = ref()
       if (
+        !isLocationNotFoundError(cause) ||
         generation !== attempt ||
         current?.directory !== location.directory ||
         current.workspaceID !== location.workspaceID
       )
         return
-      if (isLocationNotFoundError(cause)) {
-        setError({ location, cause })
+      setError({ location, cause })
+    })
+    // Track /api/config independently so failures in sibling catalog endpoints (/api/skill, etc.)
+    // never misreport a config failure or block cold-start model fallback.
+    void retry(() => (generation === attempt ? data.location.config.sync(target) : Promise.resolve()), {
+      retryIf: (cause) => generation === attempt && !isLocationNotFoundError(cause),
+    }).catch((cause) => {
+      const current = ref()
+      if (
+        generation !== attempt ||
+        current?.directory !== location.directory ||
+        current.workspaceID !== location.workspaceID
+      )
         return
-      }
       if (data.location.config.list(target) === undefined) setConfigError(cause)
     })
   }

@@ -43,7 +43,7 @@ export const { use: useData, provider: DataProvider, context: DataContext } = cr
         ...data.location,
         async sync(ref?: LocationRef) {
           await data.location.syncInfo(ref)
-          await Promise.all([data.location.sync(ref), data.location.config.sync(ref)])
+          await data.location.sync(ref)
         },
       },
       session: {

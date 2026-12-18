@@ -163,6 +163,8 @@ const layer = Layer.effect(
     const title = yield* SessionTitle.Service
     const steps = yield* SessionStep.make
     const acp = yield* SessionAcpTurn.make
+    const agents = yield* Agent.Service
+    const snapshots = yield* Snapshot.Service
     const models = yield* Model.Service
     const backends = yield* AcpBackend.Service
     const skills = yield* Skill.Service
@@ -184,29 +186,34 @@ const layer = Layer.effect(
       boundary?: RetryBoundary,
       error: { readonly type: "aborted"; readonly message: string } = { type: "aborted", message: "Step interrupted" },
     ) =>
-      bus.publish(
-        SessionEvent.Step.Failed,
-        {
-          ...(boundary
-            ? {
-                assistantMessageID: boundary.assistantMessageID,
-                ...(boundary.snapshot === undefined ? {} : { snapshot: boundary.snapshot }),
-                ...(boundary.files === undefined ? {} : { files: boundary.files }),
-              }
-            : { assistantMessageID }),
-          sessionID,
-          error,
-          ...(backend === undefined && !(boundary?.ranges?.length)
-            ? {}
-            : {
-                native: {
-                  ...(backend === undefined ? {} : { acpBackend: backend }),
-                  ...(boundary?.ranges?.length ? { acpFileRanges: boundary.ranges } : {}),
-                },
-              }),
-        },
-        boundary ? { commit: () => kv.remove(retryBoundaryKey(sessionID)) } : undefined,
-      )
+      Effect.gen(function* () {
+        const settledSnapshot = boundary?.snapshot !== undefined ? yield* snapshots.capture() : undefined
+        const hasSettledSnapshot = settledSnapshot !== undefined && settledSnapshot !== boundary?.snapshot
+        yield* bus.publish(
+          SessionEvent.Step.Failed,
+          {
+            ...(boundary
+              ? {
+                  assistantMessageID: boundary.assistantMessageID,
+                  ...(boundary.snapshot === undefined ? {} : { snapshot: boundary.snapshot }),
+                  ...(boundary.files === undefined ? {} : { files: boundary.files }),
+                }
+              : { assistantMessageID }),
+            sessionID,
+            error,
+            ...(backend === undefined && !(boundary?.ranges?.length) && !hasSettledSnapshot
+              ? {}
+              : {
+                  native: {
+                    ...(backend === undefined ? {} : { acpBackend: backend }),
+                    ...(boundary?.ranges?.length ? { acpFileRanges: boundary.ranges } : {}),
+                    ...(hasSettledSnapshot ? { acpSettledSnapshot: settledSnapshot } : {}),
+                  },
+                }),
+          },
+          boundary ? { commit: () => kv.remove(retryBoundaryKey(sessionID)) } : undefined,
+        )
+      })
 
     let activeExecutions: Effect.Effect<ReadonlySet<SessionSchema.ID>> | undefined
 
@@ -989,10 +996,27 @@ const layer = Layer.effect(
                     const validateRetry = () =>
                       Effect.gen(function* () {
                         const currentSession = yield* store.get(sessionID)
-                        if (!matchesCommittedSession(currentSession)) return false
+                        if (!currentSession || currentSession.revert) return false
+                        if (currentSession.agent !== selected.session.agent) return false
+                        if (currentSession.location.directory !== selected.session.location.directory) return false
+                        const candidateModel = currentSession.model
+                        if (
+                          !candidateModel ||
+                          candidateModel.providerID !== model.providerID ||
+                          candidateModel.id !== model.id ||
+                          candidateModel.variant !== model.variant
+                        )
+                          return false
+                        const currentAgent = yield* agents.resolve(selected.agent.id)
+                        if (!currentAgent) return false
+                        const candidatePolicy = Permission.Policy.fromRules(
+                          currentAgent.permissions,
+                          currentSession.permissions ?? [],
+                        )
+                        if (!isDeepStrictEqual(candidatePolicy, toolPolicy)) return false
                         const activeCwd = yield* cwd.current(sessionID)
                         if (activeCwd && !activeCwd.environment.local) return false
-                        const effectiveCwd = activeCwd?.absolute ?? currentSession!.location.directory
+                        const effectiveCwd = activeCwd?.absolute ?? currentSession.location.directory
                         return effectiveCwd === target.cwd
                       })
                     return {
@@ -1008,6 +1032,7 @@ const layer = Layer.effect(
                         account: target.account,
                         accountEpoch: target.accountEpoch,
                         verifyAccount: target.verifyAccount,
+                        verifySession: validateRetry,
                         backend,
                         cwd: target.cwd,
                         onContextLimit: target.onContextLimit,

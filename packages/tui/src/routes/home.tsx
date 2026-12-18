@@ -39,6 +39,7 @@ export function Home() {
   const currentLocation = () => route.location ?? data.location.default()
   const forms = createMemo(() => data.session.form.list("global", currentLocation()) ?? [])
   let sent = false
+  let configErrorShown = false
 
   // Track only the route location and (when absent) the default location; location.set
   // reads other signals internally and tracking them would re-assert the route location
@@ -76,15 +77,18 @@ export function Home() {
     const text = startup()
     if (sent) return
     if (!r || !text) return
-    if (!local.model.ready || !local.model.catalogReady) return
+    if (!local.model.ready) return
     if (!local.model.current() && location.configError) {
-      sent = true
-      toast.show({
-        variant: "error",
-        message: "Failed to load project configuration; select a model manually or retry.",
-      })
+      if (!configErrorShown) {
+        configErrorShown = true
+        toast.show({
+          variant: "error",
+          message: "Failed to load project configuration; select a model manually or retry.",
+        })
+      }
       return
     }
+    if (!local.model.catalogReady) return
     if (!local.agent.current() || !local.model.current()) return
     if (r.current.text !== text) return
     sent = true
