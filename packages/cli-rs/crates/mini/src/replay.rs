@@ -9,7 +9,7 @@ use opencode_api::generated::{
     ExperimentalSessionWaitInput, MessageListInput, MessageListInputOrder, ModelDefaultInput, PromptFileAttachment,
     PromptFileSource, PromptSkillAttachment, SessionID, SessionInboxInfo, SessionInboxItem, SessionInboxListInput,
     SessionInboxUser, SessionInterruptInput, SessionMessageAssistant,
-    SessionMessageAssistantContentItem as ContentItem, SessionMessageAssistantToolState,
+    SessionMessageAssistantContentItem as ContentItem, SessionMessageAssistantFinish, SessionMessageAssistantToolState,
     SessionMessageAssistantToolState as ToolPartState, SessionMessageAssistantToolTime, SessionMessageCompaction,
     SessionMessageShellExit, SessionMessageShellOutput, SessionMessageToolStateCompleted, SessionMessageToolStateError,
     SessionMessageToolStateRunning, SessionMessageToolStateStreaming, SessionStructuredError, tag,
@@ -1119,13 +1119,20 @@ impl Transcript {
             }
             V2Event::SessionStepEnded(ended) => {
                 let data = &ended.data;
+                let omit_usage = data.finish == SessionMessageAssistantFinish::ToolCalls
+                    && data
+                        .native
+                        .as_ref()
+                        .and_then(|native| native.get("usageReported"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(false);
                 let tokens = &data.tokens;
                 let total = tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write;
                 let cost = Some(data.cost).filter(|cost| *cost != 0.0);
                 let quiet = self.flush_quiet(data.assistant_message_id.as_str());
                 Output {
                     commits: quiet,
-                    patch: Some(Patch {
+                    patch: (!omit_usage).then(|| Patch {
                         usage: Some((total > 0.0 || cost.is_some()).then_some(Usage {
                             tokens: total as u64,
                             percent: None,

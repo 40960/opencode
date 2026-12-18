@@ -1,7 +1,7 @@
 import { describe, expect } from "bun:test"
 import fs from "node:fs/promises"
 import path from "path"
-import { Context, Deferred, Effect, Exit, Layer, Scope } from "effect"
+import { Context, Deferred, Effect, Exit, Layer, Schema, Scope } from "effect"
 import type { ChildProcess } from "effect/process"
 import type { Client, ContentBlock, McpServer, SessionUpdate } from "@agentclientprotocol/sdk"
 import { AI } from "@opencode/ai/effect"
@@ -22,7 +22,7 @@ import { PersistentPty } from "@opencode/core/persistent-pty"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Provider } from "@opencode/core/provider"
-import { AbsolutePath } from "@opencode/core/schema"
+import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
 import type { SessionMessage } from "@opencode/core/session/message"
@@ -32,6 +32,8 @@ import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Shell } from "@opencode/core/shell"
+import { Snapshot } from "@opencode/core/snapshot"
+import { Tool } from "@opencode/core/tool"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { recordingEnvironmentLayer } from "./fixture/environment"
@@ -58,7 +60,13 @@ const registerAcpModel = (services: ReturnType<LocationServiceMap.Interface["get
     ),
   ).pipe(Effect.provide(services), Scope.provide(scope))
 
-const makeWorld = (options?: { readonly git?: boolean; readonly flagOverrides?: string }) =>
+type WorldOptions = {
+  readonly git?: boolean
+  readonly flagOverrides?: string
+  readonly wrapCapture?: (capture: Snapshot.Interface["capture"]) => Snapshot.Interface["capture"]
+}
+
+const makeWorld = (options?: WorldOptions) =>
   Effect.gen(function* () {
     const daemon = yield* fakeDaemon()
     const root = (yield* tmpdirScoped()).path
@@ -78,6 +86,7 @@ const makeWorld = (options?: { readonly git?: boolean; readonly flagOverrides?: 
     const project = (yield* tmpdirScoped()).path
     if (options?.git) yield* Effect.promise(() => initRepo(project))
     const spawns: ChildProcess.Command[] = []
+    const wrapCapture = options?.wrapCapture
     const server = (scope: Scope.Scope, backend: AcpBackend.Descriptor) =>
       Layer.buildWithScope(
         AppNodeBuilder.build(
@@ -100,6 +109,21 @@ const makeWorld = (options?: { readonly git?: boolean; readonly flagOverrides?: 
             PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
             Environment.node.replace(recordingEnvironmentLayer(spawns)),
             Permission.node.replace(permissionLayer()),
+            ...(wrapCapture
+              ? [
+                  Snapshot.node.replace(
+                    Snapshot.node.mapLayer((base) =>
+                      Layer.effect(
+                        Snapshot.Service,
+                        Effect.map(Snapshot.Service, (snapshot) => ({
+                          ...snapshot,
+                          capture: wrapCapture(snapshot.capture),
+                        })),
+                      ).pipe(Layer.provide(base)),
+                    ),
+                  ),
+                ]
+              : []),
             Watcher.node.replace(Watcher.configured({ enabled: false })),
             AcpBackend.node.replace(AcpBackend.layer([backend])),
             Flag.node.replace(Flag.testLayer([], { app: { channel: "dev" }, overrides: options?.flagOverrides })),
@@ -130,9 +154,7 @@ type SteerHandler = (context: {
 
 const runScenario = (
   handler: PromptHandler,
-  options?: {
-    readonly git?: boolean
-    readonly flagOverrides?: string
+  options?: WorldOptions & {
     readonly noticePrefix?: string
     readonly detectQuotaBanner?: (text: string) => string | undefined
     readonly steer?: SteerHandler
@@ -141,7 +163,7 @@ const runScenario = (
   },
 ) =>
   Effect.gen(function* () {
-    const { project, server } = yield* makeWorld({ git: options?.git, flagOverrides: options?.flagOverrides })
+    const { project, server } = yield* makeWorld(options)
     let connects = 0
     let callIndex = 0
     let steerIndex = 0
@@ -797,30 +819,49 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
 
   it.live("splits after an unmatched HTTP bridge call before subsequent visible text", () =>
     Effect.gen(function* () {
-      const { sessions, session } = yield* runScenario(async ({ emit, mcpServers }) => {
+      let bridgeResponse: { status: number; body: unknown } | undefined
+      const { services, sessions, session } = yield* runScenario(async ({ emit, mcpServers }) => {
         const httpServer = mcpServers.find((item) => "type" in item && item.type === "http")
-        expect(httpServer).toBeDefined()
         if (httpServer && "type" in httpServer && httpServer.type === "http") {
-          const headers: Record<string, string> = { "Content-Type": "application/json" }
-          for (const header of httpServer.headers ?? []) headers[header.name] = header.value
+          const headers = new Headers({ "Content-Type": "application/json" })
+          for (const header of httpServer.headers ?? []) headers.set(header.name, header.value)
           const response = await fetch(httpServer.url, {
             method: "POST",
             headers,
+            signal: AbortSignal.timeout(3000),
             body: JSON.stringify({
               jsonrpc: "2.0",
               id: 1,
               method: "tools/call",
-              params: { name: "shell", arguments: { command: "echo bridge-unmatched" } },
+              params: { name: "bridge_marker", arguments: {} },
             }),
           })
-          expect(response.status).toBe(200)
+          bridgeResponse = { status: response.status, body: await response.json() }
         }
         emit(textChunk("After unmatched bridge call."))
         return { stopReason: "end_turn" }
       })
+      yield* Tool.Service.use((registry) =>
+        registry.transform((editor) => {
+          editor.add({
+            name: "bridge_marker",
+            description: "Return the test marker",
+            input: Schema.Struct({}),
+            options: { codemode: false },
+            execute: () => Effect.succeed({ content: "bridge-unmatched" }),
+          })
+        }),
+      ).pipe(Effect.provide(services))
 
       yield* sessions.prompt({ sessionID: session.id, text: "bridge call" })
       yield* sessions.wait(session.id)
+      expect(bridgeResponse).toBeDefined()
+      expect(bridgeResponse?.status).toBe(200)
+      expect(bridgeResponse?.body).toEqual({
+        jsonrpc: "2.0",
+        id: 1,
+        result: { content: [{ type: "text", text: "bridge-unmatched" }] },
+      })
       const assistants = assistantsOf(yield* sessions.context(session.id))
 
       expect(assistants).toHaveLength(2)
@@ -878,8 +919,123 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
 
       yield* sessions.prompt({ sessionID: session.id, text: "plan then quota" })
       yield* sessions.wait(session.id).pipe(Effect.ignore)
+      const afterTurn2 = assistantsOf(yield* sessions.context(session.id))
+      expect(afterTurn2).toHaveLength(2)
+      // Once a plan card has been emitted, notice buffering is flushed and wrote() is true,
+      // so a trailing quota banner neither splits into a fresh notice buffer nor triggers a retry.
+      expect(afterTurn2[1]!.finish).toBe("stop")
+      expect(toolParts(afterTurn2[1]!)).toHaveLength(1)
+      expect(textParts(afterTurn2[1]!)).toEqual(["⚠ quota reached"])
       expect(promptCalls).toBe(2)
       expect(retries).toEqual([])
+    }),
+  )
+
+  it.live(
+    "aborts tool-batch split if a steer promotes while snapshots.capture() is in flight and keeps P1 files on revert",
+    () =>
+      Effect.gen(function* () {
+        const splitCaptureEntered = yield* Deferred.make<void>()
+        const releaseSplitCapture = yield* Deferred.make<void>()
+        const steerPromoted = yield* Deferred.make<void>()
+        const releaseP1 = yield* Deferred.make<void>()
+        let captureCount = 0
+        let projectDir = ""
+        const { project, sessions, session } = yield* runScenario(
+          async ({ emit }) => {
+            emit(toolStart("t1", "Write b.txt"))
+            await fs.writeFile(path.join(projectDir, "b.txt"), "from-p1\n")
+            emit(toolEnd("t1", "completed", "wrote b.txt"))
+            // Triggers splitToolBatch() which pauses inside snapshots.capture() #2.
+            emit(textChunk("After tool 1.", "m1"))
+            await Effect.runPromise(Deferred.await(releaseP1))
+            return { stopReason: "end_turn" }
+          },
+          {
+            git: true,
+            flagOverrides: "acp_mid_turn_steer,acp_tool_batch_split",
+            wrapCapture: (baseCapture) => () =>
+              Effect.gen(function* () {
+                captureCount += 1
+                if (captureCount === 2) {
+                  yield* Deferred.succeed(splitCaptureEntered, undefined)
+                  yield* Deferred.await(releaseSplitCapture)
+                }
+                return yield* baseCapture()
+              }),
+            steer: async ({ emit }) => {
+              Effect.runSync(Deferred.succeed(steerPromoted, undefined))
+              await fs.writeFile(path.join(projectDir, "c.txt"), "from-u2\n")
+              emit(textChunk("Steer reply.", "m2"))
+              Effect.runSync(Deferred.succeed(releaseP1, undefined))
+              return { stopReason: "end_turn" }
+            },
+          },
+        )
+        projectDir = project
+
+        yield* sessions.prompt({ sessionID: session.id, text: "write b" })
+        yield* Deferred.await(splitCaptureEntered)
+        // Promote U2 while splitToolBatch() is paused inside snapshots.capture().
+        yield* sessions.prompt({ sessionID: session.id, text: "write c", delivery: "steer" })
+        yield* Deferred.await(steerPromoted)
+        const duringCapture = yield* sessions.context(session.id)
+        const u2 = duringCapture.find((message) => message.type === "user" && message.text === "write c")
+        expect(u2).toBeDefined()
+        expect(assistantsOf(duringCapture)).toHaveLength(1)
+        yield* Deferred.succeed(releaseSplitCapture, undefined)
+        yield* sessions.wait(session.id)
+
+        expect(yield* Effect.promise(() => fs.readFile(path.join(project, "b.txt"), "utf8"))).toBe("from-p1\n")
+        expect(yield* Effect.promise(() => fs.readFile(path.join(project, "c.txt"), "utf8"))).toBe("from-u2\n")
+
+        const assistants = assistantsOf(yield* sessions.context(session.id))
+        expect(assistants).toHaveLength(2)
+        expect(assistants[0]?.finish).toBe("stop")
+      expect(assistants[0]?.snapshot?.files).toEqual([RelativePath.make("b.txt")])
+        expect(textParts(assistants[0]!)).toEqual(["After tool 1."])
+      expect(assistants[1]?.snapshot?.files).toEqual([RelativePath.make("c.txt")])
+        expect(textParts(assistants[1]!)).toEqual(["Steer reply."])
+
+        yield* sessions.revert.stage({ sessionID: session.id, messageID: u2!.id, files: true })
+        yield* sessions.revert.commit(session.id)
+        expect(yield* Effect.promise(() => fs.readFile(path.join(project, "b.txt"), "utf8"))).toBe("from-p1\n")
+      yield* Effect.promise(async () => {
+        await expect(fs.stat(path.join(project, "c.txt"))).rejects.toMatchObject({ code: "ENOENT" })
+      })
+      }),
+  )
+
+  it.live("aborts tool-batch split when boundary snapshot capture returns undefined after a valid startSnapshot", () =>
+    Effect.gen(function* () {
+      let captureCount = 0
+      const { sessions, session } = yield* runScenario(
+        async ({ emit }) => {
+          emit(toolStart("t1", "Check"))
+          emit(toolEnd("t1", "completed", "ok"))
+          emit(textChunk("Should stay on prev when boundary snapshot is unavailable."))
+          return { stopReason: "end_turn" }
+        },
+        {
+          git: true,
+          wrapCapture: (baseCapture) => () =>
+            Effect.gen(function* () {
+              captureCount += 1
+              if (captureCount === 2) return undefined
+              return yield* baseCapture()
+            }),
+        },
+      )
+
+      yield* sessions.prompt({ sessionID: session.id, text: "snapshot fails mid-turn" })
+      yield* sessions.wait(session.id)
+      const assistants = assistantsOf(yield* sessions.context(session.id))
+
+      expect(assistants).toHaveLength(1)
+      expect(assistants[0]!.finish).toBe("stop")
+      expect(assistants[0]!.snapshot?.start).toBeDefined()
+      expect(toolParts(assistants[0]!)).toHaveLength(1)
+      expect(textParts(assistants[0]!)).toEqual(["Should stay on prev when boundary snapshot is unavailable."])
     }),
   )
 

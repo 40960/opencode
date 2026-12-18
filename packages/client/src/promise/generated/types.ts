@@ -3074,6 +3074,7 @@ export type ConfigEntry =
           acp_generate_text?: boolean
           acp_external_sessions?: boolean
           acp_mid_turn_steer?: boolean
+          acp_tool_batch_split?: boolean
           todo?: boolean
           media_blob?: boolean
           artifacts?: boolean

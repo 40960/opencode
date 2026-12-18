@@ -3,6 +3,10 @@
 /// Every feature flag, in registry order.
 pub const FLAGS: &[&str] = &[
     "antigravity",
+    "acp_generate_text",
+    "acp_external_sessions",
+    "acp_mid_turn_steer",
+    "acp_tool_batch_split",
     "todo",
     "media_blob",
     "artifacts",
@@ -32,6 +36,7 @@ pub const OPT_IN_ONLY: &[&str] = &[
     "todo",
     "env_secrets",
     "model_speeds",
+    "acp_mid_turn_steer",
 ];
 
 /// Flags that stay off outside local and dev builds, whatever turns them on.

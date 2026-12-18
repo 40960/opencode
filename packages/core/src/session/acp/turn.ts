@@ -1067,6 +1067,7 @@ export const make = Effect.gen(function* () {
                   : undefined
                 let steering = false
                 let steerQueued = false
+                let committingToolBatch = false
                 let turnSettled = false
                 let settledCurrent:
                   | { readonly ok: true; readonly response: PromptResponse }
@@ -1450,30 +1451,41 @@ export const make = Effect.gen(function* () {
 
                 const splitToolBatch = async (arrivedUnwrittenIDs: readonly SessionMessage.ID[] = []) => {
                   const prev = currentSegment
-                  prev.output?.end()
+                  const hasPendingSteer = () =>
+                    steeredSinceSegmentStart ||
+                    segmentOverlappedSteer ||
+                    arrivedUnwrittenIDs.length > 0 ||
+                    unwrittenSteerIDs.length > 0 ||
+                    unclaimedSteerRpcs.length > 0
+                  if (hasPendingSteer()) return
                   await drainWrites()
-                  if (signal.aborted) return
-                  const activeUnwrittenIDs =
-                    arrivedUnwrittenIDs.length > 0 ? arrivedUnwrittenIDs : [...unwrittenSteerIDs]
-                  if (activeUnwrittenIDs.length > 0) orderReconcilable = false
-                  const ambiguousBoundary = segmentOverlappedSteer || activeUnwrittenIDs.length > 0
-                  const nextRunStartID: SessionMessage.ID | undefined = ambiguousBoundary
-                    ? (prev.ambiguousRunStartMessageID ?? activeUnwrittenIDs[0] ?? initialAssistantMessageID)
-                    : prev.ambiguousRunStartMessageID
-                  const nextSegment = await runEffect(
+                  if (signal.aborted || hasPendingSteer()) return
+                  const boundarySnapshot = await runEffect(snapshots.capture())
+                  // Keep the old output open if a steer arrived or the capture lost its file boundary.
+                  if (
+                    signal.aborted ||
+                    hasPendingSteer() ||
+                    (prev.startSnapshot !== undefined && boundarySnapshot === undefined)
+                  )
+                    return
+                  const prevFiles = await runEffect(snapshotDiff(prev.startSnapshot, boundarySnapshot))
+                  if (signal.aborted || steering || hasPendingSteer() || segmentBusy(prev)) return
+                  // Once output is closed, defer new steer promotion until both steps are committed.
+                  committingToolBatch = true
+                  await runEffect(
                     Effect.uninterruptible(
                       Effect.gen(function* () {
+                        prev.output?.end()
+                        yield* Effect.promise(drainWrites)
                         yield* prev.publisher.flush()
                         if (prev.produced) yield* prev.publisher.streamed()
-                        const boundarySnapshot = yield* snapshots.capture()
-                        const prevFiles = yield* snapshotDiff(prev.startSnapshot, boundarySnapshot)
                         const nextID = SessionMessage.ID.create()
                         const nextStarted = yield* Clock.currentTimeMillis
-                        const nextMetadata = nextRunStartID
+                        const nextMetadata = prev.ambiguousRunStartMessageID
                           ? {
                               acpFileBoundary: {
                                 ambiguous: true as const,
-                                runStartMessageID: nextRunStartID,
+                                runStartMessageID: prev.ambiguousRunStartMessageID,
                               },
                             }
                           : undefined
@@ -1496,7 +1508,7 @@ export const make = Effect.gen(function* () {
                           hasLateOutput: false,
                           usageUpdate: prev.usageUpdate,
                           rpcUsage: prev.rpcUsage,
-                          ambiguousRunStartMessageID: nextRunStartID,
+                          ambiguousRunStartMessageID: prev.ambiguousRunStartMessageID,
                         }
                         // Move in-flight RPC ownership, usage, and occupancy-fallback eligibility to the
                         // new segment so the closed tool-calls segment never double-counts or loses usage.
@@ -1570,13 +1582,15 @@ export const make = Effect.gen(function* () {
                         const recordedSeg = (yield* store.message(prev.assistantMessageID))?.message
                         if (recordedSeg) prev.finalHash = fingerprint([recordedSeg])
                         expectedEntries.push({ id: nextID, segment: created })
-                        return created
+                        attachOutput(created)
+                        openSegments.push(created)
+                        currentSegment = created
                       }),
                     ),
-                  )
-                  attachOutput(nextSegment)
-                  openSegments.push(nextSegment)
-                  currentSegment = nextSegment
+                  ).finally(() => {
+                    committingToolBatch = false
+                    if (steerQueued) scheduleSteer()
+                  })
                 }
 
                 const hasMeaningfulChunkText = (update: SessionUpdate) =>
@@ -2274,7 +2288,7 @@ export const make = Effect.gen(function* () {
 
                 scheduleSteer = () => {
                   if (!acceptingSteers || turnSettled || signal.aborted) return
-                  if (steering) {
+                  if (steering || committingToolBatch) {
                     steerQueued = true
                     return
                   }

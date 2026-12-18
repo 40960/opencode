@@ -1390,6 +1390,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       return
     }
     if (event.type === "session.step.ended") {
+      const omitUsage = event.data.finish === "tool-calls" && event.data.native?.usageReported === false
       const total =
         event.data.tokens.input +
         event.data.tokens.output +
@@ -1399,16 +1400,18 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       const limit = state.stepModel ? input.contextLimit?.(state.stepModel) : undefined
       state.stepModel = undefined
       if (!showTools()) flushQuietText(event.data.assistantMessageID)
-      write([], {
-        usage:
-          total > 0 || event.data.cost
-            ? {
-                tokens: total,
-                percent: limit ? Math.round((total / limit) * 100) : undefined,
-                cost: event.data.cost || undefined,
-              }
-            : undefined,
-      })
+      if (!omitUsage) {
+        write([], {
+          usage:
+            total > 0 || event.data.cost
+              ? {
+                  tokens: total,
+                  percent: limit ? Math.round((total / limit) * 100) : undefined,
+                  cost: event.data.cost || undefined,
+                }
+              : undefined,
+        })
+      }
       return
     }
     if (event.type === "session.step.failed") {
