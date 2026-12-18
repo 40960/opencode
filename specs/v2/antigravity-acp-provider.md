@@ -556,13 +556,19 @@ the disposable tree via `--log-file`. A process crash can leave state behind.
 
 Each invocation creates a unique private `opencode-strict-*` subdirectory
 inside that application directory, and supplies only its basename to
-`--cli_dir_name`. It does not edit the account's settings, login markers,
-or global Gemini config. After peer close it removes only its settings file
-and empty settings subdirectory. It explicitly unlinks the application link
-before recursive cleanup of the disposable tree. A failed unlink leaves the
-tree in place and emits a warning. This is not OS isolation: the linked
-application state is accessible, system policy still applies, and native
-actions may precede notifications. Chat and catalog launches are unchanged.
+`--cli_dir_name`. It does not edit the account's settings, existing login
+markers, token files, or global Gemini config (aside from the one-time legacy
+forced-marker migration for isolated unified profiles described below). After
+peer close it removes only its `settings.json`, expected `cache/onboarding.json`
+and empty `cache` directory if created by `agy`, and the empty settings
+subdirectory, never descending into unexpected files or symlinks. It explicitly
+unlinks the application link before recursive cleanup of the disposable tree. A
+failed unlink leaves the tree in place and emits a warning. External profile
+directories are assumed to be trusted, user-owned directories. This is not OS
+isolation: the linked application state is accessible, system policy still
+applies, and native actions may precede notifications. Default-HOME chat and
+catalog launches are unchanged; isolated profiles apply the forced file-storage
+environment and legacy marker migration below.
 
 **Login selection on agy 1.5.30:** normal storage uses
 `.gemini/antigravity-unified-session`; forced storage
@@ -577,15 +583,19 @@ OpenCode idempotently migrates legacy unified profiles by creating an empty
 `.gemini/antigravity-cli/antigravity-oauth-token-unified-session` (`wx`, `0600`)
 only when `.gemini` and `.gemini/antigravity-cli` are real directories and both
 `.gemini/antigravity-unified-session` and
-`.gemini/antigravity-cli/antigravity-oauth-token-unified` exist as regular files.
+`.gemini/antigravity-cli/antigravity-oauth-token-unified` exist as regular files
+and the unified token file is readable (`R_OK`, checked without reading or
+logging token contents).
 Explicit paths that resolve to the default `HOME` (`~`, its absolute path, or a
 realpath alias) keep the default login without forcing file storage or mutating
 the default `HOME`. Migration fails closed before launching `agy` on invalid or
-symlinked markers, permission errors, read-only directories, or a legacy unified
-marker with a missing unified token and leftover plain token (mapping to
-`ProfileError` / HTTP 503 on the text generation path) so a profile cannot
-silently fall back to the plain token; normal plain-token profiles without the
-legacy unified marker and re-login recovery remain supported.
+symlinked markers, unreadable unified tokens, permission errors, read-only
+directories, or a legacy unified marker with a missing unified token and
+leftover plain token (preserving the safe diagnostic in discovery auth status
+and mapping to `ProfileError` / HTTP 503 on the text generation path) so a
+profile cannot silently fall back to the plain token; normal plain-token
+profiles without the legacy unified marker and re-login recovery remain
+supported.
 Only the normal marker is reproduced in
 the temporary root. The forced marker stays in the shared directory. Explicit
 profiles use forced file storage when its selector agrees with the source.

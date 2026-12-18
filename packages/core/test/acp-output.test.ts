@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import type { StreamEvent } from "@opencode/ai/effect"
 import { output } from "../src/session/acp/output.js"
+import { unmappedTools } from "../src/session/acp/tool.js"
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
@@ -2153,5 +2154,139 @@ describe("ACP output translation", () => {
         value: "Tool execution failed without returning output.",
       },
     })
+  })
+
+  test("unmappedTools falls back on failed placeholder updates while preserving structured output", () => {
+    const failed: Array<{ id: string; name: string; text: string }> = []
+    const turn = output(
+      unmappedTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        fail: (id, name, result) => failed.push({ id, name, text: result.text }),
+      },
+    )
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "title-only-fail",
+      title: "Custom action",
+      status: "failed",
+    })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "empty-raw-fail",
+      status: "failed",
+      rawOutput: {},
+      content: [{ type: "content", content: { type: "text", text: "   " } }],
+    })
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "structured-fail",
+      title: "Custom action",
+      status: "failed",
+      rawOutput: { code: "EACCES", detail: "permission denied" },
+    })
+    expect(failed.map((item) => item.text)).toEqual([
+      "Tool execution failed without returning output.",
+      "Tool execution failed without returning output.",
+      JSON.stringify({
+        title: "Custom action",
+        output: { code: "EACCES", detail: "permission denied" },
+      }),
+    ])
+  })
+
+  test("preserves rawOutput.stderr on failed shell commands and prioritizes OpenCode rejection notices", async () => {
+    const failed: Array<{ id: string; name: string; text: string; metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        fail: (id, name, result) => failed.push({ id, name, text: result.text, metadata: result.metadata }),
+      },
+    )
+
+    // stderr-only failure retains stderr without falling back to the generic no-output error.
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "stderr-only",
+      name: "run_command",
+      title: "Shell",
+      kind: "execute",
+      status: "pending",
+      rawInput: { CommandLine: "git status" },
+    })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "stderr-only",
+      status: "failed",
+      rawOutput: { stderr: "fatal: not a git repository" },
+    })
+
+    // whitespace stdout + real stderr + non-zero exit code preserves stderr and exit code.
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "ws-stdout-stderr",
+      name: "run_command",
+      title: "Shell",
+      kind: "execute",
+      status: "pending",
+      rawInput: { CommandLine: "missing-cmd" },
+    })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "ws-stdout-stderr",
+      status: "failed",
+      rawOutput: { stdout: "   ", stderr: "missing-cmd: command not found", exit_code: 127 },
+    })
+
+    // Rejected shell tool without output shows only the OpenCode rejection reason (no generic shell fallback).
+    await turn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "rejected-shell",
+        name: "run_command",
+        kind: "execute",
+        title: "Run command",
+        status: "pending",
+        rawInput: {},
+      },
+      options: [
+        { kind: "allow_once", name: "Allow", optionId: "allow" },
+        { kind: "reject_once", name: "Reject", optionId: "reject" },
+      ],
+    })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "rejected-shell",
+      status: "failed",
+      content: [{ type: "content", content: { type: "text", text: "   " } }],
+    })
+
+    expect(failed).toEqual([
+      {
+        id: expect.any(String),
+        name: "shell",
+        text: "fatal: not a git repository",
+        metadata: { status: "failed" },
+      },
+      {
+        id: expect.any(String),
+        name: "shell",
+        text: "missing-cmd: command not found\n[exit code: 127]",
+        metadata: { status: "failed", exit: 127 },
+      },
+      {
+        id: expect.any(String),
+        name: "shell",
+        text: "[Rejected by OpenCode: this ACP action has no matching OpenCode permission, so it is denied by default.]",
+        metadata: { status: "failed" },
+      },
+    ])
   })
 })

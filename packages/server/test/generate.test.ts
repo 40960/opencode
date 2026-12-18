@@ -185,7 +185,10 @@ it.live("returns HTTP 503 without launching agy when an isolated Antigravity pro
     )
     expect(launched).toBe(false)
     expect(response.status).toBe(503)
-    expect(yield* Effect.promise(() => response.json())).toMatchObject({ _tag: "ServiceUnavailableError" })
+    expect(yield* Effect.promise(() => response.json())).toMatchObject({
+      _tag: "ServiceUnavailableError",
+      message: "Cannot safely select Antigravity login with conflicting storage markers",
+    })
   }),
 )
 

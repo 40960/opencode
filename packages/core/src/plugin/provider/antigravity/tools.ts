@@ -9,6 +9,7 @@ import {
   extractText,
   firstDefinedString,
   firstString,
+  hasNonEmptyOutput,
   isRecord,
   parseTodos,
   unmappedTool,
@@ -108,25 +109,6 @@ function passthroughTitle(name: string, input: Record<string, unknown>) {
   if (name === "manage_subagents") return detail ? `Manage subagents (${detail})` : "Manage subagents"
   if (name === "manage_task") return detail ? `Manage task (${detail})` : "Manage task"
   return undefined
-}
-
-function hasNonEmptyOutput(update: ToolCallUpdate) {
-  if (Array.isArray(update.content)) {
-    const hasContent = update.content.some((item) => {
-      if (!isRecord(item)) return true
-      if (item.type === "content" && isRecord(item.content) && item.content.type === "text") {
-        return typeof item.content.text === "string" && item.content.text.trim().length > 0
-      }
-      return true
-    })
-    if (hasContent) return true
-  }
-  const raw = update.rawOutput
-  if (raw === undefined || raw === null) return false
-  if (typeof raw === "string") return raw.trim().length > 0
-  if (Array.isArray(raw)) return raw.length > 0
-  if (isRecord(raw)) return Object.keys(raw).length > 0
-  return true
 }
 
 const namedTools: Readonly<Record<string, string>> = {
@@ -400,7 +382,16 @@ function extractDiffs(content: ToolCallUpdate["content"], cwd?: string) {
 function extractRawText(raw: unknown) {
   if (typeof raw === "string") return raw
   if (!isRecord(raw)) return undefined
-  return firstString(raw, "output", "stdout", "text", "content", "result", "message", "error")
+  const output = firstString(raw, "output")
+  if (output?.trim()) return output
+  const stdout = firstString(raw, "stdout")
+  const stderr = firstString(raw, "stderr")
+  if (stdout?.trim() && stderr?.trim()) return `${stdout.trimEnd()}\n${stderr}`
+  for (const key of ["stdout", "stderr", "text", "content", "result", "message", "error"]) {
+    const value = raw[key]
+    if (typeof value === "string" && value.trim().length > 0) return value
+  }
+  return firstString(raw, "output", "stdout", "stderr", "text", "content", "result", "message", "error")
 }
 
 function formatResult(
@@ -447,10 +438,8 @@ function formatResultBody(
           ? `${outputText}\n[exit code: ${exitCode}]`
           : `[exit code: ${exitCode}]`
         : outputText
-    const text =
-      update.status === "failed" && !formatted.trim() ? "Shell command failed without returning output." : formatted
     return {
-      text,
+      text: formatted,
       metadata: {
         status: update.status === "failed" ? "failed" : "completed",
         ...(exitCode !== undefined ? { exit: exitCode } : {}),

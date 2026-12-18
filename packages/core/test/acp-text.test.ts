@@ -419,6 +419,7 @@ test("dual-token migration failure in text profile throws ProfileError (503) and
   ).catch((cause: unknown) => cause)
   expect(launched).toBe(false)
   expect(error).toBeInstanceOf(ProfileError)
+  expect(error).toMatchObject({ message: "Antigravity profile storage file is not a regular file" })
 
   // Legacy unified marker + missing unified token + leftover plain token must fail closed with ProfileError
   // instead of selecting the plain token, while a normal plain-token profile without the legacy marker still works.
@@ -440,6 +441,9 @@ test("dual-token migration failure in text profile throws ProfileError (503) and
   ).catch((cause: unknown) => cause)
   expect(ambLaunched).toBe(false)
   expect(ambError).toBeInstanceOf(ProfileError)
+  expect(ambError).toMatchObject({
+    message: "Cannot safely select Antigravity login with conflicting storage markers",
+  })
 
   await fs.unlink(path.join(ambSource, "antigravity-unified-session"))
   const plainResult = await withTextProfile(
@@ -476,10 +480,80 @@ test("dual-token migration failure in text profile throws ProfileError (503) and
       ).catch((cause: unknown) => cause)
       expect(roLaunched).toBe(false)
       expect(roError).toBeInstanceOf(ProfileError)
+      expect(roError).toMatchObject({ message: "Cannot create Antigravity forced file storage marker" })
     } finally {
       await fs.chmod(roApp, 0o700)
     }
+
+    // Unreadable unified token file fails closed with a safe ProfileError and never writes the forced marker.
+    await using unreadable = await tmpdir()
+    const urSource = path.join(unreadable.path, ".gemini")
+    const urApp = path.join(urSource, "antigravity-cli")
+    const urToken = path.join(urApp, "antigravity-oauth-token-unified")
+    await fs.mkdir(urApp, { recursive: true })
+    await fs.writeFile(path.join(urSource, "antigravity-unified-session"), "")
+    await fs.writeFile(urToken, "secret-token")
+    await fs.chmod(urToken, 0o000)
+    try {
+      let urLaunched = false
+      const urError = await withTextProfile(
+        ["mock-agy", "acp"],
+        { key: "unreadable-token", env: profileEnv(unreadable.path, { PATH: "/test" }) },
+        unexpectedCleanupFailure,
+        async () => {
+          urLaunched = true
+          return "wrong-account"
+        },
+      ).catch((cause: unknown) => cause)
+      expect(urLaunched).toBe(false)
+      expect(urError).toBeInstanceOf(ProfileError)
+      expect(urError).toMatchObject({ message: "Antigravity unified token file is not readable" })
+      expect(await Bun.file(path.join(urApp, "antigravity-oauth-token-unified-session")).exists()).toBe(false)
+    } finally {
+      await fs.chmod(urToken, 0o600)
+    }
   }
+})
+
+test("profile home accessed through a real symlink alias migrates and cleans up cleanly", async () => {
+  await using realHome = await tmpdir()
+  await using aliasParent = await tmpdir()
+  const source = path.join(realHome.path, ".gemini")
+  const app = path.join(source, "antigravity-cli")
+  await fs.mkdir(app, { recursive: true })
+  await fs.writeFile(path.join(source, "antigravity-unified-session"), "")
+  await fs.writeFile(path.join(app, "antigravity-oauth-token-unified"), "synthetic-unified")
+  await fs.writeFile(path.join(app, "settings.json"), "user-settings")
+  const alias = path.join(aliasParent.path, "profile-alias")
+  await fs.symlink(realHome.path, alias, process.platform === "win32" ? "junction" : "dir")
+
+  let root = ""
+  const result = await withTextProfile(
+    ["mock-agy", "acp"],
+    { key: "symlink-alias", env: profileEnv(alias, { PATH: "/test" }) },
+    unexpectedCleanupFailure,
+    async (profile) => {
+      root = path.dirname(profile.cwd)
+      const linkedApp = path.join(root, "home", ".gemini", "antigravity-cli")
+      expect(await fs.realpath(linkedApp)).toBe(await fs.realpath(app))
+      expect(profile.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+      const cli = profile.command.find((arg) => arg.startsWith("--cli_dir_name="))?.split("=")[1] ?? ""
+      const cache = path.join(linkedApp, cli, "cache")
+      await fs.mkdir(cache)
+      await fs.writeFile(path.join(cache, "onboarding.json"), "{}")
+      return "alias-ok"
+    },
+  )
+  expect(result).toBe("alias-ok")
+  expect(root).not.toBe("")
+  await expect(fs.stat(root)).rejects.toMatchObject({ code: "ENOENT" })
+  expect((await fs.readdir(app)).sort()).toEqual([
+    "antigravity-oauth-token-unified",
+    "antigravity-oauth-token-unified-session",
+    "settings.json",
+  ])
+  expect(await fs.readFile(path.join(app, "antigravity-oauth-token-unified"), "utf8")).toBe("synthetic-unified")
+  expect(await fs.readFile(path.join(app, "settings.json"), "utf8")).toBe("user-settings")
 })
 
 it.live(

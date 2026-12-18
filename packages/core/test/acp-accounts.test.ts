@@ -16,6 +16,7 @@ import { KV } from "../src/kv.js"
 import { Location } from "../src/location.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 import { connectAntigravity, listAntigravitySessions } from "../src/plugin/provider/antigravity/connection.js"
+import { discoveryAuthStatus } from "../src/plugin/provider/antigravity/index.js"
 import {
   antigravityCredentialLabel,
   authorizeAntigravityLogin,
@@ -324,10 +325,63 @@ describe("Antigravity profile helpers", () => {
         const roStatus = await checkAuthStatus(neverRun, roEnv, controller.signal)
         expect(roStatus.signedIn).toBe(false)
         expect(roStatus.message).toContain("Cannot create Antigravity forced file storage marker")
+        expect(roStatus.migrationError).toBe("Cannot create Antigravity forced file storage marker")
       } finally {
         await fs.chmod(roApp, 0o700)
       }
+
+      // Unreadable unified token file must fail closed without creating the forced marker.
+      await using unreadable = await tmpdir()
+      const urGemini = path.join(unreadable.path, ".gemini")
+      const urApp = path.join(urGemini, "antigravity-cli")
+      const urToken = path.join(urApp, "antigravity-oauth-token-unified")
+      await fs.mkdir(urApp, { recursive: true })
+      await fs.writeFile(path.join(urGemini, "antigravity-unified-session"), "")
+      await fs.writeFile(urToken, "secret-unified-token")
+      await fs.chmod(urToken, 0o000)
+      try {
+        const urEnv = profileEnv(unreadable.path)
+        await expect(ensureForcedFileStorageMarkerForEnv(urEnv)).rejects.toThrow(
+          "Antigravity unified token file is not readable",
+        )
+        const urStatus = await checkAuthStatus(neverRun, urEnv, controller.signal)
+        expect(urStatus.signedIn).toBe(false)
+        expect(urStatus.migrationError).toBe("Antigravity unified token file is not readable")
+        expect(urStatus.message).not.toContain(unreadable.path)
+        expect(urStatus.message).not.toContain("secret-unified-token")
+        expect(await Bun.file(path.join(urApp, "antigravity-oauth-token-unified-session")).exists()).toBe(false)
+        expect(discoveryAuthStatus(urStatus, "discover failed", unreadable.path)).toEqual({
+          status: "needs_auth",
+          message: "Antigravity unified token file is not readable",
+        })
+      } finally {
+        await fs.chmod(urToken, 0o600)
+      }
     }
+
+    // Discovery auth status preserves safe migration errors and falls back to login prompt otherwise.
+    expect(
+      discoveryAuthStatus(
+        {
+          signedIn: false,
+          message: "Cannot safely select Antigravity login with conflicting storage markers",
+          migrationError: "Cannot safely select Antigravity login with conflicting storage markers",
+        },
+        "discover failed",
+        "/tmp/agy-work",
+      ),
+    ).toEqual({
+      status: "needs_auth",
+      message: "Cannot safely select Antigravity login with conflicting storage markers",
+    })
+    expect(discoveryAuthStatus({ signedIn: false, message: "not logged in" }, "discover failed", "/tmp/agy-work")).toEqual({
+      status: "needs_auth",
+      message: `Not signed in to Antigravity. Run \`${loginCommand("/tmp/agy-work")}\` to sign in.`,
+    })
+    expect(discoveryAuthStatus({ signedIn: true }, "discover failed", "/tmp/agy-work")).toEqual({
+      status: "needs_auth",
+      message: "discover failed",
+    })
   })
 
   test("explicit ~, default HOME path, and realpath aliases preserve account identity without forcing or mutating default HOME", async () => {

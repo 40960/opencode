@@ -4,7 +4,7 @@ import { Global } from "@opencode/util/global"
 import { Effect } from "effect"
 import { execFile, spawn } from "node:child_process"
 import crypto from "node:crypto"
-import { realpathSync } from "node:fs"
+import { constants, realpathSync } from "node:fs"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -100,15 +100,17 @@ function resolveEnvHome(env: NodeJS.ProcessEnv | undefined): string | undefined 
   return trimmed && path.isAbsolute(trimmed) ? trimmed : undefined
 }
 
+export class ProfileMigrationError extends Error {}
+
 async function inspectDirectory(dir: string): Promise<"dir" | "missing"> {
   return fs.lstat(dir).then(
     (stat) => {
-      if (!stat.isDirectory()) throw new Error("Antigravity profile directory is not a regular directory")
+      if (!stat.isDirectory()) throw new ProfileMigrationError("Antigravity profile directory is not a regular directory")
       return "dir" as const
     },
     (error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return "missing" as const
-      throw new Error("Cannot inspect Antigravity profile directory", { cause: error })
+      throw new ProfileMigrationError("Cannot inspect Antigravity profile directory", { cause: error })
     },
   )
 }
@@ -116,12 +118,12 @@ async function inspectDirectory(dir: string): Promise<"dir" | "missing"> {
 async function inspectFile(file: string): Promise<"file" | "missing"> {
   return fs.lstat(file).then(
     (stat) => {
-      if (!stat.isFile()) throw new Error("Antigravity profile storage file is not a regular file")
+      if (!stat.isFile()) throw new ProfileMigrationError("Antigravity profile storage file is not a regular file")
       return "file" as const
     },
     (error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return "missing" as const
-      throw new Error("Cannot inspect Antigravity profile storage file", { cause: error })
+      throw new ProfileMigrationError("Cannot inspect Antigravity profile storage file", { cause: error })
     },
   )
 }
@@ -129,8 +131,9 @@ async function inspectFile(file: string): Promise<"file" | "missing"> {
 /**
  * Idempotently migrates legacy isolated profiles created before forced file storage was enabled.
  * Only writes an empty forced unified marker when `.gemini` and `.gemini/antigravity-cli` are real
- * directories and both the legacy unified session marker and unified token file exist as regular files.
- * Fails closed on permission/read-only errors, invalid/symlinked markers, or unreadable directories.
+ * directories and both the legacy unified session marker and readable unified token file exist as
+ * regular files. Fails closed on permission/read-only errors, unreadable tokens, invalid/symlinked
+ * markers, or unreadable directories.
  */
 export async function ensureForcedFileStorageMarker(home: string | undefined): Promise<void> {
   if (!home || isDefaultHome(home)) return
@@ -147,20 +150,24 @@ export async function ensureForcedFileStorageMarker(home: string | undefined): P
     await inspectFile(path.join(app, PLAIN_TOKEN_FILE))
     return
   }
-  if ((await inspectFile(path.join(app, UNIFIED_TOKEN_FILE))) === "missing") {
+  const unifiedToken = path.join(app, UNIFIED_TOKEN_FILE)
+  if ((await inspectFile(unifiedToken)) === "missing") {
     if ((await inspectFile(path.join(app, PLAIN_TOKEN_FILE))) === "file") {
-      throw new Error("Cannot safely select Antigravity login with conflicting storage markers")
+      throw new ProfileMigrationError("Cannot safely select Antigravity login with conflicting storage markers")
     }
     return
   }
+  await fs.access(unifiedToken, constants.R_OK).catch((error: NodeJS.ErrnoException) => {
+    throw new ProfileMigrationError("Antigravity unified token file is not readable", { cause: error })
+  })
   await fs
     .writeFile(forcedMarker, "", { flag: "wx", mode: 0o600 })
     .catch(async (error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") {
-        throw new Error("Cannot create Antigravity forced file storage marker", { cause: error })
+        throw new ProfileMigrationError("Cannot create Antigravity forced file storage marker", { cause: error })
       }
       if ((await inspectFile(forcedMarker)) !== "file") {
-        throw new Error("Antigravity forced file storage marker is not a regular file")
+        throw new ProfileMigrationError("Antigravity forced file storage marker is not a regular file")
       }
     })
 }
@@ -238,12 +245,17 @@ export async function checkAuthStatus(
   command: readonly [string, ...string[]],
   env: NodeJS.ProcessEnv | undefined,
   signal: AbortSignal,
-): Promise<{ readonly signedIn: boolean; readonly message?: string; readonly output?: string }> {
+): Promise<{
+  readonly signedIn: boolean
+  readonly message?: string
+  readonly output?: string
+  readonly migrationError?: string
+}> {
   const migrationError = await ensureForcedFileStorageMarkerForEnv(env).then(
     () => undefined,
-    (error) => (error instanceof Error ? error.message : String(error)),
+    (error) => (error instanceof ProfileMigrationError ? error.message : "Cannot prepare Antigravity profile storage"),
   )
-  if (migrationError) return { signedIn: false, message: migrationError }
+  if (migrationError) return { signedIn: false, message: migrationError, migrationError }
   return new Promise((resolve) => {
     const child = execFile(
       command[0],

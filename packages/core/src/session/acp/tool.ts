@@ -134,11 +134,36 @@ export function extractText(content: ToolCallUpdate["content"]) {
   return parts.length ? parts.join("\n") : undefined
 }
 
+export function hasNonEmptyOutput(update: ToolCallUpdate) {
+  if (Array.isArray(update.content)) {
+    const hasContent = update.content.some((item) => {
+      if (!isRecord(item)) return true
+      if (item.type === "content" && isRecord(item.content) && item.content.type === "text") {
+        return typeof item.content.text === "string" && item.content.text.trim().length > 0
+      }
+      return true
+    })
+    if (hasContent) return true
+  }
+  const raw = update.rawOutput
+  if (raw === undefined || raw === null) return false
+  if (typeof raw === "string") return raw.trim().length > 0
+  if (Array.isArray(raw)) return raw.length > 0
+  if (isRecord(raw)) return Object.keys(raw).length > 0
+  return true
+}
+
 export const unmappedTools: ToolAdapter = {
   normalize: unmappedTool,
-  format: (_name, update) => ({
-    text:
-      extractText(update.content) ??
-      JSON.stringify({ title: update.title, output: update.rawOutput, content: update.content }),
-  }),
+  format: (_name, update) => {
+    const text = extractText(update.content)
+    if (text?.trim()) return { text }
+    if (!hasNonEmptyOutput(update)) {
+      if (update.status === "failed") return { text: "" }
+      if (text !== undefined) return { text }
+    }
+    return {
+      text: JSON.stringify({ title: update.title, output: update.rawOutput, content: update.content }),
+    }
+  },
 }

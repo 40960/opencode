@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import type { AcpBackend } from "../../../session/acp/backend.js"
 import { ProfileError } from "../../../session/acp/generate.js"
-import { ensureForcedFileStorageMarker, markPreparedTextProfileEnv } from "./profile.js"
+import { ensureForcedFileStorageMarker, markPreparedTextProfileEnv, ProfileMigrationError } from "./profile.js"
 
 export const withTextProfile: NonNullable<AcpBackend.Descriptor["withTextProfile"]> = async (
   command,
@@ -23,6 +23,7 @@ export const withTextProfile: NonNullable<AcpBackend.Descriptor["withTextProfile
   try {
     const profile = await prepare(root, account?.env).catch((error) => {
       if (error instanceof ProfileError) throw error
+      if (error instanceof ProfileMigrationError) throw new ProfileError(error.message)
       throw new ProfileError("Cannot prepare ACP text profile")
     })
     const launch = async () => {

@@ -344,14 +344,7 @@ export const AntigravityPlugin = define({
                       message: `Antigravity CLI (${antigravityCommand[0]}) is not installed on PATH.`,
                     }
                   : yield* Effect.promise((signal) => checkAuthStatus(antigravityCommand, env, signal)).pipe(
-                      Effect.map((auth) =>
-                        auth.signedIn
-                          ? { status: "needs_auth" as const, message: error }
-                          : {
-                              status: "needs_auth" as const,
-                              message: `Not signed in to Antigravity. Run \`${loginCommand(home)}\` to sign in.`,
-                            },
-                      ),
+                      Effect.map((auth) => discoveryAuthStatus(auth, error, home)),
                     )
                 yield* setStatus(status)
               }
@@ -364,3 +357,15 @@ export const AntigravityPlugin = define({
     yield* FiberHandle.run(discovery, runDiscovery(true)).pipe(Effect.asVoid)
   }),
 } satisfies PluginInternal.InternalPlugin)
+
+export function discoveryAuthStatus(
+  auth: Awaited<ReturnType<typeof checkAuthStatus>>,
+  discoveryError: string,
+  home: string | undefined,
+): IntegrationConnection.Status {
+  if (auth.signedIn) return { status: "needs_auth", message: discoveryError }
+  return {
+    status: "needs_auth",
+    message: auth.migrationError ?? `Not signed in to Antigravity. Run \`${loginCommand(home)}\` to sign in.`,
+  }
+}

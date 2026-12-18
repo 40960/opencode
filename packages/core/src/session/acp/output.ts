@@ -206,12 +206,18 @@ export function output(
     const withNotice = unsupported.has(entry.id)
       ? {
           ...result,
-          text: [result.text, UNSUPPORTED_PERMISSION].filter(Boolean).join("\n"),
+          text: [result.text.trim() ? result.text : "", UNSUPPORTED_PERMISSION].filter(Boolean).join("\n"),
         }
       : result
     const formatted =
       entry.update.status === "failed" && !withNotice.text.trim()
-        ? { ...withNotice, text: "Tool execution failed without returning output." }
+        ? {
+            ...withNotice,
+            text:
+              entry.name === "shell"
+                ? "Shell command failed without returning output."
+                : "Tool execution failed without returning output.",
+          }
         : withNotice
     const finish = entry.update.status === "failed" ? options?.fail : options?.complete
     if (finish) {
