@@ -187,4 +187,3 @@ test("stop escalates when the registration disappears before the process exits",
   expect(await Bun.file(registration).exists()).toBe(false)
   await existing.exited
 })
-

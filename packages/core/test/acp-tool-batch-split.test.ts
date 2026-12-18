@@ -678,7 +678,7 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       expect(assistants[0]!.tokens?.input).toBe(5000)
       expect(assistants[1]!.finish).toBe("tool-calls")
       expect(assistants[1]!.tokens).toBeUndefined()
-      expect(assistants[2]!.error?.type).toBe("aborted")
+      expect(assistants[2]!.error).toEqual({ type: "aborted", message: "Step interrupted" })
       expect(assistants[2]!.tokens).toBeUndefined()
       const lastWithTokens = assistants.findLast((item) => item.tokens !== undefined)
       expect(lastWithTokens?.id).toBe(assistants[0]!.id)

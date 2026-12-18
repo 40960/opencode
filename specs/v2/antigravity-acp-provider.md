@@ -173,8 +173,10 @@ The plugin skips registration where opencode cannot start local processes
   starts a fresh ACP conversation from its transcript before prompting.
 - **Step semantics (intentional exception to native one-LLM-call-per-Step):** Because an
   ACP agent owns its internal multi-step tool loop, OpenCode records one `Step` per
-  completed ACP turn rather than per internal model call. For ACP turns, step count
-  reflects ACP turns dispatched, step duration spans the full external turn (including
+  completed ACP turn rather than per internal model call—except when `acp_tool_batch_split`
+  splits a turn at completed tool-batch boundaries, in which case each split assistant
+  segment is recorded as its own `Step` (with usage and tokens attributed to the final
+  segment). For ACP turns, step duration spans the external turn or segment (including
   internal tool calls and permission waits), and recorded `tokens` reflect the turn's
   reported usage (with `usage_update.used` capping prompt occupancy to current context
   window size when available).
@@ -185,10 +187,15 @@ The plugin skips registration where opencode cannot start local processes
   native input fields; unmapped calls retain their ACP input.
 - **Tool-batch assistant message splitting (`acp_tool_batch_split`):** Gated by the
   standard flag `acp_tool_batch_split` (on by default in local and dev builds, off in
-  release builds), an ACP turn rolls over to a new assistant message when a completed
-  tool batch is followed by visible non-whitespace assistant text. Splitting preserves
-  snapshot integrity, file ownership, streamed output ordering, and tool-batch boundaries
-  across mid-turn steering without breaking the turn checkpoint.
+  release builds), an ACP turn conditionally rolls over to a new assistant message when
+  a completed tool batch is followed by visible non-whitespace assistant text. OpenCode
+  protectively skips splitting when the current segment has a start snapshot and boundary
+  snapshot capture fails, or when a new tool frame arrives during boundary snapshot
+  capture (or a pending steer / busy state intervenes). Splitting preserves snapshot
+  integrity, file ownership, streamed output ordering, and tool-batch boundaries; same-RPC
+  continuation after a split retains checkpoint reuse, and checkpoint reuse is abandoned
+  only when a late frame arrives for an already-closed segment from a prior RPC (for
+  example, after mid-turn steering following a split).
 
 ## OpenCode Tool Bridge
 
@@ -382,8 +389,10 @@ database, so an opencode restart can restore the same ACP session.
   and the existing permission event tells clients to dismiss it.
 - A missing model, failed model selection, protocol error, content-filter refusal, or process exit is recorded as
   a failed Step / assistant error with the agent's message (preserving any partial streamed output on refusal).
-  There is no silent fallback to another model. When an individual ACP tool call reports `failed` without
-  returning any output, OpenCode records a fallback error message (`Tool execution failed without returning output.`)
+  There is no silent fallback to another model. When an individual ACP tool call reports `failed` and
+  its text is still blank after formatting and appending any unsupported-permission notice, OpenCode
+  records a fallback error message (`Shell command failed without returning output.` for tools
+  normalized as `shell`, and `Tool execution failed without returning output.` for other tools)
   instead of leaving an empty error body.
 - Usage is recorded only from what the agent reports. When `usage_update` reports the
   current context occupancy (`used`) and window (`size`), the raw `size` is persisted in
@@ -469,16 +478,21 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   mid-turn input until the active prompt finishes or is cancelled. Mid-turn steering is
   gated by the standard flag `acp_mid_turn_steer` (on by default in local and dev builds,
   off by default in release builds; override via `OPENCODE_FLAGS` or
-  `experimental.acp_mid_turn_steer`). Even when enabled, the peer must advertise
-  steering support: if `agentCapabilities._meta.antigravity.midTurnSteer` is a boolean,
-  that boolean takes precedence (so `false` disables steering on any version); otherwise
+  `experimental.acp_mid_turn_steer`; disabling it via configuration takes effect from
+  subsequent turns and does not disable steering for an already-running turn). Even when
+  enabled, the peer must advertise steering support: if `agentCapabilities._meta.antigravity.midTurnSteer`
+  is a boolean, that boolean takes precedence (so `false` disables steering on any version); otherwise
   `agentInfo.name` must be `"Antigravity ACP Server"` with strict semver `>= 1.5.29` (no
   prerelease suffix). When a user submits a `delivery: "steer"` prompt while an eligible
   Antigravity turn is running, no permission response is pending on the wire, and the
   session's active account (`accountKey`), non-reverted state, model, agent, permission
   policy, cwd, and auto-compaction eligibility still match, OpenCode durably consumes the
   exact steered batch and forwards a concurrent `session/prompt` without cancelling
-  in-flight tools.
+  in-flight tools. Inputs still in the inbox when eligibility fails or the turn ends before
+  promotion remain pending for normal turn-boundary delivery; inputs already dequeued and
+  awaiting wire write are recorded as unsent and have their pending handoff cleared if the
+  active turn ends in a refusal, terminal failure, or user Stop (`session.interrupt`),
+  while only server shutdown preserves the pending handoff record for restart recovery.
   Waking synthetics alone (such as background shell or subagent results), queued prompts,
   and controls (`compaction` / `move`) stay on the turn-boundary path. When `agy acp` emits
   attributable post-steer output (a non-empty chunk with a new step `messageId` or a

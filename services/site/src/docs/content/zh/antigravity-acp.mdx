@@ -79,7 +79,7 @@ agy login --status
 | `acp_mid_turn_steer` | 开 / 关 | 在符合条件的 Antigravity 轮次运行期间，将 `delivery: "steer"` 用户提示转发到正在运行的对端会话。 |
 | `acp_tool_batch_split` | 开 / 关 | 当已完成的工具批之后出现可见的非空白助手文本时，在工具批边界拆分 ACP 助手消息。 |
 
-可以在 `opencode.json` 的 `experimental` 中启用或关闭开关，也可以通过 `OPENCODE_FLAGS` 覆盖。
+可以在服务端的 `opencode.json` 的 `experimental` 中启用或关闭服务端开关，也可以通过服务端进程的 `OPENCODE_FLAGS` 覆盖。
 
 ```jsonc title="opencode.jsonc"
 {
@@ -97,6 +97,22 @@ agy login --status
 ```bash
 TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
 OPENCODE_FLAGS=antigravity,acp_external_sessions "$TARGET_BIN" serve
+```
+
+在正式发布构建中，TUI 会独立读取自身的 CLI 配置（`~/.config/opencode/cli.json`）与进程环境变量，而不是服务端的 `opencode.json`。若要在发布构建中同时启用外部 ACP 会话的 API 与 TUI 入口，需在服务端启用 `acp_external_sessions` 的同时，也在 `~/.config/opencode/cli.json` 中开启（或在启动 TUI 时传入 `OPENCODE_FLAGS`）：
+
+```json title="cli.json"
+{
+  "$schema": "https://opencode.ai/v2/cli.json",
+  "experimental": {
+    "acp_external_sessions": true
+  }
+}
+```
+
+```bash
+TARGET_BIN="$HOME/.local/opt/opencode-acp/bin/opencode"
+OPENCODE_FLAGS=acp_external_sessions "$TARGET_BIN"
 ```
 
 在 `OPENCODE_FLAGS` 中使用 `-<flag>`（例如 `OPENCODE_FLAGS=-acp_generate_text`）或在 `experimental` 中设为 `false` 即可关闭对应开关。
@@ -243,13 +259,15 @@ OpenCode 会将 `agy` 发布的旧版推理强度组合（`-low`、`-medium`、`
 
 配置驱动的 ACP 提供商在未列出 `models` 时会自动生成 `default` 模型，在公开的 `/api/provider` 响应中隐藏 `command` 与 `env`，采用 fail-closed 权限映射（`unmappedTools`），并拒绝与内置 ACP 后端 ID 冲突的配置。请将项目内的 `opencode.json` 视为可执行代码，打开不受信任的仓库前务必先审查。
 
+<a id="opt-in-mid-turn-steering" aria-hidden="true" />
+
 ### 轮次中引导
 
-`acp_mid_turn_steer`（在 `local` 和 `dev` 构建中默认开启，在正式发布构建中默认关闭；可通过 `experimental.acp_mid_turn_steer` 或 `OPENCODE_FLAGS` 覆盖）可在 Antigravity 轮次运行期间将 `delivery: "steer"` 提示转发到当前对端而无需取消正在运行的工具。本轮转发要求对端声明 `_meta.antigravity.midTurnSteer: true`，或为 `Antigravity ACP Server` `>= 1.5.29`（且未显式设置 `_meta.antigravity.midTurnSteer: false`），同时账号、模型、agent、工作目录和权限策略均未发生变化，且尚未达到压缩阈值。当权限答复正在等待写入传输通道时，引导提示仅暂缓而不会立即推迟到下一轮；权限答复写完后，只要同一轮次仍活跃且上述其他条件满足，仍会在本轮转发。若上述资格条件不满足（或派发前该轮次已结束），提示才会保留为待处理状态，在正常轮次边界投递，不会中断正在执行的工具。
+`acp_mid_turn_steer`（在 `local` 和 `dev` 构建中默认开启，在正式发布构建中默认关闭；可通过 `experimental.acp_mid_turn_steer` 或 `OPENCODE_FLAGS` 覆盖）可在 Antigravity 轮次运行期间将 `delivery: "steer"` 提示转发到当前对端而无需取消正在运行的工具。通过配置关闭 `acp_mid_turn_steer` 仅从后续轮次生效，不会关闭已在运行中的当前轮。本轮转发要求对端声明 `_meta.antigravity.midTurnSteer: true`，或为 `Antigravity ACP Server` `>= 1.5.29`（且未显式设置 `_meta.antigravity.midTurnSteer: false`），同时账号、模型、agent、工作目录和权限策略均未发生变化，且尚未达到压缩阈值。当权限答复正在等待写入传输通道时，引导提示仅暂缓而不会立即推迟到下一轮；权限答复写完后，只要同一轮次仍活跃且上述其他条件满足，仍会在本轮转发。若上述资格条件不满足（或出队前该轮次已结束），仍在收件箱中的输入会保留为待处理状态，在正常轮次边界投递，不会中断正在执行的工具。相反，已出队并等待写入通道的输入若遇到拒绝、终局失败或用户 Stop，会被记为未发送并清除待投递记录；仅服务端关闭会保留待发送记录供重启恢复。
 
 ### 工具批边界消息拆分
 
-`acp_tool_batch_split`（在 `local` 和 `dev` 构建中默认开启，在正式发布构建中默认关闭；可通过 `experimental.acp_tool_batch_split` 或 `OPENCODE_FLAGS` 覆盖）会在较长的 ACP 轮次中，当一批已完成的工具调用之后出现可见的非空白助手文本时，自动拆分为连续的助手消息。这能让客户端中的流式文本与工具调用展示更清晰，同时在拆分及轮次中引导期间保留快照、文件归属与工具批边界。
+`acp_tool_batch_split`（在 `local` 和 `dev` 构建中默认开启，在正式发布构建中默认关闭；可通过 `experimental.acp_tool_batch_split` 或 `OPENCODE_FLAGS` 覆盖）会在较长的 ACP 轮次中，当一批已完成的工具调用之后出现可见的非空白助手文本时，有条件地拆分为连续的助手消息。为保证快照与文件归属一致，若当前分段已有起始快照但边界快照采集失败，或采集边界快照期间到达了新工具帧，OpenCode 会保护性不拆分。拆分后的同 RPC 续传仍可复用检查点；仅在拆分后再插话并收到上一 RPC 迟到帧时，才会放弃复用检查点。
 
 ### 提示诊断日志
 
@@ -262,7 +280,7 @@ OpenCode 会将 `agy` 发布的旧版推理强度组合（`-low`、`-medium`、`
 - **ACP v1 不支持 `ask_question`。** OpenCode 尚未声明 ACP elicitation 能力，会通过运行时指令要求 agent 在桥接 `question` 可用时调用该工具，否则退回纯文本提问。
 - **存在两类 subagent 路径。** OpenCode 桥接的 `subagent` 会创建可见、可中止、可恢复的 OpenCode 子会话并在完成后唤醒父会话；Antigravity 内置的 `invoke_subagent` 不发起权限请求、不通过 ACP v1 流式回传子会话活动，且无法由 OpenCode 停止或恢复。
 - **上下文窗口上限与配置覆盖。** `agy acp` 在 `usage_update.size` 中上报底层模型的物理窗口。OpenCode 在插件存储中保留原始观测值，并将对外发布的 `limit.context` 限制在已知的压缩有效上限内（Gemini 4 与 Orchestrator 模型为 512K，Claude 5.5 为 840K）。在 `opencode.json` 中显式配置的 `providers.antigravity.models.<id>.limit.context` 会优先覆盖发现值与上限值。如果在 `providers.antigravity` 上设置非空 `package`，它会转为普通 API 提供商并移除已发现的 ACP 模型。
-- **Profile 隔离仅覆盖登录状态。** 托管与外部 profile 仅对 `agy` 重定向 `HOME`（Windows 上同时重定向 `USERPROFILE`）并设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`，不影响宿主工具。在隔离 profile 启动 `agy` 前，OpenCode 会以 fail-closed 方式幂等迁移旧版 unified-session 标记，并拒绝无效、符号链接、不可读或残留 plain token 歧义状态。子进程仍继承服务端的操作系统用户与环境变量；如存在互不信任的 profile，请使用独立的操作系统用户或容器。
+- **Profile 隔离仅覆盖登录状态。** 托管与外部 profile 仅对 `agy` 重定向 `HOME`（Windows 上同时重定向 `USERPROFILE`）并设置 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`，不影响宿主工具。在隔离 profile 启动 `agy` 前，OpenCode 会以 fail-closed 方式幂等迁移旧版 unified-session 标记，拒绝无效、符号链接或残留 plain token 歧义状态，并仅在该旧 profile 迁移分支中检查 unified token 可读性（而非每次启动的通用可读性保证）。子进程仍继承服务端的操作系统用户与环境变量；如存在互不信任的 profile，请使用独立的操作系统用户或容器。
 - **无状态文本生成的隔离与续期实测边界。** 标题生成与共享 `Generate.text` 会在临时 `HOME` 中以严格设置（`agentMode: ""`、`toolPermission: "strict"`、`--sandbox`、不附加宿主 MCP 服务器）启动 `agy`，并仅链接 `.gemini/antigravity-cli` 以确保同级锁文件与原子凭据重命名指向同一目标。这会刻意共享 `agy` 应用状态（缓存、数据库、崩溃报告），并非操作系统级沙箱。自动化验证覆盖了 Core 锁与原子替换测试，以及 Linux 上 `agy` 1.5.30 的离线追踪（使用模拟登录与模拟 bus 发送 `initialize` 和 `session/new`）；**未**验证真实 OAuth 令牌续期、`agy` 内部锁实现、系统密钥环认证、登录后钩子、Windows 或 macOS。
 
 完整的协议与架构说明请参阅 [antigravity-acp-provider.md](https://github.com/40960/opencode/blob/acp-full-support/specs/v2/antigravity-acp-provider.md)。

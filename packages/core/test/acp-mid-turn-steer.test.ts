@@ -185,8 +185,20 @@ function makeFakeBackend(options?: {
 
 const waitTick = (ms = 40) => Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, ms)))
 
-const makeRuntime = (directory: string, backend: AcpBackend.Descriptor, machines = false, steerFlag = true) => {
+const makeRuntime = (
+  directory: string,
+  backend: AcpBackend.Descriptor,
+  machines = false,
+  steerFlag: boolean | undefined = true,
+  channel?: string,
+) => {
   const llm = TestLLM.testLayer({ fallback: TestLLM.text("ok", "ok") })
+  const flagOverrides = [
+    machines ? "machines" : undefined,
+    steerFlag === undefined ? undefined : steerFlag ? "acp_mid_turn_steer" : "-acp_mid_turn_steer",
+  ]
+    .filter(Boolean)
+    .join(",")
   return Layer.merge(
     llm,
     AppNodeBuilder.build(
@@ -219,9 +231,8 @@ const makeRuntime = (directory: string, backend: AcpBackend.Descriptor, machines
         Watcher.node.replace(Watcher.configured({ enabled: false })),
         Flag.node.replace(
           Flag.testLayer([], {
-            overrides: [machines ? "machines" : undefined, steerFlag ? "acp_mid_turn_steer" : "-acp_mid_turn_steer"]
-              .filter(Boolean)
-              .join(","),
+            ...(channel ? { app: { channel } } : {}),
+            ...(flagOverrides ? { overrides: flagOverrides } : {}),
           }),
         ),
         LayerNodePlatform.aiClient.replace(llm),
@@ -253,6 +264,7 @@ const withFakeAcp = <A, E, R>(
     readonly git?: boolean
     readonly machines?: boolean
     readonly steerFlag?: boolean
+    readonly channel?: string
   },
 ) =>
   Effect.scoped(
@@ -269,7 +281,13 @@ const withFakeAcp = <A, E, R>(
         })
       }
       const fake = makeFakeBackend(options)
-      const runtime = makeRuntime(dir, fake.descriptor, options?.machines === true, options?.steerFlag ?? true)
+      const runtime = makeRuntime(
+        dir,
+        fake.descriptor,
+        options?.machines === true,
+        options && "steerFlag" in options ? options.steerFlag : true,
+        options?.channel,
+      )
       return yield* Effect.gen(function* () {
         const instances = yield* Instance.Service
         const inLocation = <B, E2, R2>(session: Session.Info, eff: Effect.Effect<B, E2, R2>) =>
@@ -745,7 +763,10 @@ describe("ACP mid-turn steering", () => {
             expect(peerRef!.cancelCalls.length).toBeGreaterThanOrEqual(1)
             const afterCancel = yield* store.context(session.id, "local")
             const cancelledMsg = afterCancel.findLast((m) => m.type === "assistant")
-            expect(cancelledMsg?.type === "assistant" && cancelledMsg.error?.type).toBe("aborted")
+            expect(cancelledMsg?.type === "assistant" ? cancelledMsg.error : undefined).toEqual({
+              type: "aborted",
+              message: "Step interrupted",
+            })
           }),
         {
           onConnect: (peer) => {
@@ -5257,6 +5278,75 @@ rl.on("line", (line) => {
                 } as never,
               })
               Effect.runSync(Deferred.succeed(turn1, call))
+            }
+          },
+        },
+      )
+    }),
+  )
+
+  it.live("defaults to mid-turn steer on dev channel without flag overrides or explicit delivery", () =>
+    Effect.gen(function* () {
+      const p1Started = yield* Deferred.make<FakePromptCall>()
+      const p2Received = yield* Deferred.make<FakePromptCall>()
+      yield* withFakeAcp(
+        ({ dir, fake }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Dev default mid-turn steer",
+              model: acpModel,
+            })
+
+            yield* sessions.prompt({ sessionID: session.id, text: "First dev prompt" })
+            const p1 = yield* Deferred.await(p1Started)
+
+            // Omit delivery and rely on dev-channel flag default (no OPENCODE_FLAGS override).
+            yield* sessions.prompt({ sessionID: session.id, text: "Second dev prompt" })
+            const p2 = yield* Deferred.await(p2Received)
+
+            expect(p2.kind).toBe("steer")
+            expect(p2.text).toContain("Second dev prompt")
+            expect(fake.peers[0]!.calls).toHaveLength(2)
+
+            p1.resolve({ stopReason: "end_turn" })
+            p2.resolve({ stopReason: "end_turn" })
+            yield* sessions.wait(session.id)
+
+            const messages = yield* store.context(session.id, "local")
+            const assistants = messages.filter((m): m is SessionMessage.Assistant => m.type === "assistant")
+            expect(assistants).toHaveLength(2)
+            expect(assistants.every((m) => m.error === undefined)).toBe(true)
+          }),
+        {
+          channel: "dev",
+          steerFlag: undefined,
+          onCall: (peer, call) => {
+            call.notifyWritten()
+            if (call.text.includes("Second dev prompt")) {
+              void peer.client.sessionUpdate({
+                sessionId: peer.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "step-dev-2",
+                  content: { type: "text", text: "steered reply" },
+                } as never,
+              })
+              Effect.runSync(Deferred.succeed(p2Received, call))
+              return
+            }
+            if (call.text.includes("First dev prompt")) {
+              void peer.client.sessionUpdate({
+                sessionId: peer.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "step-dev-1",
+                  content: { type: "text", text: "initial reply" },
+                } as never,
+              })
+              Effect.runSync(Deferred.succeed(p1Started, call))
             }
           },
         },
