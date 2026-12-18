@@ -2479,12 +2479,278 @@ describe("ACP provider retry", () => {
 
       yield* Deferred.succeed(releaseASteer, undefined)
       yield* Deferred.succeed(releaseATurn, undefined)
-      yield* Deferred.succeed(releaseBTurn, undefined)
       yield* sessions.wait(sessionA.id).pipe(Effect.timeout("5 seconds"))
-      yield* sessions.wait(sessionB.id).pipe(Effect.timeout("5 seconds"))
-
-      // B must NOT have dispatched the steer to the stale peer after acquiring the lock.
+      // Keep B's original RPC active while B acquires the lock and rejects the stale-permission steer.
+      yield* Effect.sleep("50 millis")
       expect(bSteerDispatched).toBe(0)
+
+      yield* Deferred.succeed(releaseBTurn, undefined)
+      yield* sessions.wait(sessionB.id).pipe(Effect.timeout("5 seconds"))
+      expect(bSteerDispatched).toBe(0)
+    }),
+  )
+
+  it.live("aborts retry when the model is removed from available models during backoff", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      let promptCalls = 0
+      const retryScheduled = yield* Deferred.make<void>()
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: (available, model) =>
+          available.some((item) => item.providerID === model.providerID && item.id === model.id) ? {} : undefined,
+        noticePrefix: "⚠",
+        detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+        connect: async (_command, _cwd, client) => ({
+          sessionId: `retry-removed-${promptCalls}`,
+          image: false,
+          mcpServers: [],
+          closed: new Promise<void>(() => {}),
+          prompt: async (_blocks, written) => {
+            written?.()
+            promptCalls += 1
+            await client.sessionUpdate({
+              sessionId: `retry-removed-${promptCalls - 1}`,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "⚠ quota reached" },
+              },
+            })
+            return { stopReason: "end_turn" as const }
+          },
+          cancel: async () => {},
+          close: async () => {},
+        }),
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Retry model disabled during backoff",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      yield* Context.get(one, Bus.Service).subscribe(SessionEvent.RetryScheduled).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.take(1),
+        Stream.runForEach(() => Deferred.succeed(retryScheduled, undefined)),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            if (event.decision.retry) return
+            event.decision = { retry: true, delay: 120 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "run turn" })
+      yield* Deferred.await(retryScheduled)
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) => {
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Test ACP", activation: "enabled", package: "" },
+            models: [{ ...Model.Info.default(PROVIDER_ID, MODEL_ID), enabled: false }],
+          })
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* sessions.wait(session.id)
+      expect(promptCalls).toBe(1)
+    }),
+  )
+
+  it.live("protects manual edits to a touched file when Stop interrupts a scheduled retry inside turn finalizer", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      yield* Effect.promise(() => initRepo(project))
+      const aPath = path.join(project, "a.txt")
+      yield* Effect.promise(() => fs.writeFile(aPath, "before\n"))
+      yield* Effect.promise(async () => {
+        const proc = Bun.spawn(["git", "add", "a.txt"], { cwd: project })
+        await proc.exited
+        const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+        await commit.exited
+      })
+
+      const retryScheduled = yield* Deferred.make<void>()
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        noticePrefix: "⚠",
+        detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+        connect: async (_command, _cwd, client) => ({
+          sessionId: "finalizer-stop",
+          image: false,
+          mcpServers: [],
+          closed: new Promise<void>(() => {}),
+          prompt: async (_blocks, written) => {
+            written?.()
+            await fs.writeFile(aPath, "attempt-one\n")
+            await client.sessionUpdate({
+              sessionId: "finalizer-stop",
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "⚠ quota reached" },
+              },
+            })
+            return { stopReason: "end_turn" as const }
+          },
+          cancel: async () => {},
+          close: async () => {},
+        }),
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Stop during retry backoff after manual edit",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      yield* Context.get(one, Bus.Service).subscribe(SessionEvent.RetryScheduled).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.take(1),
+        Stream.runForEach(() => Deferred.succeed(retryScheduled, undefined)),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            if (event.decision.retry) return
+            event.decision = { retry: true, delay: 5000 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      const prompt = yield* sessions.prompt({ sessionID: session.id, text: "edit a" })
+      yield* Deferred.await(retryScheduled)
+      yield* Effect.promise(() => fs.writeFile(aPath, "user-manual-edit\n"))
+      yield* sessions.interrupt(session.id)
+      yield* sessions.wait(session.id)
+
+      const failure = yield* Effect.flip(
+        sessions.revert.stage({ sessionID: session.id, messageID: prompt.id, files: true }),
+      )
+      expect(failure).toBeInstanceOf(Snapshot.Error)
+      expect(yield* Effect.promise(() => fs.readFile(aPath, "utf8"))).toBe("user-manual-edit\n")
+
+      const ok = yield* sessions.revert.stage({ sessionID: session.id, messageID: prompt.id, files: false })
+      expect(ok.messageID).toBe(prompt.id)
+      expect(yield* Effect.promise(() => fs.readFile(aPath, "utf8"))).toBe("user-manual-edit\n")
+    }),
+  )
+
+  it.live("keeps an early-response steer boundary ambiguous even if a later chunk with messageId triggers rollover", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      yield* Effect.promise(() => initRepo(project))
+      const filePath = path.join(project, "overlap.txt")
+      yield* Effect.promise(() => fs.writeFile(filePath, "before\n"))
+      yield* Effect.promise(async () => {
+        const proc = Bun.spawn(["git", "add", "overlap.txt"], { cwd: project })
+        await proc.exited
+        const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+        await commit.exited
+      })
+      const promptStarted = yield* Deferred.make<void>()
+      const steerResolved = yield* Deferred.make<void>()
+      const releasePrompt = yield* Deferred.make<void>()
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client, signal) => {
+          const sessionId = "early-response-rollover"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "step-1",
+                  content: { type: "text", text: "first segment" },
+                } as never,
+              })
+              Effect.runSync(Deferred.succeed(promptStarted, undefined))
+              await Effect.runPromise(Deferred.await(releasePrompt), { signal })
+              // Emit a new messageId chunk before original RPC finishes to trigger rollover.
+              await fs.writeFile(filePath, "overlapped-write\n")
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "step-2",
+                  content: { type: "text", text: "second segment" },
+                } as never,
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            steer: async (_blocks, _written) => {
+              // Resolve without invoking written callback.
+              Effect.runSync(Deferred.succeed(steerResolved, undefined))
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend, { steerFlag: true })
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Early response then rollover",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+
+      yield* sessions.prompt({ sessionID: session.id, text: "First turn" })
+      yield* Deferred.await(promptStarted)
+      const steerPrompt = yield* sessions.prompt({ sessionID: session.id, text: "Early steer", delivery: "steer" })
+      yield* Deferred.await(steerResolved).pipe(Effect.timeout("5 seconds"))
+      yield* Deferred.succeed(releasePrompt, undefined)
+      yield* sessions.wait(session.id)
+
+      const err = yield* Effect.flip(
+        sessions.revert.stage({ sessionID: session.id, messageID: steerPrompt.id, files: true }),
+      )
+      expect(err).toBeInstanceOf(Snapshot.Error)
+      expect(yield* Effect.promise(() => fs.readFile(filePath, "utf8"))).toBe("overlapped-write\n")
     }),
   )
 })

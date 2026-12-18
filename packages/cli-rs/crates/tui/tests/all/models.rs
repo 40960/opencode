@@ -1151,20 +1151,31 @@ fn fallback_skips_acp_models_but_keeps_explicit_and_recent_acp_selections() {
 fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not_wait() {
     struct GatedConfigServer {
         dir: String,
-        gate: Arc<tokio::sync::Notify>,
-        released: Arc<std::sync::atomic::AtomicBool>,
+        rx: tokio::sync::watch::Receiver<bool>,
+        fail_config: bool,
     }
     impl Transport for GatedConfigServer {
         fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
             let dir = self.dir.clone();
-            let gate = self.gate.clone();
-            let released = self.released.clone();
+            let mut rx = self.rx.clone();
+            let fail_config = self.fail_config;
             let method = request.method.to_owned();
             let path = request.url.path().to_owned();
             Box::pin(async move {
+                if method == "GET" && (path == "/api/event" || path == "/api/global/event") {
+                    let first = futures_util::stream::once(async {
+                        Ok(bytes::Bytes::from_static(b"data: {\"id\":\"evt_connected\",\"type\":\"server.connected\",\"data\":{}}\n\n"))
+                    });
+                    return Ok(Response {
+                        status: 200,
+                        headers: vec![("content-type".to_owned(), "text/event-stream".to_owned())],
+                        body: Box::pin(futures_util::stream::StreamExt::chain(first, futures_util::stream::pending())),
+                    });
+                }
                 if method == "GET" && path == "/api/config" {
-                    if !released.load(std::sync::atomic::Ordering::SeqCst) {
-                        gate.notified().await;
+                    let _ = rx.wait_for(|&open| open).await;
+                    if fail_config {
+                        return Ok(support::respond(503, &json!({ "message": "config unavailable" })));
                     }
                     let body = json!([{
                         "type": "document",
@@ -1202,18 +1213,13 @@ fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not
     }
 
     let dir = "/tmp/opencode/acp-gated-config".to_owned();
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (tx, rx) = tokio::sync::watch::channel(false);
     let home = opencode_util::temp::tempdir().unwrap();
     let deps = Deps {
         directory: dir.clone().into(),
         roots: support::roots(support::home_paths(home.path()), "test"),
         route: Route::Home,
-        ..support::deps(Arc::new(GatedConfigServer {
-            dir: dir.clone(),
-            gate: gate.clone(),
-            released: released.clone(),
-        }))
+        ..support::deps(Arc::new(GatedConfigServer { dir: dir.clone(), rx, fail_config: false }))
     };
     let h = support::mount(100, 34, deps);
     let local = h.tui.local.clone();
@@ -1223,13 +1229,11 @@ fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not
     // Config has not arrived yet: preference-free fallback must wait (return None), not pick custom-acp.
     assert_eq!(local.current(), None);
 
-    released.store(true, std::sync::atomic::Ordering::SeqCst);
-    gate.notify_waiters();
+    let _ = tx.send(true);
     assert!(h.app.wait_until(WAIT, || local.current() == Some(Model::new("demo", "demo-1"))));
 
     // With a recent preference, local.current() resolves immediately even while /api/config is still pending.
-    let recent_gate = Arc::new(tokio::sync::Notify::new());
-    let recent_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (recent_tx, recent_rx) = tokio::sync::watch::channel(false);
     let recent_home = opencode_util::temp::tempdir().unwrap();
     let recent_paths = support::home_paths(recent_home.path());
     std::fs::create_dir_all(&recent_paths.state).unwrap();
@@ -1243,17 +1247,27 @@ fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not
         directory: dir.clone().into(),
         roots: recent_roots,
         route: Route::Home,
-        ..support::deps(Arc::new(GatedConfigServer {
-            dir,
-            gate: recent_gate.clone(),
-            released: recent_released.clone(),
-        }))
+        ..support::deps(Arc::new(GatedConfigServer { dir: dir.clone(), rx: recent_rx, fail_config: false }))
     };
     let recent_h = support::mount(100, 34, recent_deps);
     let recent_local = recent_h.tui.local.clone();
     assert!(recent_h.app.wait_until(WAIT, || recent_local.current() == Some(Model::new("custom-acp", "acp-1"))));
-    recent_released.store(true, std::sync::atomic::Ordering::SeqCst);
-    recent_gate.notify_waiters();
+    let _ = recent_tx.send(true);
+
+    // When /api/config exhausts retries, config_error is recorded and custom-acp is never silently selected.
+    let (fail_tx, fail_rx) = tokio::sync::watch::channel(true);
+    let _ = fail_tx;
+    let fail_home = opencode_util::temp::tempdir().unwrap();
+    let fail_deps = Deps {
+        directory: dir.clone().into(),
+        roots: support::roots(support::home_paths(fail_home.path()), "test"),
+        events: true,
+        route: Route::Home,
+        ..support::deps(Arc::new(GatedConfigServer { dir, rx: fail_rx, fail_config: true }))
+    };
+    let fail_h = support::mount(100, 34, fail_deps);
+    assert!(fail_h.app.wait_until(WAIT, || opencode_tui::features::location::config_error(&fail_h.tui).is_some()));
+    assert_eq!(fail_h.tui.local.current(), None);
 }
 
 fn assert_no_writes(fixture: &Server) {

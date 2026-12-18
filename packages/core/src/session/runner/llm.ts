@@ -1036,10 +1036,22 @@ const layer = Layer.effect(
                           currentModelInfo?.package,
                         )
                         if (!currentBackend || currentBackend.id !== backend.id) return false
-                        const activeCwd = yield* cwd.current(sessionID)
-                        if (activeCwd && !activeCwd.environment.local) return false
-                        const effectiveCwd = activeCwd?.absolute ?? currentSession.location.directory
-                        return effectiveCwd === target.cwd
+                        const rechecked = yield* resolveAcp(
+                          selected,
+                          sessionID,
+                          candidateModel,
+                          currentBackend,
+                          "primary",
+                        )
+                        if (
+                          rechecked.unavailable ||
+                          rechecked.modelID !== target.modelID ||
+                          rechecked.model.providerID !== target.model.providerID ||
+                          rechecked.model.id !== target.model.id ||
+                          rechecked.model.variant !== target.model.variant
+                        )
+                          return false
+                        return rechecked.cwd === target.cwd
                       })
                     return {
                       _tag: "Acp" as const,

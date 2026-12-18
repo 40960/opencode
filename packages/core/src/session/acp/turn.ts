@@ -1022,19 +1022,28 @@ export const make = Effect.gen(function* () {
     let scheduledRetry: RetryBoundary | undefined
     yield* Effect.addFinalizer((exit) =>
       scheduledRetry && Exit.isFailure(exit) && Exit.hasInterrupts(exit) && input.interruption?.() !== "shutdown"
-        ? bus.publish(
-            SessionEvent.Step.Failed,
-            {
-              sessionID: input.sessionID,
-              ...scheduledRetry,
-              error: { type: "aborted", message: "Step interrupted" },
-              native: {
-                acpBackend: input.backend.id,
-                ...((scheduledRetry.ranges ?? []).length > 0 ? { acpFileRanges: scheduledRetry.ranges } : {}),
+        ? Effect.gen(function* () {
+            const retry = scheduledRetry!
+            const settledSnapshot = retry.snapshot !== undefined ? yield* snapshots.capture() : undefined
+            const settledSnapshotUnverified = retry.snapshot !== undefined && settledSnapshot === undefined
+            yield* bus.publish(
+              SessionEvent.Step.Failed,
+              {
+                sessionID: input.sessionID,
+                ...retry,
+                error: { type: "aborted", message: "Step interrupted" },
+                native: {
+                  acpBackend: input.backend.id,
+                  ...((retry.ranges ?? []).length > 0 ? { acpFileRanges: retry.ranges } : {}),
+                  ...(settledSnapshot && settledSnapshot !== retry.snapshot
+                    ? { acpSettledSnapshot: settledSnapshot }
+                    : {}),
+                  ...(settledSnapshotUnverified ? { acpSettledSnapshotUnverified: true } : {}),
+                },
               },
-            },
-            { commit: () => kv.remove(retryKey) },
-          )
+              { commit: () => kv.remove(retryKey) },
+            )
+          })
         : Effect.void,
     )
 
@@ -1243,6 +1252,7 @@ export const make = Effect.gen(function* () {
                 let activeSteer: Promise<void> | undefined
                 let configStale = false
                 const configMutatingTypes = new Set<string>([
+                  Agent.Event.Updated.type,
                   SessionEvent.AgentSelected.type,
                   SessionEvent.ModelSelected.type,
                   SessionEvent.Permissions.type,
@@ -1253,6 +1263,10 @@ export const make = Effect.gen(function* () {
                 ])
                 const markConfigStale = (event: { readonly type: string; readonly data: unknown }) => {
                   if (!configMutatingTypes.has(event.type)) return
+                  if (event.type === Agent.Event.Updated.type) {
+                    configStale = true
+                    return
+                  }
                   if (event.type === Credential.Event.Switched.type) {
                     if ((event.data as { readonly integrationID?: string }).integrationID === input.backend.providerID) {
                       configStale = true
@@ -2486,6 +2500,7 @@ export const make = Effect.gen(function* () {
                             () => {
                               for (const id of steeredIDs) confirmedSteerIDs.add(id)
                               if (!record.written) {
+                                segmentOverlappedSteer = true
                                 releaseUnwritten()
                                 void runSerialized(armOnce)
                               }
