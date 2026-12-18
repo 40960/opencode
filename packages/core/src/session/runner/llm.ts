@@ -188,6 +188,7 @@ const layer = Layer.effect(
     ) =>
       Effect.gen(function* () {
         const settledSnapshot = boundary?.snapshot !== undefined ? yield* snapshots.capture() : undefined
+        const settledSnapshotUnverified = boundary?.snapshot !== undefined && settledSnapshot === undefined
         const hasSettledSnapshot = settledSnapshot !== undefined && settledSnapshot !== boundary?.snapshot
         yield* bus.publish(
           SessionEvent.Step.Failed,
@@ -201,13 +202,17 @@ const layer = Layer.effect(
               : { assistantMessageID }),
             sessionID,
             error,
-            ...(backend === undefined && !(boundary?.ranges?.length) && !hasSettledSnapshot
+            ...(backend === undefined &&
+            !(boundary?.ranges?.length) &&
+            !hasSettledSnapshot &&
+            !settledSnapshotUnverified
               ? {}
               : {
                   native: {
                     ...(backend === undefined ? {} : { acpBackend: backend }),
                     ...(boundary?.ranges?.length ? { acpFileRanges: boundary.ranges } : {}),
                     ...(hasSettledSnapshot ? { acpSettledSnapshot: settledSnapshot } : {}),
+                    ...(settledSnapshotUnverified ? { acpSettledSnapshotUnverified: true } : {}),
                   },
                 }),
           },
@@ -899,8 +904,9 @@ const layer = Layer.effect(
                                 model: target.model,
                                 backendID: backend.id,
                               }
-                              // Validate account availability (including profile directory checks) outside the
-                              // SQLite write transaction so slow filesystems never stall BEGIN IMMEDIATE.
+                              // Validate account availability (including profile directory checks) and live
+                              // effective agent permissions outside the SQLite write transaction so slow
+                              // filesystems never stall BEGIN IMMEDIATE.
                               if (lifecycle.isClosed() || !steerUsageAllowed(getUsage())) return "ineligible" as const
                               const preflightAccount = yield* backends.account(backend, "dispatch")
                               if (
@@ -909,6 +915,15 @@ const layer = Layer.effect(
                                 acp.accountEpoch(backend.providerID) !== attemptAccount.accountEpoch
                               )
                                 return "ineligible" as const
+                              const preflightSession = yield* store.get(sessionID)
+                              if (!preflightSession) return "ineligible" as const
+                              const liveAgent = yield* agents.resolve(preflightSession.agent)
+                              if (!liveAgent || liveAgent.id !== selected.agent.id) return "ineligible" as const
+                              const livePolicy = Permission.Policy.fromRules(
+                                liveAgent.permissions,
+                                preflightSession.permissions ?? [],
+                              )
+                              if (!isDeepStrictEqual(livePolicy, toolPolicy)) return "ineligible" as const
                               // Read committed SessionTable state, persisted credential identity, and effective cwd
                               // and transition pending -> dispatching in one immediate SQLite transaction so
                               // dispatch observes committed account switches, policy, and cwd regardless of bus
@@ -1007,13 +1022,20 @@ const layer = Layer.effect(
                           candidateModel.variant !== model.variant
                         )
                           return false
-                        const currentAgent = yield* agents.resolve(selected.agent.id)
-                        if (!currentAgent) return false
+                        const currentAgent = yield* agents.resolve(currentSession.agent)
+                        if (!currentAgent || currentAgent.id !== selected.agent.id) return false
                         const candidatePolicy = Permission.Policy.fromRules(
                           currentAgent.permissions,
                           currentSession.permissions ?? [],
                         )
                         if (!isDeepStrictEqual(candidatePolicy, toolPolicy)) return false
+                        const currentModelInfo = yield* models.get(candidateModel.providerID, candidateModel.id)
+                        const currentBackend = yield* backends.get(
+                          candidateModel.providerID,
+                          Option.some(flags),
+                          currentModelInfo?.package,
+                        )
+                        if (!currentBackend || currentBackend.id !== backend.id) return false
                         const activeCwd = yield* cwd.current(sessionID)
                         if (activeCwd && !activeCwd.environment.local) return false
                         const effectiveCwd = activeCwd?.absolute ?? currentSession.location.directory

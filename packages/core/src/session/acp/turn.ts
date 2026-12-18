@@ -2467,13 +2467,17 @@ export const make = Effect.gen(function* () {
                           }
                           rpcRecords.set(nextSeq, record)
                           unclaimedSteerRpcs.push(nextSeq)
+                          let armed = false
+                          const armOnce = () => {
+                            if (armed) return
+                            armed = true
+                            armSteerAttribution(steeredIDs)
+                          }
                           nextRpc = peer.steer!(steerPrompt.blocks, () => {
                             record.written = true
                             for (const id of steeredIDs) confirmedSteerIDs.add(id)
                             releaseUnwritten()
-                            void runSerialized(() => {
-                              armSteerAttribution(steeredIDs)
-                            })
+                            void runSerialized(armOnce)
                             written.resolve()
                             trace?.("prompt.steer.written")
                           })
@@ -2481,6 +2485,10 @@ export const make = Effect.gen(function* () {
                           void nextRpc.then(
                             () => {
                               for (const id of steeredIDs) confirmedSteerIDs.add(id)
+                              if (!record.written) {
+                                releaseUnwritten()
+                                void runSerialized(armOnce)
+                              }
                               written.resolve()
                             },
                             () => written.resolve(),
@@ -2842,7 +2850,9 @@ export const make = Effect.gen(function* () {
         if (Exit.isSuccess(result) || currentSegment.produced) yield* currentSegment.publisher.streamed()
         // Until the next prompt is confirmed written, the prior attempt owns the file boundary.
         // Capturing now would include unrelated edits made during backoff or peer setup.
-        const settledSnapshot = retainedRetryBoundary ? yield* snapshots.capture() : undefined
+        const settledSnapshot = retainedRetryBoundary?.snapshot !== undefined ? yield* snapshots.capture() : undefined
+        const settledSnapshotUnverified =
+          retainedRetryBoundary?.snapshot !== undefined && settledSnapshot === undefined
         const end = retainedRetryBoundary ? retainedRetryBoundary.snapshot : yield* snapshots.capture()
         const files = retainedRetryBoundary
           ? retainedRetryBoundary.files
@@ -3075,6 +3085,7 @@ export const make = Effect.gen(function* () {
                       ? { acpFileRanges: publishedRetryRanges(currentSegment) }
                       : {}),
                     ...(settledSnapshot && settledSnapshot !== end ? { acpSettledSnapshot: settledSnapshot } : {}),
+                    ...(settledSnapshotUnverified ? { acpSettledSnapshotUnverified: true } : {}),
                   },
                   snapshot: end,
                   files,

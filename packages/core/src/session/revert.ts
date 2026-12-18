@@ -205,6 +205,16 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
         })
       }
     }
+    const settledUnverified =
+      message.native?.acpSettledSnapshotUnverified === true ||
+      message.metadata?.acpSettledSnapshotUnverified === true
+    if (settledUnverified && files.size > 0) {
+      return yield* new Snapshot.Error({
+        operation: "restore",
+        message:
+          "Cannot restore files because the working tree could not be verified after a cancelled ACP retry; pass files: false",
+      })
+    }
     const settledSnapshot = Schema.decodeUnknownOption(Snapshot.ID)(
       message.native?.acpSettledSnapshot ?? message.metadata?.acpSettledSnapshot,
     )

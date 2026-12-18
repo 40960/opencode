@@ -590,7 +590,7 @@ impl Local {
             let data = data?;
             let models = data.model.as_deref()?;
             let providers = data.provider.as_deref().unwrap_or_default();
-            let config = data.config.as_deref().unwrap_or_default();
+            let config = data.config.as_deref()?;
             let native_providers: std::collections::HashSet<&str> = providers
                 .iter()
                 .filter(|provider| !provider.package.is_empty())

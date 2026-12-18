@@ -1147,6 +1147,115 @@ fn fallback_skips_acp_models_but_keeps_explicit_and_recent_acp_selections() {
     assert_eq!(local.current(), Some(explicit));
 }
 
+#[test]
+fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not_wait() {
+    struct GatedConfigServer {
+        dir: String,
+        gate: Arc<tokio::sync::Notify>,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Transport for GatedConfigServer {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, String>> {
+            let dir = self.dir.clone();
+            let gate = self.gate.clone();
+            let released = self.released.clone();
+            let method = request.method.to_owned();
+            let path = request.url.path().to_owned();
+            Box::pin(async move {
+                if method == "GET" && path == "/api/config" {
+                    if !released.load(std::sync::atomic::Ordering::SeqCst) {
+                        gate.notified().await;
+                    }
+                    let body = json!([{
+                        "type": "document",
+                        "info": { "providers": { "custom-acp": { "acp": { "command": ["custom-acp"] } } } }
+                    }]);
+                    return Ok(support::respond(200, &body));
+                }
+                let agy = support::model("antigravity", "agy-1", "AGY 1");
+                let custom = support::model("custom-acp", "acp-1", "ACP 1");
+                let demo = support::model("demo", "demo-1", "Demo 1");
+                let (status, body) = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/location") => (200, support::location(&dir)),
+                    ("GET", "/api/session") => (200, json!({ "data": [], "cursor": {} })),
+                    ("GET", "/api/provider") => (
+                        200,
+                        support::list(
+                            &dir,
+                            json!([
+                                { "id": "custom-acp", "name": "Custom ACP", "activation": "enabled", "package": "" },
+                                { "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" },
+                                { "id": "demo", "name": "Demo", "activation": "enabled", "package": "@ai-sdk/test" }
+                            ]),
+                        ),
+                    ),
+                    ("GET", "/api/model") => (200, support::list(&dir, json!([custom, agy, demo]))),
+                    ("GET", "/api/agent") => (
+                        200,
+                        support::list(&dir, json!([{ "id": "build", "name": "Build", "mode": "primary", "permissions": [] }])),
+                    ),
+                    _ => (200, support::list(&dir, json!([]))),
+                };
+                Ok(support::respond(status, &body))
+            })
+        }
+    }
+
+    let dir = "/tmp/opencode/acp-gated-config".to_owned();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let home = opencode_util::temp::tempdir().unwrap();
+    let deps = Deps {
+        directory: dir.clone().into(),
+        roots: support::roots(support::home_paths(home.path()), "test"),
+        route: Route::Home,
+        ..support::deps(Arc::new(GatedConfigServer {
+            dir: dir.clone(),
+            gate: gate.clone(),
+            released: released.clone(),
+        }))
+    };
+    let h = support::mount(100, 34, deps);
+    let local = h.tui.local.clone();
+    assert!(h.app.wait_until(WAIT, || {
+        local.ready() && local.catalog_ready() && !local.providers(|providers| providers.is_empty())
+    }));
+    // Config has not arrived yet: preference-free fallback must wait (return None), not pick custom-acp.
+    assert_eq!(local.current(), None);
+
+    released.store(true, std::sync::atomic::Ordering::SeqCst);
+    gate.notify_waiters();
+    assert!(h.app.wait_until(WAIT, || local.current() == Some(Model::new("demo", "demo-1"))));
+
+    // With a recent preference, local.current() resolves immediately even while /api/config is still pending.
+    let recent_gate = Arc::new(tokio::sync::Notify::new());
+    let recent_released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recent_home = opencode_util::temp::tempdir().unwrap();
+    let recent_paths = support::home_paths(recent_home.path());
+    std::fs::create_dir_all(&recent_paths.state).unwrap();
+    std::fs::write(
+        recent_paths.state.join("model.json"),
+        r#"{"recent":[{"providerID":"custom-acp","modelID":"acp-1"}],"favorite":[],"variant":{}}"#,
+    )
+    .unwrap();
+    let recent_roots = support::roots(recent_paths, "test");
+    let recent_deps = Deps {
+        directory: dir.clone().into(),
+        roots: recent_roots,
+        route: Route::Home,
+        ..support::deps(Arc::new(GatedConfigServer {
+            dir,
+            gate: recent_gate.clone(),
+            released: recent_released.clone(),
+        }))
+    };
+    let recent_h = support::mount(100, 34, recent_deps);
+    let recent_local = recent_h.tui.local.clone();
+    assert!(recent_h.app.wait_until(WAIT, || recent_local.current() == Some(Model::new("custom-acp", "acp-1"))));
+    recent_released.store(true, std::sync::atomic::Ordering::SeqCst);
+    recent_gate.notify_waiters();
+}
+
 fn assert_no_writes(fixture: &Server) {
     let seen = fixture.seen();
     assert!(seen.iter().all(|(method, _)| method == "GET"), "a dialog sent a mutating request: {seen:?}");
