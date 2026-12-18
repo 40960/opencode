@@ -8,12 +8,14 @@ import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
 import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
 import { Flag } from "@opencode/core/flag"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Instance } from "@opencode/core/instance/service"
+import { Integration } from "@opencode/core/integration"
 import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
 import { Location } from "@opencode/core/location"
@@ -5406,6 +5408,79 @@ rl.on("line", (line) => {
                   sessionUpdate: "agent_message_chunk",
                   content: { type: "text", text: "first turn reply" },
                 },
+              })
+              Effect.runSync(Deferred.succeed(p1Started, call))
+            }
+          },
+        },
+      )
+    }),
+  )
+
+  it.live("keeps mid-turn steer active when an unrelated provider credential switches", () =>
+    Effect.gen(function* () {
+      const p1Started = yield* Deferred.make<FakePromptCall>()
+      const p2Received = yield* Deferred.make<FakePromptCall>()
+      yield* withFakeAcp(
+        ({ dir, fake }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const bus = yield* Bus.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Unrelated provider credential switch",
+              model: acpModel,
+            })
+
+            yield* sessions.prompt({ sessionID: session.id, text: "First active prompt" })
+            const p1 = yield* Deferred.await(p1Started)
+
+            // Switching an unrelated provider (e.g. openai) must not mark the running ACP turn stale.
+            yield* bus.publish(Credential.Event.Switched, {
+              integrationID: Integration.ID.make("openai"),
+              credentialID: Credential.ID.make("cred_openai_other"),
+            })
+
+            yield* sessions.prompt({ sessionID: session.id, text: "Steer after unrelated switch", delivery: "steer" })
+            const p2 = yield* Deferred.await(p2Received).pipe(Effect.timeout("5 seconds"))
+
+            expect(p2.kind).toBe("steer")
+            expect(p2.text).toContain("Steer after unrelated switch")
+            expect(fake.peers[0]!.calls).toHaveLength(2)
+
+            p1.resolve({ stopReason: "end_turn" })
+            p2.resolve({ stopReason: "end_turn" })
+            yield* sessions.wait(session.id)
+
+            const messages = yield* store.context(session.id, "local")
+            const assistants = messages.filter((m): m is SessionMessage.Assistant => m.type === "assistant")
+            expect(assistants).toHaveLength(2)
+            expect(assistants.every((m) => m.error === undefined)).toBe(true)
+          }),
+        {
+          onCall: (peer, call) => {
+            call.notifyWritten()
+            if (call.text.includes("Steer after unrelated switch")) {
+              void peer.client.sessionUpdate({
+                sessionId: peer.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "step-unrelated-2",
+                  content: { type: "text", text: "steered after unrelated switch" },
+                } as never,
+              })
+              Effect.runSync(Deferred.succeed(p2Received, call))
+              return
+            }
+            if (call.text.includes("First active prompt")) {
+              void peer.client.sessionUpdate({
+                sessionId: peer.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "step-unrelated-1",
+                  content: { type: "text", text: "initial reply" },
+                } as never,
               })
               Effect.runSync(Deferred.succeed(p1Started, call))
             }

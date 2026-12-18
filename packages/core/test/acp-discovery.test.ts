@@ -249,6 +249,25 @@ describe("ACP discovery context-limit probing", () => {
         expires: 0,
       }),
     ).toEqual({ unavailable: true })
+    expect(
+      resolveDiscoveryTarget(conn, {
+        type: "oauth",
+        methodID: LOGIN_METHOD_ID,
+        access: "tok",
+        refresh: "ref",
+        expires: 0,
+      }),
+    ).toEqual({ unavailable: true })
+    expect(
+      resolveDiscoveryTarget(conn, {
+        type: "oauth",
+        methodID: LOGIN_METHOD_ID,
+        access: "tok",
+        refresh: "ref",
+        expires: 0,
+        metadata: { home: "   " },
+      }),
+    ).toEqual({ unavailable: true })
     const valid = resolveDiscoveryTarget(conn, {
       type: "external",
       methodID: METHOD_ID,
@@ -352,6 +371,17 @@ describe("ACP discovery context-limit probing", () => {
               Effect.succeed({
                 type: "key",
                 key: "sk-wrong",
+              }),
+            )
+            // Case 3: managed Antigravity OAuth credential missing metadata.home
+            yield* runCase(() =>
+              Effect.succeed({
+                type: "oauth",
+                methodID: LOGIN_METHOD_ID,
+                access: "",
+                refresh: "",
+                expires: 0,
+                metadata: { managed: true },
               }),
             )
           }),

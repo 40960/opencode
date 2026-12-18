@@ -539,7 +539,9 @@ does not use a checkpoint, preserves multiple lines, and serializes requests per
 Generate service (five minutes including queueing). Titles call
 `SessionAcpTurn.generateTitle` directly using the session Location, keep the first
 nonempty line, and silently skip failures or a 30-second timeout. Configured ACP
-providers retain their own title launch and do not gain `Generate.text` routing.
+providers without a restricted text profile do not launch ACP titles or gain
+`Generate.text` routing (they skip ACP title generation unless
+`agents.title.model` selects a supported title model).
 
 Each call uses a private temporary HOME, Gemini root with empty migrated config,
 CLI settings, cwd, runtime and log. Only executable lookup, platform, locale,

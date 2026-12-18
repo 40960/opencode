@@ -746,6 +746,10 @@ const layer = Layer.effect(
                         onlyIfMissing: true,
                       })
                     }
+                    const attemptAccount = {
+                      account: target.account,
+                      accountEpoch: target.accountEpoch,
+                    }
                     const toolPolicy = Permission.Policy.fromRules(
                       selected.agent.info.permissions,
                       selected.session.permissions ?? [],
@@ -787,7 +791,8 @@ const layer = Layer.effect(
                           currentTarget.unavailable ||
                           currentTarget.modelID !== target.modelID ||
                           currentTarget.cwd !== target.cwd ||
-                          currentTarget.account?.key !== target.account?.key
+                          currentTarget.account?.key !== attemptAccount.account?.key ||
+                          currentTarget.accountEpoch !== attemptAccount.accountEpoch
                         )
                           return undefined
                         const configuredLimit = yield* acpConfiguredLimit(
@@ -865,10 +870,15 @@ const layer = Layer.effect(
                         ) =>
                           Effect.uninterruptible(
                             Effect.gen(function* () {
+                              const currentEpoch = acp.accountEpoch(backend.providerID)
                               const currentAccount = yield* backends
                                 .account(backend)
                                 .pipe(Effect.orElseSucceed(() => undefined))
-                              if (currentAccount?.unavailable || currentAccount?.key !== target.account?.key)
+                              if (
+                                currentAccount?.unavailable ||
+                                currentAccount?.key !== attemptAccount.account?.key ||
+                                currentEpoch !== attemptAccount.accountEpoch
+                              )
                                 return "ineligible" as const
                               const dispatchMeta: SteerDispatchMeta = {
                                 agent: selected.agent.id,
@@ -953,6 +963,7 @@ const layer = Layer.effect(
                     return {
                       _tag: "Acp" as const,
                       activeCwd: target.active,
+                      attemptAccount,
                       input: {
                         sessionID,
                         agent: selected.agent.id,
@@ -1047,7 +1058,6 @@ const layer = Layer.effect(
             yield* Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
                 while (true) {
-                  pendingRetry = undefined
                   const outcome = yield* restore(
                     acp
                       .run({
@@ -1055,6 +1065,13 @@ const layer = Layer.effect(
                         retryAttempt: retries < 2 ? retries + 1 : undefined,
                         ...(retryAssistantMessageID ? { assistantMessageID: retryAssistantMessageID } : {}),
                         ...(retryStartSnapshot ? { startSnapshot: retryStartSnapshot } : {}),
+                        ...(pendingRetry
+                          ? {
+                              onRetryTakeover: () => {
+                                pendingRetry = undefined
+                              },
+                            }
+                          : {}),
                       })
                       .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, attempt.activeCwd)),
                   )
@@ -1075,15 +1092,16 @@ const layer = Layer.effect(
                     yield* restore(Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000))))
                   const accountEpoch = acp.accountEpoch(attempt.input.backend.providerID)
                   const account = yield* restore(backends.account(attempt.input.backend))
+                  const nextAccount = account?.unavailable ? undefined : account
+                  attempt.attemptAccount.account = nextAccount
+                  attempt.attemptAccount.accountEpoch = accountEpoch
                   attempt = {
                     ...attempt,
                     input: {
                       ...attempt.input,
-                      account: account?.unavailable ? undefined : account,
+                      account: nextAccount,
                       accountEpoch,
-                      verifyAccount: account?.unavailable
-                        ? undefined
-                        : makeVerifyAccount(attempt.input.backend, account),
+                      verifyAccount: nextAccount ? makeVerifyAccount(attempt.input.backend, nextAccount) : undefined,
                       unavailable: account?.unavailable
                         ? `Selected ${attempt.input.backend.name} account is unavailable`
                         : attempt.input.unavailable,

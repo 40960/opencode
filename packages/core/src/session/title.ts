@@ -147,29 +147,30 @@ export const layer = Layer.effect(
       prompt: string,
       explicitModel?: Model.Ref,
     ) {
-      if (session.parentID || !environment.local) return
+      if (session.parentID || !environment.local) return { routed: false as const }
       const model = explicitModel ?? (yield* agents.get(Agent.ID.make("title")))?.model ?? session.model
-      if (!model) return
+      if (!model) return { routed: false as const }
       const active = yield* cwd.current(session.id)
-      if (active && !active.environment.local) return
+      if (active && !active.environment.local) return { routed: false as const }
       const available = yield* models.available()
       const info = yield* models.get(model.providerID, model.id)
       const backend = yield* backends.get(model.providerID, Option.some(flags), info?.package)
-      if (!backend?.withTextProfile) return
+      if (!backend?.withTextProfile) return { routed: false as const }
       const target = backend.resolve(
         available.filter((item) => !item.package),
         model,
         session.location.directory,
       )
-      if (!target) return
+      if (!target) return { routed: true as const, title: undefined }
       const account = yield* backends.account(backend, "text")
-      return yield* generateTitle({
+      const title = yield* generateTitle({
         backend,
         modelID: target.modelID,
         account,
         cwd: active?.absolute ?? session.location.directory,
         prompt,
       })
+      return { routed: true as const, title }
     })
 
     const generate = Effect.fn("SessionTitle.generate")(function* (sessionID: SessionSchema.ID) {
@@ -215,21 +216,23 @@ export const layer = Layer.effect(
           )
         : messagePrompt(firstUser.text)
       const titleAgent = yield* agents.get(Agent.ID.make("title"))
-      const explicitAcpTitle = titleAgent?.model ? yield* acpTitle(session, text, titleAgent.model) : undefined
-      const title =
-        explicitAcpTitle ??
-        (yield* Effect.gen(function* () {
-          const selection = yield* context.selectTitle(session)
-          if (selection) {
-            return (
-              (yield* attempt({ session, agent: selection.agent, text, model: selection.selected })) ??
-              (selection.primary && !isDeepStrictEqual(selection.selected.ref, selection.primary.ref)
-                ? yield* attempt({ session, agent: selection.agent, text, model: selection.primary })
-                : undefined)
-            )
-          }
-          return titleAgent?.model ? undefined : yield* acpTitle(session, text)
-        }))
+      const explicitAcp = titleAgent?.model ? yield* acpTitle(session, text, titleAgent.model) : undefined
+      const title = explicitAcp?.routed
+        ? explicitAcp.title
+        : yield* Effect.gen(function* () {
+            const selection = yield* context.selectTitle(session)
+            if (selection) {
+              return (
+                (yield* attempt({ session, agent: selection.agent, text, model: selection.selected })) ??
+                (selection.primary && !isDeepStrictEqual(selection.selected.ref, selection.primary.ref)
+                  ? yield* attempt({ session, agent: selection.agent, text, model: selection.primary })
+                  : undefined)
+              )
+            }
+            if (titleAgent?.model) return undefined
+            const result = yield* acpTitle(session, text)
+            return result.routed ? result.title : undefined
+          })
       if (!title) return
       const expectedSequence = (yield* Bus.latestSequence(db, sessionID)) + 1
       const current = yield* store.get(sessionID)

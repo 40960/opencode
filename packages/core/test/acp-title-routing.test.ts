@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import path from "path"
-import { Context, Effect, Exit, Layer, Scope, Stream } from "effect"
+import { Context, Deferred, Effect, Exit, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI, LanguageModel, StreamEvent, type LLMRequest } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
@@ -34,6 +34,7 @@ import { SessionStore } from "@opencode/core/session/store"
 import { SessionTitle } from "@opencode/core/session/title"
 import { Shell } from "@opencode/core/shell"
 import { antigravityBackend } from "@opencode/core/plugin/provider/antigravity/backend"
+import { LOGIN_METHOD_ID } from "@opencode/core/plugin/provider/antigravity/profile"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { recordingEnvironmentLayer } from "./fixture/environment"
@@ -578,6 +579,166 @@ describe("ACP title routing and unavailable selected account handling", () => {
       expect(regenerated?.title).toBe("Regenerated ACP Title")
       expect(acpConnects).toHaveLength(2)
       expect(acpConnects[1]!.isolated).toBe(true)
+      expect(llmRequests).toHaveLength(1)
+    }),
+  )
+
+  it.live("refuses to launch main ACP session when managed Antigravity OAuth credential lacks metadata.home", () =>
+    Effect.gen(function* () {
+      const titleRequests: LLMRequest[] = []
+      let connects = 0
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        loadTools: async () => unmappedTools,
+        connect: async () => {
+          connects += 1
+          throw new Error("must not connect with default HOME")
+        },
+        resolve: () => ({ modelID: AGY_MODEL }),
+      }
+
+      const { project, services, scope } = yield* makeWorld({
+        backends: [backend],
+        titleRequests,
+      })
+      const loc = Context.get(services, LocationServiceMap.Service).get({
+        directory: AbsolutePath.make(project),
+      })
+
+      yield* Credential.Service.use((credentials) =>
+        credentials.create({
+          integrationID: Integration.ID.make(Provider.ID.antigravity),
+          label: "Corrupted OAuth account",
+          value: Credential.OAuth.make({
+            type: "oauth",
+            methodID: LOGIN_METHOD_ID,
+            access: "",
+            refresh: "",
+            expires: 0,
+            metadata: { managed: true },
+          }),
+        }),
+      ).pipe(Effect.provide(services))
+
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) => {
+          editor.add({
+            info: { id: Provider.ID.antigravity, name: "Antigravity", activation: "enabled", package: "" },
+            models: [Model.Info.default(Provider.ID.antigravity, AGY_MODEL)],
+          })
+        }),
+      ).pipe(Effect.provide(loc), Scope.provide(scope))
+
+      const session = yield* Session.Service.use((sessions) =>
+        sessions.create({
+          location: { directory: AbsolutePath.make(project) },
+          model: Model.Ref.make({ providerID: Provider.ID.antigravity, id: AGY_MODEL }),
+        }),
+      ).pipe(Effect.provide(services))
+
+      yield* Session.Service.use((sessions) =>
+        sessions.prompt({ sessionID: session.id, text: "Should fail instead of using default HOME" }),
+      ).pipe(Effect.provide(services))
+
+      const error = yield* Effect.flip(
+        SessionExecution.Service.use((exec) => exec.resume(session.id)).pipe(Effect.provide(services)),
+      )
+      expect(error.message).toContain("Selected Antigravity account is unavailable")
+      expect(connects).toBe(0)
+    }),
+  )
+
+  it.live("does not fall back to native primary model when explicit restricted ACP agents.title.model fails", () =>
+    Effect.gen(function* () {
+      const llmRequests: LLMRequest[] = []
+      const acpConnects: Array<{ cwd: string; isolated: boolean }> = []
+      const firstTitleFailed = yield* Deferred.make<void>()
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        loadTools: async () => unmappedTools,
+        withTextProfile: async (command, _account, _warn, run) =>
+          run({ command, cwd: "/isolated-agy-text" }),
+        connect: async (_command, cwd) => {
+          const isolated = cwd === "/isolated-agy-text"
+          acpConnects.push({ cwd, isolated })
+          if (acpConnects.length === 1) Effect.runSync(Deferred.succeed(firstTitleFailed, undefined))
+          throw new Error("Antigravity quota exceeded")
+        },
+        resolve: () => ({ modelID: AGY_MODEL }),
+      }
+
+      const { project, services, scope } = yield* makeWorld({
+        backends: [backend],
+        titleRequests: llmRequests,
+        titleText: "Native Chat Reply",
+      })
+      const loc = Context.get(services, LocationServiceMap.Service).get({
+        directory: AbsolutePath.make(project),
+      })
+
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) => {
+          editor.add({
+            info: { id: Provider.ID.antigravity, name: "Antigravity", activation: "enabled", package: "" },
+            models: [Model.Info.default(Provider.ID.antigravity, AGY_MODEL)],
+          })
+          editor.add({
+            info: { id: TITLE_PROVIDER, name: "Title LLM", activation: "enabled", package: "@ai-sdk/openai" },
+            models: [Model.Info.default(TITLE_PROVIDER, TITLE_MODEL)],
+          })
+        }),
+      ).pipe(Effect.provide(loc), Scope.provide(scope))
+
+      yield* Agent.Service.use((agents) =>
+        agents.transform((editor) => {
+          editor.update(Agent.ID.make("title"), (agent) => {
+            agent.mode = "primary"
+            agent.hidden = true
+            agent.system = "Generate a concise title."
+            agent.model = Model.Ref.make({ providerID: Provider.ID.antigravity, id: AGY_MODEL })
+          })
+        }),
+      ).pipe(Effect.provide(loc), Scope.provide(scope))
+
+      const session = yield* Session.Service.use((sessions) =>
+        sessions.create({
+          location: { directory: AbsolutePath.make(project) },
+          model: Model.Ref.make({ providerID: TITLE_PROVIDER, id: TITLE_MODEL }),
+        }),
+      ).pipe(Effect.provide(services))
+      const initialTitle = session.title
+
+      yield* Session.Service.use((sessions) =>
+        sessions.prompt({ sessionID: session.id, text: "Do not leak this to the native model for title" }),
+      ).pipe(Effect.provide(services))
+
+      yield* SessionExecution.Service.use((exec) => exec.resume(session.id)).pipe(Effect.provide(services))
+      yield* Deferred.await(firstTitleFailed)
+      // Explicitly await title.generate on the untitled session to ensure auto-title path completes without fallback.
+      yield* SessionTitle.Service.use((title) => title.generate(session.id)).pipe(Effect.provide(loc))
+
+      const afterAuto = yield* SessionStore.Service.use((store) => store.get(session.id)).pipe(
+        Effect.provide(services),
+      )
+      expect(afterAuto?.title).toBe(initialTitle)
+      expect(acpConnects.length).toBeGreaterThanOrEqual(2)
+      expect(acpConnects.every((entry) => entry.isolated)).toBe(true)
+      // Only the initial native chat turn hit TestAI; title generation never fell back to the native primary model.
+      expect(llmRequests).toHaveLength(1)
+
+      // Rename the session and exercise regenerate-title on failure: must preserve existing title and not call native LLM.
+      yield* Session.Service.use((sessions) =>
+        sessions.rename({ sessionID: session.id, title: "Keep Existing Title" }),
+      ).pipe(Effect.provide(services))
+      const beforeRegen = acpConnects.length
+      yield* SessionTitle.Service.use((title) => title.generate(session.id)).pipe(Effect.provide(loc))
+
+      const afterRegen = yield* SessionStore.Service.use((store) => store.get(session.id)).pipe(
+        Effect.provide(services),
+      )
+      expect(afterRegen?.title).toBe("Keep Existing Title")
+      expect(acpConnects.length).toBe(beforeRegen + 1)
+      expect(acpConnects.at(-1)?.isolated).toBe(true)
       expect(llmRequests).toHaveLength(1)
     }),
   )

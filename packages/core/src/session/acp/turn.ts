@@ -80,6 +80,8 @@ type Input = {
   readonly retryAttempt?: number
   readonly assistantMessageID?: SessionMessage.ID
   readonly startSnapshot?: Snapshot.ID
+  /** Called once this retry attempt enters its protected finalizer and takes over revert-boundary settlement. */
+  readonly onRetryTakeover?: () => void
   /** Asks whether a provider failure should be retried, for example after a plugin switched accounts. */
   readonly retryProviderFailure?: (
     attempt: number,
@@ -1004,6 +1006,7 @@ export const make = Effect.gen(function* () {
 
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
+        input.onRetryTakeover?.()
         const result = yield* restore(
           Effect.tryPromise({
             try: (interrupt) => {
@@ -1187,10 +1190,13 @@ export const make = Effect.gen(function* () {
                 ])
                 const markConfigStale = (event: { readonly type: string; readonly data: unknown }) => {
                   if (!configMutatingTypes.has(event.type)) return
-                  if (
-                    event.type === Credential.Event.Switched.type ||
-                    (event.data as { readonly sessionID?: string }).sessionID === input.sessionID
-                  ) {
+                  if (event.type === Credential.Event.Switched.type) {
+                    if ((event.data as { readonly integrationID?: string }).integrationID === input.backend.providerID) {
+                      configStale = true
+                    }
+                    return
+                  }
+                  if ((event.data as { readonly sessionID?: string }).sessionID === input.sessionID) {
                     configStale = true
                   }
                 }

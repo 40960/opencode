@@ -126,6 +126,45 @@ describe("Antigravity profile helpers", () => {
     expect(oauth?.env?.HOME).toBe(path.resolve("/tmp/agy-oauth"))
     expect(oauth?.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
     expect(
+      resolveAntigravityAccount({
+        id: "cred_oauth_missing_home",
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: LOGIN_METHOD_ID,
+          access: "",
+          refresh: "",
+          expires: 0,
+          metadata: { managed: true },
+        }),
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveAntigravityAccount({
+        id: "cred_oauth_blank_home",
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: LOGIN_METHOD_ID,
+          access: "",
+          refresh: "",
+          expires: 0,
+          metadata: { home: "   ", managed: true },
+        }),
+      }),
+    ).toBeUndefined()
+    expect(
+      resolveAntigravityAccount({
+        id: "cred_oauth_default_home",
+        value: Credential.OAuth.make({
+          type: "oauth",
+          methodID: LOGIN_METHOD_ID,
+          access: "",
+          refresh: "",
+          expires: 0,
+          metadata: { home: "~", managed: true },
+        }),
+      }),
+    ).toBeUndefined()
+    expect(
       antigravityCredentialLabel(
         Credential.OAuth.make({
           type: "oauth",

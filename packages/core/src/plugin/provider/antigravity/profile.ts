@@ -201,6 +201,8 @@ export function resolveAntigravityAccount(
   if (!credential || !isAntigravityCredential(credential.value)) return undefined
   const home = resolveHome(credential.value.metadata?.home)
   const env = profileEnv(home)
+  // Managed OAuth logins must resolve to an isolated profile HOME and never fall back to the default HOME.
+  if (credential.value.type === "oauth" && !env) return undefined
   return {
     key: credential.id,
     ...(env ? { env } : {}),
