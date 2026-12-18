@@ -200,15 +200,7 @@ function fixture(
         config: {
           list: () =>
             state.configLoaded
-              ? [
-                  {
-                    type: "document",
-                    info: {
-                      model: state.config,
-                      ...(state.configProviders ? { providers: state.configProviders } : {}),
-                    },
-                  },
-                ]
+              ? [{ type: "document", info: { model: state.config, providers: state.configProviders } }]
               : undefined,
           sync: async () => {
             configLoads.push(state.connection)
@@ -396,13 +388,16 @@ test("composer fallback excludes inherited ACP models but keeps explicit selecti
   const configured = fixture({
     configProviders: { "custom-acp": { acp: { command: ["custom-acp"] } } },
   })
+
   configured.set("route", "id", undefined)
   configured.set("providers", [{ id: "custom-acp", name: "Custom ACP", package: "", activation: "enabled" }])
   configured.set(
     "models",
     configured.state.models.slice(0, 1).map((model) => ({ ...model, providerID: "custom-acp" })),
   )
+
   const configuredComposer = configured.mount(true).composer
+
   if (!configuredComposer) throw new Error("missing draft composer")
   expect(configuredComposer.current()).toBeUndefined()
   configuredComposer.set({ providerID: "custom-acp", modelID: "a" })
