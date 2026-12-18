@@ -112,24 +112,36 @@ describe("AcpBackend provider ownership", () => {
       const fakeBackend = (reply: string): AcpBackend.Descriptor => ({
         ...antigravityBackend,
         withTextProfile: async (command, _account, _warn, run) => run({ command, cwd: "/isolated-text-cwd" }),
-        connect: async (_command, _cwd, handlers) => ({
-          sessionId: "acp-session-1",
-          image: false,
-          mcpServers: [],
-          closed: Promise.resolve(),
-          prompt: async () => {
-            await handlers.sessionUpdate({
+        connect: async (_command, _cwd, handlers) => {
+          const emit = (text: string) =>
+            handlers.sessionUpdate({
               sessionId: "acp-session-1",
               update: {
                 sessionUpdate: "agent_message_chunk",
-                content: { type: "text", text: reply },
+                content: { type: "text", text },
               },
             })
-            return { stopReason: "end_turn" }
-          },
-          cancel: async () => {},
-          close: async () => {},
-        }),
+          return {
+            sessionId: "acp-session-1",
+            image: false,
+            mcpServers: [],
+            closed: Promise.resolve(),
+            select: async () => {
+              await emit("Selecting model\n")
+            },
+            selectTextMode: async () => {
+              await emit("Selecting permission mode\n")
+            },
+            prompt: async (_blocks, written) => {
+              await emit("Flushing a setup notification before the write\n")
+              written?.()
+              await emit(reply)
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
       })
 
       const cases: ReadonlyArray<{ readonly reply: string; readonly expected: string | undefined }> = [
@@ -143,13 +155,23 @@ describe("AcpBackend provider ownership", () => {
       ]
 
       for (const entry of cases) {
+        const backend = fakeBackend(entry.reply)
         const title = yield* generateTitle({
-          backend: fakeBackend(entry.reply),
+          backend,
           cwd: "/tmp",
+          modelID: "test-model",
           text: "Tighten sidebar spacing",
         })
         expect(title).toBe(entry.expected)
       }
+      expect(
+        yield* generateText({
+          backend: fakeBackend("Response body"),
+          cwd: "/tmp",
+          modelID: "test-model",
+          prompt: "Answer from the prompt",
+        }),
+      ).toBe("Response body")
     }),
   )
 
@@ -188,7 +210,7 @@ describe("AcpBackend provider ownership", () => {
     }),
   )
 
-  it.effect("aborts restricted ACP text generation immediately when a peer emits a tool_call update", () =>
+  it.effect("aborts restricted ACP text generation when a peer emits a tool call during mode selection", () =>
     Effect.gen(function* () {
       let closed = false
       const backend: AcpBackend.Descriptor = {
@@ -201,7 +223,7 @@ describe("AcpBackend provider ownership", () => {
             image: false,
             mcpServers: [],
             closed: Promise.resolve(),
-            prompt: async () => {
+            selectTextMode: async () => {
               await handlers.sessionUpdate({
                 sessionId: "acp-tool-test",
                 update: {
@@ -212,7 +234,9 @@ describe("AcpBackend provider ownership", () => {
                   status: "in_progress",
                 },
               })
-              return { stopReason: "end_turn" }
+            },
+            prompt: async () => {
+              throw new Error("must not prompt")
             },
             cancel: async () => {},
             close: async () => {

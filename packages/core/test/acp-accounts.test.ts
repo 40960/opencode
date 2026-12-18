@@ -29,6 +29,7 @@ import {
   loginCommand,
   METHOD_ID,
   profileEnv,
+  profilesRoot,
   resolveAntigravityAccount,
   resolveHome,
   revokeAntigravityLogin,
@@ -85,7 +86,7 @@ describe("Antigravity profile helpers", () => {
     expect(env?.FOO).toBe("bar")
   })
 
-  test("resolves account from external antigravity-profile credentials", () => {
+  test("resolves external profiles and existing managed OAuth profiles", async () => {
     expect(resolveAntigravityAccount(undefined)).toBeUndefined()
     expect(
       resolveAntigravityAccount({
@@ -111,20 +112,40 @@ describe("Antigravity profile helpers", () => {
     expect(isolated?.env?.HOME).toBe(path.resolve("/tmp/agy-work"))
     expect(isolated?.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
 
-    const oauth = resolveAntigravityAccount({
-      id: "cred_oauth",
-      value: Credential.OAuth.make({
+    const home = path.join(profilesRoot(), `profile_${crypto.randomUUID()}`)
+    await fs.mkdir(home, { recursive: true })
+    try {
+      const value = Credential.OAuth.make({
         type: "oauth",
         methodID: LOGIN_METHOD_ID,
         access: "",
         refresh: "",
         expires: 0,
-        metadata: { home: "/tmp/agy-oauth", managed: true, email: "work@example.com" },
-      }),
-    })
-    expect(oauth?.key).toBe("cred_oauth")
-    expect(oauth?.env?.HOME).toBe(path.resolve("/tmp/agy-oauth"))
-    expect(oauth?.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+        metadata: { home, email: "work@example.com" },
+      })
+      // A saved OAuth profile can predate the managed metadata flag.
+      expect(resolveAntigravityAccount({ id: "cred_oauth", value })).toMatchObject({
+        key: "cred_oauth",
+        env: { HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" },
+      })
+      expect(
+        resolveAntigravityAccount({
+          id: "cred_oauth",
+          value: { ...value, metadata: { home: path.relative(process.cwd(), home), managed: true } },
+        }),
+      ).toBeUndefined()
+      await using outside = await tmpdir()
+      const outsideProfile = path.join(outside.path, path.basename(home))
+      await fs.mkdir(outsideProfile)
+      expect(
+        resolveAntigravityAccount({
+          id: "cred_oauth",
+          value: { ...value, metadata: { home: outsideProfile, managed: true } },
+        }),
+      ).toBeUndefined()
+    } finally {
+      await fs.rmdir(home)
+    }
     expect(
       resolveAntigravityAccount({
         id: "cred_oauth_missing_home",

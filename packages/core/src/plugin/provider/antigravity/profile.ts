@@ -4,7 +4,7 @@ import { Global } from "@opencode/util/global"
 import { Effect } from "effect"
 import { execFile, spawn } from "node:child_process"
 import crypto from "node:crypto"
-import { constants, realpathSync } from "node:fs"
+import { constants, realpathSync, statSync } from "node:fs"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -190,17 +190,32 @@ export function isAntigravityCredential(value: Credential.Value | undefined): bo
   return value.type === "external" && value.methodID === METHOD_ID
 }
 
+function managedProfileHome(raw: unknown, root: string): string | undefined {
+  if (typeof raw !== "string" || !path.isAbsolute(raw)) return undefined
+  const home = path.resolve(raw)
+  const profile = path.relative(root, home)
+  if (!/^profile_[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(profile)) return undefined
+  try {
+    // A managed profile may live under a symlinked data root, but cannot be redirected itself.
+    if (path.relative(path.join(realpathSync.native(root), profile), realpathSync.native(home))) return undefined
+    if (!statSync(home).isDirectory() || isDefaultHome(home)) return undefined
+    return home
+  } catch {
+    return undefined
+  }
+}
+
 export function resolveCredentialHome(value: Credential.Value | undefined): string | undefined {
   if (!isAntigravityCredential(value) || !value) return undefined
-  return resolveHome(value.metadata?.home)
+  const raw = value.metadata?.home
+  return value.type === "oauth" ? managedProfileHome(raw, profilesRoot()) : resolveHome(raw)
 }
 
 export function resolveAntigravityAccount(
   credential: { readonly id: string; readonly value: Credential.Value } | undefined,
 ) {
   if (!credential || !isAntigravityCredential(credential.value)) return undefined
-  const home = resolveHome(credential.value.metadata?.home)
-  const env = profileEnv(home)
+  const env = profileEnv(resolveCredentialHome(credential.value))
   // Managed OAuth logins must resolve to an isolated profile HOME and never fall back to the default HOME.
   if (credential.value.type === "oauth" && !env) return undefined
   return {
@@ -478,10 +493,7 @@ export function authorizeAntigravityLogin(options?: {
 
 export function revokeAntigravityLogin(value: Credential.OAuth, rootDir = profilesRoot()) {
   if (value.metadata?.managed !== true) return Effect.void
-  const home = resolveHome(value.metadata?.home)
+  const home = managedProfileHome(value.metadata.home, rootDir)
   if (!home) return Effect.void
-  const resolvedRoot = path.resolve(rootDir)
-  const rel = path.relative(resolvedRoot, home)
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return Effect.void
   return Effect.promise(() => fs.rm(home, { recursive: true, force: true }).catch(() => {}))
 }

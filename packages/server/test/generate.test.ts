@@ -159,6 +159,7 @@ it.live("returns HTTP 503 without launching agy when an isolated Antigravity pro
         getById: (id) => Effect.succeed(id === descriptor.id ? descriptor : undefined),
         list: () => Effect.succeed([descriptor]),
         has: (providerID) => Effect.succeed(providerID === Provider.ID.antigravity),
+        owns: (providerID) => Effect.succeed(providerID === Provider.ID.antigravity),
         account: () => Effect.succeed({ key: "ambiguous", env: profileEnv(profileHome) }),
       }),
     )

@@ -2,6 +2,8 @@ import { createHash } from "node:crypto"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
+import { RelativePath } from "@opencode/schema/schema"
+import { Snapshot } from "@opencode/schema/snapshot"
 import { Effect, Option, Schema } from "effect"
 import type { KV } from "../../kv.js"
 import { SessionMessage } from "../message.js"
@@ -107,6 +109,14 @@ export const mappingKey = (sessionID: string, backend: string) =>
 
 // Uses the same prefix so deleting a session removes any pending ACP recovery marker automatically.
 export const pendingKey = (sessionID: string) => `${mappingPrefix(sessionID)}$pending`
+
+export const RetryBoundary = Schema.Struct({
+  assistantMessageID: SessionMessage.ID,
+  snapshot: Schema.optionalKey(Snapshot.ID),
+  files: Schema.optionalKey(Schema.Array(RelativePath)),
+})
+export type RetryBoundary = typeof RetryBoundary.Type
+export const retryBoundaryKey = (sessionID: string) => `${mappingPrefix(sessionID)}$retry-boundary`
 
 export const SteerDispatchMeta = Schema.Struct({
   agent: Agent.ID,

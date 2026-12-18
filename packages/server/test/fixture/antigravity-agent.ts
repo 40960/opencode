@@ -390,7 +390,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         reply(request.id, { stopReason: "end_turn" })
         break
       }
-      if (input.includes("Reply with only a short title.")) {
+      if (input.includes("Reply with only the title.") || input.includes("Reply with only a short title.")) {
         const titleBehavior = await Bun.file(join(controls, ".acp-fixture-title"))
           .text()
           .catch(() => "")

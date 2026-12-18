@@ -848,11 +848,12 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
       // 14. Account context from listExternalSessions rejects stale opens after account switch,
       // AND preserves leading/trailing whitespace in opaque listed session IDs.
       let activeAccountKey = "acct-alpha"
+      let unavailable = false
       const multiAcctBackend: AcpBackend.Descriptor = {
         ...backend,
         id: "multi-acct",
         name: "Multi Account ACP",
-        resolveAccount: () => ({ key: activeAccountKey, env: { ACCOUNT: activeAccountKey } }),
+        resolveAccount: () => ({ key: activeAccountKey, unavailable }),
         listSessions: async () => ({
           supportsList: true,
           sessions: [{ sessionId: " thread-verbatim ", cwd: dir, title: "Alpha thread" }],
@@ -883,6 +884,23 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
         accountContext: listedAlpha.accountContext,
       }).pipe(Effect.provide(multiAcctLayer))
       expect(openedVerbatim.externalSessionId).toBe(" thread-verbatim ")
+      unavailable = true
+      for (const request of [
+        { sessionId: openedVerbatim.externalSessionId, accountContext: listedAlpha.accountContext },
+        { sessionId: "unbound-session" },
+      ]) {
+        const failure = yield* SessionAcpExternal.openExternalSession({ backendID: "multi-acct", ...request }).pipe(
+          Effect.provide(multiAcctLayer),
+          Effect.flip,
+        )
+        expect(failure).toBeInstanceOf(SessionAcpExternal.BackendUnavailableError)
+      }
+      unavailable = false
+      const newlyOpened = yield* SessionAcpExternal.openExternalSession({
+        backendID: "multi-acct",
+        sessionId: "unbound-session",
+      }).pipe(Effect.provide(multiAcctLayer))
+      expect(newlyOpened.created).toBe(true)
       // Switch active account to beta -> opening with alpha's accountContext fails closed!
       activeAccountKey = "acct-beta"
       const staleAccountOpen = yield* SessionAcpExternal.openExternalSession({

@@ -611,9 +611,13 @@ only when `.gemini` and `.gemini/antigravity-cli` are real directories and both
 `.gemini/antigravity-cli/antigravity-oauth-token-unified` exist as regular files
 and the unified token file is readable (`R_OK`, checked without reading or
 logging token contents).
-Explicit paths that resolve to the default `HOME` (`~`, its absolute path, or a
-realpath alias) keep the default login without forcing file storage or mutating
-the default `HOME`. Migration fails closed before launching `agy` on invalid or
+With no selected credential, or with an explicit external profile whose path
+resolves to the default `HOME` (`~`, its absolute path, or a realpath alias),
+OpenCode keeps the default login without forcing file storage or mutating that
+directory. A managed OAuth credential must point to an existing absolute
+`profile_<uuid>` directory under the managed profile root; it cannot use the
+default `HOME`, a relative path, or a redirected profile directory. Migration
+fails closed before launching `agy` on invalid or
 symlinked markers, unreadable unified tokens, permission errors, read-only
 directories, or a legacy unified marker with a missing unified token and
 leftover plain token (preserving the safe diagnostic in discovery auth status

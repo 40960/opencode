@@ -61,6 +61,7 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
     const controller = new AbortController()
     const active = AbortSignal.any([signal, controller.signal])
     let outputText = ""
+    let promptStarted = false
     let stage = "connection"
     let peer: AcpBackend.Peer | undefined
     let closing: Promise<void> | undefined
@@ -78,7 +79,7 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
           block()
           return
         }
-        if (sessionId !== peer?.sessionId || update.sessionUpdate !== "agent_message_chunk") return
+        if (!promptStarted || sessionId !== peer?.sessionId || update.sessionUpdate !== "agent_message_chunk") return
         if (update.content.type === "text") outputText += update.content.text
       },
     }
@@ -104,7 +105,12 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
       await peer.selectTextMode?.()
       active.throwIfAborted()
       stage = "prompt"
-      const response = await peer.prompt([{ type: "text", text: `${input.prompt}\n\nDo not invoke any tools.` }])
+      const response = await peer.prompt(
+        [{ type: "text", text: `${input.prompt}\n\nDo not invoke any tools.` }],
+        () => {
+          promptStarted = true
+        },
+      )
       active.throwIfAborted()
       stage = "response"
       if (response.stopReason !== "end_turn") throw new Error(`ACP generation stopped: ${response.stopReason}`)

@@ -182,7 +182,8 @@ it.effect(
               close: async () => {
                 throw new Error("private path and peer message")
               },
-              prompt: async () => {
+              prompt: async (_blocks, written) => {
+                written?.()
                 await handlers.sessionUpdate({
                   sessionId: "text",
                   update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },

@@ -2,7 +2,6 @@ export * as AcpBackend from "./backend.js"
 
 import { createHash } from "node:crypto"
 import type { ConfigProvider } from "@opencode/schema/config/provider"
-import type { Credential } from "@opencode/schema/credential"
 import type { Model } from "@opencode/schema/model"
 import type { InitializeResponse } from "@agentclientprotocol/sdk"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -11,6 +10,7 @@ import { connect, listSessions, supported } from "#acp-connection"
 import type { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { localConfiguredAcp } from "../../config/local-acp.js"
+import { Credential } from "../../credential.js"
 import { Environment } from "../../environment/index.js"
 import type { Flag } from "../../flag.js"
 import { Integration } from "../../integration.js"
@@ -87,7 +87,9 @@ export interface Interface {
     flags?: Option.Option<Flag.Interface>,
     modelPackage?: string,
   ) => Effect.Effect<boolean>
-  readonly account: (backend: Descriptor, purpose?: "text") => Effect.Effect<Account | undefined>
+  /** Recognizes an ACP route without requiring a registered, enabled, or runnable backend. */
+  readonly owns: (providerID: Provider.ID, modelPackage?: string) => Effect.Effect<boolean>
+  readonly account: (backend: Descriptor, purpose?: "text" | "dispatch") => Effect.Effect<Account | undefined>
 }
 
 function configuredProfileKey(providerID: Provider.ID, acp: ConfigProvider.Acp): string {
@@ -163,6 +165,7 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
     Effect.gen(function* () {
       const providers = yield* Effect.serviceOption(Provider.Service)
       const integrations = yield* Effect.serviceOption(Integration.Service)
+      const credentials = yield* Effect.serviceOption(Credential.Service)
       const config = yield* Effect.serviceOption(Config.Service)
       const environment = yield* Effect.serviceOption(Environment.Service)
       const isLocalRuntime = () => supported && (Option.isNone(environment) || environment.value.local)
@@ -257,14 +260,28 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
         }
         return enabled
       })
-      const account = Effect.fnUntraced(function* (backend: Descriptor, _purpose?: "text") {
+      const owns = Effect.fnUntraced(function* (providerID: Provider.ID, modelPackage?: string) {
+        if (modelPackage) return false
+        if (byProvider.has(providerID) || builtins.some((backend) => backend.providerID === providerID)) {
+          const provider = Option.isSome(providers) ? yield* providers.value.get(providerID) : undefined
+          return !provider || provider.package === ""
+        }
+        const launchers = yield* configuredLaunchers()
+        return launchers.has(providerID)
+      })
+      const account = Effect.fnUntraced(function* (backend: Descriptor, purpose?: "text" | "dispatch") {
         if (!backend.resolveAccount) return undefined
         if (Option.isNone(integrations)) return backend.resolveAccount(undefined)
         const active = yield* integrations.value.connection.active(Integration.ID.make(backend.providerID))
         if (!active || active.type !== "credential") return backend.resolveAccount(undefined)
-        const value = yield* integrations.value.connection
-          .resolve(active)
-          .pipe(Effect.orElseSucceed(() => undefined))
+        // The dispatch transaction must only read persisted state. Resolving an OAuth connection
+        // may refresh it in another fiber that needs the same database.
+        const value =
+          purpose === "dispatch"
+            ? Option.isSome(credentials)
+              ? (yield* credentials.value.get(active.id))?.value
+              : undefined
+            : yield* integrations.value.connection.resolve(active).pipe(Effect.orElseSucceed(() => undefined))
         const resolved = value ? backend.resolveAccount({ id: active.id, value }) : backend.resolveAccount(undefined)
         if (!resolved) return { key: active.id, unavailable: true }
         return resolved
@@ -275,6 +292,7 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
         list,
         has: (providerID, flags, modelPackage) =>
           get(providerID, flags, modelPackage).pipe(Effect.map((backend) => backend !== undefined)),
+        owns,
         account,
       })
     }),
@@ -284,5 +302,5 @@ export const layer = (backends: readonly Descriptor[] = builtins) => {
 export const node = makeLocationNode({
   service: Service,
   layer: layer(),
-  deps: [Provider.node, Integration.node, Config.node, Environment.node],
+  deps: [Provider.node, Integration.node, Credential.node, Config.node, Environment.node],
 })

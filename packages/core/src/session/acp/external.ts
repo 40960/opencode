@@ -230,6 +230,12 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
   const backend = yield* backends.getById(input.backendID, flags)
   if (!backend) return yield* new BackendNotFoundError({ backendID: input.backendID })
   const account = yield* backends.account(backend)
+  if (account?.unavailable) {
+    return yield* new BackendUnavailableError({
+      backendID: backend.id,
+      message: `Selected ${backend.name} account is unavailable`,
+    })
+  }
   const currentAccountContext = accountContextToken(backend.id, account?.key)
   if (input.accountContext !== undefined && input.accountContext !== currentAccountContext) {
     return yield* new AccountContextMismatchError({

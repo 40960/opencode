@@ -12,6 +12,8 @@ import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Environment } from "@opencode/core/environment/index"
+import { Environments } from "@opencode/core/environments"
+import { Flag } from "@opencode/core/flag"
 import { Watcher } from "@opencode/core/filesystem/watcher"
 import { Integration } from "@opencode/core/integration"
 import { KV } from "@opencode/core/kv"
@@ -26,6 +28,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { AcpBackend, type Peer } from "@opencode/core/session/acp/backend"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
+import { SessionCwd } from "@opencode/core/session/cwd"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -97,6 +100,7 @@ const makeWorld = (options: {
   readonly backends: readonly AcpBackend.Descriptor[]
   readonly titleRequests: LLMRequest[]
   readonly titleText?: string
+  readonly flags?: string
 }) =>
   Effect.gen(function* () {
     const daemon = yield* fakeDaemon()
@@ -137,6 +141,8 @@ const makeWorld = (options: {
         LayerNode.group([
           Bus.node,
           Credential.node,
+          Database.node,
+          Environments.node,
           KV.node,
           PersistentPty.node,
           Shell.daemonNode,
@@ -157,6 +163,7 @@ const makeWorld = (options: {
           Permission.node.replace(permissionLayer()),
           Watcher.node.replace(Watcher.configured({ enabled: false })),
           AcpBackend.node.replace(AcpBackend.layer(options.backends)),
+          ...(options.flags ? [Flag.node.replace(Flag.testLayer([], { overrides: options.flags }))] : []),
           ModelResolver.node.replace(
             Layer.mock(ModelResolver.Service)({
               resolveModel: (info, variant) =>
@@ -199,6 +206,80 @@ const makeWorld = (options: {
   })
 
 describe("ACP title routing and unavailable selected account handling", () => {
+  for (const scenario of ["unregistered", "disabled", "no restricted profile", "remote cwd"])
+    it.live(`skips initial titles and regenerations with an explicit ACP model and ${scenario}`, () =>
+      Effect.gen(function* () {
+        const titleRequests: LLMRequest[] = []
+        let connects = 0
+        const backend: AcpBackend.Descriptor = {
+          ...antigravityBackend,
+          ...(scenario === "no restricted profile" ? { withTextProfile: undefined } : {}),
+          resolve: () => ({ modelID: AGY_MODEL }),
+          connect: async () => {
+            connects++
+            throw new Error("must not connect")
+          },
+        }
+        const { project, services, scope } = yield* makeWorld({
+          backends: scenario === "unregistered" ? [] : [backend],
+          titleRequests,
+          flags: scenario === "remote cwd" ? "machines" : scenario === "disabled" ? "-antigravity" : undefined,
+        })
+        const sessions = Context.get(services, Session.Service)
+        const session = yield* sessions.create({
+          location: { directory: AbsolutePath.make(project) },
+          model: Model.Ref.make({ providerID: TITLE_PROVIDER, id: TITLE_MODEL }),
+        })
+        const loc = Context.get(services, LocationServiceMap.Service).get(session.location)
+        yield* Provider.Service.use((providers) =>
+          providers.transform((editor) => {
+            editor.add({
+              info: { id: TITLE_PROVIDER, name: "Native", activation: "enabled", package: "@ai-sdk/openai" },
+              models: [Model.Info.default(TITLE_PROVIDER, TITLE_MODEL)],
+            })
+            if (scenario !== "unregistered") {
+              editor.add({
+                info: {
+                  id: Provider.ID.antigravity,
+                  name: "Antigravity",
+                  activation: "enabled",
+                  package: "",
+                },
+                models: [Model.Info.default(Provider.ID.antigravity, AGY_MODEL)],
+              })
+            }
+          }),
+        ).pipe(Effect.provide(loc), Scope.provide(scope))
+        yield* Agent.Service.use((agents) =>
+          agents.transform((editor) => {
+            editor.update(Agent.ID.make("title"), (agent) => {
+              agent.model = Model.Ref.make({ providerID: Provider.ID.antigravity, id: AGY_MODEL })
+            })
+          }),
+        ).pipe(Effect.provide(loc), Scope.provide(scope))
+
+        yield* sessions.prompt({ sessionID: session.id, text: "A conversation to name", resume: false })
+        yield* Context.get(services, SessionInbox.Service).promoteIDs(session.id, "steer")
+        if (scenario === "remote cwd") {
+          yield* SessionCwd.write(Context.get(services, Database.Service).db, session.id, {
+            absolute: AbsolutePath.make("/remote"),
+            environment: { id: Environment.ID.make("remote") },
+          })
+          const active = yield* SessionCwd.current(session.id).pipe(Effect.provide(loc), Effect.provide(services))
+          expect(active?.environment.local).toBe(false)
+        }
+        const generate = SessionTitle.Service.use((title) => title.generate(session.id)).pipe(Effect.provide(loc))
+        const store = Context.get(services, SessionStore.Service)
+        yield* generate
+        expect((yield* store.get(session.id))?.title).toBe(session.title)
+        yield* sessions.rename({ sessionID: session.id, title: "Keep this title" })
+        yield* generate
+        expect((yield* store.get(session.id))?.title).toBe("Keep this title")
+        expect(titleRequests).toHaveLength(0)
+        expect(connects).toBe(0)
+      }),
+    )
+
   it.live("honors agents.title.model for both auto-title and regenerate-title on ACP sessions", () =>
     Effect.gen(function* () {
       const titleRequests: LLMRequest[] = []

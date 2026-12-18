@@ -39,7 +39,6 @@ import { MediaLimit } from "../media-limit.js"
 import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
 import { DrainResult, ExecutionIdle, reach, Service, type Interface, type Position } from "./index.js"
-import type { RelativePath } from "../../schema.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { aiClient } from "../../effect/app-node-platform.js"
@@ -74,6 +73,8 @@ import {
   PendingInput,
   pendingKey,
   restorePendingSteer,
+  RetryBoundary,
+  retryBoundaryKey,
   type SteerDispatchMeta,
   unsentSteerKey,
 } from "../acp/mapping.js"
@@ -180,16 +181,19 @@ const layer = Layer.effect(
       sessionID: SessionSchema.ID,
       assistantMessageID: SessionMessage.ID,
       backend?: string,
-      boundary?: { readonly snapshot?: Snapshot.ID; readonly files?: readonly RelativePath[] },
+      boundary?: RetryBoundary,
     ) =>
-      bus.publish(SessionEvent.Step.Failed, {
-        sessionID,
-        assistantMessageID,
-        error: { type: "aborted", message: "Step interrupted" },
-        ...(backend === undefined ? {} : { native: { acpBackend: backend } }),
-        ...(boundary?.snapshot === undefined ? {} : { snapshot: boundary.snapshot }),
-        ...(boundary?.files === undefined ? {} : { files: boundary.files }),
-      })
+      bus.publish(
+        SessionEvent.Step.Failed,
+        {
+          ...boundary,
+          sessionID,
+          assistantMessageID,
+          error: { type: "aborted", message: "Step interrupted" },
+          ...(backend === undefined ? {} : { native: { acpBackend: backend } }),
+        },
+        boundary ? { commit: () => kv.remove(retryBoundaryKey(sessionID)) } : undefined,
+      )
 
     let activeExecutions: Effect.Effect<ReadonlySet<SessionSchema.ID>> | undefined
 
@@ -870,29 +874,27 @@ const layer = Layer.effect(
                         ) =>
                           Effect.uninterruptible(
                             Effect.gen(function* () {
-                              const currentEpoch = acp.accountEpoch(backend.providerID)
-                              const currentAccount = yield* backends
-                                .account(backend)
-                                .pipe(Effect.orElseSucceed(() => undefined))
-                              if (
-                                currentAccount?.unavailable ||
-                                currentAccount?.key !== attemptAccount.account?.key ||
-                                currentEpoch !== attemptAccount.accountEpoch
-                              )
-                                return "ineligible" as const
                               const dispatchMeta: SteerDispatchMeta = {
                                 agent: selected.agent.id,
                                 model: target.model,
                                 backendID: backend.id,
                               }
-                              // Read committed SessionTable state and effective cwd and transition
-                              // pending -> dispatching in one immediate SQLite transaction so dispatch
-                              // observes committed policy and cwd regardless of bus listener ordering.
+                              // Read committed SessionTable state, active credential/account, and effective cwd
+                              // and transition pending -> dispatching in one immediate SQLite transaction so
+                              // dispatch observes committed account switches, policy, and cwd regardless of bus
+                              // listener ordering.
                               const committed = yield* db
                                 .transaction(
                                   () =>
                                     Effect.gen(function* () {
                                       if (lifecycle.isClosed() || !steerUsageAllowed(getUsage())) return undefined
+                                      const currentAccount = yield* backends.account(backend, "dispatch")
+                                      if (
+                                        currentAccount?.unavailable ||
+                                        currentAccount?.key !== attemptAccount.account?.key ||
+                                        acp.accountEpoch(backend.providerID) !== attemptAccount.accountEpoch
+                                      )
+                                        return undefined
                                       const currentSession = yield* store.get(sessionID)
                                       if (!matchesCommittedSession(currentSession)) return undefined
                                       const activeCwd = yield* cwd.current(sessionID)
@@ -907,9 +909,11 @@ const layer = Layer.effect(
                                 )
                                 .pipe(Effect.catch(() => Effect.succeed(undefined)))
                               if (!committed) return "ineligible" as const
-                              // Zero awaits between SQLite commit and the synchronous wire dispatch check.
+                              // Check in-process invalidations before submitting the frame after commit.
                               const outcome = yield* Effect.sync(() => {
                                 if (SessionCwd.revision(sessionID) !== committed.cwdRev) return "ineligible" as const
+                                if (acp.accountEpoch(backend.providerID) !== attemptAccount.accountEpoch)
+                                  return "ineligible" as const
                                 return dispatchSync()
                               })
                               if (outcome === "dispatched") return "dispatched" as const
@@ -1045,16 +1049,8 @@ const layer = Layer.effect(
           if (next._tag === "Acp") {
             let attempt = next
             let retries = 0
-            let retryAssistantMessageID: SessionMessage.ID | undefined
             let retryStartSnapshot: Snapshot.ID | undefined
-            let pendingRetry:
-              | {
-                  readonly assistantMessageID: SessionMessage.ID
-                  readonly backend: string
-                  readonly snapshot: Snapshot.ID | undefined
-                  readonly files: readonly RelativePath[] | undefined
-                }
-              | undefined
+            let pendingRetry: RetryBoundary | undefined
             yield* Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
                 while (true) {
@@ -1063,10 +1059,10 @@ const layer = Layer.effect(
                       .run({
                         ...attempt.input,
                         retryAttempt: retries < 2 ? retries + 1 : undefined,
-                        ...(retryAssistantMessageID ? { assistantMessageID: retryAssistantMessageID } : {}),
-                        ...(retryStartSnapshot ? { startSnapshot: retryStartSnapshot } : {}),
                         ...(pendingRetry
                           ? {
+                              startSnapshot: retryStartSnapshot,
+                              retryBoundary: pendingRetry,
                               onRetryTakeover: () => {
                                 pendingRetry = undefined
                               },
@@ -1078,14 +1074,8 @@ const layer = Layer.effect(
                   if (outcome?.unsentSteer?.length) carriedInputIDs = outcome.unsentSteer
                   if (outcome?.retry === undefined) break
                   retries++
-                  retryAssistantMessageID = outcome.assistantMessageID
                   retryStartSnapshot = outcome.startSnapshot
-                  pendingRetry = {
-                    assistantMessageID: outcome.assistantMessageID,
-                    backend: attempt.input.backend.id,
-                    snapshot: outcome.endSnapshot,
-                    files: outcome.files,
-                  }
+                  pendingRetry = outcome.retryBoundary
                   // A retry usually follows a plugin switching the active account. The failed peer is
                   // retired, so resolve again to dispatch the same input on whatever is active now.
                   if (outcome.retry > 0)
@@ -1101,10 +1091,12 @@ const layer = Layer.effect(
                       ...attempt.input,
                       account: nextAccount,
                       accountEpoch,
-                      verifyAccount: nextAccount ? makeVerifyAccount(attempt.input.backend, nextAccount) : undefined,
+                      verifyAccount: !account?.unavailable
+                        ? makeVerifyAccount(attempt.input.backend, nextAccount)
+                        : undefined,
                       unavailable: account?.unavailable
                         ? `Selected ${attempt.input.backend.name} account is unavailable`
-                        : attempt.input.unavailable,
+                        : undefined,
                     },
                   }
                 }
@@ -1113,10 +1105,7 @@ const layer = Layer.effect(
               Effect.onInterrupt(() =>
                 !pendingRetry || input.interruption?.() === "shutdown"
                   ? Effect.void
-                  : settleAssistant(sessionID, pendingRetry.assistantMessageID, pendingRetry.backend, {
-                      snapshot: pendingRetry.snapshot,
-                      files: pendingRetry.files,
-                    }),
+                  : settleAssistant(sessionID, pendingRetry.assistantMessageID, attempt.input.backend.id, pendingRetry),
               ),
             )
             at = { _tag: "BetweenTurns" }
@@ -1557,7 +1546,10 @@ const layer = Layer.effect(
     const settleStaleToolCalls = Effect.fn("SessionRunner.settleStaleToolCalls")(function* (
       sessionID: SessionSchema.ID,
     ) {
-      for (const message of yield* SessionHistory.incompleteAssistants(db, sessionID)) {
+      const messages = yield* SessionHistory.incompleteAssistants(db, sessionID)
+      if (messages.length === 0) return
+      const retryBoundary = Schema.decodeUnknownOption(RetryBoundary)(yield* kv.get(retryBoundaryKey(sessionID)))
+      for (const message of messages) {
         if (message.type !== "assistant") continue
         for (const tool of message.content) {
           if (tool.type !== "tool" || (tool.state.status !== "streaming" && tool.state.status !== "running")) continue
@@ -1576,7 +1568,11 @@ const layer = Layer.effect(
             executed: tool.executed === true,
           })
         }
-        yield* settleAssistant(sessionID, message.id, backendOf(message))
+        const boundary =
+          Option.isSome(retryBoundary) && retryBoundary.value.assistantMessageID === message.id
+            ? retryBoundary.value
+            : undefined
+        yield* settleAssistant(sessionID, message.id, backendOf(message), boundary)
       }
     })
 

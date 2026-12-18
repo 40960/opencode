@@ -147,15 +147,17 @@ export const layer = Layer.effect(
       prompt: string,
       explicitModel?: Model.Ref,
     ) {
-      if (session.parentID || !environment.local) return { routed: false as const }
       const model = explicitModel ?? (yield* agents.get(Agent.ID.make("title")))?.model ?? session.model
       if (!model) return { routed: false as const }
-      const active = yield* cwd.current(session.id)
-      if (active && !active.environment.local) return { routed: false as const }
-      const available = yield* models.available()
       const info = yield* models.get(model.providerID, model.id)
+      const explicitAcp = explicitModel ? yield* backends.owns(model.providerID, info?.package) : false
+      const skip = () => (explicitAcp ? { routed: true as const, title: undefined } : { routed: false as const })
+      if (session.parentID || !environment.local) return skip()
+      const active = yield* cwd.current(session.id)
+      if (active && !active.environment.local) return skip()
       const backend = yield* backends.get(model.providerID, Option.some(flags), info?.package)
-      if (!backend?.withTextProfile) return { routed: false as const }
+      if (!backend?.withTextProfile) return skip()
+      const available = yield* models.available()
       const target = backend.resolve(
         available.filter((item) => !item.package),
         model,

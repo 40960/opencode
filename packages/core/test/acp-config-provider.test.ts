@@ -16,7 +16,13 @@ import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.j
 describe("Config-driven ACP provider trust boundaries and availability", () => {
   test("rejects only the provider IDs reserved for session recovery", () => {
     const provider = new ConfigProvider.Info({ acp: { command: ["custom-acp"] } })
-    const providers = { $pending: provider, "$unsent-steer": provider, $$pending: provider, normal: provider }
+    const providers = {
+      $pending: provider,
+      "$unsent-steer": provider,
+      "$retry-boundary": provider,
+      $$pending: provider,
+      normal: provider,
+    }
     const document = new Document({ type: "document", info: new Info({ providers }) })
     expect([...localConfiguredAcp([document]).keys()]).toEqual(["$$pending", "normal"])
   })
@@ -127,6 +133,7 @@ describe("Config-driven ACP provider trust boundaries and availability", () => {
           localById: yield* backends.getById("local-acp"),
           disabledGet: yield* backends.get(ProviderSchema.ID.make("disabled-acp")),
           disabledById: yield* backends.getById("disabled-acp"),
+          ownsDisabled: yield* backends.owns(ProviderSchema.ID.make("disabled-acp")),
           collidingBuiltin: yield* backends.get(ProviderSchema.ID.antigravity),
           collidingById: yield* backends.getById("antigravity"),
         }
@@ -142,6 +149,7 @@ describe("Config-driven ACP provider trust boundaries and availability", () => {
     expect(localResult.localById?.id).toBe("local-acp")
     expect(localResult.disabledGet).toBeUndefined()
     expect(localResult.disabledById).toBeUndefined()
+    expect(localResult.ownsDisabled).toBe(true)
     // Built-in / configured ID collision must be rejected rather than silently picking one.
     expect(localResult.collidingBuiltin).toBeUndefined()
     expect(localResult.collidingById).toBeUndefined()

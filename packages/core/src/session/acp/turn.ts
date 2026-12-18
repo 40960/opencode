@@ -43,6 +43,8 @@ import {
   markDispatchingSteer,
   pendingKey,
   restorePendingSteer,
+  type RetryBoundary,
+  retryBoundaryKey,
   unsentSteerKey,
 } from "./mapping.js"
 import { removeTargetIfOwned } from "./external.js"
@@ -78,8 +80,8 @@ type Input = {
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
   readonly retryAttempt?: number
-  readonly assistantMessageID?: SessionMessage.ID
   readonly startSnapshot?: Snapshot.ID
+  readonly retryBoundary?: RetryBoundary
   /** Called once this retry attempt enters its protected finalizer and takes over revert-boundary settlement. */
   readonly onRetryTakeover?: () => void
   /** Asks whether a provider failure should be retried, for example after a plugin switched accounts. */
@@ -799,11 +801,12 @@ export const make = Effect.gen(function* () {
   )
   const run = Effect.fn("SessionAcpTurn.run")(function* (input: Input) {
     const fragmentScope = yield* Effect.scope
-    const initialAssistantMessageID = input.assistantMessageID ?? SessionMessage.ID.create()
+    const initialAssistantMessageID = input.retryBoundary?.assistantMessageID ?? SessionMessage.ID.create()
     const initialStarted = yield* Clock.currentTimeMillis
-    const initialStart = input.startSnapshot ?? (yield* snapshots.capture())
+    const initialStart = input.retryBoundary ? input.startSnapshot : yield* snapshots.capture()
     const key = mappingKey(input.sessionID, input.backend.id)
     const pending = pendingKey(input.sessionID)
+    const retryKey = retryBoundaryKey(input.sessionID)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
     const externalBindingRaw = yield* kv.get(externalBindingKey(input.sessionID))
     const externalBindingDecoded = Schema.decodeUnknownOption(ExternalBinding)(externalBindingRaw)
@@ -984,23 +987,20 @@ export const make = Effect.gen(function* () {
         }>
       | undefined
     let assistantStarted = false
-    let retryBoundary:
-      | {
-          readonly assistantMessageID: SessionMessage.ID
-          readonly snapshot: Snapshot.ID | undefined
-          readonly files: readonly RelativePath[] | undefined
-        }
-      | undefined
+    let retainedRetryBoundary = input.retryBoundary
+    let scheduledRetry: RetryBoundary | undefined
     yield* Effect.addFinalizer((exit) =>
-      retryBoundary && Exit.isFailure(exit) && Exit.hasInterrupts(exit) && input.interruption?.() !== "shutdown"
-        ? bus.publish(SessionEvent.Step.Failed, {
-            sessionID: input.sessionID,
-            assistantMessageID: retryBoundary.assistantMessageID,
-            error: { type: "aborted", message: "Step interrupted" },
-            native: { acpBackend: input.backend.id },
-            ...(retryBoundary.snapshot === undefined ? {} : { snapshot: retryBoundary.snapshot }),
-            ...(retryBoundary.files === undefined ? {} : { files: retryBoundary.files }),
-          })
+      scheduledRetry && Exit.isFailure(exit) && Exit.hasInterrupts(exit) && input.interruption?.() !== "shutdown"
+        ? bus.publish(
+            SessionEvent.Step.Failed,
+            {
+              sessionID: input.sessionID,
+              ...scheduledRetry,
+              error: { type: "aborted", message: "Step interrupted" },
+              native: { acpBackend: input.backend.id },
+            },
+            { commit: () => kv.remove(retryKey) },
+          )
         : Effect.void,
     )
 
@@ -2517,6 +2517,10 @@ export const make = Effect.gen(function* () {
                   }
                   const initialRpc = peer.prompt(prompt.blocks, () => {
                     dispatched = true
+                    if (retainedRetryBoundary) {
+                      retainedRetryBoundary = undefined
+                      enqueue(kv.remove(retryKey))
+                    }
                     trace?.("prompt.written")
                     scheduleSteer()
                   })
@@ -2661,7 +2665,7 @@ export const make = Effect.gen(function* () {
             await drainWrites().catch(() => {})
           })
         }
-        if (Exit.isFailure(result) && shuttingDown && !assistantStarted) {
+        if (Exit.isFailure(result) && shuttingDown && (!assistantStarted || retainedRetryBoundary)) {
           // Server shutdown arrived before the prompt was written to the peer: leave no failed
           // assistant message and keep the claim/checkpoint so startup recovery can dispatch it.
           return yield* Effect.interrupt
@@ -2671,8 +2675,12 @@ export const make = Effect.gen(function* () {
         }
         yield* currentSegment.publisher.flush()
         if (Exit.isSuccess(result) || currentSegment.produced) yield* currentSegment.publisher.streamed()
-        const end = yield* snapshots.capture()
-        const files = yield* snapshotDiff(currentSegment.startSnapshot, end)
+        // Until the next prompt is confirmed written, the prior attempt owns the file boundary.
+        // Capturing now would include unrelated edits made during backoff or peer setup.
+        const end = retainedRetryBoundary ? retainedRetryBoundary.snapshot : yield* snapshots.capture()
+        const files = retainedRetryBoundary
+          ? retainedRetryBoundary.files
+          : yield* snapshotDiff(currentSegment.startSnapshot, end)
         const persistedHandoff = yield* loadSteerHandoff(kv, unsentKey)
         const currentInputIDs = new Set(currentInputIDsList)
         const filteredPersisted = persistedHandoff.pending.filter(
@@ -2684,8 +2692,14 @@ export const make = Effect.gen(function* () {
             : filteredPersisted.length > 0
               ? filteredPersisted
               : undefined
-        const clearDispatchedCommit =
-          dispatchedSteerIDs.length > 0 ? () => clearDispatchingSteer(kv, unsentKey, dispatchedSteerIDs) : undefined
+        const clearAttemptCommit =
+          dispatchedSteerIDs.length > 0 || input.retryBoundary
+            ? () =>
+                Effect.gen(function* () {
+                  if (dispatchedSteerIDs.length > 0) yield* clearDispatchingSteer(kv, unsentKey, dispatchedSteerIDs)
+                  if (input.retryBoundary) yield* kv.remove(retryKey)
+                })
+            : undefined
         const clearHandoffCommit = (clearPending: boolean) => {
           const hasDispatched = dispatchedSteerIDs.length > 0
           const hasPending = clearPending && resolvedUnsentIDs !== undefined && resolvedUnsentIDs.length > 0
@@ -2801,24 +2815,27 @@ export const make = Effect.gen(function* () {
           ) {
             const decision = yield* input.retryProviderFailure(input.retryAttempt, error)
             if (decision.retry) {
-              yield* bus.publish(SessionEvent.RetryScheduled, {
-                sessionID: input.sessionID,
+              const boundary: RetryBoundary = {
                 assistantMessageID: currentSegment.assistantMessageID,
-                attempt: input.retryAttempt,
-                at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
-                error,
-              })
-              retryBoundary = {
-                assistantMessageID: currentSegment.assistantMessageID,
-                snapshot: end,
-                files,
+                ...(end === undefined ? {} : { snapshot: end }),
+                ...(files === undefined ? {} : { files }),
               }
+              yield* bus.publish(
+                SessionEvent.RetryScheduled,
+                {
+                  sessionID: input.sessionID,
+                  assistantMessageID: boundary.assistantMessageID,
+                  attempt: input.retryAttempt,
+                  at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
+                  error,
+                },
+                { commit: () => kv.set(retryKey, boundary) },
+              )
+              scheduledRetry = boundary
               return {
                 retry: decision.delay ?? 0,
-                assistantMessageID: currentSegment.assistantMessageID,
+                retryBoundary: boundary,
                 startSnapshot: currentSegment.startSnapshot,
-                endSnapshot: end,
-                files,
               }
             }
           }
@@ -2846,7 +2863,7 @@ export const make = Effect.gen(function* () {
                   snapshot: end,
                   files,
                 },
-                clearDispatchedCommit ? { commit: clearDispatchedCommit } : undefined,
+                clearAttemptCommit ? { commit: clearAttemptCommit } : undefined,
               ] as const)
             : undefined
           // Commit the active turn's failure and any unsent steer disposition + KV retirement atomically.
@@ -2860,8 +2877,8 @@ export const make = Effect.gen(function* () {
               unsentEvents[0],
               [unsentEvents[1][0], unsentEvents[1][1], combined ? { commit: combined } : unsentEvents[1][2]],
             ])
-          } else if (clearDispatchedCommit) {
-            yield* clearDispatchedCommit()
+          } else if (clearAttemptCommit) {
+            yield* clearAttemptCommit()
           }
           if (!shuttingDown && rejectedSteers.length > 0) yield* settleRejectedSteers
           if (aborted) return yield* Effect.interrupt
@@ -2934,7 +2951,7 @@ export const make = Effect.gen(function* () {
               {
                 commit: () =>
                   Effect.gen(function* () {
-                    if (clearDispatchedCommit) yield* clearDispatchedCommit()
+                    if (clearAttemptCommit) yield* clearAttemptCommit()
                     currentSegment.terminalPublished = true
                   }),
               },
@@ -3044,7 +3061,7 @@ export const make = Effect.gen(function* () {
                     })
                     clearPeerInvalidation(completedOwner)
                   }
-                  if (clearDispatchedCommit) yield* clearDispatchedCommit()
+                  if (clearAttemptCommit) yield* clearAttemptCommit()
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
                   if (canCheckpoint && isOwnerInvalidated(completedOwner)) {
                     yield* kv.set(key, { sessionId: "", cursor: "" })

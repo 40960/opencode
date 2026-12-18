@@ -278,15 +278,18 @@ describe("ACP discovery context-limit probing", () => {
       expect(valid.home).toBe(path.resolve("/tmp/agy-profile-a"))
       expect(valid.env?.HOME).toBe(path.resolve("/tmp/agy-profile-a"))
     }
-    const validOauth = resolveDiscoveryTarget(conn, {
-      type: "oauth",
-      methodID: LOGIN_METHOD_ID,
-      access: "tok",
-      refresh: "ref",
-      expires: 0,
-      metadata: { home: "/tmp/agy-profile-b" },
-    })
-    expect(validOauth.unavailable).toBe(false)
+    for (const home of ["relative-home", path.resolve("/tmp/agy-profile-b")]) {
+      expect(
+        resolveDiscoveryTarget(conn, {
+          type: "oauth",
+          methodID: LOGIN_METHOD_ID,
+          access: "tok",
+          refresh: "ref",
+          expires: 0,
+          metadata: { home, managed: true },
+        }),
+      ).toEqual({ unavailable: true })
+    }
     expect(resolveDiscoveryTarget(undefined, undefined)).toEqual({
       unavailable: false,
       home: undefined,
