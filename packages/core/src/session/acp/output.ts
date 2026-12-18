@@ -203,12 +203,16 @@ export function output(
           },
         }
       : rawResult
-    const formatted = unsupported.has(entry.id)
+    const withNotice = unsupported.has(entry.id)
       ? {
           ...result,
           text: [result.text, UNSUPPORTED_PERMISSION].filter(Boolean).join("\n"),
         }
       : result
+    const formatted =
+      entry.update.status === "failed" && !withNotice.text.trim()
+        ? { ...withNotice, text: "Tool execution failed without returning output." }
+        : withNotice
     const finish = entry.update.status === "failed" ? options?.fail : options?.complete
     if (finish) {
       finish(entry.id, entry.name, formatted)

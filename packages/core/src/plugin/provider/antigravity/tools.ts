@@ -441,12 +441,14 @@ function formatResultBody(
     const exitCode = firstNumber(raw, "exit_code", "exitCode", "code")
     const rawText = extractRawText(update.rawOutput)
     const outputText = (rawText?.trim() ? rawText : extractText(update.content)) ?? ""
-    const text =
+    const formatted =
       exitCode !== undefined && exitCode !== 0
         ? outputText
           ? `${outputText}\n[exit code: ${exitCode}]`
           : `[exit code: ${exitCode}]`
         : outputText
+    const text =
+      update.status === "failed" && !formatted.trim() ? "Shell command failed without returning output." : formatted
     return {
       text,
       metadata: {

@@ -2050,4 +2050,108 @@ describe("ACP output translation", () => {
       text: "src/index.ts:1: foo",
     })
   })
+
+  test("populates a non-empty error message when a failed shell or ACP tool returns no output", () => {
+    const failed: Array<{ id: string; name: string; text: string; metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        fail: (id, name, result) => failed.push({ id, name, text: result.text, metadata: result.metadata }),
+      },
+    )
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "canceled-shell",
+      name: "mcp_opencode-12345678_shell",
+      title: "Shell",
+      kind: "other",
+      status: "pending",
+      rawInput: { command: "ls -la", toolSummary: "List files" },
+    })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "canceled-shell",
+      status: "failed",
+      content: [{ type: "content", content: { type: "text", text: "   " } }],
+    })
+    expect(failed).toEqual([
+      {
+        id: expect.any(String),
+        name: "shell",
+        text: "Shell command failed without returning output.",
+        metadata: { status: "failed" },
+      },
+    ])
+
+    const fallbackTurn = output(
+      {
+        normalize: () => ({ name: "custom_tool", input: {} }),
+        format: () => ({ text: "   " }),
+      },
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        fail: (id, name, result) => failed.push({ id, name, text: result.text, metadata: result.metadata }),
+      },
+    )
+    fallbackTurn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "blank-fail",
+      title: "Custom",
+      status: "failed",
+    })
+    expect(failed[1]).toEqual({
+      id: expect.any(String),
+      name: "custom_tool",
+      text: "Tool execution failed without returning output.",
+      metadata: undefined,
+    })
+
+    const completedWhitespace: ToolCallUpdate = {
+      toolCallId: "ws-shell",
+      name: "run_command",
+      kind: "execute",
+      rawInput: { CommandLine: "echo" },
+      status: "completed",
+      rawOutput: { exit_code: 0 },
+      content: [{ type: "content", content: { type: "text", text: "\n" } }],
+    }
+    const normalizedWs = antigravityTools.normalize(completedWhitespace, "/project")
+    expect(antigravityTools.format(normalizedWs.name, completedWhitespace, normalizedWs.input, "/project")).toEqual({
+      text: "\n",
+      metadata: { status: "completed", exit: 0 },
+    })
+
+    const events: StreamEvent[] = []
+    const streamTurn = output(
+      {
+        normalize: () => ({ name: "custom_tool", input: {} }),
+        format: () => ({ text: "" }),
+      },
+      (event) => events.push(event),
+      async () => true,
+      () => {},
+      new AbortController().signal,
+    )
+    streamTurn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "stream-blank-fail",
+      title: "Custom",
+      status: "failed",
+    })
+    expect(events.at(-1)).toMatchObject({
+      type: "tool-result",
+      name: "custom_tool",
+      result: {
+        type: "error",
+        value: "Tool execution failed without returning output.",
+      },
+    })
+  })
 })
