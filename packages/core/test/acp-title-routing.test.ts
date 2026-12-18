@@ -118,7 +118,9 @@ const makeWorld = (options: {
         stream: (request: LLMRequest) => {
           options.titleRequests.push(request)
           return Stream.make(
+            StreamEvent.textStart({ id: "t1" }),
             StreamEvent.textDelta({ id: "t1", text: `${titleText}\n` }),
+            StreamEvent.textEnd({ id: "t1" }),
             StreamEvent.finish({ reason: "stop" }),
           )
         },
@@ -480,6 +482,103 @@ describe("ACP title routing and unavailable selected account handling", () => {
       if (assistant?.type === "assistant") {
         expect(assistant.error?.message).toContain("Selected Antigravity account is unavailable")
       }
+    }),
+  )
+
+  it.live("routes explicit restricted ACP agents.title.model for auto-title and regenerate-title on native sessions", () =>
+    Effect.gen(function* () {
+      const llmRequests: LLMRequest[] = []
+      const acpConnects: Array<{ cwd: string; isolated: boolean; prompt: string }> = []
+      const titles = ["Auto ACP Title", "Regenerated ACP Title"]
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        loadTools: async () => unmappedTools,
+        withTextProfile: async (command, _account, _warn, run) =>
+          run({ command, cwd: "/isolated-agy-text" }),
+        connect: async (_command, cwd, client) => {
+          const isolated = cwd === "/isolated-agy-text"
+          const reply = titles[acpConnects.length] ?? "Unexpected Extra Title"
+          const entry = { cwd, isolated, prompt: "" }
+          acpConnects.push(entry)
+          return makeFakePeer(`agy-title-${acpConnects.length}`, reply, async (text) => {
+            entry.prompt = text
+            await client.sessionUpdate({
+              sessionId: `agy-title-${acpConnects.length}`,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } },
+            })
+          })
+        },
+        resolve: () => ({ modelID: AGY_MODEL }),
+      }
+
+      const { project, services, scope } = yield* makeWorld({
+        backends: [backend],
+        titleRequests: llmRequests,
+        titleText: "Native Chat Reply",
+      })
+      const loc = Context.get(services, LocationServiceMap.Service).get({
+        directory: AbsolutePath.make(project),
+      })
+
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) => {
+          editor.add({
+            info: { id: Provider.ID.antigravity, name: "Antigravity", activation: "enabled", package: "" },
+            models: [Model.Info.default(Provider.ID.antigravity, AGY_MODEL)],
+          })
+          editor.add({
+            info: { id: TITLE_PROVIDER, name: "Title LLM", activation: "enabled", package: "@ai-sdk/openai" },
+            models: [Model.Info.default(TITLE_PROVIDER, TITLE_MODEL)],
+          })
+        }),
+      ).pipe(Effect.provide(loc), Scope.provide(scope))
+
+      yield* Agent.Service.use((agents) =>
+        agents.transform((editor) => {
+          editor.update(Agent.ID.make("title"), (agent) => {
+            agent.mode = "primary"
+            agent.hidden = true
+            agent.system = "Generate a concise title."
+            agent.model = Model.Ref.make({ providerID: Provider.ID.antigravity, id: AGY_MODEL })
+          })
+        }),
+      ).pipe(Effect.provide(loc), Scope.provide(scope))
+
+      // Native primary model session with explicit restricted ACP agents.title.model.
+      const session = yield* Session.Service.use((sessions) =>
+        sessions.create({
+          location: { directory: AbsolutePath.make(project) },
+          model: Model.Ref.make({ providerID: TITLE_PROVIDER, id: TITLE_MODEL }),
+        }),
+      ).pipe(Effect.provide(services))
+
+      yield* Session.Service.use((sessions) =>
+        sessions.prompt({ sessionID: session.id, text: "Explain the native session title flow" }),
+      ).pipe(Effect.provide(services))
+
+      yield* SessionExecution.Service.use((exec) => exec.resume(session.id)).pipe(Effect.provide(services))
+
+      const autoTitled = yield* waitUntil(
+        SessionStore.Service.use((store) => store.get(session.id)).pipe(
+          Effect.provide(services),
+          Effect.map((current) => (current?.title === "Auto ACP Title" ? current : undefined)),
+        ),
+      )
+      expect(autoTitled?.title).toBe("Auto ACP Title")
+      expect(acpConnects).toHaveLength(1)
+      expect(acpConnects[0]!.isolated).toBe(true)
+      // Only the native chat turn hit TestAI; title generation did not fall back to the native primary model.
+      expect(llmRequests).toHaveLength(1)
+
+      // Regenerating the title also routes to the explicit restricted ACP title model.
+      yield* SessionTitle.Service.use((title) => title.generate(session.id)).pipe(Effect.provide(loc))
+      const regenerated = yield* SessionStore.Service.use((store) => store.get(session.id)).pipe(
+        Effect.provide(services),
+      )
+      expect(regenerated?.title).toBe("Regenerated ACP Title")
+      expect(acpConnects).toHaveLength(2)
+      expect(acpConnects[1]!.isolated).toBe(true)
+      expect(llmRequests).toHaveLength(1)
     }),
   )
 })

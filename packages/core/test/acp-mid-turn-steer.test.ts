@@ -189,13 +189,13 @@ const makeRuntime = (
   directory: string,
   backend: AcpBackend.Descriptor,
   machines = false,
-  steerFlag: boolean | undefined = true,
+  steerFlag: boolean | "default" = true,
   channel?: string,
 ) => {
   const llm = TestLLM.testLayer({ fallback: TestLLM.text("ok", "ok") })
   const flagOverrides = [
     machines ? "machines" : undefined,
-    steerFlag === undefined ? undefined : steerFlag ? "acp_mid_turn_steer" : "-acp_mid_turn_steer",
+    steerFlag === "default" ? undefined : steerFlag ? "acp_mid_turn_steer" : "-acp_mid_turn_steer",
   ]
     .filter(Boolean)
     .join(",")
@@ -263,7 +263,7 @@ const withFakeAcp = <A, E, R>(
   options?: Parameters<typeof makeFakeBackend>[0] & {
     readonly git?: boolean
     readonly machines?: boolean
-    readonly steerFlag?: boolean
+    readonly steerFlag?: boolean | "default"
     readonly channel?: string
   },
 ) =>
@@ -285,7 +285,7 @@ const withFakeAcp = <A, E, R>(
         dir,
         fake.descriptor,
         options?.machines === true,
-        options && "steerFlag" in options ? options.steerFlag : true,
+        options?.steerFlag ?? true,
         options?.channel,
       )
       return yield* Effect.gen(function* () {
@@ -5322,7 +5322,7 @@ rl.on("line", (line) => {
           }),
         {
           channel: "dev",
-          steerFlag: undefined,
+          steerFlag: "default",
           onCall: (peer, call) => {
             call.notifyWritten()
             if (call.text.includes("Second dev prompt")) {
@@ -5345,6 +5345,67 @@ rl.on("line", (line) => {
                   messageId: "step-dev-1",
                   content: { type: "text", text: "initial reply" },
                 } as never,
+              })
+              Effect.runSync(Deferred.succeed(p1Started, call))
+            }
+          },
+        },
+      )
+    }),
+  )
+
+  it.live("does not send in-turn steer RPC on dev channel when acp_mid_turn_steer is explicitly false", () =>
+    Effect.gen(function* () {
+      const p1Started = yield* Deferred.make<FakePromptCall>()
+      const p2Started = yield* Deferred.make<FakePromptCall>()
+      yield* withFakeAcp(
+        ({ dir, fake }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Dev disabled mid-turn steer",
+              model: acpModel,
+            })
+
+            yield* sessions.prompt({ sessionID: session.id, text: "First disabled-flag prompt" })
+            const p1 = yield* Deferred.await(p1Started)
+
+            yield* sessions.prompt({ sessionID: session.id, text: "Second disabled-flag prompt" })
+            yield* waitTick(60)
+            // Second prompt must NOT be sent as an in-turn steer while p1 is still active.
+            expect(fake.peers[0]!.calls).toHaveLength(1)
+
+            p1.resolve({ stopReason: "end_turn" })
+            const p2 = yield* Deferred.await(p2Started)
+            expect(p2.kind).toBe("prompt")
+            expect(p2.text).toContain("Second disabled-flag prompt")
+            p2.resolve({ stopReason: "end_turn" })
+            yield* sessions.wait(session.id)
+          }),
+        {
+          channel: "dev",
+          steerFlag: false,
+          onCall: (peer, call) => {
+            call.notifyWritten()
+            if (call.text.includes("Second disabled-flag prompt")) {
+              void peer.client.sessionUpdate({
+                sessionId: peer.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "second turn reply" },
+                },
+              })
+              Effect.runSync(Deferred.succeed(p2Started, call))
+              return
+            }
+            if (call.text.includes("First disabled-flag prompt")) {
+              void peer.client.sessionUpdate({
+                sessionId: peer.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "first turn reply" },
+                },
               })
               Effect.runSync(Deferred.succeed(p1Started, call))
             }

@@ -142,10 +142,13 @@ export const layer = Layer.effect(
         .find((line) => line.length > 0)
     })
 
-    const acpTitle = Effect.fnUntraced(function* (session: SessionSchema.Info, prompt: string) {
+    const acpTitle = Effect.fnUntraced(function* (
+      session: SessionSchema.Info,
+      prompt: string,
+      explicitModel?: Model.Ref,
+    ) {
       if (session.parentID || !environment.local) return
-      const titleAgent = yield* agents.get(Agent.ID.make("title"))
-      const model = titleAgent?.model ?? session.model
+      const model = explicitModel ?? (yield* agents.get(Agent.ID.make("title")))?.model ?? session.model
       if (!model) return
       const active = yield* cwd.current(session.id)
       if (active && !active.environment.local) return
@@ -211,13 +214,22 @@ export const layer = Layer.effect(
             Effect.orElseSucceed(() => messagePrompt(firstUser.text, currentTitle)),
           )
         : messagePrompt(firstUser.text)
-      const selection = yield* context.selectTitle(session)
-      const title = selection
-        ? ((yield* attempt({ session, agent: selection.agent, text, model: selection.selected })) ??
-          (selection.primary && !isDeepStrictEqual(selection.selected.ref, selection.primary.ref)
-            ? yield* attempt({ session, agent: selection.agent, text, model: selection.primary })
-            : undefined))
-        : yield* acpTitle(session, text)
+      const titleAgent = yield* agents.get(Agent.ID.make("title"))
+      const explicitAcpTitle = titleAgent?.model ? yield* acpTitle(session, text, titleAgent.model) : undefined
+      const title =
+        explicitAcpTitle ??
+        (yield* Effect.gen(function* () {
+          const selection = yield* context.selectTitle(session)
+          if (selection) {
+            return (
+              (yield* attempt({ session, agent: selection.agent, text, model: selection.selected })) ??
+              (selection.primary && !isDeepStrictEqual(selection.selected.ref, selection.primary.ref)
+                ? yield* attempt({ session, agent: selection.agent, text, model: selection.primary })
+                : undefined)
+            )
+          }
+          return titleAgent?.model ? undefined : yield* acpTitle(session, text)
+        }))
       if (!title) return
       const expectedSequence = (yield* Bus.latestSequence(db, sessionID)) + 1
       const current = yield* store.get(sessionID)

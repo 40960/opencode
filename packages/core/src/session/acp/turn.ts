@@ -982,6 +982,25 @@ export const make = Effect.gen(function* () {
         }>
       | undefined
     let assistantStarted = false
+    let retryBoundary:
+      | {
+          readonly assistantMessageID: SessionMessage.ID
+          readonly snapshot: Snapshot.ID | undefined
+          readonly files: readonly RelativePath[] | undefined
+        }
+      | undefined
+    yield* Effect.addFinalizer((exit) =>
+      retryBoundary && Exit.isFailure(exit) && Exit.hasInterrupts(exit) && input.interruption?.() !== "shutdown"
+        ? bus.publish(SessionEvent.Step.Failed, {
+            sessionID: input.sessionID,
+            assistantMessageID: retryBoundary.assistantMessageID,
+            error: { type: "aborted", message: "Step interrupted" },
+            native: { acpBackend: input.backend.id },
+            ...(retryBoundary.snapshot === undefined ? {} : { snapshot: retryBoundary.snapshot }),
+            ...(retryBoundary.files === undefined ? {} : { files: retryBoundary.files }),
+          })
+        : Effect.void,
+    )
 
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -1041,6 +1060,10 @@ export const make = Effect.gen(function* () {
                     await remove(input.sessionID, selectedOwner)
                     throw error
                   }
+                  if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
+                    await remove(input.sessionID, selectedOwner)
+                    throw new Error(`Active ${input.backend.name} account changed`)
+                  }
                 }
                 let unlistenCommitted: (() => void) | undefined
                 let unlistenConfig: Effect.Effect<void> | undefined
@@ -1097,6 +1120,8 @@ export const make = Effect.gen(function* () {
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
                 await assertAccountCurrent()
+                signal.throwIfAborted()
+                if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
                 // Write the durable assistant marker, retire the previous checkpoint, and clear the
                 // pending-input marker right before dispatch: a shutdown or crash before this cutoff
                 // leaves the prior checkpoint and pending marker intact for safe boot recovery, while
@@ -1187,6 +1212,8 @@ export const make = Effect.gen(function* () {
                   | { readonly ok: false; readonly error: unknown }
                   | undefined
                 const turnDone = Promise.withResolvers<PromptResponse>()
+                // Abort or RPC failure can settle turnDone before await turnDone.promise is reached.
+                turnDone.promise.catch(() => {})
 
                 const attachOutput = (segment: Segment) => {
                   const segmentOutput = output(
@@ -2468,6 +2495,11 @@ export const make = Effect.gen(function* () {
                 try {
                   signal.throwIfAborted()
                   await assertAccountCurrent()
+                  signal.throwIfAborted()
+                  if (closing || input.interruption?.() !== undefined) throw new Error("Step interrupted")
+                  if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
+                    throw new Error(`Active ${input.backend.name} account changed`)
+                  }
                   if (trace) {
                     const current = prompt.blocks.slice(prompt.currentOffset)
                     trace("prompt.assembled", {
@@ -2770,10 +2802,17 @@ export const make = Effect.gen(function* () {
                 at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
                 error,
               })
+              retryBoundary = {
+                assistantMessageID: currentSegment.assistantMessageID,
+                snapshot: end,
+                files,
+              }
               return {
                 retry: decision.delay ?? 0,
                 assistantMessageID: currentSegment.assistantMessageID,
                 startSnapshot: currentSegment.startSnapshot,
+                endSnapshot: end,
+                files,
               }
             }
           }
@@ -3162,6 +3201,11 @@ export const make = Effect.gen(function* () {
                     : content(history.slice(offset), [], input.model, false, {
                         backendID: input.backend.id,
                       }).blocks
+                  signal.throwIfAborted()
+                  if (closing) throw new Error("Compaction interrupted")
+                  if (owner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
+                    throw new Error(`Active ${input.backend.name} account changed`)
+                  }
                   // A failed request may already have run tools, even if the agent never streamed text.
                   const response = await peer.prompt([...priorBlocks, { type: "text", text: instruction }])
                   compactionUsage = response.usage

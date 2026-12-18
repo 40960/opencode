@@ -894,6 +894,172 @@ describe("AcpBackend account resolution and manual switching", () => {
       expect(connects).toBe(0)
     }),
   )
+
+  it.live("does not send session/prompt if Stop arrives during the final async account verification (main turn)", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const sessions = yield* Session.Service
+      const turn = yield* SessionAcpTurn.make
+      const created = yield* sessions.create({
+        title: "Stop during final verifyAccount (main turn)",
+        location: { directory: AbsolutePath.make(dir) },
+      })
+
+      let prompts = 0
+      let cancels = 0
+      let verifyCalls = 0
+      const finalVerifyEntered = yield* Deferred.make<void>()
+      const cancelCalled = yield* Deferred.make<void>()
+      const releaseFinalVerify = Promise.withResolvers<void>()
+
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        loadTools: async () => antigravityTools,
+        connect: async () => {
+          const closed = Promise.withResolvers<void>()
+          return {
+            sessionId: "acp_stop_verify_turn",
+            mcpServers: [],
+            image: false,
+            legacy: false,
+            closed: closed.promise,
+            close: async () => {
+              closed.resolve()
+            },
+            cancel: async () => {
+              cancels += 1
+              await Effect.runPromise(Deferred.succeed(cancelCalled, undefined))
+            },
+            select: async () => {},
+            prompt: async () => {
+              prompts += 1
+              return { stopReason: "end_turn" }
+            },
+          }
+        },
+      }
+
+      const account: AcpBackend.Account = { key: "cred_a", env: { ...process.env, HOME: "/profiles/a" } }
+      let interrupted = false
+      const fiber = yield* Effect.forkChild(
+        turn.run({
+          backend,
+          cwd: dir,
+          sessionID: created.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          account,
+          interruption: () => (interrupted ? "user" : undefined),
+          verifyAccount: () =>
+            Effect.gen(function* () {
+              verifyCalls += 1
+              // 1-3: preparePeer, 4: pre-startAssistant, 5: final check right before peer.prompt
+              if (verifyCalls === 5) {
+                yield* Deferred.succeed(finalVerifyEntered, undefined)
+                yield* Effect.promise(() => releaseFinalVerify.promise)
+              }
+            }),
+          prior: [],
+          current: [userMessage("must not be sent after Stop")],
+        }),
+        { startImmediately: true },
+      )
+
+      yield* Deferred.await(finalVerifyEntered)
+      interrupted = true
+      const interruptFiber = yield* Effect.forkChild(Fiber.interrupt(fiber), { startImmediately: true })
+      yield* Deferred.await(cancelCalled)
+      releaseFinalVerify.resolve()
+      yield* Fiber.await(interruptFiber)
+      const exit = yield* Fiber.await(fiber)
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(verifyCalls).toBe(5)
+      expect(cancels).toBeGreaterThanOrEqual(1)
+      expect(prompts).toBe(0)
+    }),
+  )
+
+  it.live("does not send session/prompt if Stop arrives during the final async account verification (compaction)", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const sessions = yield* Session.Service
+      const turn = yield* SessionAcpTurn.make
+      const created = yield* sessions.create({
+        title: "Stop during final verifyAccount (compaction)",
+        location: { directory: AbsolutePath.make(dir) },
+      })
+
+      let prompts = 0
+      let cancels = 0
+      let verifyCalls = 0
+      const finalVerifyEntered = yield* Deferred.make<void>()
+      const cancelCalled = yield* Deferred.make<void>()
+      const releaseFinalVerify = Promise.withResolvers<void>()
+
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        loadTools: async () => antigravityTools,
+        connect: async () => {
+          const closed = Promise.withResolvers<void>()
+          return {
+            sessionId: "acp_stop_verify_compact",
+            mcpServers: [],
+            image: false,
+            legacy: false,
+            closed: closed.promise,
+            close: async () => {
+              closed.resolve()
+            },
+            cancel: async () => {
+              cancels += 1
+              await Effect.runPromise(Deferred.succeed(cancelCalled, undefined))
+            },
+            select: async () => {},
+            prompt: async () => {
+              prompts += 1
+              return { stopReason: "end_turn" }
+            },
+          }
+        },
+      }
+
+      const account: AcpBackend.Account = { key: "cred_a", env: { ...process.env, HOME: "/profiles/a" } }
+      const fiber = yield* Effect.forkChild(
+        turn.compact({
+          backend,
+          cwd: dir,
+          sessionID: created.id,
+          model,
+          modelID: "gemini-4-neon",
+          account,
+          reason: "auto",
+          history: [userMessage("prior conversation")],
+          verifyAccount: () =>
+            Effect.gen(function* () {
+              verifyCalls += 1
+              // 1-3: preparePeer, 4: final check right before peer.prompt in compact()
+              if (verifyCalls === 4) {
+                yield* Deferred.succeed(finalVerifyEntered, undefined)
+                yield* Effect.promise(() => releaseFinalVerify.promise)
+              }
+            }),
+        }),
+        { startImmediately: true },
+      )
+
+      yield* Deferred.await(finalVerifyEntered)
+      const interruptFiber = yield* Effect.forkChild(Fiber.interrupt(fiber), { startImmediately: true })
+      yield* Deferred.await(cancelCalled)
+      releaseFinalVerify.resolve()
+      yield* Fiber.await(interruptFiber)
+      const exit = yield* Fiber.await(fiber)
+      expect(Exit.isFailure(exit)).toBe(true)
+      expect(verifyCalls).toBe(4)
+      expect(cancels).toBeGreaterThanOrEqual(1)
+      expect(prompts).toBe(0)
+    }),
+  )
 })
 
 describe("Antigravity interactive OAuth login", () => {

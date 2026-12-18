@@ -1,7 +1,7 @@
 import { describe, expect } from "bun:test"
 import fs from "node:fs/promises"
 import path from "path"
-import { Context, Effect, Exit, Layer, Scope } from "effect"
+import { Context, Deferred, Effect, Exit, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
@@ -22,6 +22,7 @@ import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { SessionEvent } from "@opencode/core/session/event"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
 import { SessionExecution } from "@opencode/core/session/execution"
@@ -288,6 +289,109 @@ describe("ACP provider retry", () => {
       const messages = yield* sessions.context(session.id)
       const assistants = messages.filter((message) => message.type === "assistant")
       expect(assistants).toHaveLength(1)
+      expect(yield* Effect.promise(() => fs.readFile(notePath, "utf8"))).toBe("after\n")
+
+      const reverted = yield* sessions.revert.stage({
+        sessionID: session.id,
+        messageID: prompt.id,
+        files: true,
+      })
+      expect(reverted.messageID).toBe(prompt.id)
+      expect(yield* Effect.promise(() => fs.readFile(notePath, "utf8"))).toBe("before\n")
+    }),
+  )
+
+  it.live("preserves file revert boundaries when Stop interrupts a quota retry backoff", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      yield* Effect.promise(() => initRepo(project))
+      const notePath = path.join(project, "note.txt")
+      yield* Effect.promise(() => fs.writeFile(notePath, "before\n"))
+      yield* Effect.promise(async () => {
+        const proc = Bun.spawn(["git", "add", "note.txt"], { cwd: project })
+        await proc.exited
+        const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+        await commit.exited
+      })
+
+      let promptCalls = 0
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: "a", env: { TEST_ACP_ACCOUNT: "a" } }),
+        noticePrefix: "⚠",
+        detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "peer-a"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              promptCalls += 1
+              // Modify a workspace file before failing with a quota banner.
+              await fs.writeFile(notePath, "after\n")
+              client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "⚠ quota reached" },
+                },
+              } as never)
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const execution = Context.get(one, SessionExecution.Service)
+      const bus = Context.get(one, Bus.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Provider retry backoff stop revert",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+
+      const retryScheduled = yield* Deferred.make<void>()
+      yield* bus.subscribe(SessionEvent.RetryScheduled).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.take(1),
+        Stream.runForEach(() => Deferred.succeed(retryScheduled, undefined)),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            if (event.decision.retry) return
+            event.decision = { retry: true, delay: 60_000 }
+          }),
+        )
+      }).pipe(Effect.provide(services))
+
+      const prompt = yield* sessions.prompt({ sessionID: session.id, text: "modify note then hit quota" })
+      yield* Deferred.await(retryScheduled)
+      yield* execution.interrupt(session.id)
+      yield* sessions.wait(session.id).pipe(Effect.ignore)
+
+      expect(promptCalls).toBe(1)
       expect(yield* Effect.promise(() => fs.readFile(notePath, "utf8"))).toBe("after\n")
 
       const reverted = yield* sessions.revert.stage({

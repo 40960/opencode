@@ -1,4 +1,5 @@
 import { define } from "@opencode/plugin/effect/plugin"
+import type { Credential } from "@opencode/schema/credential"
 import { Effect, FiberHandle, Option, Schedule, Schema } from "effect"
 import { isDeepStrictEqual } from "node:util"
 import { Environment } from "../../../environment/index.js"
@@ -24,7 +25,7 @@ import {
   LOGIN_METHOD_ID,
   loginCommand,
   METHOD_ID,
-  profileEnv,
+  resolveAntigravityAccount,
   resolveCredentialHome,
   revokeAntigravityLogin,
 } from "./profile.js"
@@ -282,8 +283,6 @@ export const AntigravityPlugin = define({
         const value = connection
           ? yield* ctx.integration.connection.resolve(connection).pipe(Effect.orElseSucceed(() => undefined))
           : undefined
-        const home = resolveCredentialHome(value)
-        const env = profileEnv(home)
         const stillActive = () =>
           ctx.integration.connection
             .active(ID)
@@ -296,6 +295,17 @@ export const AntigravityPlugin = define({
             ),
           )
         }
+        const target = resolveDiscoveryTarget(connection, value)
+        if (target.unavailable) {
+          yield* setStatus({
+            status: "needs_auth",
+            message: "Selected Antigravity account is unavailable.",
+          })
+          yield* Effect.logWarning("Antigravity models unavailable; selected account cannot be resolved")
+          return
+        }
+        const home = target.home
+        const env = target.env
         yield* Effect.suspend(() => {
           if (!which(antigravityCommand[0])) return Effect.fail(`${antigravityCommand[0]} not found on PATH`)
           return Effect.tryPromise({
@@ -357,6 +367,27 @@ export const AntigravityPlugin = define({
     yield* FiberHandle.run(discovery, runDiscovery(true)).pipe(Effect.asVoid)
   }),
 } satisfies PluginInternal.InternalPlugin)
+
+export function resolveDiscoveryTarget(
+  connection:
+    | { readonly type: "credential"; readonly id: string }
+    | { readonly type: "env"; readonly name: string }
+    | undefined,
+  value: Credential.Value | undefined,
+):
+  | { readonly unavailable: true }
+  | {
+      readonly unavailable: false
+      readonly home: string | undefined
+      readonly env: NodeJS.ProcessEnv | undefined
+    } {
+  if (connection?.type === "credential") {
+    const account = value ? resolveAntigravityAccount({ id: connection.id, value }) : undefined
+    if (!account) return { unavailable: true }
+    return { unavailable: false, home: resolveCredentialHome(value), env: account.env }
+  }
+  return { unavailable: false, home: undefined, env: undefined }
+}
 
 export function discoveryAuthStatus(
   auth: Awaited<ReturnType<typeof checkAuthStatus>>,

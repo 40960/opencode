@@ -1,17 +1,31 @@
 import { describe, expect, test } from "bun:test"
-import { DateTime, Deferred, Effect, Fiber } from "effect"
-import { probeContextLimits, type UsageProbe } from "../src/plugin/provider/antigravity/index.js"
+import { DateTime, Deferred, Effect, Fiber, Layer, Stream } from "effect"
+import fs from "node:fs/promises"
+import path from "node:path"
+import { Bus } from "../src/bus.js"
+import { Flag } from "../src/flag.js"
+import {
+  AntigravityPlugin,
+  probeContextLimits,
+  resolveDiscoveryTarget,
+  type UsageProbe,
+} from "../src/plugin/provider/antigravity/index.js"
 import {
   effectiveContextLimit,
   hydrateContextLimit,
   recordContextLimit,
   registerContextLimitReloader,
 } from "../src/plugin/provider/antigravity/models.js"
+import { LOGIN_METHOD_ID, METHOD_ID } from "../src/plugin/provider/antigravity/profile.js"
 import { SessionRunnerLLM } from "../src/session/runner/llm.js"
 import { SessionMessage } from "../src/session/message.js"
+import { Credential } from "@opencode/schema/credential"
+import { IntegrationMethodID } from "@opencode/schema/integration-id"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { Agent } from "@opencode/schema/agent"
+import { withEnv } from "./fixture/env.js"
+import { tmpdirScoped } from "./fixture/tmpdir.js"
 import { it } from "./lib/effect"
 
 function makeUsageProbe() {
@@ -216,4 +230,132 @@ describe("ACP discovery context-limit probing", () => {
     ]
     expect(SessionRunnerLLM.shouldAutoCompactAcp(smallWindow, "antigravity", ceiling, 1_048_576)).toBe(true)
   })
+
+  test("marks selected Antigravity credential unavailable when unresolvable or incompatible", () => {
+    const conn = { type: "credential" as const, id: "cred_selected" }
+    expect(resolveDiscoveryTarget(conn, undefined)).toEqual({ unavailable: true })
+    expect(
+      resolveDiscoveryTarget(conn, {
+        type: "key",
+        key: "sk-test",
+      }),
+    ).toEqual({ unavailable: true })
+    expect(
+      resolveDiscoveryTarget(conn, {
+        type: "oauth",
+        methodID: IntegrationMethodID.make("other-oauth"),
+        access: "tok",
+        refresh: "ref",
+        expires: 0,
+      }),
+    ).toEqual({ unavailable: true })
+    const valid = resolveDiscoveryTarget(conn, {
+      type: "external",
+      methodID: METHOD_ID,
+      metadata: { home: "/tmp/agy-profile-a" },
+    })
+    expect(valid.unavailable).toBe(false)
+    if (!valid.unavailable) {
+      expect(valid.home).toBe(path.resolve("/tmp/agy-profile-a"))
+      expect(valid.env?.HOME).toBe(path.resolve("/tmp/agy-profile-a"))
+    }
+    const validOauth = resolveDiscoveryTarget(conn, {
+      type: "oauth",
+      methodID: LOGIN_METHOD_ID,
+      access: "tok",
+      refresh: "ref",
+      expires: 0,
+      metadata: { home: "/tmp/agy-profile-b" },
+    })
+    expect(validOauth.unavailable).toBe(false)
+    expect(resolveDiscoveryTarget(undefined, undefined)).toEqual({
+      unavailable: false,
+      home: undefined,
+      env: undefined,
+    })
+  })
+
+  it.live(
+    "does not spawn agy with default HOME when selected credential fails to resolve or has incompatible type",
+    () =>
+      Effect.gen(function* () {
+        const dir = (yield* tmpdirScoped()).path
+        const binDir = path.join(dir, "bin")
+        const marker = path.join(dir, "agy-spawned")
+        yield* Effect.promise(async () => {
+          await fs.mkdir(binDir, { recursive: true })
+          await fs.writeFile(
+            path.join(binDir, "agy"),
+            `#!/bin/sh\necho spawned > "${marker}"\nexit 1\n`,
+            { mode: 0o755 },
+          )
+        })
+
+        const runCase = (
+          resolve: () => Effect.Effect<Credential.Value | undefined, Error>,
+        ) =>
+          Effect.gen(function* () {
+            const statusReported = yield* Deferred.make<{ status: string; message: string } | undefined>()
+            let reloads = 0
+            const activeConn = { type: "credential" as const, id: Credential.ID.make("cred_broken") }
+            const ctx = {
+              location: { directory: dir },
+              storage: {
+                get: () => Effect.succeed(undefined),
+                set: () => Effect.void,
+              },
+              integration: {
+                transform: () => Effect.void,
+                connection: {
+                  active: () => Effect.succeed(activeConn),
+                  resolve: () => resolve(),
+                  status: (input: { status?: { status: string; message: string } }) =>
+                    Deferred.succeed(statusReported, input.status).pipe(Effect.asVoid),
+                },
+              },
+              provider: {
+                transform: () => Effect.void,
+                reload: () =>
+                  Effect.sync(() => {
+                    reloads += 1
+                  }),
+              },
+            }
+            const layers = Layer.mergeAll(
+              Layer.succeed(Flag.Service, Flag.Service.of({ enabled: () => Effect.succeed(true) } as never)),
+              Layer.succeed(Bus.Service, Bus.Service.of({ subscribe: () => Stream.empty } as never)),
+            )
+            const status = yield* Effect.gen(function* () {
+              yield* AntigravityPlugin.effect(ctx as never)
+              return yield* Deferred.await(statusReported)
+            }).pipe(Effect.scoped, Effect.provide(layers))
+            expect(status).toEqual({
+              status: "needs_auth",
+              message: "Selected Antigravity account is unavailable.",
+            })
+            expect(reloads).toBe(0)
+            const spawned = yield* Effect.promise(() =>
+              fs.stat(marker).then(
+                () => true,
+                () => false,
+              ),
+            )
+            expect(spawned).toBe(false)
+          })
+
+        yield* withEnv({ PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}` }, () =>
+          Effect.gen(function* () {
+            // Case 1: credential resolution fails (e.g. keychain locked)
+            yield* runCase(() => Effect.fail(new Error("keychain locked")))
+            // Case 2: credential resolves to an incompatible type
+            yield* runCase(() =>
+              Effect.succeed({
+                type: "key",
+                key: "sk-wrong",
+              }),
+            )
+          }),
+        )
+      }),
+  )
 })

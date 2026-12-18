@@ -194,8 +194,9 @@ The plugin skips registration where opencode cannot start local processes
   capture (or a pending steer / busy state intervenes). Splitting preserves snapshot
   integrity, file ownership, streamed output ordering, and tool-batch boundaries; same-RPC
   continuation after a split retains checkpoint reuse, and checkpoint reuse is abandoned
-  only when a late frame arrives for an already-closed segment from a prior RPC (for
-  example, after mid-turn steering following a split).
+  when local records can no longer be reliably realigned with peer context (for example,
+  when a late frame arrives for an already-closed segment from a prior RPC, or when a
+  post-split steer was written without forming a separate segment).
 
 ## OpenCode Tool Bridge
 

@@ -39,6 +39,7 @@ import { MediaLimit } from "../media-limit.js"
 import { ThinkingSignature } from "../thinking-signature.js"
 import { toSessionError } from "../to-session-error.js"
 import { DrainResult, ExecutionIdle, reach, Service, type Interface, type Position } from "./index.js"
+import type { RelativePath } from "../../schema.js"
 import { Snapshot } from "../../snapshot.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { aiClient } from "../../effect/app-node-platform.js"
@@ -175,12 +176,19 @@ const layer = Layer.effect(
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
 
     // Completes an assistant whose step never published a terminal, so its row cannot stay open.
-    const settleAssistant = (sessionID: SessionSchema.ID, assistantMessageID: SessionMessage.ID, backend?: string) =>
+    const settleAssistant = (
+      sessionID: SessionSchema.ID,
+      assistantMessageID: SessionMessage.ID,
+      backend?: string,
+      boundary?: { readonly snapshot?: Snapshot.ID; readonly files?: readonly RelativePath[] },
+    ) =>
       bus.publish(SessionEvent.Step.Failed, {
         sessionID,
         assistantMessageID,
         error: { type: "aborted", message: "Step interrupted" },
         ...(backend === undefined ? {} : { native: { acpBackend: backend } }),
+        ...(boundary?.snapshot === undefined ? {} : { snapshot: boundary.snapshot }),
+        ...(boundary?.files === undefined ? {} : { files: boundary.files }),
       })
 
     let activeExecutions: Effect.Effect<ReadonlySet<SessionSchema.ID>> | undefined
@@ -1028,47 +1036,71 @@ const layer = Layer.effect(
             let retries = 0
             let retryAssistantMessageID: SessionMessage.ID | undefined
             let retryStartSnapshot: Snapshot.ID | undefined
-            while (true) {
-              const outcome = yield* acp
-                .run({
-                  ...attempt.input,
-                  retryAttempt: retries < 2 ? retries + 1 : undefined,
-                  ...(retryAssistantMessageID ? { assistantMessageID: retryAssistantMessageID } : {}),
-                  ...(retryStartSnapshot ? { startSnapshot: retryStartSnapshot } : {}),
-                })
-                .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, attempt.activeCwd))
-              if (outcome?.unsentSteer?.length) carriedInputIDs = outcome.unsentSteer
-              if (outcome?.retry === undefined) break
-              retries++
-              retryAssistantMessageID = outcome.assistantMessageID
-              retryStartSnapshot = outcome.startSnapshot
-              // A retry usually follows a plugin switching the active account. The failed peer is
-              // retired, so resolve again to dispatch the same input on whatever is active now.
-              if (outcome.retry > 0)
-                yield* Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000))).pipe(
-                  Effect.onInterrupt(() =>
-                    input.interruption?.() === "shutdown"
-                      ? Effect.void
-                      : settleAssistant(sessionID, outcome.assistantMessageID, attempt.input.backend.id),
-                  ),
-                )
-              const accountEpoch = acp.accountEpoch(attempt.input.backend.providerID)
-              const account = yield* backends.account(attempt.input.backend)
-              attempt = {
-                ...attempt,
-                input: {
-                  ...attempt.input,
-                  account: account?.unavailable ? undefined : account,
-                  accountEpoch,
-                  verifyAccount: account?.unavailable
-                    ? undefined
-                    : makeVerifyAccount(attempt.input.backend, account),
-                  unavailable: account?.unavailable
-                    ? `Selected ${attempt.input.backend.name} account is unavailable`
-                    : attempt.input.unavailable,
-                },
-              }
-            }
+            let pendingRetry:
+              | {
+                  readonly assistantMessageID: SessionMessage.ID
+                  readonly backend: string
+                  readonly snapshot: Snapshot.ID | undefined
+                  readonly files: readonly RelativePath[] | undefined
+                }
+              | undefined
+            yield* Effect.uninterruptibleMask((restore) =>
+              Effect.gen(function* () {
+                while (true) {
+                  pendingRetry = undefined
+                  const outcome = yield* restore(
+                    acp
+                      .run({
+                        ...attempt.input,
+                        retryAttempt: retries < 2 ? retries + 1 : undefined,
+                        ...(retryAssistantMessageID ? { assistantMessageID: retryAssistantMessageID } : {}),
+                        ...(retryStartSnapshot ? { startSnapshot: retryStartSnapshot } : {}),
+                      })
+                      .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, attempt.activeCwd)),
+                  )
+                  if (outcome?.unsentSteer?.length) carriedInputIDs = outcome.unsentSteer
+                  if (outcome?.retry === undefined) break
+                  retries++
+                  retryAssistantMessageID = outcome.assistantMessageID
+                  retryStartSnapshot = outcome.startSnapshot
+                  pendingRetry = {
+                    assistantMessageID: outcome.assistantMessageID,
+                    backend: attempt.input.backend.id,
+                    snapshot: outcome.endSnapshot,
+                    files: outcome.files,
+                  }
+                  // A retry usually follows a plugin switching the active account. The failed peer is
+                  // retired, so resolve again to dispatch the same input on whatever is active now.
+                  if (outcome.retry > 0)
+                    yield* restore(Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000))))
+                  const accountEpoch = acp.accountEpoch(attempt.input.backend.providerID)
+                  const account = yield* restore(backends.account(attempt.input.backend))
+                  attempt = {
+                    ...attempt,
+                    input: {
+                      ...attempt.input,
+                      account: account?.unavailable ? undefined : account,
+                      accountEpoch,
+                      verifyAccount: account?.unavailable
+                        ? undefined
+                        : makeVerifyAccount(attempt.input.backend, account),
+                      unavailable: account?.unavailable
+                        ? `Selected ${attempt.input.backend.name} account is unavailable`
+                        : attempt.input.unavailable,
+                    },
+                  }
+                }
+              }),
+            ).pipe(
+              Effect.onInterrupt(() =>
+                !pendingRetry || input.interruption?.() === "shutdown"
+                  ? Effect.void
+                  : settleAssistant(sessionID, pendingRetry.assistantMessageID, pendingRetry.backend, {
+                      snapshot: pendingRetry.snapshot,
+                      files: pendingRetry.files,
+                    }),
+              ),
+            )
             at = { _tag: "BetweenTurns" }
             entering = false
             continue
