@@ -78,7 +78,7 @@ describe("Antigravity profile helpers", () => {
       FOO: "bar",
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "false",
     })
-    expect(env?.HOME).toBe("/tmp/agy-work")
+    expect(env?.HOME).toBe(path.resolve("/tmp/agy-work"))
     expect(env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
     expect(env?.PATH).toBe("/usr/bin")
     expect(env?.FOO).toBe("bar")
@@ -140,9 +140,10 @@ describe("Antigravity profile helpers", () => {
 
   test("formats login command for default and isolated profile homes", () => {
     expect(loginCommand(undefined)).toBe("agy login")
-    expect(loginCommand("/tmp/agy work")).toContain("/tmp/agy work")
-    expect(loginCommand("/tmp/agy work")).toContain("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true")
-    expect(loginCommand("/tmp/agy work")).toContain("agy login")
+    const isolatedHome = path.resolve("/tmp/agy work")
+    expect(loginCommand(isolatedHome)).toContain(isolatedHome)
+    expect(loginCommand(isolatedHome)).toContain("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true")
+    expect(loginCommand(isolatedHome)).toContain("agy login")
   })
 
   test("idempotently migrates only legacy unified file profiles without touching tokens or symlinks", async () => {
@@ -203,6 +204,30 @@ describe("Antigravity profile helpers", () => {
     )
     await expect(ensureForcedFileStorageMarker(linked.path)).rejects.toThrow("not a regular directory")
     expect(await Bun.file(path.join(target.path, "antigravity-oauth-token-unified-session")).exists()).toBe(false)
+
+    // Symlinked unified token in an already-migrated profile and symlinked plain token both fail closed.
+    await using migratedLinked = await tmpdir()
+    const migratedApp = path.join(migratedLinked.path, ".gemini", "antigravity-cli")
+    await fs.mkdir(migratedApp, { recursive: true })
+    await fs.writeFile(path.join(migratedApp, "antigravity-oauth-token-unified-session"), "")
+    await fs.symlink(
+      path.join(target.path, "antigravity-oauth-token-unified"),
+      path.join(migratedApp, "antigravity-oauth-token-unified"),
+    )
+    await expect(ensureForcedFileStorageMarker(migratedLinked.path)).rejects.toThrow("not a regular file")
+    await fs.unlink(path.join(migratedApp, "antigravity-oauth-token-unified"))
+    await ensureForcedFileStorageMarker(migratedLinked.path)
+
+    await using plainLinked = await tmpdir()
+    const plainLinkedApp = path.join(plainLinked.path, ".gemini", "antigravity-cli")
+    await fs.mkdir(plainLinkedApp, { recursive: true })
+    await fs.symlink(
+      path.join(target.path, "antigravity-oauth-token-unified"),
+      path.join(plainLinkedApp, "antigravity-oauth-token"),
+    )
+    await expect(ensureForcedFileStorageMarker(plainLinked.path)).rejects.toThrow("not a regular file")
+    await fs.unlink(path.join(plainLinkedApp, "antigravity-oauth-token"))
+    await ensureForcedFileStorageMarker(plainLinked.path)
   })
 
   test("dual-token migration failures fail closed before launching agy", async () => {

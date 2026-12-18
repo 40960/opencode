@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
-import { profileEnv } from "../src/plugin/provider/antigravity/profile.js"
+import { ensureForcedFileStorageMarkerForEnv, profileEnv } from "../src/plugin/provider/antigravity/profile.js"
 import { generateText, ProfileError, QuotaError } from "../src/session/acp/generate.js"
 import { withTextProfile } from "../src/plugin/provider/antigravity/text.js"
 import { tmpdir, tmpdirScoped } from "./fixture/tmpdir.js"
@@ -299,6 +299,60 @@ test("cleanup never descends into unexpected files inside a private settings dir
   expect(await fs.readFile(path.join(app, "antigravity-oauth-token"), "utf8")).toBe("synthetic")
 })
 
+test("cleanup removes expected agy cache/onboarding.json without descending into unexpected cache files", async () => {
+  await using home = await tmpdir()
+  const app = path.join(home.path, ".gemini", "antigravity-cli")
+  await fs.mkdir(app, { recursive: true })
+  await fs.writeFile(path.join(app, "antigravity-oauth-token"), "synthetic")
+  const account = { key: "selected", env: { HOME: home.path, USERPROFILE: home.path } }
+
+  await withTextProfile(["mock"], account, unexpectedCleanupFailure, async (profile) => {
+    const cli = profile.command.find((arg) => arg.startsWith("--cli_dir_name="))?.split("=")[1] ?? ""
+    const cache = path.join(app, cli, "cache")
+    await fs.mkdir(cache)
+    await fs.writeFile(path.join(cache, "onboarding.json"), "{}")
+    return "ok"
+  })
+  expect(await fs.readdir(app)).toEqual(["antigravity-oauth-token"])
+
+  const warnings: string[] = []
+  await withTextProfile(
+    ["mock"],
+    account,
+    (name) => warnings.push(name),
+    async (profile) => {
+      const cli = profile.command.find((arg) => arg.startsWith("--cli_dir_name="))?.split("=")[1] ?? ""
+      const cache = path.join(app, cli, "cache")
+      await fs.mkdir(cache)
+      await fs.writeFile(path.join(cache, "onboarding.json"), "{}")
+      await fs.writeFile(path.join(cache, "unexpected"), "preserve")
+      return "ok"
+    },
+  )
+  expect(warnings).toHaveLength(1)
+  expect(await fs.readdir(path.join(app, warnings[0], "cache"))).toEqual(["unexpected"])
+
+  await using outside = await tmpdir()
+  await fs.writeFile(path.join(outside.path, "onboarding.json"), "keep-me")
+  const linkWarnings: string[] = []
+  await withTextProfile(
+    ["mock"],
+    account,
+    (name) => linkWarnings.push(name),
+    async (profile) => {
+      const cli = profile.command.find((arg) => arg.startsWith("--cli_dir_name="))?.split("=")[1] ?? ""
+      await fs.symlink(
+        outside.path,
+        path.join(app, cli, "cache"),
+        process.platform === "win32" ? "junction" : "dir",
+      )
+      return "ok"
+    },
+  )
+  expect(linkWarnings).toHaveLength(1)
+  expect(await fs.readFile(path.join(outside.path, "onboarding.json"), "utf8")).toBe("keep-me")
+})
+
 test.skipIf(process.platform === "win32")(
   "legacy unified profiles migrate and pass macOS text-profile marker checks when launched via profileEnv",
   async () => {
@@ -427,3 +481,99 @@ test("dual-token migration failure in text profile throws ProfileError (503) and
     }
   }
 })
+
+it.live(
+  "withTextProfile hands off its symlinked text home to connectAntigravity without tripping symlink migration checks",
+  () =>
+    Effect.gen(function* () {
+      const account = yield* tmpdirScoped()
+      const source = path.join(account.path, ".gemini")
+      const app = path.join(source, "antigravity-cli")
+      yield* Effect.promise(() => fs.mkdir(app, { recursive: true }))
+      yield* Effect.promise(() =>
+        Promise.all([
+          fs.writeFile(path.join(source, "antigravity-unified-session"), ""),
+          fs.writeFile(path.join(app, "antigravity-oauth-token-unified"), "synthetic"),
+        ]),
+      )
+
+      const env = profileEnv(account.path, { PATH: process.env.PATH })
+      yield* Effect.promise(() =>
+        withTextProfile(["mock-agy", "acp"], { key: "prepared", env }, unexpectedCleanupFailure, async (profile) => {
+          expect(profile.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+          await ensureForcedFileStorageMarkerForEnv(profile.env)
+          await expect(ensureForcedFileStorageMarkerForEnv({ ...profile.env })).rejects.toThrow(
+            "Antigravity profile directory is not a regular directory",
+          )
+          return "ok"
+        }),
+      )
+
+      const script = path.join(account.path, "fake-agy-text.mjs")
+      yield* Effect.promise(() =>
+        fs.writeFile(
+          script,
+          `
+import readline from "node:readline"
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity })
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n")
+rl.on("line", (line) => {
+  if (!line.trim()) return
+  const msg = JSON.parse(line)
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "Antigravity ACP Server", version: "1.5.30" } } })
+    return
+  }
+  if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "ses_text",
+        configOptions: [
+          { id: "model", category: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+          { id: "mode", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] },
+        ],
+      },
+    })
+    return
+  }
+  if (msg.method === "session/set_config_option") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        configOptions: [
+          { id: "model", category: "model", type: "select", currentValue: "gemini-4-neon", options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }] },
+          { id: "mode", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }] },
+        ],
+      },
+    })
+    return
+  }
+  if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "ses_text", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Generated Title" } } },
+    })
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } })
+  }
+})
+`,
+        ),
+      )
+
+      const text = yield* generateText({
+        backend: {
+          ...antigravityBackend,
+          command: [process.execPath, script],
+        },
+        cwd: account.path,
+        modelID: "gemini-4-neon",
+        account: { key: "prepared", env },
+        prompt: "rename this session",
+      })
+      expect(text).toBe("Generated Title")
+    }),
+)

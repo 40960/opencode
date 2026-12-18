@@ -139,8 +139,14 @@ export async function ensureForcedFileStorageMarker(home: string | undefined): P
   const app = path.join(gemini, "antigravity-cli")
   if ((await inspectDirectory(app)) === "missing") return
   const forcedMarker = path.join(app, FORCED_UNIFIED_MARKER)
-  if ((await inspectFile(forcedMarker)) === "file") return
-  if ((await inspectFile(path.join(gemini, NORMAL_UNIFIED_MARKER))) === "missing") return
+  if ((await inspectFile(forcedMarker)) === "file") {
+    await inspectFile(path.join(app, UNIFIED_TOKEN_FILE))
+    return
+  }
+  if ((await inspectFile(path.join(gemini, NORMAL_UNIFIED_MARKER))) === "missing") {
+    await inspectFile(path.join(app, PLAIN_TOKEN_FILE))
+    return
+  }
   if ((await inspectFile(path.join(app, UNIFIED_TOKEN_FILE))) === "missing") {
     if ((await inspectFile(path.join(app, PLAIN_TOKEN_FILE))) === "file") {
       throw new Error("Cannot safely select Antigravity login with conflicting storage markers")
@@ -159,8 +165,15 @@ export async function ensureForcedFileStorageMarker(home: string | undefined): P
     })
 }
 
+const preparedTextProfileEnvs = new WeakSet<NodeJS.ProcessEnv>()
+
+export function markPreparedTextProfileEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  preparedTextProfileEnvs.add(env)
+  return env
+}
+
 export async function ensureForcedFileStorageMarkerForEnv(env: NodeJS.ProcessEnv | undefined): Promise<void> {
-  if (!isForcedFileStorage(env)) return
+  if (!env || preparedTextProfileEnvs.has(env) || !isForcedFileStorage(env)) return
   await ensureForcedFileStorageMarker(resolveEnvHome(env))
 }
 

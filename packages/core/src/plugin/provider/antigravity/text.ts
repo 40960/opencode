@@ -3,7 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import type { AcpBackend } from "../../../session/acp/backend.js"
 import { ProfileError } from "../../../session/acp/generate.js"
-import { ensureForcedFileStorageMarker } from "./profile.js"
+import { ensureForcedFileStorageMarker, markPreparedTextProfileEnv } from "./profile.js"
 
 export const withTextProfile: NonNullable<AcpBackend.Descriptor["withTextProfile"]> = async (
   command,
@@ -12,9 +12,12 @@ export const withTextProfile: NonNullable<AcpBackend.Descriptor["withTextProfile
   run,
 ) => {
   if (account?.unavailable) throw new ProfileError("Selected Antigravity account is unavailable")
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "opencode-acp-text-")).catch(() => {
-    throw new ProfileError("Cannot create ACP text directory")
-  })
+  const root = await fs
+    .realpath(os.tmpdir())
+    .then((base) => fs.mkdtemp(path.join(base, "opencode-acp-text-")))
+    .catch(() => {
+      throw new ProfileError("Cannot create ACP text directory")
+    })
   let settings: string | undefined
   let link: string | undefined
   try {
@@ -71,9 +74,27 @@ export const withTextProfile: NonNullable<AcpBackend.Descriptor["withTextProfile
 }
 
 async function removeSettings(directory: string) {
-  // Only the file we created and its empty parent. Never recurse into the account.
+  // Only the files we expect agy to create and their empty parents. Never recurse into the account.
   if (!(await fs.lstat(directory)).isDirectory()) throw new Error("Unexpected CLI settings directory")
   await fs.rm(path.join(directory, "settings.json"), { force: true })
+  const cache = path.join(directory, "cache")
+  const cacheStat = await fs.lstat(cache).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined
+    throw error
+  })
+  if (cacheStat) {
+    if (!cacheStat.isDirectory()) throw new Error("Unexpected CLI cache entry")
+    const onboarding = path.join(cache, "onboarding.json")
+    const onboardingStat = await fs.lstat(onboarding).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined
+      throw error
+    })
+    if (onboardingStat) {
+      if (!onboardingStat.isFile()) throw new Error("Unexpected CLI cache file")
+      await fs.unlink(onboarding)
+    }
+    await fs.rmdir(cache)
+  }
   await fs.rmdir(directory)
 }
 
@@ -172,7 +193,7 @@ async function prepare(root: string, selected?: NodeJS.ProcessEnv) {
     const value = get(key)
     if (value !== undefined) env[windows ? key.toUpperCase() : key] = value
   }
-  return { cwd, env, gemini, app, directory }
+  return { cwd, env: markPreparedTextProfileEnv(env), gemini, app, directory }
 }
 
 async function exists(file: string) {

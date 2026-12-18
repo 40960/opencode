@@ -125,6 +125,20 @@ it.live("returns HTTP 503 without launching agy when an isolated Antigravity pro
     yield* Effect.promise(() => fs.mkdir(app, { recursive: true }))
     yield* Effect.promise(() =>
       Promise.all([
+        fs.writeFile(
+          path.join(tmp.path, "opencode.json"),
+          JSON.stringify({
+            experimental: { acp_generate_text: true },
+            providers: {
+              antigravity: {
+                package: "",
+                models: {
+                  "gemini-4-neon": {},
+                },
+              },
+            },
+          }),
+        ),
         fs.writeFile(path.join(gemini, "antigravity-unified-session"), ""),
         fs.writeFile(path.join(app, "antigravity-oauth-token"), "stale-plain"),
       ]),
