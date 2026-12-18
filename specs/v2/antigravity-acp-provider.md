@@ -183,6 +183,12 @@ The plugin skips registration where opencode cannot start local processes
   translated into opencode's native tool names and input fields (`read`, `shell`,
   `edit`, `write`, `grep`, `glob`, `webfetch`, `websearch`). Mapped calls store
   native input fields; unmapped calls retain their ACP input.
+- **Tool-batch assistant message splitting (`acp_tool_batch_split`):** Gated by the
+  standard flag `acp_tool_batch_split` (on by default in local and dev builds, off in
+  release builds), an ACP turn rolls over to a new assistant message when a completed
+  tool batch is followed by visible non-whitespace assistant text. Splitting preserves
+  snapshot integrity, file ownership, streamed output ordering, and tool-batch boundaries
+  across mid-turn steering without breaking the turn checkpoint.
 
 ## OpenCode Tool Bridge
 
@@ -376,7 +382,9 @@ database, so an opencode restart can restore the same ACP session.
   and the existing permission event tells clients to dismiss it.
 - A missing model, failed model selection, protocol error, content-filter refusal, or process exit is recorded as
   a failed Step / assistant error with the agent's message (preserving any partial streamed output on refusal).
-  There is no silent fallback to another model.
+  There is no silent fallback to another model. When an individual ACP tool call reports `failed` without
+  returning any output, OpenCode records a fallback error message (`Tool execution failed without returning output.`)
+  instead of leaving an empty error body.
 - Usage is recorded only from what the agent reports. When `usage_update` reports the
   current context occupancy (`used`) and window (`size`), the raw `size` is persisted in
   plugin storage (`antigravity:context-limit:<modelID>`), the published `limit.context`
@@ -452,16 +460,16 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   in plugin storage so restarts keep it until updated again, while published `limit.context`
   applies known effective compaction ceilings (512K for Gemini 4 / Orchestrator, 840K for
   Claude 5.5) and explicit `opencode.json` `providers.antigravity.models.<id>.limit.context`
-  overrides still win. In release builds, `antigravity` and `acp_external_sessions` default
-  to off unless explicitly enabled via `OPENCODE_FLAGS` or `experimental.*`.
+  overrides still win. In release builds, `antigravity`, `acp_external_sessions`,
+  `acp_mid_turn_steer`, and `acp_tool_batch_split` default to off (with `acp_generate_text`
+  following `antigravity`) unless explicitly enabled via `OPENCODE_FLAGS` or `experimental.*`.
 - Background precomputed compaction is not run for ACP turns; automatic compaction
   runs at the turn boundary once `usage_update` reaches the configured ceiling.
 - Generic ACP v1 has no standard mid-turn steer RPC, so non-steering ACP backends queue
   mid-turn input until the active prompt finishes or is cancelled. Mid-turn steering is
-  gated by the `optInOnly` flag `acp_mid_turn_steer`: it is **off by default in every build**
-  (including local and dev, and skipped by `OPENCODE_FLAGS=all` and `experimental.all_flags: true`)
-  and must be explicitly enabled via `OPENCODE_FLAGS=acp_mid_turn_steer` or
-  `experimental.acp_mid_turn_steer: true`. Even when enabled, the peer must advertise
+  gated by the standard flag `acp_mid_turn_steer` (on by default in local and dev builds,
+  off by default in release builds; override via `OPENCODE_FLAGS` or
+  `experimental.acp_mid_turn_steer`). Even when enabled, the peer must advertise
   steering support: if `agentCapabilities._meta.antigravity.midTurnSteer` is a boolean,
   that boolean takes precedence (so `false` disables steering on any version); otherwise
   `agentInfo.name` must be `"Antigravity ACP Server"` with strict semver `>= 1.5.29` (no
@@ -631,7 +639,11 @@ tool terminal updates, concurrent session isolation, session deletion, missing m
 and ordinary provider turns. The same HTTP test switches from Antigravity to a
 fixed-model fixture and back. Both peers deliberately report the same remote session
 ID; their checkpoint cursors and restored state remain separate.
-`packages/core/test/acp-history.test.ts` covers bounded handoff and legacy checkpoints.
+`packages/core/test/acp-history.test.ts` covers bounded handoff and legacy checkpoints,
+`packages/core/test/acp-output.test.ts` covers tool output formatting and empty-output failure fallbacks,
+`packages/core/test/acp-mid-turn-steer.test.ts` covers mid-turn steering eligibility and rollover,
+`packages/core/test/acp-tool-batch-split.test.ts` covers tool-batch assistant message splitting and file ownership,
+and `packages/core/test/acp-shutdown-recovery.test.ts` covers shutdown claim preservation and recovery.
 Real-agent checks are separate from the synthetic backend test.
 
 ## Launcher and account trust boundaries

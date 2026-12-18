@@ -69,14 +69,15 @@ Ensure the directory containing `agy` is present in the `PATH` of the process ru
 
 ## Enable features and flags
 
-Standard flags default to on in `local` and `dev` builds and off in release builds. Opt-in-only flags default to off in every build, including `local` and `dev`, and are skipped by `OPENCODE_FLAGS=all` and `experimental.all_flags: true`.
+Standard flags default to on in `local` and `dev` builds and off in release builds.
 
 | Flag | Default (dev / release) | Scope |
 | --- | --- | --- |
 | `antigravity` | on / off | Registers the Google Antigravity ACP provider and model catalog. |
 | `acp_external_sessions` | on / off | Enables discovering and lazily attaching external ACP sessions in the API and TUI. |
 | `acp_generate_text` | follows `antigravity` | Routes explicit Antigravity calls to shared `Generate.text` (`POST /api/experimental/generate/text` and plugin `generate.text`). Does not control session titles. |
-| `acp_mid_turn_steer` | off / off (opt-in only) | Forwards mid-turn `delivery: "steer"` user prompts into a running eligible Antigravity peer. |
+| `acp_mid_turn_steer` | on / off | Forwards mid-turn `delivery: "steer"` user prompts into a running eligible Antigravity peer. |
+| `acp_tool_batch_split` | on / off | Splits ACP assistant messages at completed tool-batch boundaries when visible non-whitespace assistant text follows. |
 
 Enable or disable flags in `opencode.json` under `experimental`, or override them with `OPENCODE_FLAGS`.
 
@@ -87,7 +88,8 @@ Enable or disable flags in `opencode.json` under `experimental`, or override the
     "antigravity": true,
     "acp_external_sessions": true,
     "acp_generate_text": true,
-    "acp_mid_turn_steer": false
+    "acp_mid_turn_steer": true,
+    "acp_tool_batch_split": true
   }
 }
 ```
@@ -119,23 +121,23 @@ When no Antigravity credential is selected in OpenCode, the provider uses your d
 Select **Google Antigravity** in `/connect` and choose **Sign in with Google Antigravity (agy login)** (`antigravity-login`).
 
 1. OpenCode creates an isolated directory under `<dataDir>/antigravity-profiles/profile_<uuid>` with mode `0700`.
-2. OpenCode runs `agy login --no-browser` with `HOME` (and `USERPROFILE` on Windows) redirected to that directory and displays the sign-in URL.
+2. OpenCode runs `agy login --no-browser` with `HOME` (and `USERPROFILE` on Windows) redirected to that directory and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, then displays the sign-in URL.
 3. Paste the authorization code or full callback URL to complete sign-in. OpenCode verifies the profile with `agy login --status` and saves only the profile path and optional email label.
 
 Revoking a managed credential deletes its directory under `antigravity-profiles/`.
 
 ### External profile directory
 
-Sign in to a separate profile directory yourself so your default `HOME` stays untouched.
+Sign in to a separate profile directory yourself so your default `HOME` stays untouched. Set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` so `agy` stores credentials inside the profile directory instead of the OS keyring.
 
 ```bash
-HOME="$HOME/.antigravity-profiles/work" agy login
+HOME="$HOME/.antigravity-profiles/work" AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login
 ```
 
-On Windows Command Prompt, set `USERPROFILE` for the login command.
+On Windows Command Prompt, set `USERPROFILE` and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` for the login command.
 
 ```cmd
-set "USERPROFILE=C:\Users\you\.antigravity-profiles\work" && agy login
+set "USERPROFILE=C:\Users\you\.antigravity-profiles\work" && set "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true" && agy login
 ```
 
 Then select **Existing Antigravity profile directory** (`antigravity-profile`) in `/connect` and enter that path (or leave it empty to bind the default `HOME`). Revoking an external profile credential never deletes your directory.
@@ -241,9 +243,13 @@ Trusted local user and project config documents (excluding remote integration an
 
 Configured ACP providers synthesize a `default` model when no `models` are listed, omit `command` and `env` from public `/api/provider` responses, use fail-closed permission mapping (`unmappedTools`), and refuse IDs that collide with built-in ACP backends. Treat project `opencode.json` files as executable code and review them before opening untrusted repositories.
 
-### Opt-in mid-turn steering
+### Mid-turn steering
 
-Enable `experimental.acp_mid_turn_steer: true` (or `OPENCODE_FLAGS=acp_mid_turn_steer`) to forward mid-turn `delivery: "steer"` prompts into an active Antigravity turn without cancelling running tools. Because `acp_mid_turn_steer` is opt-in only, it stays off by default in both `dev` and release builds and is skipped by `OPENCODE_FLAGS=all` and `experimental.all_flags: true`. In-turn forwarding requires a peer that advertises `_meta.antigravity.midTurnSteer: true`, or `Antigravity ACP Server` `>= 1.5.29` (unless `_meta.antigravity.midTurnSteer` is explicitly `false`), with unchanged account, model, agent, working directory, and permission policy, and usage below the compaction threshold. While a permission response is pending write on the wire, steers are temporarily held rather than immediately deferred to the next turn; once the permission response finishes writing, if the same turn is still active and the other conditions still hold, the steer still forwards within that turn. If those eligibility conditions are not met (or the turn ends before dispatch), the prompt remains pending for normal turn-boundary delivery without interrupting running tools.
+`acp_mid_turn_steer` (on by default in `local` and `dev` builds, off in release builds; override with `experimental.acp_mid_turn_steer` or `OPENCODE_FLAGS`) forwards mid-turn `delivery: "steer"` prompts into an active Antigravity turn without cancelling running tools. In-turn forwarding requires a peer that advertises `_meta.antigravity.midTurnSteer: true`, or `Antigravity ACP Server` `>= 1.5.29` (unless `_meta.antigravity.midTurnSteer` is explicitly `false`), with unchanged account, model, agent, working directory, and permission policy, and usage below the compaction threshold. While a permission response is pending write on the wire, steers are temporarily held rather than immediately deferred to the next turn; once the permission response finishes writing, if the same turn is still active and the other conditions still hold, the steer still forwards within that turn. If those eligibility conditions are not met (or the turn ends before dispatch), the prompt remains pending for normal turn-boundary delivery without interrupting running tools.
+
+### Tool-batch message splitting
+
+`acp_tool_batch_split` (on by default in `local` and `dev` builds, off in release builds; override with `experimental.acp_tool_batch_split` or `OPENCODE_FLAGS`) splits a long ACP turn into consecutive assistant messages whenever a completed tool batch is followed by visible non-whitespace assistant text. This keeps streamed text and tool calls easier to read in clients while preserving snapshots, file ownership, and tool-batch boundaries during mid-turn steering.
 
 ### Prompt diagnostics
 
@@ -251,12 +257,12 @@ Start the server with `OPENCODE_ACP_TRACE=1` and inspect `ACP prompt trace` info
 
 ## Limitations and tested boundaries
 
-- **Release builds disable flags by default.** Build with `OPENCODE_CHANNEL=dev`, or enable `antigravity` and `acp_external_sessions` explicitly in release builds. `acp_mid_turn_steer` is off by default in every build.
+- **Release builds disable flags by default.** Build with `OPENCODE_CHANNEL=dev`, or enable `antigravity`, `acp_external_sessions`, `acp_mid_turn_steer`, and `acp_tool_batch_split` explicitly in release builds.
 - **Built-in file tools stay in the external harness.** `agy` executes its own file read, write, edit, search, and web tools. OpenCode evaluates ACP permission requests it receives, but actions `agy` executes without requesting client permission remain governed by `agy`'s own settings.
 - **`ask_question` is unsupported in ACP v1.** OpenCode does not advertise ACP elicitation and instructs the agent to call the bridged `question` tool when available, or ask in plain text otherwise.
 - **Two subagent paths exist.** OpenCode's bridged `subagent` creates visible, stoppable, recoverable OpenCode child sessions and wakes the parent when done. Antigravity's built-in `invoke_subagent` asks no permission, does not stream child activity over ACP v1, and cannot be stopped or recovered by OpenCode.
 - **Context window caps and config overrides.** `agy acp` reports the underlying model's physical window in `usage_update.size`. OpenCode persists raw observed sizes in plugin storage and caps published `limit.context` to known compaction ceilings (512K for Gemini 4 and Orchestrator models, 840K for Claude 5.5). Explicit `providers.antigravity.models.<id>.limit.context` overrides in `opencode.json` win over both discovered and capped values. Setting a non-empty `package` on `providers.antigravity` routes it as an API provider and drops discovered ACP models.
-- **Profile isolation is login-state only.** Managed and external profiles redirect `HOME` (and `USERPROFILE` on Windows) for `agy`, not for host tools. The child process inherits the server OS user and environment variables; use separate OS users or containers for mutually untrusted profiles.
+- **Profile isolation is login-state only.** Managed and external profiles redirect `HOME` (and `USERPROFILE` on Windows) and set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` for `agy`, not for host tools. Before launching `agy` on an isolated profile, OpenCode idempotently migrates legacy unified-session markers fail-closed and rejects invalid, symlinked, unreadable, or ambiguous leftover plain-token states. The child process inherits the server OS user and environment variables; use separate OS users or containers for mutually untrusted profiles.
 - **Stateless text isolation and token refresh boundaries.** For titles and shared `Generate.text`, OpenCode launches `agy` in a disposable temporary `HOME` with strict settings (`agentMode: ""`, `toolPermission: "strict"`, `--sandbox`, no host MCP servers) and links only `.gemini/antigravity-cli` so sibling locks and atomic credential renames resolve to the same files. This deliberately shares `agy` application state (cache, databases, crash reports) and is not OS-level sandboxing. Automated verification covers Core lock/atomic-replacement tests and Linux `agy` 1.5.30 offline traces (`initialize` and `session/new` with synthetic logins and bus); it does **not** verify live OAuth token refresh, `agy`'s internal lock implementation, OS keyring authentication, post-login hooks, Windows, or macOS.
 
 For full protocol and architecture details, see [antigravity-acp-provider.md](https://github.com/40960/opencode/blob/acp-full-support/specs/v2/antigravity-acp-provider.md).
