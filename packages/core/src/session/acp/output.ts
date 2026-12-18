@@ -293,9 +293,9 @@ export function output(
         flushNotice()
         const todos = parseTodos(update.entries)
         if (!todos) return
+        wrote = true
         endActive()
         const id = crypto.randomUUID()
-        hadTool = true
         emit(StreamEvent.toolCall({ id, name: TodoTool.name, providerExecuted: true, input: { todos } }))
         const summary = TodoTool.summarize(todos)
         if (options?.complete) {

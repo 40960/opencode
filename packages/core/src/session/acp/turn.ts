@@ -23,6 +23,7 @@ import { createStreamEventPublisher } from "../runner/publish-stream-event.js"
 import type { RelativePath } from "../../schema.js"
 import type { SessionSchema } from "../schema.js"
 import { KV } from "../../kv.js"
+import { Flag } from "../../flag.js"
 import { SessionStore } from "../store.js"
 import { SubagentDepth } from "../subagent-depth.js"
 import type { AcpBackend, Peer } from "./backend.js"
@@ -269,6 +270,7 @@ export const make = Effect.gen(function* () {
   const toolRegistry = yield* Effect.serviceOption(Tool.Service)
   const agentRegistry = yield* Effect.serviceOption(Agent.Service)
   const configService = yield* Effect.serviceOption(Config.Service)
+  const flagService = yield* Effect.serviceOption(Flag.Service)
   const mcpInstructionsService = yield* Effect.serviceOption(McpInstructions.Service)
   const toolOutput = yield* Effect.serviceOption(ToolOutput.Service)
   const location = yield* Location.Service
@@ -735,6 +737,9 @@ export const make = Effect.gen(function* () {
       input.account?.key,
     )
     const selected = Option.isSome(agentRegistry) ? yield* agentRegistry.value.resolve(input.agent) : undefined
+    const toolBatchSplitEnabled = Option.isSome(flagService)
+      ? yield* flagService.value.enabled("acp_tool_batch_split")
+      : true
     const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
     const subagentLimitReached =
       currentSession !== undefined && Option.isSome(configService)
@@ -777,12 +782,14 @@ export const make = Effect.gen(function* () {
       readonly assistantMessageID: SessionMessage.ID
       readonly started: number
       readonly startSnapshot: Snapshot.ID | undefined
+      originRpcSeq: number
       readonly publisher: ReturnType<typeof createStreamEventPublisher>
       output?: ReturnType<typeof output>
       readonly activeBridgeCalls: Set<string>
       readonly outstandingRpcs: Set<number>
       activityVersion: number
       produced: boolean
+      hadBridgeTool: boolean
       ended: boolean
       usageFinalized: boolean
       terminalPublished: boolean
@@ -808,11 +815,13 @@ export const make = Effect.gen(function* () {
       assistantMessageID: initialAssistantMessageID,
       started: initialStarted,
       startSnapshot: initialStart,
+      originRpcSeq: 1,
       publisher: makePublisher(initialAssistantMessageID, initialStarted, initialStart),
       activeBridgeCalls: new Set(),
       outstandingRpcs: new Set([1]),
       activityVersion: 0,
       produced: false,
+      hadBridgeTool: false,
       ended: false,
       usageFinalized: false,
       terminalPublished: false,
@@ -1003,7 +1012,7 @@ export const make = Effect.gen(function* () {
                 const pendingPermissions = new Set<Promise<void>>()
                 const permissionFenceWaiters = new Set<() => void>()
                 const toolOwner = new Map<string, Segment>()
-                const messageIdOwner = new Map<string, Segment>()
+                const messageIdOwner = new Map<string, { segment: Segment; readonly rpcSeq: number }>()
                 type RpcRecord = {
                   readonly seq: number
                   owner: Segment | undefined
@@ -1378,11 +1387,13 @@ export const make = Effect.gen(function* () {
                           assistantMessageID: nextID,
                           started: nextStarted,
                           startSnapshot: nextStartSnapshot,
+                          originRpcSeq: rpcSeq,
                           publisher: makePublisher(nextID, nextStarted, nextStartSnapshot, nextMetadata),
                           activeBridgeCalls: new Set(),
                           outstandingRpcs: new Set(),
                           activityVersion: 0,
                           produced: false,
+                          hadBridgeTool: false,
                           ended: false,
                           usageFinalized: false,
                           terminalPublished: false,
@@ -1394,6 +1405,7 @@ export const make = Effect.gen(function* () {
                         // Claim only steered RPCs that were ALREADY written when the triggering frame
                         // arrived (not RPCs whose write callback fired while rollover awaited async work).
                         const remainingUnclaimed: number[] = []
+                        let firstClaimedSeq: number | undefined
                         for (const seq of unclaimedSteerRpcs) {
                           const claimed = rpcRecords.get(seq)
                           const wasWrittenAtArrival = arrivedWrittenSeqs
@@ -1403,6 +1415,7 @@ export const make = Effect.gen(function* () {
                             remainingUnclaimed.push(seq)
                             continue
                           }
+                          if (firstClaimedSeq === undefined) firstClaimedSeq = seq
                           claimed.owner = created
                           if (!claimed.settled) created.outstandingRpcs.add(seq)
                           if (claimed.usage) {
@@ -1411,6 +1424,7 @@ export const make = Effect.gen(function* () {
                           }
                           if (claimed.refused) created.refused = true
                         }
+                        if (firstClaimedSeq !== undefined) created.originRpcSeq = firstClaimedSeq
                         unclaimedSteerRpcs.length = 0
                         unclaimedSteerRpcs.push(...remainingUnclaimed)
                         expectedEntries.push({ id: nextID, segment: created })
@@ -1434,35 +1448,46 @@ export const make = Effect.gen(function* () {
                   steeredIDsSinceLastRolloverOuter.length = 0
                 }
 
-                const splitToolBatch = async () => {
+                const splitToolBatch = async (arrivedUnwrittenIDs: readonly SessionMessage.ID[] = []) => {
                   const prev = currentSegment
                   prev.output?.end()
                   await drainWrites()
                   if (signal.aborted) return
+                  const activeUnwrittenIDs =
+                    arrivedUnwrittenIDs.length > 0 ? arrivedUnwrittenIDs : [...unwrittenSteerIDs]
+                  if (activeUnwrittenIDs.length > 0) orderReconcilable = false
+                  const ambiguousBoundary = segmentOverlappedSteer || activeUnwrittenIDs.length > 0
+                  const nextRunStartID: SessionMessage.ID | undefined = ambiguousBoundary
+                    ? (prev.ambiguousRunStartMessageID ?? activeUnwrittenIDs[0] ?? initialAssistantMessageID)
+                    : prev.ambiguousRunStartMessageID
                   const nextSegment = await runEffect(
                     Effect.uninterruptible(
                       Effect.gen(function* () {
                         yield* prev.publisher.flush()
                         if (prev.produced) yield* prev.publisher.streamed()
+                        const boundarySnapshot = yield* snapshots.capture()
+                        const prevFiles = yield* snapshotDiff(prev.startSnapshot, boundarySnapshot)
                         const nextID = SessionMessage.ID.create()
                         const nextStarted = yield* Clock.currentTimeMillis
-                        const nextMetadata = prev.ambiguousRunStartMessageID
+                        const nextMetadata = nextRunStartID
                           ? {
                               acpFileBoundary: {
                                 ambiguous: true as const,
-                                runStartMessageID: prev.ambiguousRunStartMessageID,
+                                runStartMessageID: nextRunStartID,
                               },
                             }
                           : undefined
                         const created: Segment = {
                           assistantMessageID: nextID,
                           started: nextStarted,
-                          startSnapshot: prev.startSnapshot,
-                          publisher: makePublisher(nextID, nextStarted, prev.startSnapshot, nextMetadata),
+                          startSnapshot: boundarySnapshot,
+                          originRpcSeq: prev.originRpcSeq,
+                          publisher: makePublisher(nextID, nextStarted, boundarySnapshot, nextMetadata),
                           activeBridgeCalls: new Set(),
                           outstandingRpcs: new Set(),
                           activityVersion: 0,
                           produced: false,
+                          hadBridgeTool: false,
                           ended: false,
                           usageFinalized: false,
                           terminalPublished: false,
@@ -1471,7 +1496,7 @@ export const make = Effect.gen(function* () {
                           hasLateOutput: false,
                           usageUpdate: prev.usageUpdate,
                           rpcUsage: prev.rpcUsage,
-                          ambiguousRunStartMessageID: prev.ambiguousRunStartMessageID,
+                          ambiguousRunStartMessageID: nextRunStartID,
                         }
                         // Move in-flight RPC ownership, usage, and occupancy-fallback eligibility to the
                         // new segment so the closed tool-calls segment never double-counts or loses usage.
@@ -1484,18 +1509,67 @@ export const make = Effect.gen(function* () {
                         prev.rpcUsage = undefined
                         prev.refused = false
                         if (initialRpcSegment === prev) initialRpcSegment = created
-                        for (const [id, owner] of messageIdOwner) {
-                          if (owner === prev) messageIdOwner.delete(id)
+                        prev.usageFinalized = true
+                        prev.deferredClose = undefined
+                        const prevNative = {
+                          acpBackend: input.backend.id,
+                          usageReported: false,
+                          ...(prev.ambiguousRunStartMessageID
+                            ? {
+                                acpFileBoundary: {
+                                  ambiguous: true as const,
+                                  runStartMessageID: prev.ambiguousRunStartMessageID,
+                                },
+                              }
+                            : {}),
                         }
-                        yield* finalizeSegment(
-                          prev,
-                          prev.startSnapshot,
-                          prev.startSnapshot ? [] : undefined,
-                          "tool-calls",
-                          "tool_calls",
-                        )
+                        const zeroTokens = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+                        // Publish prev Step.Ended and next Step.Started in one atomic transaction so a
+                        // hard crash can never leave prev completed without an open successor for recovery.
+                        yield* bus.publishAll([
+                          [
+                            SessionEvent.Step.Ended,
+                            {
+                              sessionID: input.sessionID,
+                              assistantMessageID: prev.assistantMessageID,
+                              finish: "tool-calls" as const,
+                              rawFinish: "tool_calls",
+                              native: prevNative,
+                              cost: Money.USD.zero,
+                              tokens: zeroTokens,
+                              snapshot: boundarySnapshot,
+                              files: prevFiles,
+                            },
+                            {
+                              commit: () =>
+                                Effect.sync(() => {
+                                  prev.terminalPublished = true
+                                }),
+                            },
+                          ],
+                          [
+                            SessionEvent.Step.Started,
+                            {
+                              sessionID: input.sessionID,
+                              agent: input.agent,
+                              model: input.model,
+                              assistantMessageID: nextID,
+                              snapshot: boundarySnapshot,
+                              started: nextStarted,
+                            },
+                            {
+                              metadata: { acpBackend: input.backend.id, ...nextMetadata },
+                              commit: () =>
+                                Effect.sync(() => {
+                                  created.publisher.markStarted()
+                                }),
+                            },
+                          ],
+                        ])
+                        prev.ended = true
+                        const recordedSeg = (yield* store.message(prev.assistantMessageID))?.message
+                        if (recordedSeg) prev.finalHash = fingerprint([recordedSeg])
                         expectedEntries.push({ id: nextID, segment: created })
-                        yield* created.publisher.startAssistant()
                         return created
                       }),
                     ),
@@ -1510,12 +1584,20 @@ export const make = Effect.gen(function* () {
                   update.content.type === "text" &&
                   update.content.text.length > 0
 
+                const hasVisibleMessageText = (update: SessionUpdate) =>
+                  update.sessionUpdate === "agent_message_chunk" &&
+                  update.content.type === "text" &&
+                  update.content.text.trim().length > 0
+
                 const shouldSplitAfterTools = (update: SessionUpdate) => {
-                  if (steeredSinceSegmentStart || segmentBusy(currentSegment)) return false
-                  if (currentSegment.output?.hasTools() !== true) return false
-                  if (!hasMeaningfulChunkText(update)) return false
+                  if (!toolBatchSplitEnabled || steeredSinceSegmentStart || segmentBusy(currentSegment)) return false
+                  if (currentSegment.output?.hasTools() !== true && !currentSegment.hadBridgeTool) return false
+                  if (!hasVisibleMessageText(update)) return false
                   const msgId = updateMessageId(update)
-                  if (msgId && messageIdOwner.get(msgId)?.ended) return false
+                  if (msgId) {
+                    const pinned = messageIdOwner.get(msgId)
+                    if (pinned?.segment.ended && pinned.rpcSeq !== currentSegment.originRpcSeq) return false
+                  }
                   return true
                 }
 
@@ -1570,7 +1652,7 @@ export const make = Effect.gen(function* () {
                   if (shouldRolloverForUpdate(update))
                     await rollover(undefined, undefined, undefined, arrivedUnwrittenIDs, arrivedWrittenSeqs)
                   else if (shouldSplitAfterTools(update))
-                    await splitToolBatch()
+                    await splitToolBatch(arrivedUnwrittenIDs)
                   if (signal.aborted) return
                   let target = currentSegment
                   if (kind === "tool_call" || kind === "tool_call_update") {
@@ -1587,17 +1669,23 @@ export const make = Effect.gen(function* () {
                   if (msgId && hasMeaningfulChunkText(update)) {
                     const pinned = messageIdOwner.get(msgId)
                     if (pinned) {
-                      if (pinned.ended) {
-                        // A late chunk bearing an already-closed segment's messageId cannot be reconciled
-                        // for cursor reuse; retain it once on its original owner without assigning it to A2.
-                        orderReconcilable = false
-                        pinned.hasLateOutput = true
-                        pinned.output?.update(update)
-                        return
+                      if (pinned.segment.ended) {
+                        if (pinned.rpcSeq === currentSegment.originRpcSeq && !steeredSinceSegmentStart) {
+                          pinned.segment = target
+                        } else {
+                          // A late chunk bearing an already-closed segment's messageId from a prior RPC
+                          // cannot be reconciled for cursor reuse; retain it once on its original owner
+                          // without assigning it to the new segment.
+                          orderReconcilable = false
+                          pinned.segment.hasLateOutput = true
+                          pinned.segment.output?.update(update)
+                          return
+                        }
+                      } else {
+                        target = pinned.segment
                       }
-                      target = pinned
                     } else {
-                      messageIdOwner.set(msgId, target)
+                      messageIdOwner.set(msgId, { segment: target, rpcSeq: target.originRpcSeq })
                     }
                     target.lastMessageId = msgId
                   }
@@ -1705,6 +1793,7 @@ export const make = Effect.gen(function* () {
                         }
                         const id = Tool.CallID.make(matchedClaim ?? `acp_bridge_${crypto.randomUUID()}`)
                         matchedOwner.activeBridgeCalls.add(id)
+                        matchedOwner.hadBridgeTool = true
                         if (steeredSinceSegmentStart && matchedOwner === currentSegment) {
                           sawPreSteerTool = true
                           segmentOverlappedSteer = true
@@ -2479,7 +2568,7 @@ export const make = Effect.gen(function* () {
             input.retryAttempt !== undefined &&
             input.retryProviderFailure &&
             dispatchedSteerIDs.length === 0 &&
-            !openSegments.some((segment) => segment.output?.wrote())
+            !openSegments.some((segment) => segment.output?.wrote() || segment.hadBridgeTool)
           ) {
             const decision = yield* input.retryProviderFailure(input.retryAttempt, error)
             if (decision.retry) {

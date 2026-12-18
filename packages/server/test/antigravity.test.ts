@@ -113,7 +113,7 @@ test("switches providers through the session API and preserves ACP context", () 
         Bun.write(
           path.join(tmp.path, "opencode.json"),
           JSON.stringify({
-            experimental: { antigravity: true, machines: true },
+            experimental: { antigravity: true, machines: true, acp_tool_batch_split: true },
             mcp: {
               fixture: {
                 type: "local",
@@ -1311,14 +1311,20 @@ test("switches providers through the session API and preserves ACP context", () 
       })
       yield* workWait()
       const autoBgItems = yield* workMessages()
-      const autoBgIndex = autoBgItems.findLastIndex(
+      const autoBgPromptIndex = autoBgItems.findLastIndex(
+        (item) => item.type === "user" && item.text.includes("bg-auto-ok"),
+      )
+      expect(autoBgPromptIndex).toBeGreaterThanOrEqual(0)
+      const autoBgTurn = autoBgItems.slice(autoBgPromptIndex + 1)
+      const autoBgIndex = autoBgTurn.findLastIndex(
         (item) => item.type === "assistant" && reply(item).includes("shell ID: sh_"),
       )
-      const autoBg = autoBgIndex >= 0 ? autoBgItems[autoBgIndex] : undefined
+      const autoBg = autoBgIndex >= 0 ? autoBgTurn[autoBgIndex] : undefined
       if (!autoBg || autoBg.type !== "assistant") throw new Error("No auto-approved background shell reply")
       const autoShellID = reply(autoBg).match(/shell ID: (sh_[\w-]+)/)?.[1]
       if (!autoShellID) throw new Error("No auto-approved background shell ID")
-      const autoBgPart = turnTool(autoBgItems, autoBgIndex, "shell")
+      expect(autoShellID).not.toBe(shellID)
+      const autoBgPart = turnTool(autoBgTurn, autoBgIndex, "shell")
       if (!autoBgPart || autoBgPart.type !== "tool" || autoBgPart.state.status !== "completed")
         throw new Error("No completed auto-approved background shell")
       expect(autoBgPart.state.metadata?.status).toBe("running")
@@ -1348,11 +1354,16 @@ test("switches providers through the session API and preserves ACP context", () 
       })
       yield* workWait()
       const autoChildItems = yield* workMessages()
-      const autoChildIndex = autoChildItems.findLastIndex((item) => item.type === "assistant")
-      const autoChildStart = autoChildIndex >= 0 ? autoChildItems[autoChildIndex] : undefined
+      const autoChildPromptIndex = autoChildItems.findLastIndex(
+        (item) => item.type === "user" && item.text.includes("auto-child-marker"),
+      )
+      expect(autoChildPromptIndex).toBeGreaterThanOrEqual(0)
+      const autoChildTurn = autoChildItems.slice(autoChildPromptIndex + 1)
+      const autoChildIndex = autoChildTurn.findLastIndex((item) => item.type === "assistant")
+      const autoChildStart = autoChildIndex >= 0 ? autoChildTurn[autoChildIndex] : undefined
       if (!autoChildStart || autoChildStart.type !== "assistant") throw new Error("No auto-approved child start reply")
       expect(reply(autoChildStart)).toContain("sessionID")
-      const autoChildPart = turnTool(autoChildItems, autoChildIndex, "subagent")
+      const autoChildPart = turnTool(autoChildTurn, autoChildIndex, "subagent")
       expect(autoChildPart).toMatchObject({ state: { status: "completed" } })
       expect((yield* call<{ id: string }[]>(`/api/session?parentID=${work.id}`)).length).toBeGreaterThan(
         childrenBeforeAutoSubagent.length,

@@ -1,8 +1,9 @@
 import { describe, expect } from "bun:test"
+import fs from "node:fs/promises"
 import path from "path"
 import { Context, Deferred, Effect, Exit, Layer, Scope } from "effect"
 import type { ChildProcess } from "effect/process"
-import type { Client, ContentBlock, SessionUpdate } from "@agentclientprotocol/sdk"
+import type { Client, ContentBlock, McpServer, SessionUpdate } from "@agentclientprotocol/sdk"
 import { AI } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -12,6 +13,7 @@ import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Environment } from "@opencode/core/environment/index"
 import { Watcher } from "@opencode/core/filesystem/watcher"
+import { Flag } from "@opencode/core/flag"
 import { KV } from "@opencode/core/kv"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
@@ -33,6 +35,7 @@ import { Shell } from "@opencode/core/shell"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { recordingEnvironmentLayer } from "./fixture/environment"
+import { initRepo } from "./fixture/git"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { fakeDaemon } from "./fixture/persistent-pty-daemon"
@@ -55,74 +58,93 @@ const registerAcpModel = (services: ReturnType<LocationServiceMap.Interface["get
     ),
   ).pipe(Effect.provide(services), Scope.provide(scope))
 
-const makeWorld = Effect.gen(function* () {
-  const daemon = yield* fakeDaemon()
-  const root = (yield* tmpdirScoped()).path
-  const data = path.join(root, "data")
-  const global = Global.layerWith({
-    data,
-    cache: path.join(root, "cache"),
-    config: path.join(root, "config"),
-    state: path.join(root, "state"),
-    tmp: path.join(root, "tmp"),
-    bin: path.join(root, "cache", "bin"),
-    log: path.join(data, "log"),
-    repos: path.join(data, "repos"),
+const makeWorld = (options?: { readonly git?: boolean; readonly flagOverrides?: string }) =>
+  Effect.gen(function* () {
+    const daemon = yield* fakeDaemon()
+    const root = (yield* tmpdirScoped()).path
+    const data = path.join(root, "data")
+    const global = Global.layerWith({
+      data,
+      cache: path.join(root, "cache"),
+      config: path.join(root, "config"),
+      state: path.join(root, "state"),
+      tmp: path.join(root, "tmp"),
+      bin: path.join(root, "cache", "bin"),
+      log: path.join(data, "log"),
+      repos: path.join(data, "repos"),
+    })
+    const database = yield* Layer.build(Database.layer())
+    const llm = yield* Layer.build(TestLLM.testLayer({ fallback: TestLLM.text("Done", "done") }))
+    const project = (yield* tmpdirScoped()).path
+    if (options?.git) yield* Effect.promise(() => initRepo(project))
+    const spawns: ChildProcess.Command[] = []
+    const server = (scope: Scope.Scope, backend: AcpBackend.Descriptor) =>
+      Layer.buildWithScope(
+        AppNodeBuilder.build(
+          LayerNode.group([
+            Bus.node,
+            KV.node,
+            PersistentPty.node,
+            Shell.daemonNode,
+            Session.node,
+            SessionExecution.node,
+            SessionInbox.node,
+            LocationServiceMap.node,
+            PluginHooks.node,
+            SessionRestart.node,
+          ]),
+          [
+            Global.node.replace(global),
+            Database.node.replace(Layer.succeedContext(database)),
+            LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+            PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+            Environment.node.replace(recordingEnvironmentLayer(spawns)),
+            Permission.node.replace(permissionLayer()),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            AcpBackend.node.replace(AcpBackend.layer([backend])),
+            Flag.node.replace(Flag.testLayer([], { app: { channel: "dev" }, overrides: options?.flagOverrides })),
+            offlineModels,
+          ],
+        ),
+        scope,
+      )
+    return { project, server }
   })
-  const database = yield* Layer.build(Database.layer())
-  const llm = yield* Layer.build(TestLLM.testLayer({ fallback: TestLLM.text("Done", "done") }))
-  const project = (yield* tmpdirScoped()).path
-  const spawns: ChildProcess.Command[] = []
-  const server = (scope: Scope.Scope, backend: AcpBackend.Descriptor) =>
-    Layer.buildWithScope(
-      AppNodeBuilder.build(
-        LayerNode.group([
-          Bus.node,
-          KV.node,
-          PersistentPty.node,
-          Shell.daemonNode,
-          Session.node,
-          SessionExecution.node,
-          SessionInbox.node,
-          LocationServiceMap.node,
-          PluginHooks.node,
-          SessionRestart.node,
-        ]),
-        [
-          Global.node.replace(global),
-          Database.node.replace(Layer.succeedContext(database)),
-          LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
-          PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
-          Environment.node.replace(recordingEnvironmentLayer(spawns)),
-          Permission.node.replace(permissionLayer()),
-          Watcher.node.replace(Watcher.configured({ enabled: false })),
-          AcpBackend.node.replace(AcpBackend.layer([backend])),
-          offlineModels,
-        ],
-      ),
-      scope,
-    )
-  return { project, server }
-})
 
-type PromptHandler = (context: {
+type PromptContext = {
   readonly sessionId: string
   readonly blocks: readonly ContentBlock[]
   readonly emit: (update: SessionUpdate) => void
   readonly callIndex: number
+  readonly mcpServers: readonly McpServer[]
+}
+
+type PromptHandler = (context: PromptContext) => Promise<Awaited<ReturnType<Peer["prompt"]>>>
+
+type SteerHandler = (context: {
+  readonly sessionId: string
+  readonly blocks: readonly ContentBlock[]
+  readonly emit: (update: SessionUpdate) => void
+  readonly steerIndex: number
 }) => Promise<Awaited<ReturnType<Peer["prompt"]>>>
 
 const runScenario = (
   handler: PromptHandler,
   options?: {
+    readonly git?: boolean
+    readonly flagOverrides?: string
+    readonly noticePrefix?: string
+    readonly detectQuotaBanner?: (text: string) => string | undefined
+    readonly steer?: SteerHandler
     readonly onConnect?: (resume?: { sessionId: string; legacy?: boolean }) => void
     readonly onCancel?: () => void
   },
 ) =>
   Effect.gen(function* () {
-    const { project, server } = yield* makeWorld
+    const { project, server } = yield* makeWorld({ git: options?.git, flagOverrides: options?.flagOverrides })
     let connects = 0
     let callIndex = 0
+    let steerIndex = 0
     const backend: AcpBackend.Descriptor = {
       id: PROVIDER_ID,
       name: "Test ACP Split",
@@ -130,23 +152,35 @@ const runScenario = (
       command: ["test-acp-split"],
       loadTools: async () => unmappedTools,
       resolve: () => ({}),
-      connect: async (_command, _cwd, client: Client, _signal, resume) => {
+      ...(options?.noticePrefix ? { noticePrefix: options.noticePrefix } : {}),
+      ...(options?.detectQuotaBanner ? { detectQuotaBanner: options.detectQuotaBanner } : {}),
+      connect: async (_command, _cwd, client: Client, _signal, resume, mcpServers) => {
         connects += 1
         options?.onConnect?.(resume)
         const sessionId = resume?.sessionId ?? `peer-split-${connects}`
+        const servers = mcpServers ?? []
         const emit = (update: SessionUpdate) => {
           void client.sessionUpdate({ sessionId, update })
         }
         return {
           sessionId,
           image: false,
-          mcpServers: [],
+          mcpServers: servers.map((item) => item.name),
           closed: new Promise<void>(() => {}),
           prompt: async (blocks, written) => {
             written?.()
             callIndex += 1
-            return handler({ sessionId, blocks, emit, callIndex })
+            return handler({ sessionId, blocks, emit, callIndex, mcpServers: servers })
           },
+          ...(options?.steer
+            ? {
+                steer: async (blocks: ContentBlock[], written?: () => void) => {
+                  written?.()
+                  steerIndex += 1
+                  return options.steer!({ sessionId, blocks, emit, steerIndex })
+                },
+              }
+            : {}),
           cancel: async () => {
             options?.onCancel?.()
           },
@@ -168,7 +202,9 @@ const runScenario = (
     yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
     yield* registerAcpModel(services, scope)
     return {
+      project,
       built,
+      services,
       sessions,
       session,
       getConnects: () => connects,
@@ -219,7 +255,7 @@ const toolEnd = (toolCallId: string, status: "completed" | "failed", output = "o
   }) as SessionUpdate
 
 describe("ACP tool-batch boundary assistant message splitting", () => {
-  it.live("splits tool1 -> final text into tool-calls and stop assistant messages without double-counting usage", () =>
+  it.live("splits tool1 -> final text into tool-calls (without zero tokens) and stop assistant messages", () =>
     Effect.gen(function* () {
       const { sessions, session } = yield* runScenario(async ({ emit }) => {
         emit(toolStart("t1", "List files"))
@@ -245,7 +281,8 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       expect(first!.time.completed).toBeDefined()
       expect(toolParts(first!)).toHaveLength(1)
       expect(textParts(first!)).toEqual([])
-      expect(first!.tokens).toEqual({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } })
+      expect(first!.tokens).toBeUndefined()
+      expect(first!.cost).toBeUndefined()
       expect(first!.native?.usageReported).toBe(false)
 
       expect(second!.finish).toBe("stop")
@@ -281,7 +318,7 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
     }),
   )
 
-  it.live("splits tool1 -> reasoning -> tool2 -> final text into 3 assistant messages", () =>
+  it.live("splits tool1 -> reasoning -> tool2 -> final text only when visible final text arrives", () =>
     Effect.gen(function* () {
       const { sessions, session } = yield* runScenario(async ({ emit }) => {
         emit(toolStart("t1", "Inspect"))
@@ -297,17 +334,14 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       yield* sessions.wait(session.id)
       const assistants = assistantsOf(yield* sessions.context(session.id))
 
-      expect(assistants).toHaveLength(3)
+      expect(assistants).toHaveLength(2)
       expect(assistants[0]!.finish).toBe("tool-calls")
-      expect(toolParts(assistants[0]!)).toHaveLength(1)
+      expect(reasoningParts(assistants[0]!)).toEqual(["Now check the second file."])
+      expect(toolParts(assistants[0]!)).toHaveLength(2)
 
-      expect(assistants[1]!.finish).toBe("tool-calls")
-      expect(reasoningParts(assistants[1]!)).toEqual(["Now check the second file."])
-      expect(toolParts(assistants[1]!)).toHaveLength(1)
-
-      expect(assistants[2]!.finish).toBe("stop")
-      expect(toolParts(assistants[2]!)).toHaveLength(0)
-      expect(textParts(assistants[2]!)).toEqual(["Final summary."])
+      expect(assistants[1]!.finish).toBe("stop")
+      expect(toolParts(assistants[1]!)).toHaveLength(0)
+      expect(textParts(assistants[1]!)).toEqual(["Final summary."])
     }),
   )
 
@@ -341,7 +375,7 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
     }),
   )
 
-  it.live("keeps reasoning and final text together after tools: tool1 -> reasoning -> final text", () =>
+  it.live("keeps reasoning on the tool segment and starts a clean final text message: tool1 -> reasoning -> final text", () =>
     Effect.gen(function* () {
       const { sessions, session } = yield* runScenario(async ({ emit }) => {
         emit(toolStart("t1", "Check"))
@@ -358,11 +392,44 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       expect(assistants).toHaveLength(2)
       expect(assistants[0]!.finish).toBe("tool-calls")
       expect(toolParts(assistants[0]!)).toHaveLength(1)
+      expect(reasoningParts(assistants[0]!)).toEqual(["Synthesizing answer."])
 
       expect(assistants[1]!.finish).toBe("stop")
       expect(toolParts(assistants[1]!)).toHaveLength(0)
-      expect(reasoningParts(assistants[1]!)).toEqual(["Synthesizing answer."])
       expect(textParts(assistants[1]!)).toEqual(["Final response."])
+    }),
+  )
+
+  it.live("does not split on trailing reasoning-only or whitespace-only chunks so subagent conclusion text is preserved", () =>
+    Effect.gen(function* () {
+      const { sessions, session } = yield* runScenario(async ({ emit, callIndex }) => {
+        if (callIndex === 1) {
+          emit(textChunk("Conclusion before tool."))
+          emit(toolStart("t1", "Record"))
+          emit(toolEnd("t1", "completed", "ok"))
+          emit(thoughtChunk("Nothing more to say."))
+          return { stopReason: "end_turn" }
+        }
+        emit(toolStart("t2", "Cleanup"))
+        emit(toolEnd("t2", "completed", "ok"))
+        emit(textChunk("   \n\t  "))
+        return { stopReason: "end_turn" }
+      })
+
+      yield* sessions.prompt({ sessionID: session.id, text: "subagent work" })
+      yield* sessions.wait(session.id)
+      const afterTurn1 = assistantsOf(yield* sessions.context(session.id))
+      expect(afterTurn1).toHaveLength(1)
+      expect(afterTurn1[0]!.finish).toBe("stop")
+      expect(textParts(afterTurn1[0]!)).toEqual(["Conclusion before tool."])
+      expect(reasoningParts(afterTurn1[0]!)).toEqual(["Nothing more to say."])
+
+      yield* sessions.prompt({ sessionID: session.id, text: "whitespace tail" })
+      yield* sessions.wait(session.id)
+      const afterTurn2 = assistantsOf(yield* sessions.context(session.id))
+      expect(afterTurn2).toHaveLength(2)
+      expect(afterTurn2[1]!.finish).toBe("stop")
+      expect(toolParts(afterTurn2[1]!)).toHaveLength(1)
     }),
   )
 
@@ -499,10 +566,71 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       const assistants = assistantsOf(yield* sessions.context(session.id))
 
       expect(assistants).toHaveLength(2)
-      expect(assistants[0]!.tokens).toEqual({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } })
+      expect(assistants[0]!.tokens).toBeUndefined()
       expect(assistants[0]!.native?.usageReported).toBe(false)
       expect(assistants[1]!.tokens).toEqual({ input: 4200, output: 0, reasoning: 0, cache: { read: 0, write: 0 } })
       expect(assistants[1]!.native?.usageReported).toBe(true)
+    }),
+  )
+
+  it.live("does not mask previous turn context occupancy with zero tokens when interrupted after a split", () =>
+    Effect.gen(function* () {
+      const splitStarted = yield* Deferred.make<void>()
+      const releasePrompt = yield* Deferred.make<void>()
+      const { built, sessions, session } = yield* runScenario(
+        async ({ emit, callIndex }) => {
+          if (callIndex === 1) {
+            emit(textChunk("First turn answer."))
+            return {
+              stopReason: "end_turn",
+              usage: { totalTokens: 5200, inputTokens: 5000, outputTokens: 200 },
+            }
+          }
+          emit(toolStart("t1", "Work"))
+          emit(toolEnd("t1", "completed", "done"))
+          emit(textChunk("Streaming second turn..."))
+          await Effect.runPromise(Deferred.await(releasePrompt))
+          return { stopReason: "cancelled" }
+        },
+        {
+          onCancel: () => {
+            Effect.runSync(Deferred.succeed(releasePrompt, undefined))
+          },
+        },
+      )
+
+      yield* sessions.prompt({ sessionID: session.id, text: "turn 1" })
+      yield* sessions.wait(session.id)
+
+      const bus = Context.get(built, Bus.Service)
+      let turn2Started = 0
+      const unlisten = yield* bus.listen((event) => {
+        if (
+          event.type === SessionEvent.Step.Started.type &&
+          (event.data as { readonly sessionID?: string }).sessionID === session.id
+        ) {
+          turn2Started += 1
+          if (turn2Started === 2) return Deferred.succeed(splitStarted, undefined).pipe(Effect.asVoid)
+        }
+        return Effect.void
+      })
+      yield* Effect.addFinalizer(() => unlisten)
+
+      yield* sessions.prompt({ sessionID: session.id, text: "turn 2" })
+      yield* Deferred.await(splitStarted)
+      yield* sessions.interrupt(session.id)
+      yield* sessions.wait(session.id).pipe(Effect.ignore)
+
+      const assistants = assistantsOf(yield* sessions.context(session.id))
+      expect(assistants).toHaveLength(3)
+      expect(assistants[0]!.tokens?.input).toBe(5000)
+      expect(assistants[1]!.finish).toBe("tool-calls")
+      expect(assistants[1]!.tokens).toBeUndefined()
+      expect(assistants[2]!.error?.type).toBe("aborted")
+      expect(assistants[2]!.tokens).toBeUndefined()
+      const lastWithTokens = assistants.findLast((item) => item.tokens !== undefined)
+      expect(lastWithTokens?.id).toBe(assistants[0]!.id)
+      expect(lastWithTokens?.tokens?.input).toBe(5000)
     }),
   )
 
@@ -525,7 +653,7 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       expect(assistants).toHaveLength(2)
       expect(assistants[0]!.finish).toBe("tool-calls")
       expect(assistants[0]!.error).toBeUndefined()
-      expect(assistants[0]!.tokens?.input).toBe(0)
+      expect(assistants[0]!.tokens).toBeUndefined()
 
       expect(assistants[1]!.finish).toBe("content-filter")
       expect(assistants[1]!.error).toBeDefined()
@@ -534,21 +662,103 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
     }),
   )
 
-  it.live("handles user interruption cleanly after a tool-batch split", () =>
+  it.live("preserves A1 file edits when reverting a subsequent mid-turn steer after a tool-batch split", () =>
     Effect.gen(function* () {
-      const splitStarted = yield* Deferred.make<void>()
-      const releasePrompt = yield* Deferred.make<void>()
-      const { built, sessions, session } = yield* runScenario(
+      const splitDone = yield* Deferred.make<void>()
+      const releaseTurn = yield* Deferred.make<void>()
+      let projectDir = ""
+      const { project, built, sessions, session } = yield* runScenario(
         async ({ emit }) => {
-          emit(toolStart("t1", "Work"))
-          emit(toolEnd("t1", "completed", "done"))
-          emit(textChunk("Streaming final..."))
-          await Effect.runPromise(Deferred.await(releasePrompt))
-          return { stopReason: "cancelled" }
+          emit(toolStart("t1", "Write file A"))
+          await fs.writeFile(path.join(projectDir, "file-a.txt"), "from-tool-1\n")
+          emit(toolEnd("t1", "completed", "wrote file-a.txt"))
+          emit(textChunk("After tool 1.", "m1"))
+          await Effect.runPromise(Deferred.await(releaseTurn))
+          return { stopReason: "end_turn" }
         },
         {
-          onCancel: () => {
-            Effect.runSync(Deferred.succeed(releasePrompt, undefined))
+          git: true,
+          flagOverrides: "acp_mid_turn_steer,acp_tool_batch_split",
+          steer: async ({ emit }) => {
+            await fs.writeFile(path.join(projectDir, "file-b.txt"), "from-steer-u2\n")
+            emit(textChunk("Steer reply.", "m2"))
+            Effect.runSync(Deferred.succeed(releaseTurn, undefined))
+            return { stopReason: "end_turn" }
+          },
+        },
+      )
+      projectDir = project
+
+      const bus = Context.get(built, Bus.Service)
+      let startedCount = 0
+      const unlisten = yield* bus.listen((event) => {
+        if (
+          event.type === SessionEvent.Step.Started.type &&
+          (event.data as { readonly sessionID?: string }).sessionID === session.id
+        ) {
+          startedCount += 1
+          if (startedCount === 2) return Deferred.succeed(splitDone, undefined).pipe(Effect.asVoid)
+        }
+        return Effect.void
+      })
+      yield* Effect.addFinalizer(() => unlisten)
+
+      yield* sessions.prompt({ sessionID: session.id, text: "create file a" })
+      yield* Deferred.await(splitDone)
+      yield* sessions.prompt({ sessionID: session.id, text: "create file b", delivery: "steer" })
+      yield* sessions.wait(session.id)
+
+      expect(yield* Effect.promise(() => fs.readFile(path.join(project, "file-a.txt"), "utf8"))).toBe("from-tool-1\n")
+      expect(yield* Effect.promise(() => fs.readFile(path.join(project, "file-b.txt"), "utf8"))).toBe("from-steer-u2\n")
+
+      const messages = yield* sessions.context(session.id)
+      const u2 = messages.find((message) => message.type === "user" && message.text === "create file b")
+      expect(u2).toBeDefined()
+
+      yield* sessions.revert.stage({ sessionID: session.id, messageID: u2!.id, files: true })
+      yield* sessions.revert.commit(session.id)
+
+      expect(yield* Effect.promise(() => fs.readFile(path.join(project, "file-a.txt"), "utf8"))).toBe("from-tool-1\n")
+      const fileBStat = yield* Effect.promise(() =>
+        fs.stat(path.join(project, "file-b.txt")).then(
+          () => "exists",
+          (error: { code?: string }) => error.code ?? "missing",
+        ),
+      )
+      expect(fileBStat).toBe("ENOENT")
+    }),
+  )
+
+  it.live("rejects cross-steer late messageId from prior RPC and does not reuse checkpoint", () =>
+    Effect.gen(function* () {
+      const splitDone = yield* Deferred.make<void>()
+      const releaseP1 = yield* Deferred.make<void>()
+      const p2Done = yield* Deferred.make<void>()
+      const seenPrompts: string[] = []
+      const { built, sessions, session, getConnects } = yield* runScenario(
+        async ({ emit, blocks, callIndex }) => {
+          seenPrompts.push(blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n"))
+          if (callIndex === 1) {
+            emit(textChunk("Pre-tool.", "m1"))
+            emit(toolStart("t1", "Inspect"))
+            emit(toolEnd("t1", "completed", "ok"))
+            emit(textChunk("Post-tool.", "m2"))
+            await Effect.runPromise(Deferred.await(releaseP1))
+            await Effect.runPromise(Deferred.await(p2Done))
+            return { stopReason: "end_turn" }
+          }
+          emit(textChunk("Turn 2 reply."))
+          return { stopReason: "end_turn" }
+        },
+        {
+          flagOverrides: "acp_mid_turn_steer,acp_tool_batch_split",
+          steer: async ({ emit }) => {
+            emit(textChunk("Steer reply.", "m3"))
+            // Late chunk carrying RPC #1's pre-tool messageId arrives after steer rollover to A3.
+            emit(textChunk("late-from-rpc1", "m1"))
+            Effect.runSync(Deferred.succeed(releaseP1, undefined))
+            Effect.runSync(Deferred.succeed(p2Done, undefined))
+            return { stopReason: "end_turn" }
           },
         },
       )
@@ -561,25 +771,138 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
           (event.data as { readonly sessionID?: string }).sessionID === session.id
         ) {
           startedCount += 1
-          if (startedCount === 2) return Deferred.succeed(splitStarted, undefined).pipe(Effect.asVoid)
+          if (startedCount === 2) return Deferred.succeed(splitDone, undefined).pipe(Effect.asVoid)
         }
         return Effect.void
       })
       yield* Effect.addFinalizer(() => unlisten)
 
-      yield* sessions.prompt({ sessionID: session.id, text: "interrupt me" })
-      yield* Deferred.await(splitStarted)
-      yield* sessions.interrupt(session.id)
-      yield* sessions.wait(session.id).pipe(Effect.ignore)
+      yield* sessions.prompt({ sessionID: session.id, text: "first turn" })
+      yield* Deferred.await(splitDone)
+      yield* sessions.prompt({ sessionID: session.id, text: "mid-turn steer", delivery: "steer" })
+      yield* sessions.wait(session.id)
+
+      const afterTurn1 = assistantsOf(yield* sessions.context(session.id))
+      const steerReply = afterTurn1.at(-1)
+      expect(textParts(steerReply!)).toEqual(["Steer reply."])
+      expect(textParts(steerReply!).join("")).not.toContain("late-from-rpc1")
+
+      yield* sessions.prompt({ sessionID: session.id, text: "next turn" })
+      yield* sessions.wait(session.id)
+      // orderReconcilable=false prevented checkpoint reuse, so turn 2 rebuilt the peer from history.
+      expect(getConnects()).toBe(2)
+      expect(seenPrompts[1]).toContain("prior OpenCode conversation")
+    }),
+  )
+
+  it.live("splits after an unmatched HTTP bridge call before subsequent visible text", () =>
+    Effect.gen(function* () {
+      const { sessions, session } = yield* runScenario(async ({ emit, mcpServers }) => {
+        const httpServer = mcpServers.find((item) => "type" in item && item.type === "http")
+        expect(httpServer).toBeDefined()
+        if (httpServer && "type" in httpServer && httpServer.type === "http") {
+          const headers: Record<string, string> = { "Content-Type": "application/json" }
+          for (const header of httpServer.headers ?? []) headers[header.name] = header.value
+          const response = await fetch(httpServer.url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "tools/call",
+              params: { name: "shell", arguments: { command: "echo bridge-unmatched" } },
+            }),
+          })
+          expect(response.status).toBe(200)
+        }
+        emit(textChunk("After unmatched bridge call."))
+        return { stopReason: "end_turn" }
+      })
+
+      yield* sessions.prompt({ sessionID: session.id, text: "bridge call" })
+      yield* sessions.wait(session.id)
       const assistants = assistantsOf(yield* sessions.context(session.id))
 
       expect(assistants).toHaveLength(2)
       expect(assistants[0]!.finish).toBe("tool-calls")
-      expect(assistants[0]!.error).toBeUndefined()
-      expect(toolParts(assistants[0]!)).toHaveLength(1)
-
-      expect(assistants[1]!.error?.type).toBe("aborted")
+      expect(assistants[1]!.finish).toBe("stop")
       expect(toolParts(assistants[1]!)).toHaveLength(0)
+      expect(textParts(assistants[1]!)).toEqual(["After unmatched bridge call."])
+    }),
+  )
+
+  it.live("does not fragment prose on plan updates and does not retry after a plan card hits a quota banner", () =>
+    Effect.gen(function* () {
+      let promptCalls = 0
+      const { services, sessions, session } = yield* runScenario(
+        async ({ emit, callIndex }) => {
+          promptCalls += 1
+          if (callIndex === 1) {
+            emit(textChunk("Intro text."))
+            emit({
+              sessionUpdate: "plan",
+              entries: [{ content: "Step 1", status: "in_progress", priority: "medium" }],
+            } as SessionUpdate)
+            emit(textChunk("Outro text."))
+            return { stopReason: "end_turn" }
+          }
+          emit({
+            sessionUpdate: "plan",
+            entries: [{ content: "Step 2", status: "in_progress", priority: "medium" }],
+          } as SessionUpdate)
+          emit(textChunk("⚠ quota reached"))
+          return { stopReason: "end_turn" }
+        },
+        {
+          noticePrefix: "⚠",
+          detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
+        },
+      )
+
+      const retries: string[] = []
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            retries.push(`${event.error.type}:${event.attempt}`)
+            event.decision = { retry: true, delay: 0 }
+          }),
+        )
+      }).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "plan prose" })
+      yield* sessions.wait(session.id)
+      const afterTurn1 = assistantsOf(yield* sessions.context(session.id))
+      expect(afterTurn1).toHaveLength(1)
+      expect(textParts(afterTurn1[0]!)).toEqual(["Intro text.", "Outro text."])
+
+      yield* sessions.prompt({ sessionID: session.id, text: "plan then quota" })
+      yield* sessions.wait(session.id).pipe(Effect.ignore)
+      expect(promptCalls).toBe(2)
+      expect(retries).toEqual([])
+    }),
+  )
+
+  it.live("respects the acp_tool_batch_split feature flag when disabled", () =>
+    Effect.gen(function* () {
+      const { sessions, session } = yield* runScenario(
+        async ({ emit }) => {
+          emit(toolStart("t1", "Check"))
+          emit(toolEnd("t1", "completed", "ok"))
+          emit(textChunk("Single message when flag is off."))
+          return { stopReason: "end_turn" }
+        },
+        { flagOverrides: "-acp_tool_batch_split" },
+      )
+
+      yield* sessions.prompt({ sessionID: session.id, text: "flag off" })
+      yield* sessions.wait(session.id)
+      const assistants = assistantsOf(yield* sessions.context(session.id))
+
+      expect(assistants).toHaveLength(1)
+      expect(assistants[0]!.finish).toBe("stop")
+      expect(toolParts(assistants[0]!)).toHaveLength(1)
+      expect(textParts(assistants[0]!)).toEqual(["Single message when flag is off."])
     }),
   )
 

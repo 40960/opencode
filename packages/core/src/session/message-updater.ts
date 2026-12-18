@@ -316,8 +316,12 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
         draft.finish = event.data.finish
         draft.rawFinish = event.data.rawFinish
         draft.native = castDraft(event.data.native)
-        draft.cost = event.data.cost
-        draft.tokens = event.data.tokens
+        // Intermediate ACP tool-batch segments close before the peer RPC reports usage; omit
+        // placeholder zero tokens so context occupancy stays anchored on the last real measurement.
+        if (event.data.finish !== "tool-calls" || event.data.native?.usageReported !== false) {
+          draft.cost = event.data.cost
+          draft.tokens = event.data.tokens
+        }
         projectTerminalSnapshot(draft, event)
       })
     case "session.step.failed":

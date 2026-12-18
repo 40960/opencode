@@ -1292,7 +1292,9 @@ function projectSession(
     case SessionEvent.Step.Ended.type:
       return Effect.gen(function* () {
         yield* run(db, event)
-        yield* applyUsage(db, event.data.sessionID, event.data, event.created)
+        if (event.data.finish !== "tool-calls" || event.data.native?.usageReported !== false)
+          yield* applyUsage(db, event.data.sessionID, event.data, event.created)
+        else yield* touch(db, event)
       })
     case SessionEvent.Step.Failed.type:
       return Effect.gen(function* () {

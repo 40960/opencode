@@ -664,6 +664,9 @@ export const createStreamEventPublisher = (bus: Pick<Bus.Interface, "publish">, 
       ),
     }),
     startAssistant,
+    markStarted: () => {
+      stepStarted = true
+    },
     streamed,
   }
 }
