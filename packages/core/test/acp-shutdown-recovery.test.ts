@@ -305,7 +305,7 @@ describe("ACP shutdown and restart recovery", () => {
 
         const beforeBoot = yield* resumed.context(session.id)
         const midTurnAssistant = beforeBoot.findLast((message) => message.type === "assistant")
-        expect(midTurnAssistant?.error).toEqual({ type: "aborted", message: "ACP turn interrupted" })
+        expect(midTurnAssistant?.error).toEqual({ type: "aborted", message: "Step interrupted" })
 
         yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
         yield* Effect.yieldNow
@@ -739,7 +739,7 @@ describe("ACP shutdown and restart recovery", () => {
             .get()
           expect(row?.suspended).not.toBeNull()
           const assistant = (yield* sessions.context(session.id)).findLast((message) => message.type === "assistant")
-          expect(assistant?.error).toEqual({ type: "aborted", message: "ACP turn interrupted" })
+          expect(assistant?.error).toEqual({ type: "aborted", message: "Step interrupted" })
         }
 
         // Case 2 (negative): Independent peer SIGKILL while server is healthy stays fatal and releases the claim.

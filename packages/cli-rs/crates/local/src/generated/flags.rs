@@ -36,7 +36,6 @@ pub const OPT_IN_ONLY: &[&str] = &[
     "todo",
     "env_secrets",
     "model_speeds",
-    "acp_mid_turn_steer",
 ];
 
 /// Flags that stay off outside local and dev builds, whatever turns them on.

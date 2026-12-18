@@ -984,7 +984,7 @@ export const make = Effect.gen(function* () {
                   commands: selectedOwner.commands(),
                 })
                 signal.throwIfAborted()
-                if (closing || input.interruption?.() === "shutdown") throw new Error("ACP turn interrupted")
+                if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
                 // Write the durable assistant marker, retire the previous checkpoint, and clear the
                 // pending-input marker right before dispatch: a shutdown or crash before this cutoff
                 // leaves the prior checkpoint and pending marker intact for safe boot recovery, while
@@ -2581,7 +2581,7 @@ export const make = Effect.gen(function* () {
             yield* kv.remove(pending)
           }
           const error = aborted
-            ? ({ type: "aborted", message: "ACP turn interrupted" } as const)
+            ? ({ type: "aborted", message: "Step interrupted" } as const)
             : Option.getOrElse(Cause.findErrorOption(result.cause), () => ({
                 type: "unknown" as const,
                 message: `${input.backend.name}: ${Cause.pretty(result.cause)}`,

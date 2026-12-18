@@ -219,7 +219,7 @@ const makeRuntime = (directory: string, backend: AcpBackend.Descriptor, machines
         Watcher.node.replace(Watcher.configured({ enabled: false })),
         Flag.node.replace(
           Flag.testLayer([], {
-            overrides: [machines ? "machines" : undefined, steerFlag ? "acp_mid_turn_steer" : undefined]
+            overrides: [machines ? "machines" : undefined, steerFlag ? "acp_mid_turn_steer" : "-acp_mid_turn_steer"]
               .filter(Boolean)
               .join(","),
           }),
@@ -5077,9 +5077,9 @@ rl.on("line", (line) => {
     }),
   )
 
-  it.live("gates mid-turn steering behind opt-in acp_mid_turn_steer flag and preserves non-ACP revert behavior", () =>
+  it.live("gates mid-turn steering behind acp_mid_turn_steer flag and preserves non-ACP revert behavior", () =>
     Effect.gen(function* () {
-      // 1. With acp_mid_turn_steer off (default), steered prompt waits for turn 1 to finish instead of mid-turn steer.
+      // 1. With acp_mid_turn_steer disabled, steered prompt waits for turn 1 to finish instead of mid-turn steer.
       const calls: string[] = []
       const turn1 = yield* Deferred.make<FakePromptCall>()
       const turn2 = yield* Deferred.make<FakePromptCall>()
