@@ -306,7 +306,7 @@ export const Plugin = {
           if (last?.error !== undefined) return yield* failed(assistantCallError(childID, last.error))
           if (Result.isFailure(resumed)) return yield* Effect.fail(resumed.failure)
           if (background !== undefined) return yield* Effect.fail(background)
-          if (output === undefined) return SubagentCompletion.text(last)
+          if (output === undefined) return yield* SubagentCompletion.text(childID, last, sessions.messages)
           const recorded = yield* recordedOutput(childID, output)
           if (recorded !== undefined) return recorded.value
           // One reminder per attempt: a model that answered in text usually calls the tool when told. A resumed wait
@@ -388,7 +388,7 @@ export const Plugin = {
             })
 
           // Runs one turn until idle, admitting the prompt with resume: false so execution runs through sessions.resume.
-          const drainTurn = (text: string): Effect.Effect<SessionMessage.Info | undefined, CodeModeAgents.CallError> =>
+          const drainTurn = (text: string): Effect.Effect<SessionMessage.Assistant | undefined, CodeModeAgents.CallError> =>
             Effect.gen(function* () {
               const before = yield* lastAssistant(child.id)
               yield* sessions.prompt({ sessionID: child.id, text, resume: false })
@@ -421,7 +421,9 @@ export const Plugin = {
               return yield* Effect.gen(function* () {
                 if (output === undefined) {
                   const last = yield* drainTurn(promptText)
-                  return last === undefined || last.id === askAfterID ? "" : SubagentCompletion.text(last)
+                  return last === undefined || last.id === askAfterID
+                    ? ""
+                    : yield* SubagentCompletion.text(child.id, last, sessions.messages)
                 }
                 if (isClosing()) return yield* fail(`Worker ${child.id} is closed.`)
                 yield* setMarker(output)

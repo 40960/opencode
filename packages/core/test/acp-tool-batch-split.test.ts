@@ -8,6 +8,7 @@ import { AI } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { CodeModeAgents } from "@opencode/core/codemode/agents"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
@@ -25,7 +26,7 @@ import { Provider } from "@opencode/core/provider"
 import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
-import type { SessionMessage } from "@opencode/core/session/message"
+import { SessionMessage } from "@opencode/core/session/message"
 import { AcpBackend, type Peer } from "@opencode/core/session/acp/backend"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
 import { SessionExecution } from "@opencode/core/session/execution"
@@ -34,6 +35,7 @@ import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { Shell } from "@opencode/core/shell"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Tool } from "@opencode/core/tool"
+import { CallID } from "@opencode/schema/tool"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { recordingEnvironmentLayer } from "./fixture/environment"
@@ -87,6 +89,7 @@ const makeWorld = (options?: WorldOptions) =>
     if (options?.git) yield* Effect.promise(() => initRepo(project))
     const spawns: ChildProcess.Command[] = []
     const wrapCapture = options?.wrapCapture
+    const codeModeAgents = yield* Deferred.make<CodeModeAgents.Interface>()
     const server = (scope: Scope.Scope, backend: AcpBackend.Descriptor) =>
       Layer.buildWithScope(
         AppNodeBuilder.build(
@@ -108,7 +111,14 @@ const makeWorld = (options?: WorldOptions) =>
             LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
             PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
             Environment.node.replace(recordingEnvironmentLayer(spawns)),
-            Permission.node.replace(permissionLayer()),
+            Permission.node.replace(permissionLayer({ assert: () => Effect.void })),
+            CodeModeAgents.node.replace(
+              CodeModeAgents.node.mapLayer((base) =>
+                base.pipe(
+                  Layer.tap((context) => Deferred.succeed(codeModeAgents, Context.get(context, CodeModeAgents.Service))),
+                ),
+              ),
+            ),
             ...(wrapCapture
               ? [
                   Snapshot.node.replace(
@@ -132,7 +142,7 @@ const makeWorld = (options?: WorldOptions) =>
         ),
         scope,
       )
-    return { project, server }
+    return { project, server, codeModeAgents: Deferred.await(codeModeAgents) }
   })
 
 type PromptContext = {
@@ -163,7 +173,7 @@ const runScenario = (
   },
 ) =>
   Effect.gen(function* () {
-    const { project, server } = yield* makeWorld(options)
+    const { project, server, codeModeAgents } = yield* makeWorld(options)
     let connects = 0
     let callIndex = 0
     let steerIndex = 0
@@ -229,6 +239,7 @@ const runScenario = (
       services,
       sessions,
       session,
+      codeModeAgents,
       getConnects: () => connects,
     }
   })
@@ -367,17 +378,34 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
     }),
   )
 
-  it.live("splits tool1 -> text -> tool2 -> final text into 3 assistant messages", () =>
+  it.live("assigns each tool's files to its own assistant when the boundary is captured before tool 2 starts", () =>
     Effect.gen(function* () {
-      const { sessions, session } = yield* runScenario(async ({ emit }) => {
-        emit(toolStart("t1", "Step 1"))
-        emit(toolEnd("t1", "completed", "ok1"))
-        emit(textChunk("Intermediate update."))
-        emit(toolStart("t2", "Step 2"))
-        emit(toolEnd("t2", "completed", "ok2"))
-        emit(textChunk("All complete."))
-        return { stopReason: "end_turn" }
+      const splitReady = yield* Deferred.make<void>()
+      let projectDir = ""
+      const { project, built, sessions, session } = yield* runScenario(
+        async ({ emit }) => {
+          emit(toolStart("t1", "Step 1"))
+          await fs.writeFile(path.join(projectDir, "file-a.txt"), "first\n")
+          emit(toolEnd("t1", "completed", "ok1"))
+          emit(textChunk("Intermediate update."))
+          await Effect.runPromise(Deferred.await(splitReady))
+          emit(toolStart("t2", "Step 2"))
+          await fs.writeFile(path.join(projectDir, "file-b.txt"), "second\n")
+          emit(toolEnd("t2", "completed", "ok2"))
+          emit(textChunk("All complete."))
+          return { stopReason: "end_turn" }
+        },
+        { git: true },
+      )
+      projectDir = project
+      const bus = Context.get(built, Bus.Service)
+      let started = 0
+      const unlisten = yield* bus.listen((event) => {
+        if (event.type === SessionEvent.Step.Started.type && ++started === 2)
+          return Deferred.succeed(splitReady, undefined).pipe(Effect.asVoid)
+        return Effect.void
       })
+      yield* Effect.addFinalizer(() => unlisten)
 
       yield* sessions.prompt({ sessionID: session.id, text: "two steps" })
       yield* sessions.wait(session.id)
@@ -386,10 +414,12 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       expect(assistants).toHaveLength(3)
       expect(assistants[0]!.finish).toBe("tool-calls")
       expect(toolParts(assistants[0]!)).toHaveLength(1)
+      expect(assistants[0]!.snapshot?.files).toEqual([RelativePath.make("file-a.txt")])
 
       expect(assistants[1]!.finish).toBe("tool-calls")
       expect(textParts(assistants[1]!)).toEqual(["Intermediate update."])
       expect(toolParts(assistants[1]!)).toHaveLength(1)
+      expect(assistants[1]!.snapshot?.files).toEqual([RelativePath.make("file-b.txt")])
 
       expect(assistants[2]!.finish).toBe("stop")
       expect(toolParts(assistants[2]!)).toHaveLength(0)
@@ -872,7 +902,7 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
     }),
   )
 
-  it.live("does not fragment prose on plan updates and does not retry after a plan card hits a quota banner", () =>
+  it.live("keeps plan prose together and only retries a quota failure before visible output", () =>
     Effect.gen(function* () {
       let promptCalls = 0
       const { services, sessions, session } = yield* runScenario(
@@ -887,11 +917,12 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
             emit(textChunk("Outro text."))
             return { stopReason: "end_turn" }
           }
-          emit({
-            sessionUpdate: "plan",
-            entries: [{ content: "Step 2", status: "in_progress", priority: "medium" }],
-          } as SessionUpdate)
-          emit(textChunk("⚠ quota reached"))
+          if (callIndex === 2)
+            emit({
+              sessionUpdate: "plan",
+              entries: [{ content: "Step 2", status: "in_progress", priority: "medium" }],
+            } as SessionUpdate)
+          emit(textChunk(callIndex <= 3 ? "⚠ quota reached" : "Retry succeeded."))
           return { stopReason: "end_turn" }
         },
         {
@@ -921,13 +952,17 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       yield* sessions.wait(session.id).pipe(Effect.ignore)
       const afterTurn2 = assistantsOf(yield* sessions.context(session.id))
       expect(afterTurn2).toHaveLength(2)
-      // Once a plan card has been emitted, notice buffering is flushed and wrote() is true,
-      // so a trailing quota banner neither splits into a fresh notice buffer nor triggers a retry.
-      expect(afterTurn2[1]!.finish).toBe("stop")
+      expect(afterTurn2[1]!.error).toMatchObject({ type: "provider.quota", message: "⚠ quota reached" })
       expect(toolParts(afterTurn2[1]!)).toHaveLength(1)
-      expect(textParts(afterTurn2[1]!)).toEqual(["⚠ quota reached"])
+      expect(textParts(afterTurn2[1]!)).toEqual([])
       expect(promptCalls).toBe(2)
       expect(retries).toEqual([])
+
+      yield* sessions.prompt({ sessionID: session.id, text: "quota before output" })
+      yield* sessions.wait(session.id)
+      expect(promptCalls).toBe(4)
+      expect(retries).toEqual(["provider.quota:1"])
+      expect(textParts(assistantsOf(yield* sessions.context(session.id)).at(-1)!)).toEqual(["Retry succeeded."])
     }),
   )
 
@@ -992,18 +1027,226 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
         const assistants = assistantsOf(yield* sessions.context(session.id))
         expect(assistants).toHaveLength(2)
         expect(assistants[0]?.finish).toBe("stop")
-      expect(assistants[0]?.snapshot?.files).toEqual([RelativePath.make("b.txt")])
+        expect(assistants[0]?.snapshot?.files).toEqual([RelativePath.make("b.txt")])
         expect(textParts(assistants[0]!)).toEqual(["After tool 1."])
-      expect(assistants[1]?.snapshot?.files).toEqual([RelativePath.make("c.txt")])
+        expect(assistants[1]?.snapshot?.files).toEqual([RelativePath.make("c.txt")])
         expect(textParts(assistants[1]!)).toEqual(["Steer reply."])
 
         yield* sessions.revert.stage({ sessionID: session.id, messageID: u2!.id, files: true })
         yield* sessions.revert.commit(session.id)
         expect(yield* Effect.promise(() => fs.readFile(path.join(project, "b.txt"), "utf8"))).toBe("from-p1\n")
-      yield* Effect.promise(async () => {
-        await expect(fs.stat(path.join(project, "c.txt"))).rejects.toMatchObject({ code: "ENOENT" })
-      })
+        yield* Effect.promise(async () => {
+          await expect(fs.stat(path.join(project, "c.txt"))).rejects.toMatchObject({ code: "ENOENT" })
+        })
       }),
+  )
+
+  it.live("retains P1's tail and files when reverting a promoted steer that never reached the wire", () =>
+    Effect.gen(function* () {
+      const splitCaptureEntered = yield* Deferred.make<void>()
+      const releaseSplitCapture = yield* Deferred.make<void>()
+      const steerCaptureEntered = yield* Deferred.make<void>()
+      const releaseSteerCapture = yield* Deferred.make<void>()
+      const steerCaptureFinished = yield* Deferred.make<void>()
+      const finishP1 = yield* Deferred.make<void>()
+      const returningP1 = yield* Deferred.make<void>()
+      let wireSteers = 0
+      let captureCount = 0
+      let projectDir = ""
+      const { project, sessions, session } = yield* runScenario(
+        async ({ emit, callIndex }) => {
+          if (callIndex > 1) {
+            emit(textChunk("Carried U2 reply."))
+            return { stopReason: "end_turn" }
+          }
+          emit(toolStart("t1", "P1 tool"))
+          emit(toolEnd("t1", "completed"))
+          emit(textChunk("P1 tail.", "m1"))
+          await Effect.runPromise(Deferred.await(finishP1))
+          await fs.writeFile(path.join(projectDir, "late-p1.txt"), "late P1 edit\n")
+          emit(textChunk(" Still P1.", "m1"))
+          Effect.runSync(Deferred.succeed(returningP1, undefined))
+          return { stopReason: "end_turn" }
+        },
+        {
+          git: true,
+          flagOverrides: "acp_mid_turn_steer,acp_tool_batch_split",
+          wrapCapture: (baseCapture) => () =>
+            Effect.gen(function* () {
+              switch (++captureCount) {
+                case 2:
+                  yield* Deferred.succeed(splitCaptureEntered, undefined)
+                  yield* Deferred.await(releaseSplitCapture)
+                  break
+                case 3:
+                  yield* Deferred.succeed(steerCaptureEntered, undefined)
+                  yield* Deferred.await(releaseSteerCapture)
+                  return yield* baseCapture().pipe(Effect.ensuring(Deferred.succeed(steerCaptureFinished, undefined)))
+              }
+              return yield* baseCapture()
+            }),
+          steer: async () => {
+            wireSteers++
+            return { stopReason: "end_turn" }
+          },
+        },
+      )
+      projectDir = project
+
+      yield* sessions.prompt({ sessionID: session.id, text: "P1 prompt" })
+      yield* Deferred.await(splitCaptureEntered)
+      yield* sessions.prompt({ sessionID: session.id, text: "U2 to carry", delivery: "steer" })
+      yield* Deferred.await(steerCaptureEntered)
+      const u2 = (yield* sessions.context(session.id)).find((item) => item.type === "user" && item.text === "U2 to carry")
+      expect(u2).toBeDefined()
+      yield* Deferred.succeed(finishP1, undefined)
+      yield* Deferred.await(returningP1)
+      yield* Deferred.succeed(releaseSteerCapture, undefined)
+      yield* Deferred.await(steerCaptureFinished)
+      // Let the resolved prompt and capture continuations transfer U2 to the unsent handoff.
+      yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+      yield* Deferred.succeed(releaseSplitCapture, undefined)
+      yield* sessions.wait(session.id)
+
+      expect(wireSteers).toBe(0)
+      const assistants = assistantsOf(yield* sessions.context(session.id))
+      yield* sessions.revert.stage({ sessionID: session.id, messageID: u2!.id, files: true })
+      yield* sessions.revert.commit(session.id)
+      expect(yield* Effect.promise(() => fs.readFile(path.join(project, "late-p1.txt"), "utf8"))).toBe("late P1 edit\n")
+      expect(assistantsOf(yield* sessions.context(session.id)).map(textParts)).toEqual([["P1 tail. Still P1."]])
+      expect(assistants.map(textParts)).toEqual([["P1 tail. Still P1."], ["Carried U2 reply."]])
+      expect(assistants[0]?.snapshot?.files).toEqual([RelativePath.make("late-p1.txt")])
+    }),
+  )
+
+  it.live("keeps the next tool and its files together when its frames arrive inside boundary capture", () =>
+    Effect.gen(function* () {
+      const splitCaptureEntered = yield* Deferred.make<void>()
+      const tool2Finished = yield* Deferred.make<void>()
+      let captureCount = 0
+      let projectDir = ""
+      const { project, sessions, session } = yield* runScenario(
+        async ({ emit }) => {
+          emit(toolStart("t1", "Edit A"))
+          await fs.writeFile(path.join(projectDir, "file-a.txt"), "first\n")
+          emit(toolEnd("t1", "completed"))
+          emit(textChunk("Before tool 2."))
+          await Effect.runPromise(Deferred.await(splitCaptureEntered))
+          emit(toolStart("t2", "Edit B"))
+          await fs.writeFile(path.join(projectDir, "file-b.txt"), "second\n")
+          emit(toolEnd("t2", "completed"))
+          emit(textChunk("After tool 2."))
+          Effect.runSync(Deferred.succeed(tool2Finished, undefined))
+          return { stopReason: "end_turn" }
+        },
+        {
+          git: true,
+          wrapCapture: (baseCapture) => () =>
+            Effect.gen(function* () {
+              if (++captureCount === 2) {
+                yield* Deferred.succeed(splitCaptureEntered, undefined)
+                yield* Deferred.await(tool2Finished)
+              }
+              return yield* baseCapture()
+            }),
+        },
+      )
+      projectDir = project
+      yield* sessions.prompt({ sessionID: session.id, text: "edit both files" })
+      yield* sessions.wait(session.id)
+
+      const assistants = assistantsOf(yield* sessions.context(session.id))
+      expect(assistants).toHaveLength(2)
+      expect(toolParts(assistants[0]!)).toHaveLength(2)
+      expect(textParts(assistants[0]!)).toEqual(["Before tool 2."])
+      expect(assistants[0]?.snapshot?.files).toEqual([RelativePath.make("file-a.txt"), RelativePath.make("file-b.txt")])
+      expect(toolParts(assistants[1]!)).toHaveLength(0)
+      expect(assistants[1]?.snapshot?.files).toEqual([])
+      expect(textParts(assistants[1]!)).toEqual(["After tool 2."])
+    }),
+  )
+
+  it.live("reports the split ACP response once to the parent without including an older child turn", () =>
+    Effect.gen(function* () {
+      const { sessions, session } = yield* runScenario(async ({ blocks, emit }) => {
+        const input = blocks.at(-1)
+        if (input?.type === "text" && (input.text === "Previous audit" || input.text === "Current audit")) {
+          emit(textChunk(input.text === "Current audit" ? "IMPORTANT: findings and evidence" : "Old findings"))
+          emit(toolStart("audit", "Check evidence"))
+          emit(toolEnd("audit", "completed"))
+          emit(textChunk("Done."))
+        } else {
+          emit(textChunk("Parent acknowledged."))
+        }
+        return { stopReason: "end_turn" }
+      })
+      const child = yield* sessions.create({
+        parentID: session.id,
+        title: "Audit child",
+        agent: Agent.ID.make("general"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      for (const text of ["Previous audit", "Current audit"]) {
+        yield* sessions.prompt({ sessionID: child.id, text })
+        yield* sessions.wait(child.id)
+        yield* sessions.wait(session.id)
+      }
+      const childMessages = assistantsOf(yield* sessions.context(child.id))
+      expect(childMessages.map((message) => message.finish)).toEqual(["tool-calls", "stop", "tool-calls", "stop"])
+      const reports = (yield* sessions.context(session.id)).flatMap((message) =>
+        message.type === "synthetic" && message.metadata?.childID === child.id ? [message.text] : [],
+      )
+      expect(reports).toHaveLength(2)
+      expect(reports[1]).toBe(
+        `<background-result kind="subagent" sessionID="${child.id}" state="completed" description="Audit child">\nIMPORTANT: findings and evidence\n\nDone.\n</background-result>`,
+      )
+    }),
+  )
+
+  it.live("returns all ACP tool-batch segments to Code Mode for plain-text agent and worker calls", () =>
+    Effect.gen(function* () {
+      const { services, session, codeModeAgents } = yield* runScenario(
+        async ({ emit }) => {
+          emit(textChunk("IMPORTANT: findings and evidence"))
+          emit(toolStart("audit", "Check evidence"))
+          emit(toolEnd("audit", "completed"))
+          emit(textChunk("Done."))
+          return { stopReason: "end_turn" }
+        },
+        { flagOverrides: "codemode_agents,acp_tool_batch_split" },
+      )
+      const result = yield* Tool.Service.use((registry) =>
+        Effect.gen(function* () {
+          const snapshot = yield* registry.snapshot(undefined, {
+            mode: { agents: true, full: false },
+            agents: yield* codeModeAgents,
+          })
+          return yield* snapshot.execute({
+            sessionID: session.id,
+            agent: Agent.ID.make("build"),
+            messageID: SessionMessage.ID.create(),
+            call: {
+              type: "tool-call",
+              id: CallID.make("call_acp_audit"),
+              name: "execute",
+              input: {
+                code: `
+                  const one = await agent("Audit", { agent: "general" })
+                  const worker = await agent.start({ agent: "general" })
+                  const first = await worker.ask("Audit")
+                  const second = await worker.ask("Audit again")
+                  await worker.close()
+                  return [one, first, second]
+                `,
+              },
+            },
+          })
+        }),
+      ).pipe(Effect.provide(services))
+      const text = result.content.map((part) => (part.type === "text" ? part.text : "")).join("")
+      const answer = "IMPORTANT: findings and evidence\n\nDone."
+      expect(text).toBe(JSON.stringify([answer, answer, answer]))
+    }),
   )
 
   it.live("aborts tool-batch split when boundary snapshot capture returns undefined after a valid startSnapshot", () =>

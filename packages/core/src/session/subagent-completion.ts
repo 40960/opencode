@@ -3,9 +3,11 @@ export * as SubagentCompletion from "./subagent-completion.js"
 import { Effect } from "effect"
 import { BackgroundResult } from "./background-result.js"
 import type { Job } from "../job.js"
+import { backendOf } from "./acp/mapping.js"
 import type { SessionBackground } from "./background.js"
 import type { SessionMessage } from "./message.js"
 import type { SessionSchema } from "./schema.js"
+import type { SessionStore } from "./store.js"
 
 export const NO_TEXT = "Subagent completed without a text response."
 
@@ -23,16 +25,41 @@ export interface SyntheticSession<E = never> {
   }) => Effect.Effect<unknown, E>
 }
 
-export function text(message: SessionMessage.Info | undefined) {
-  if (message?.type !== "assistant") return NO_TEXT
+export const text = Effect.fnUntraced(function* <E>(
+  sessionID: SessionSchema.ID,
+  last: SessionMessage.Assistant | undefined,
+  read: (input: SessionStore.MessagesInput) => Effect.Effect<readonly SessionMessage.Info[], E>,
+) {
+  if (!last) return NO_TEXT
+  const segments = [last]
+  const backend = backendOf(last)
+  if (backend !== undefined) {
+    // An intermediate ACP tool-calls step and its successor are committed together. Only
+    // follow these adjacent segments; a user message, synthetic notice or final step ends the chain.
+    while (true) {
+      const [previous] = yield* read({
+        sessionID,
+        limit: 1,
+        order: "asc",
+        cursor: { id: segments[segments.length - 1]!.id, direction: "previous" },
+      })
+      if (
+        previous?.type !== "assistant" ||
+        previous.finish !== "tool-calls" ||
+        previous.native?.usageReported !== false ||
+        backendOf(previous) !== backend
+      )
+        break
+      segments.push(previous)
+    }
+  }
   return (
-    message.content
-      .filter((part) => part.type === "text")
-      .map((part) => part.text)
-      .filter((text) => text.length > 0)
+    segments
+      .reverse()
+      .flatMap((message) => message.content.flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])))
       .join("\n\n") || NO_TEXT
   )
-}
+})
 
 /** `value` on one line, with runs of whitespace collapsed. */
 export const clean = (value: string) => value.replace(/\s+/g, " ").trim()

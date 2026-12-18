@@ -1012,6 +1012,7 @@ export const make = Effect.gen(function* () {
                 const pendingPermissions = new Set<Promise<void>>()
                 const permissionFenceWaiters = new Set<() => void>()
                 const toolOwner = new Map<string, Segment>()
+                let toolFrameVersion = 0
                 const messageIdOwner = new Map<string, { segment: Segment; readonly rpcSeq: number }>()
                 type RpcRecord = {
                   readonly seq: number
@@ -1449,11 +1450,15 @@ export const make = Effect.gen(function* () {
                   steeredIDsSinceLastRolloverOuter.length = 0
                 }
 
-                const splitToolBatch = async (arrivedUnwrittenIDs: readonly SessionMessage.ID[] = []) => {
+                const splitToolBatch = async (
+                  arrivedUnwrittenIDs: readonly SessionMessage.ID[],
+                  arrivedToolFrameVersion: number,
+                ) => {
                   const prev = currentSegment
                   const hasPendingSteer = () =>
                     steeredSinceSegmentStart ||
                     segmentOverlappedSteer ||
+                    unsentSteer !== undefined ||
                     arrivedUnwrittenIDs.length > 0 ||
                     unwrittenSteerIDs.length > 0 ||
                     unclaimedSteerRpcs.length > 0
@@ -1461,11 +1466,13 @@ export const make = Effect.gen(function* () {
                   await drainWrites()
                   if (signal.aborted || hasPendingSteer()) return
                   const boundarySnapshot = await runEffect(snapshots.capture())
-                  // Keep the old output open if a steer arrived or the capture lost its file boundary.
+                  // The peer may start another tool before its queued frame is applied. If a frame
+                  // crossed this capture, keep its tool and file changes together in the old segment.
                   if (
                     signal.aborted ||
                     hasPendingSteer() ||
-                    (prev.startSnapshot !== undefined && boundarySnapshot === undefined)
+                    (prev.startSnapshot !== undefined && boundarySnapshot === undefined) ||
+                    (boundarySnapshot !== undefined && toolFrameVersion !== arrivedToolFrameVersion)
                   )
                     return
                   const prevFiles = await runEffect(snapshotDiff(prev.startSnapshot, boundarySnapshot))
@@ -1650,6 +1657,7 @@ export const make = Effect.gen(function* () {
                   update: SessionUpdate,
                   arrivedUnwrittenIDs: readonly SessionMessage.ID[],
                   arrivedWrittenSeqs: ReadonlySet<number>,
+                  arrivedToolFrameVersion: number,
                 ) => {
                   if (signal.aborted) return
                   const kind = update.sessionUpdate
@@ -1666,7 +1674,7 @@ export const make = Effect.gen(function* () {
                   if (shouldRolloverForUpdate(update))
                     await rollover(undefined, undefined, undefined, arrivedUnwrittenIDs, arrivedWrittenSeqs)
                   else if (shouldSplitAfterTools(update))
-                    await splitToolBatch(arrivedUnwrittenIDs)
+                    await splitToolBatch(arrivedUnwrittenIDs, arrivedToolFrameVersion)
                   if (signal.aborted) return
                   let target = currentSegment
                   if (kind === "tool_call" || kind === "tool_call_update") {
@@ -1721,12 +1729,15 @@ export const make = Effect.gen(function* () {
 
                 selectedOwner.client.sessionUpdate = ({ sessionId, update }) => {
                   if (sessionId !== peer.sessionId) return
+                  if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")
+                    toolFrameVersion++
                   // Decide ordering and RPC ownership from frame arrival, not deferred eventChain/projection speed.
                   const arrivedUnwrittenIDs = [...unwrittenSteerIDs]
                   const arrivedWrittenSeqs = snapshotWrittenUnclaimed()
-                  void runSerialized(() => applyUpdate(update, arrivedUnwrittenIDs, arrivedWrittenSeqs)).catch((cause) =>
-                    writes.enqueue(() => Promise.reject(cause)),
-                  )
+                  const arrivedToolFrameVersion = toolFrameVersion
+                  void runSerialized(() =>
+                    applyUpdate(update, arrivedUnwrittenIDs, arrivedWrittenSeqs, arrivedToolFrameVersion),
+                  ).catch((cause) => writes.enqueue(() => Promise.reject(cause)))
                 }
 
                 let scheduleSteer = () => {}

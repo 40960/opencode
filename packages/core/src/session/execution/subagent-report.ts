@@ -22,7 +22,7 @@ export type Period = {
 }
 
 export type Deps = {
-  readonly store: Pick<SessionStore.Interface, "get" | "lastAssistantAfter" | "release">
+  readonly store: Pick<SessionStore.Interface, "get" | "lastAssistantAfter" | "messages" | "release">
   readonly jobs: Job.Interface
   readonly inbox: Inbox
   readonly wake: (sessionID: SessionSchema.ID) => Effect.Effect<void>
@@ -64,11 +64,14 @@ export const make = (deps: Deps) => {
     if (outcome.type === "failed") return { status: "error", body: outcome.error.message }
     if (outcome.type === "interrupted") return { status: "cancelled", body: "Subagent cancelled" }
     // A corrupt message row must not abort the release or skip the outbox row.
-    const assistant = yield* deps.store.lastAssistantAfter({ sessionID, afterSeq: startedSeq }).pipe(Effect.result)
-    if (Result.isFailure(assistant)) return { status: "error", body: assistant.failure.message }
-    if (assistant.success !== undefined) {
-      return { status: "completed", body: SubagentCompletion.text(assistant.success) }
-    }
+    const result = yield* deps.store.lastAssistantAfter({ sessionID, afterSeq: startedSeq }).pipe(
+      Effect.flatMap((assistant) =>
+        assistant ? SubagentCompletion.text(sessionID, assistant, deps.store.messages) : Effect.undefined,
+      ),
+      Effect.result,
+    )
+    if (Result.isFailure(result)) return { status: "error", body: result.failure.message }
+    if (result.success !== undefined) return { status: "completed", body: result.success }
     // An empty wake or control-only period has no result to report unless a Job promised one.
     if (mode === "background") return { status: "completed", body: SubagentCompletion.NO_TEXT }
     return undefined

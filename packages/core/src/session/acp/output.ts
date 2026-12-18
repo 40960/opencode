@@ -290,7 +290,8 @@ export function output(
         return
       }
       if (update.sessionUpdate === "plan") {
-        flushNotice()
+        // A plan is visible output, but a later quota banner can still be the peer's only text.
+        if (notice) flushNotice()
         const todos = parseTodos(update.entries)
         if (!todos) return
         wrote = true
