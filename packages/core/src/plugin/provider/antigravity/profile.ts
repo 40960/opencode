@@ -4,6 +4,7 @@ import { Global } from "@opencode/util/global"
 import { Effect } from "effect"
 import { execFile, spawn } from "node:child_process"
 import crypto from "node:crypto"
+import { realpathSync } from "node:fs"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -34,16 +35,45 @@ export function resolveHome(raw: unknown): string | undefined {
   return path.resolve(trimmed)
 }
 
+function defaultHome(base: NodeJS.ProcessEnv = process.env): string {
+  const raw =
+    process.platform === "win32"
+      ? (getEnvValue(base, "USERPROFILE") ?? getEnvValue(base, "HOME"))
+      : getEnvValue(base, "HOME")
+  const trimmed = raw?.trim()
+  return trimmed ? path.resolve(trimmed) : path.resolve(os.homedir())
+}
+
+function canonicalDir(dir: string): string {
+  const resolved = path.resolve(dir)
+  try {
+    return realpathSync.native(resolved)
+  } catch {
+    return resolved
+  }
+}
+
+export function isDefaultHome(home: string | undefined, base: NodeJS.ProcessEnv = process.env): boolean {
+  if (!home || home.trim() === "~") return true
+  const resolved = resolveHome(home)
+  if (!resolved) return true
+  const target = canonicalDir(resolved)
+  const current = canonicalDir(defaultHome(base))
+  if (process.platform === "win32") return target.toLowerCase() === current.toLowerCase()
+  return target === current
+}
+
 export function profileEnv(
   home: string | undefined,
   base: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv | undefined {
-  if (!home) return undefined
+  const resolved = resolveHome(home)
+  if (!resolved || isDefaultHome(resolved, base)) return undefined
   return {
     ...base,
-    HOME: home,
+    HOME: resolved,
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true",
-    ...(process.platform === "win32" ? { USERPROFILE: home } : {}),
+    ...(process.platform === "win32" ? { USERPROFILE: resolved } : {}),
   }
 }
 
@@ -69,17 +99,29 @@ function resolveEnvHome(env: NodeJS.ProcessEnv | undefined): string | undefined 
   return trimmed && path.isAbsolute(trimmed) ? trimmed : undefined
 }
 
-async function isRealDirectory(dir: string): Promise<boolean> {
+async function inspectDirectory(dir: string): Promise<"dir" | "missing"> {
   return fs.lstat(dir).then(
-    (stat) => stat.isDirectory(),
-    () => false,
+    (stat) => {
+      if (!stat.isDirectory()) throw new Error("Antigravity profile directory is not a regular directory")
+      return "dir" as const
+    },
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return "missing" as const
+      throw new Error("Cannot inspect Antigravity profile directory", { cause: error })
+    },
   )
 }
 
-async function isRealFile(file: string): Promise<boolean> {
+async function inspectFile(file: string): Promise<"file" | "missing"> {
   return fs.lstat(file).then(
-    (stat) => stat.isFile(),
-    () => false,
+    (stat) => {
+      if (!stat.isFile()) throw new Error("Antigravity profile storage file is not a regular file")
+      return "file" as const
+    },
+    (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return "missing" as const
+      throw new Error("Cannot inspect Antigravity profile storage file", { cause: error })
+    },
   )
 }
 
@@ -87,18 +129,27 @@ async function isRealFile(file: string): Promise<boolean> {
  * Idempotently migrates legacy isolated profiles created before forced file storage was enabled.
  * Only writes an empty forced unified marker when `.gemini` and `.gemini/antigravity-cli` are real
  * directories and both the legacy unified session marker and unified token file exist as regular files.
+ * Fails closed on permission/read-only errors, invalid/symlinked markers, or unreadable directories.
  */
 export async function ensureForcedFileStorageMarker(home: string | undefined): Promise<void> {
-  if (!home) return
+  if (!home || isDefaultHome(home)) return
   const gemini = path.join(home, ".gemini")
+  if ((await inspectDirectory(gemini)) === "missing") return
   const app = path.join(gemini, "antigravity-cli")
-  if (!(await isRealDirectory(gemini)) || !(await isRealDirectory(app))) return
-  if (!(await isRealFile(path.join(gemini, NORMAL_UNIFIED_MARKER)))) return
-  if (!(await isRealFile(path.join(app, UNIFIED_TOKEN_FILE)))) return
+  if ((await inspectDirectory(app)) === "missing") return
+  const forcedMarker = path.join(app, FORCED_UNIFIED_MARKER)
+  if ((await inspectFile(forcedMarker)) === "file") return
+  if ((await inspectFile(path.join(gemini, NORMAL_UNIFIED_MARKER))) === "missing") return
+  if ((await inspectFile(path.join(app, UNIFIED_TOKEN_FILE))) === "missing") return
   await fs
-    .writeFile(path.join(app, FORCED_UNIFIED_MARKER), "", { flag: "wx", mode: 0o600 })
-    .catch((error: NodeJS.ErrnoException) => {
-      if (error.code === "EEXIST") return
+    .writeFile(forcedMarker, "", { flag: "wx", mode: 0o600 })
+    .catch(async (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") {
+        throw new Error("Cannot create Antigravity forced file storage marker", { cause: error })
+      }
+      if ((await inspectFile(forcedMarker)) !== "file") {
+        throw new Error("Antigravity forced file storage marker is not a regular file")
+      }
     })
 }
 
@@ -141,11 +192,12 @@ function shellQuote(value: string) {
   return `'${value.replaceAll("'", "'\\''")}'`
 }
 
-export function loginCommand(home: string | undefined) {
-  if (!home) return "agy login"
+export function loginCommand(home: string | undefined, base: NodeJS.ProcessEnv = process.env) {
+  const resolved = resolveHome(home)
+  if (!resolved || isDefaultHome(resolved, base)) return "agy login"
   if (process.platform === "win32")
-    return `set "USERPROFILE=${home}" && set "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true" && agy login`
-  return `HOME=${shellQuote(home)} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login`
+    return `set "USERPROFILE=${resolved}" && set "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true" && agy login`
+  return `HOME=${shellQuote(resolved)} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login`
 }
 
 export function extractLoginUrl(output: string): string | undefined {
@@ -168,7 +220,11 @@ export async function checkAuthStatus(
   env: NodeJS.ProcessEnv | undefined,
   signal: AbortSignal,
 ): Promise<{ readonly signedIn: boolean; readonly message?: string; readonly output?: string }> {
-  await ensureForcedFileStorageMarkerForEnv(env)
+  const migrationError = await ensureForcedFileStorageMarkerForEnv(env).then(
+    () => undefined,
+    (error) => (error instanceof Error ? error.message : String(error)),
+  )
+  if (migrationError) return { signedIn: false, message: migrationError }
   return new Promise((resolve) => {
     const child = execFile(
       command[0],

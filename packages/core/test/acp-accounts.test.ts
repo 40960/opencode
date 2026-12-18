@@ -15,12 +15,15 @@ import { Integration } from "../src/integration.js"
 import { KV } from "../src/kv.js"
 import { Location } from "../src/location.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
+import { connectAntigravity, listAntigravitySessions } from "../src/plugin/provider/antigravity/connection.js"
 import {
   antigravityCredentialLabel,
   authorizeAntigravityLogin,
+  checkAuthStatus,
   ensureForcedFileStorageMarker,
   ensureForcedFileStorageMarkerForEnv,
   extractLoginUrl,
+  isDefaultHome,
   LOGIN_METHOD_ID,
   loginCommand,
   METHOD_ID,
@@ -44,6 +47,7 @@ import { FileAccess } from "../src/file-access.js"
 import { Permission } from "../src/permission.js"
 import { ShellSelect } from "../src/shell/select.js"
 import { testEffect } from "./lib/effect.js"
+import { withEnv } from "./fixture/env.js"
 import { tmpdir, tmpdirScoped } from "./fixture/tmpdir.js"
 
 const model = Model.Ref.make({ providerID: Provider.ID.antigravity, id: Model.ID.make("gemini-4-neon") })
@@ -186,7 +190,7 @@ describe("Antigravity profile helpers", () => {
     await ensureForcedFileStorageMarker(noToken.path)
     expect(await Bun.file(path.join(noTokenApp, "antigravity-oauth-token-unified-session")).exists()).toBe(false)
 
-    // Symlinked directories are never followed.
+    // Symlinked directories fail closed and are never followed.
     await using linked = await tmpdir()
     await using target = await tmpdir()
     await fs.mkdir(path.join(linked.path, ".gemini"), { recursive: true })
@@ -197,8 +201,110 @@ describe("Antigravity profile helpers", () => {
       path.join(linked.path, ".gemini", "antigravity-cli"),
       process.platform === "win32" ? "junction" : "dir",
     )
-    await ensureForcedFileStorageMarker(linked.path)
+    await expect(ensureForcedFileStorageMarker(linked.path)).rejects.toThrow("not a regular directory")
     expect(await Bun.file(path.join(target.path, "antigravity-oauth-token-unified-session")).exists()).toBe(false)
+  })
+
+  test("dual-token migration failures fail closed before launching agy", async () => {
+    // Non-regular forced marker (directory) must fail closed on all launch paths without spawning agy.
+    await using invalid = await tmpdir()
+    const invalidGemini = path.join(invalid.path, ".gemini")
+    const invalidApp = path.join(invalidGemini, "antigravity-cli")
+    await fs.mkdir(path.join(invalidApp, "antigravity-oauth-token-unified-session"), { recursive: true })
+    await fs.writeFile(path.join(invalidGemini, "antigravity-unified-session"), "")
+    await fs.writeFile(path.join(invalidApp, "antigravity-oauth-token-unified"), "unified-token")
+    await fs.writeFile(path.join(invalidApp, "antigravity-oauth-token"), "plain-token")
+    const invalidEnv = profileEnv(invalid.path)
+    const neverRun = [path.join(invalid.path, "nonexistent-agy")] as const
+    const controller = new AbortController()
+
+    await expect(
+      connectAntigravity(
+        neverRun,
+        invalid.path,
+        {
+          requestPermission: async () => ({ outcome: { outcome: "cancelled" as const } }),
+          sessionUpdate: async () => {},
+        },
+        controller.signal,
+        undefined,
+        undefined,
+        invalidEnv,
+      ),
+    ).rejects.toThrow("not a regular file")
+    await expect(
+      listAntigravitySessions(neverRun, invalid.path, controller.signal, { env: invalidEnv }),
+    ).rejects.toThrow("not a regular file")
+    const status = await checkAuthStatus(neverRun, invalidEnv, controller.signal)
+    expect(status.signedIn).toBe(false)
+    expect(status.message).toContain("not a regular file")
+
+    // Read-only application directory with dual tokens must fail closed instead of falling back to plain token.
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      await using readonly = await tmpdir()
+      const roGemini = path.join(readonly.path, ".gemini")
+      const roApp = path.join(roGemini, "antigravity-cli")
+      await fs.mkdir(roApp, { recursive: true })
+      await fs.writeFile(path.join(roGemini, "antigravity-unified-session"), "")
+      await fs.writeFile(path.join(roApp, "antigravity-oauth-token-unified"), "unified-token")
+      await fs.writeFile(path.join(roApp, "antigravity-oauth-token"), "plain-token")
+      await fs.chmod(roApp, 0o500)
+      try {
+        const roEnv = profileEnv(readonly.path)
+        await expect(ensureForcedFileStorageMarkerForEnv(roEnv)).rejects.toThrow(
+          "Cannot create Antigravity forced file storage marker",
+        )
+        await expect(
+          listAntigravitySessions(neverRun, readonly.path, controller.signal, { env: roEnv }),
+        ).rejects.toThrow("Cannot create Antigravity forced file storage marker")
+        const roStatus = await checkAuthStatus(neverRun, roEnv, controller.signal)
+        expect(roStatus.signedIn).toBe(false)
+        expect(roStatus.message).toContain("Cannot create Antigravity forced file storage marker")
+      } finally {
+        await fs.chmod(roApp, 0o700)
+      }
+    }
+  })
+
+  test("explicit ~, default HOME path, and realpath aliases preserve account identity without forcing or mutating default HOME", async () => {
+    await using fakeHome = await tmpdir()
+    await using aliasParent = await tmpdir()
+    const gemini = path.join(fakeHome.path, ".gemini")
+    const app = path.join(gemini, "antigravity-cli")
+    await fs.mkdir(app, { recursive: true })
+    await fs.writeFile(path.join(gemini, "antigravity-unified-session"), "")
+    await fs.writeFile(path.join(app, "antigravity-oauth-token-unified"), "default-unified-token")
+    const alias = path.join(aliasParent.path, "home-alias")
+    await fs.symlink(fakeHome.path, alias, process.platform === "win32" ? "junction" : "dir")
+
+    await Effect.runPromise(
+      withEnv({ HOME: fakeHome.path, USERPROFILE: fakeHome.path }, () =>
+        Effect.promise(async () => {
+          for (const raw of ["~", fakeHome.path, alias]) {
+            expect(isDefaultHome(raw)).toBe(true)
+            expect(profileEnv(raw)).toBeUndefined()
+            expect(loginCommand(raw)).toBe("agy login")
+            expect(
+              resolveAntigravityAccount({
+                id: `cred_${raw === "~" ? "tilde" : "home"}`,
+                value: Credential.External.make({
+                  type: "external",
+                  methodID: METHOD_ID,
+                  metadata: { home: raw },
+                }),
+              }),
+            ).toEqual({ key: `cred_${raw === "~" ? "tilde" : "home"}` })
+          }
+
+          // Default HOME with legacy unified files is never mutated even if ensureForcedFileStorageMarker is called directly.
+          const forcedMarker = path.join(app, "antigravity-oauth-token-unified-session")
+          await ensureForcedFileStorageMarker("~")
+          await ensureForcedFileStorageMarker(fakeHome.path)
+          await ensureForcedFileStorageMarker(alias)
+          expect(await Bun.file(forcedMarker).exists()).toBe(false)
+        }),
+      ),
+    )
   })
 
   test("antigravityBackend exposes a migration-aware listSessions wrapper", () => {

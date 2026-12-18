@@ -578,6 +578,12 @@ OpenCode idempotently migrates legacy unified profiles by creating an empty
 only when `.gemini` and `.gemini/antigravity-cli` are real directories and both
 `.gemini/antigravity-unified-session` and
 `.gemini/antigravity-cli/antigravity-oauth-token-unified` exist as regular files.
+Explicit paths that resolve to the default `HOME` (`~`, its absolute path, or a
+realpath alias) keep the default login without forcing file storage or mutating
+the default `HOME`. Migration fails closed before launching `agy` on invalid or
+symlinked markers, permission errors, or read-only directories (and maps to
+`ProfileError` / HTTP 503 on the text generation path) so a dual-token profile
+cannot silently fall back to the plain token.
 Only the normal marker is reproduced in
 the temporary root. The forced marker stays in the shared directory. Explicit
 profiles use forced file storage when its selector agrees with the source.

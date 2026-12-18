@@ -8,7 +8,7 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 import { profileEnv } from "../src/plugin/provider/antigravity/profile.js"
-import { generateText, QuotaError } from "../src/session/acp/generate.js"
+import { generateText, ProfileError, QuotaError } from "../src/session/acp/generate.js"
 import { withTextProfile } from "../src/plugin/provider/antigravity/text.js"
 import { tmpdir, tmpdirScoped } from "./fixture/tmpdir.js"
 
@@ -342,3 +342,55 @@ test.skipIf(process.platform === "win32")(
     }
   },
 )
+
+test("dual-token migration failure in text profile throws ProfileError (503) and never launches agy", async () => {
+  await using account = await tmpdir()
+  const source = path.join(account.path, ".gemini")
+  const app = path.join(source, "antigravity-cli")
+  await fs.mkdir(path.join(app, "antigravity-oauth-token-unified-session"), { recursive: true })
+  await fs.writeFile(path.join(source, "antigravity-unified-session"), "")
+  await fs.writeFile(path.join(app, "antigravity-oauth-token-unified"), "unified")
+  await fs.writeFile(path.join(app, "antigravity-oauth-token"), "plain")
+
+  let launched = false
+  const env = profileEnv(account.path, { PATH: "/test" })
+  const error = await withTextProfile(
+    ["mock-agy", "acp"],
+    { key: "dual-invalid", env },
+    unexpectedCleanupFailure,
+    async () => {
+      launched = true
+      return "wrong-account"
+    },
+  ).catch((cause: unknown) => cause)
+  expect(launched).toBe(false)
+  expect(error).toBeInstanceOf(ProfileError)
+
+  // Also verify read-only directory failure with dual tokens maps to ProfileError without launching.
+  if (process.platform !== "win32" && process.getuid?.() !== 0) {
+    await using readonly = await tmpdir()
+    const roSource = path.join(readonly.path, ".gemini")
+    const roApp = path.join(roSource, "antigravity-cli")
+    await fs.mkdir(roApp, { recursive: true })
+    await fs.writeFile(path.join(roSource, "antigravity-unified-session"), "")
+    await fs.writeFile(path.join(roApp, "antigravity-oauth-token-unified"), "unified")
+    await fs.writeFile(path.join(roApp, "antigravity-oauth-token"), "plain")
+    await fs.chmod(roApp, 0o500)
+    try {
+      let roLaunched = false
+      const roError = await withTextProfile(
+        ["mock-agy", "acp"],
+        { key: "dual-readonly", env: profileEnv(readonly.path, { PATH: "/test" }) },
+        unexpectedCleanupFailure,
+        async () => {
+          roLaunched = true
+          return "wrong-account"
+        },
+      ).catch((cause: unknown) => cause)
+      expect(roLaunched).toBe(false)
+      expect(roError).toBeInstanceOf(ProfileError)
+    } finally {
+      await fs.chmod(roApp, 0o700)
+    }
+  }
+})
