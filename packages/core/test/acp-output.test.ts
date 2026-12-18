@@ -2289,4 +2289,119 @@ describe("ACP output translation", () => {
       },
     ])
   })
+
+  test("appends structured permission denial reasons on failed/completed tools and tracks wroteText separately from wrote", async () => {
+    const events: StreamEvent[] = []
+    const completed: Array<{ name: string; text: string }> = []
+    const failed: Array<{ name: string; text: string }> = []
+    const decisions = new Map<string, Parameters<typeof output>[2] extends (...args: never[]) => Promise<infer R> ? R : never>([
+      ["blocked-fail", { allowed: false, denial: { kind: "blocked", message: "Permission denied for shell: git push" } }],
+      ["blocked-ok", { allowed: false, denial: { kind: "blocked", message: "Permission denied for edit: secret.env" } }],
+      ["declined", { allowed: false, denial: { kind: "declined" } }],
+      ["corrected", { allowed: false, denial: { kind: "corrected", feedback: "Use read-only status instead" } }],
+      ["routing-false", false],
+    ])
+    const turn = output(
+      antigravityTools,
+      (event) => events.push(event),
+      async (_permission, tool) => decisions.get(tool.toolCallId) ?? false,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (_id, name, result) => completed.push({ name, text: result.text }),
+        fail: (_id, name, result) => failed.push({ name, text: result.text }),
+      },
+    )
+
+    // Reasoning and plan updates set wrote() but never wroteText().
+    turn.update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking..." } })
+    turn.update({
+      sessionUpdate: "plan",
+      entries: [{ content: "Try tool", status: "in_progress", priority: "medium" }],
+    })
+    expect(turn.wrote()).toBe(true)
+    expect(turn.wroteText()).toBe(false)
+
+    const options = [
+      { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+      { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+    ]
+    const requestAndSettle = async (
+      toolCallId: string,
+      rawInput: Record<string, unknown>,
+      status: "failed" | "completed",
+      peerText: string,
+      kind: "execute" | "edit" = "execute",
+      name = kind === "edit" ? "write_to_file" : "run_command",
+    ) => {
+      await turn.permission({
+        sessionId: "s",
+        toolCall: { toolCallId, name, kind, title: name, status: "pending", rawInput },
+        options,
+      })
+      turn.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId,
+        status,
+        content: [{ type: "content", content: { type: "text", text: peerText } }],
+      })
+    }
+
+    await requestAndSettle("blocked-fail", { CommandLine: "git push" }, "failed", "user denied permission")
+    await requestAndSettle("blocked-ok", { TargetFile: "secret.env" }, "completed", "skipped", "edit")
+    await requestAndSettle("declined", { CommandLine: "rm -rf tmp" }, "failed", "")
+    await requestAndSettle("corrected", { CommandLine: "git reset --hard" }, "failed", "denied")
+    await requestAndSettle("routing-false", { CommandLine: "ls" }, "failed", "use bridged shell")
+
+    expect(turn.wrote()).toBe(true)
+    expect(turn.wroteText()).toBe(false)
+    expect(turn.permissionDenials()).toEqual([
+      { kind: "blocked", message: "Permission denied for shell: git push" },
+      { kind: "blocked", message: "Permission denied for edit: secret.env" },
+      { kind: "declined" },
+      { kind: "corrected", feedback: "Use read-only status instead" },
+    ])
+    expect(failed.map((item) => item.text)).toEqual([
+      "user denied permission\n[Denied by OpenCode permission policy: Permission denied for shell: git push]",
+      "[Permission declined by user.]",
+      "denied\n[Permission rejected by user: Use read-only status instead]",
+      "use bridged shell",
+    ])
+    expect(completed.filter((item) => item.name === "write").map((item) => item.text)).toEqual([
+      "skipped\n[Denied by OpenCode permission policy: Permission denied for edit: secret.env]",
+    ])
+
+    // Aborted permission requests never record a denial.
+    const abortController = new AbortController()
+    const abortedTurn = output(
+      antigravityTools,
+      () => {},
+      async () => {
+        abortController.abort()
+        return { allowed: false, denial: { kind: "declined" } }
+      },
+      () => {},
+      new AbortController().signal,
+      { permissionSignal: abortController.signal },
+    )
+    const abortedResponse = await abortedTurn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "aborted",
+        name: "run_command",
+        kind: "execute",
+        title: "run_command",
+        status: "pending",
+        rawInput: { CommandLine: "echo hi" },
+      },
+      options,
+    })
+    expect(abortedResponse).toEqual({ outcome: { outcome: "cancelled" } })
+    expect(abortedTurn.permissionDenials()).toEqual([])
+
+    // appendText emits visible text and flips wroteText().
+    turn.appendText("Visible fallback notice.")
+    expect(turn.wroteText()).toBe(true)
+    expect(events.some((event) => event.type === "text-delta" && event.text === "Visible fallback notice.")).toBe(true)
+  })
 })

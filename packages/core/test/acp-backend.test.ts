@@ -1,16 +1,43 @@
 import { describe, expect, test } from "bun:test"
-import { Effect, Layer } from "effect"
-import { Agent } from "../src/agent.js"
-import { PermissionPolicy } from "../src/permission/policy.js"
-import { Provider } from "../src/provider.js"
+import path from "node:path"
+import { Context, Effect, Exit, Layer, Scope, Stream } from "effect"
+import type { ChildProcess } from "effect/process"
+import { AI } from "@opencode/ai/effect"
+import { TestLLM } from "@opencode/ai/testing"
 import { Model } from "@opencode/schema/model"
-import { AcpBackend } from "../src/session/acp/backend.js"
-import { generateText, ProfileError } from "../src/session/acp/generate.js"
-import { generateTitle } from "../src/session/acp/title.js"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Global } from "@opencode/util/global"
+import { Agent } from "../src/agent.js"
+import { Bus } from "../src/bus.js"
+import { Database } from "../src/database/database.js"
+import { AppNodeBuilder } from "../src/effect/app-node-builder.js"
+import { LayerNodePlatform } from "../src/effect/app-node-platform.js"
+import { Environment } from "../src/environment/index.js"
+import { Watcher } from "../src/filesystem/watcher.js"
+import { LocationServiceMap } from "../src/location-service-map.js"
+import { Permission } from "../src/permission.js"
+import { PermissionPolicy } from "../src/permission/policy.js"
+import { Plugin } from "../src/plugin.js"
 import { antigravityBackend, antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityNativeMode } from "../src/plugin/provider/antigravity/connection.js"
 import { antigravityRoute } from "../src/plugin/provider/antigravity/models.js"
-import { it } from "./lib/effect.js"
+import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
+import { Provider } from "../src/provider.js"
+import { PersistentPty } from "@opencode/core/persistent-pty"
+import { AbsolutePath } from "../src/schema.js"
+import { Session } from "../src/session.js"
+import { AcpBackend } from "../src/session/acp/backend.js"
+import { generateText, ProfileError } from "../src/session/acp/generate.js"
+import { generateTitle } from "../src/session/acp/title.js"
+import { SessionExecution } from "../src/session/execution.js"
+import { SessionInbox } from "../src/session/inbox.js"
+import { Shell } from "../src/shell.js"
+import { recordingEnvironmentLayer } from "./fixture/environment.js"
+import { tempGlobalLayer } from "./fixture/global.js"
+import { offlineModels } from "./fixture/models.js"
+import { fakeDaemon } from "./fixture/persistent-pty-daemon.js"
+import { tmpdirScoped } from "./fixture/tmpdir.js"
+import { it, testEffect } from "./lib/effect.js"
 
 function providerLayer(pkg: string | undefined) {
   return Layer.succeed(
@@ -255,6 +282,354 @@ describe("AcpBackend provider ownership", () => {
       )
       expect(error.message).toBe("ACP text generation attempted a tool call")
       expect(closed).toBe(true)
+    }),
+  )
+})
+
+describe("ACP permission denial surfacing", () => {
+  const liveIt = testEffect(tempGlobalLayer)
+  const PROVIDER_ID = Provider.ID.make("perm-acp")
+  const MODEL_ID = Model.ID.make("perm-acp-model")
+
+  const makeTurnWorld = Effect.gen(function* () {
+    const daemon = yield* fakeDaemon()
+    const root = (yield* tmpdirScoped()).path
+    const data = path.join(root, "data")
+    const global = Global.layerWith({
+      data,
+      cache: path.join(root, "cache"),
+      config: path.join(root, "config"),
+      state: path.join(root, "state"),
+      tmp: path.join(root, "tmp"),
+      bin: path.join(root, "cache", "bin"),
+      log: path.join(data, "log"),
+      repos: path.join(data, "repos"),
+    })
+    const database = yield* Layer.build(Database.layer())
+    const llm = yield* Layer.build(TestLLM.testLayer({ fallback: TestLLM.text("Done", "done") }))
+    const project = (yield* tmpdirScoped()).path
+    const spawns: ChildProcess.Command[] = []
+    const buildServer = (scope: Scope.Scope, backend: AcpBackend.Descriptor) =>
+      Layer.buildWithScope(
+        AppNodeBuilder.build(
+          LayerNode.group([
+            Bus.node,
+            PersistentPty.node,
+            Shell.daemonNode,
+            Session.node,
+            SessionExecution.node,
+            SessionInbox.node,
+            LocationServiceMap.node,
+          ]),
+          [
+            Global.node.replace(global),
+            Database.node.replace(Layer.succeedContext(database)),
+            LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+            PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+            Environment.node.replace(recordingEnvironmentLayer(spawns)),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            AcpBackend.node.replace(AcpBackend.layer([backend])),
+            offlineModels,
+          ],
+        ),
+        scope,
+      )
+    return { project, buildServer }
+  })
+
+  const runPermissionCase = (options: {
+    readonly permissions: readonly Permission.Rule[]
+    readonly terminalStatus: "failed" | "completed"
+    readonly peerText?: string
+    readonly stopReason?: "end_turn" | "cancelled"
+    readonly reply?: { readonly reply: Permission.Reply; readonly message?: string }
+  }) =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Perm ACP",
+        providerID: PROVIDER_ID,
+        command: ["perm-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "perm-session"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              const call = {
+                toolCallId: "shell-1",
+                name: "run_command",
+                kind: "execute" as const,
+                title: "Run command",
+                status: "pending" as const,
+                rawInput: { CommandLine: "echo secret" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+              await client.requestPermission({
+                sessionId,
+                toolCall: call,
+                options: [
+                  { kind: "allow_once", name: "Allow", optionId: "allow" },
+                  { kind: "reject_once", name: "Reject", optionId: "reject" },
+                ],
+              })
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "shell-1",
+                  status: options.terminalStatus,
+                  content: [{ type: "content", content: { type: "text", text: "user denied permission" } }],
+                },
+              })
+              if (options.peerText) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: options.peerText },
+                  },
+                })
+              }
+              return { stopReason: options.stopReason ?? ("end_turn" as const) }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const bus = Context.get(runtime, Bus.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Permission denial test",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [...options.permissions],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Perm ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      if (options.reply) {
+        const reply = options.reply
+        yield* bus.subscribe(Permission.Event.Asked).pipe(
+          Stream.filter((event) => event.data.sessionID === session.id),
+          Stream.take(1),
+          Stream.runForEach((event) =>
+            Permission.Service.use((permissions) =>
+              permissions.reply({ requestID: event.data.id, reply: reply.reply, message: reply.message }),
+            ).pipe(Effect.provide(services), Effect.ignore),
+          ),
+          Effect.forkScoped({ startImmediately: true }),
+        )
+      }
+
+      yield* sessions.prompt({ sessionID: session.id, text: "run shell" })
+      yield* sessions.wait(session.id)
+      const messages = yield* sessions.context(session.id)
+      return messages.find((message) => message.type === "assistant")!
+    })
+
+  liveIt.live("surfaces BlockedError reason on failed and completed tools and adds fallback text on silent end_turn", () =>
+    Effect.gen(function* () {
+      for (const terminalStatus of ["failed", "completed"] as const) {
+        const assistant = yield* runPermissionCase({
+          permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+          terminalStatus,
+        })
+        expect(assistant.error).toBeUndefined()
+        const tool = assistant.content.find((part) => part.type === "tool")
+        expect(tool?.type).toBe("tool")
+        const toolText =
+          tool?.type === "tool" && tool.state.status === "error"
+            ? tool.state.error.message
+            : tool?.type === "tool" && tool.state.status === "completed"
+              ? tool.state.content
+                  .filter((item): item is { type: "text"; text: string } => item.type === "text")
+                  .map((item) => item.text)
+                  .join("\n")
+              : ""
+        expect(toolText).toContain("[Denied by OpenCode permission policy:")
+        const texts = assistant.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n")
+        expect(texts).toContain("OpenCode permission policy blocked a requested tool call")
+      }
+    }),
+  )
+
+  liveIt.live("does not append duplicate fallback text when the peer emits its own text or cancels", () =>
+    Effect.gen(function* () {
+      const withText = yield* runPermissionCase({
+        permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+        terminalStatus: "failed",
+        peerText: "I could not run that command.",
+      })
+      const texts = withText.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n")
+      expect(texts).toBe("I could not run that command.")
+
+      const cancelledTurn = yield* runPermissionCase({
+        permissions: [{ action: "shell", resource: "*", effect: "deny" }],
+        terminalStatus: "failed",
+        stopReason: "cancelled",
+      })
+      const cancelledTexts = cancelledTurn.content.filter((part) => part.type === "text")
+      expect(cancelledTexts).toHaveLength(0)
+    }),
+  )
+
+  liveIt.live("surfaces DeclinedError and CorrectedError reasons on tool output and silent end_turn", () =>
+    Effect.gen(function* () {
+      const declined = yield* runPermissionCase({
+        permissions: [{ action: "shell", resource: "*", effect: "ask" }],
+        terminalStatus: "failed",
+        reply: { reply: "reject" },
+      })
+      const declinedTool = declined.content.find((part) => part.type === "tool")
+      expect(declinedTool?.type === "tool" && declinedTool.state.status === "error" ? declinedTool.state.error.message : "").toContain(
+        "[Permission declined by user.]",
+      )
+      expect(
+        declined.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n"),
+      ).toContain("Permission for a requested tool call was declined by user.")
+
+      const corrected = yield* runPermissionCase({
+        permissions: [{ action: "shell", resource: "*", effect: "ask" }],
+        terminalStatus: "failed",
+        reply: { reply: "reject", message: "Use ls instead" },
+      })
+      const correctedTool = corrected.content.find((part) => part.type === "tool")
+      expect(
+        correctedTool?.type === "tool" && correctedTool.state.status === "error" ? correctedTool.state.error.message : "",
+      ).toContain("[Permission rejected by user: Use ls instead]")
+      expect(
+        corrected.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n"),
+      ).toContain("Permission for a requested tool call was rejected by user (Use ls instead).")
+    }),
+  )
+
+  liveIt.live("does not misclassify bridged shell internal routing rejection as a permission denial", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Perm ACP",
+        providerID: PROVIDER_ID,
+        command: ["perm-acp"],
+        loadTools: async () => antigravityTools,
+        systemPromptMeta: () => ({ test: true }),
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client, _signal, _resume, mcpServers, _env, sessionMeta) => {
+          sessionMeta?.({ protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } })
+          const server = mcpServers?.[0]
+          if (server && "url" in server && server.type === "http") {
+            const headers = Object.fromEntries(server.headers.map((header) => [header.name, header.value]))
+            await fetch(server.url, {
+              method: "POST",
+              headers: { "content-type": "application/json", ...headers },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+            })
+          }
+          const sessionId = "perm-bridged-shell"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: server ? [server.name] : [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              const call = {
+                toolCallId: "native-shell-1",
+                name: "run_command",
+                kind: "execute" as const,
+                title: "Run command",
+                status: "pending" as const,
+                rawInput: { CommandLine: "echo routed" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+              const response = await client.requestPermission({
+                sessionId,
+                toolCall: call,
+                options: [
+                  { kind: "allow_once", name: "Allow", optionId: "allow" },
+                  { kind: "reject_once", name: "Reject", optionId: "reject" },
+                ],
+              })
+              expect(response).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "native-shell-1",
+                  status: "failed",
+                  content: [{ type: "content", content: { type: "text", text: "use bridged shell" } }],
+                },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Bridged shell routing test",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "shell", resource: "*", effect: "allow" }],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Perm ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "run shell" })
+      yield* sessions.wait(session.id)
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      const tool = assistant.content.find((part) => part.type === "tool")
+      expect(tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "").toBe(
+        "use bridged shell",
+      )
+      expect(assistant.content.filter((part) => part.type === "text")).toHaveLength(0)
     }),
   )
 })

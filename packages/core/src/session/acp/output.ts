@@ -16,8 +16,23 @@ import {
 } from "./tool.js"
 import { TodoTool } from "../../tool/plugin/todo.js"
 
+export type PermissionDenial =
+  | { readonly kind: "blocked"; readonly message: string }
+  | { readonly kind: "declined" }
+  | { readonly kind: "corrected"; readonly feedback: string }
+
+export type AskDecision =
+  | boolean
+  | { readonly allowed: true }
+  | { readonly allowed: false; readonly denial?: PermissionDenial }
+
 /** Called only for an operation that maps to a concrete OpenCode permission. */
-type Ask = (permission: ToolPermission, tool: ToolCallUpdate, toolID: string, signal: AbortSignal) => Promise<boolean>
+type Ask = (
+  permission: ToolPermission,
+  tool: ToolCallUpdate,
+  toolID: string,
+  signal: AbortSignal,
+) => Promise<AskDecision>
 type Complete = (id: string, name: string, result: ToolResult) => void
 
 export const cancelled = () => ({ outcome: { outcome: "cancelled" as const } })
@@ -79,6 +94,31 @@ function samePermissionTarget(expected: ToolPermission, actual: ToolPermission |
 const UNSUPPORTED_PERMISSION =
   "[Rejected by OpenCode: this ACP action has no matching OpenCode permission, so it is denied by default.]"
 
+function formatPermissionDenial(denial: PermissionDenial): string {
+  switch (denial.kind) {
+    case "blocked":
+      return `[Denied by OpenCode permission policy: ${denial.message}]`
+    case "declined":
+      return "[Permission declined by user.]"
+    case "corrected":
+      return `[Permission rejected by user: ${denial.feedback}]`
+  }
+}
+
+export function formatPermissionDenialSummary(denials: readonly PermissionDenial[]): string {
+  const unique: string[] = []
+  for (const denial of denials) {
+    const line =
+      denial.kind === "blocked"
+        ? `OpenCode permission policy blocked a requested tool call (${denial.message}).`
+        : denial.kind === "corrected"
+          ? `Permission for a requested tool call was rejected by user (${denial.feedback}).`
+          : "Permission for a requested tool call was declined by user."
+    if (!unique.includes(line)) unique.push(line)
+  }
+  return unique.join("\n")
+}
+
 export function output(
   adapter: ToolAdapter,
   emit: (event: StreamEvent) => void,
@@ -106,15 +146,17 @@ export function output(
     publishedUpdate?: ToolCallUpdate
     update: ToolCallUpdate
     review?: { tool: Required<NormalizedTool>; rawInput: unknown; update: ToolCallUpdate }
-    pending?: Promise<boolean>
+    pending?: Promise<AskDecision>
   }
   const tools = new Map<string, Entry>()
   const unsupported = new Set<string>()
+  const denials = new Map<string, PermissionDenial>()
   // Only a short, standalone text response can be a provider notice.
   const prefix = options?.noticePrefix
   let notice = prefix ? "" : undefined
   let active: { type: "text" | "reasoning"; id: string } | undefined
   let wrote = false
+  let wroteText = false
   let hadTool = false
   const endActive = () => {
     if (!active) return
@@ -123,6 +165,7 @@ export function output(
   }
   const write = (type: "text" | "reasoning", text: string) => {
     wrote = true
+    if (type === "text" && text.trim().length > 0) wroteText = true
     if (active?.type !== type) {
       endActive()
       active = { type, id: crypto.randomUUID() }
@@ -205,12 +248,18 @@ export function output(
           },
         }
       : rawResult
-    const withNotice = unsupported.has(entry.id)
-      ? {
-          ...result,
-          text: [result.text.trim() ? result.text : "", UNSUPPORTED_PERMISSION].filter(Boolean).join("\n"),
-        }
-      : result
+    const denial = denials.get(entry.id)
+    const notices = [
+      ...(unsupported.has(entry.id) ? [UNSUPPORTED_PERMISSION] : []),
+      ...(denial ? [formatPermissionDenial(denial)] : []),
+    ].filter((note) => !result.text.includes(note))
+    const withNotice =
+      notices.length > 0
+        ? {
+            ...result,
+            text: [result.text.trim() ? result.text : "", ...notices].filter(Boolean).join("\n"),
+          }
+        : result
     const formatted =
       entry.update.status === "failed" && !withNotice.text.trim()
         ? {
@@ -271,6 +320,13 @@ export function output(
       if (entry) entry.bridgeMetadata = metadata
     },
     wrote: () => wrote,
+    wroteText: () => wroteText,
+    permissionDenials: () => [...denials.values()],
+    appendText(text: string) {
+      if (!text.trim()) return
+      write("text", text)
+      endActive()
+    },
     update(update: SessionUpdate) {
       if (signal.aborted) return
       if (prefix && notice !== undefined && update.sessionUpdate === "agent_message_chunk") {
@@ -361,11 +417,16 @@ export function output(
       entry.input = approved.input
       entry.permission = approved.permission
       const pending = (entry.pending ??= ask(approved.permission, entry.update, entry.id, permSignal))
-      const allowed = await pending.finally(() => {
+      const decision = await pending.finally(() => {
         if (entry.pending === pending) entry.pending = undefined
       })
       if (permSignal.aborted) return cancelled()
-      if (!allowed) return denied()
+      if (typeof decision === "boolean") {
+        if (!decision) return denied()
+      } else if (!decision.allowed) {
+        if (decision.denial) denials.set(entry.id, decision.denial)
+        return denied()
+      }
       if (entry.settled) return cancelled()
       const current = adapter.normalize(entry.update, options?.cwd)
       if (!isDeepStrictEqual(current, approved) || !isDeepStrictEqual(entry.update.rawInput, rawInput)) {

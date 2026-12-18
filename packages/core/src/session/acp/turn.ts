@@ -49,10 +49,16 @@ import {
   unsentSteerKey,
 } from "./mapping.js"
 import { removeTargetIfOwned } from "./external.js"
-import { cancelled, output } from "./output.js"
+import {
+  cancelled,
+  formatPermissionDenialSummary,
+  output,
+  type AskDecision,
+} from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
 import { Location } from "../../location.js"
 import { LocationServiceMap } from "../../location-service-map.js"
+import { Permission } from "../../permission.js"
 import type { PermissionPolicy } from "../../permission/policy.js"
 import { ToolOutput } from "../../tool-output.js"
 import { AcpToolBridge } from "./bridge.js"
@@ -1298,6 +1304,26 @@ export const make = Effect.gen(function* () {
                             id: Tool.CallID.make(id),
                           },
                           input.cwd,
+                        ).pipe(
+                          Effect.map((allowed): AskDecision => ({ allowed })),
+                          Effect.catchDefect((defect) =>
+                            defect instanceof Permission.DeclinedError
+                              ? Effect.succeed<AskDecision>({ allowed: false, denial: { kind: "declined" } })
+                              : Effect.die(defect),
+                          ),
+                          Effect.catch((error) => {
+                            if (error instanceof Permission.BlockedError)
+                              return Effect.succeed<AskDecision>({
+                                allowed: false,
+                                denial: { kind: "blocked", message: error.message },
+                              })
+                            if (error instanceof Permission.CorrectedError)
+                              return Effect.succeed<AskDecision>({
+                                allowed: false,
+                                denial: { kind: "corrected", feedback: error.feedback },
+                              })
+                            return Effect.fail(error)
+                          }),
                         ),
                         { signal: askSignal },
                       ).catch(() => false)
@@ -2639,6 +2665,19 @@ export const make = Effect.gen(function* () {
                   const quota = currentSegment.output?.end(
                     response.stopReason === "end_turn" ? input.backend.detectQuotaBanner : undefined,
                   )
+                  if (
+                    !quota &&
+                    response.stopReason === "end_turn" &&
+                    !signal.aborted &&
+                    !currentSegment.refused &&
+                    currentSegment.output &&
+                    !currentSegment.output.wroteText()
+                  ) {
+                    const denials = currentSegment.output.permissionDenials()
+                    if (denials.length > 0) {
+                      currentSegment.output.appendText(formatPermissionDenialSummary(denials))
+                    }
+                  }
                   await drainWrites()
                   if (quota) throw new QuotaError(quota)
                   const finalUsage = addUsage(currentSegment.rpcUsage, response.usage)
