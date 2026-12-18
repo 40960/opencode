@@ -1026,16 +1026,32 @@ const layer = Layer.effect(
           if (next._tag === "Acp") {
             let attempt = next
             let retries = 0
+            let retryAssistantMessageID: SessionMessage.ID | undefined
+            let retryStartSnapshot: Snapshot.ID | undefined
             while (true) {
               const outcome = yield* acp
-                .run({ ...attempt.input, retryAttempt: retries < 2 ? retries + 1 : undefined })
+                .run({
+                  ...attempt.input,
+                  retryAttempt: retries < 2 ? retries + 1 : undefined,
+                  ...(retryAssistantMessageID ? { assistantMessageID: retryAssistantMessageID } : {}),
+                  ...(retryStartSnapshot ? { startSnapshot: retryStartSnapshot } : {}),
+                })
                 .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, attempt.activeCwd))
               if (outcome?.unsentSteer?.length) carriedInputIDs = outcome.unsentSteer
               if (outcome?.retry === undefined) break
               retries++
+              retryAssistantMessageID = outcome.assistantMessageID
+              retryStartSnapshot = outcome.startSnapshot
               // A retry usually follows a plugin switching the active account. The failed peer is
               // retired, so resolve again to dispatch the same input on whatever is active now.
-              if (outcome.retry > 0) yield* Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000)))
+              if (outcome.retry > 0)
+                yield* Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000))).pipe(
+                  Effect.onInterrupt(() =>
+                    input.interruption?.() === "shutdown"
+                      ? Effect.void
+                      : settleAssistant(sessionID, outcome.assistantMessageID, attempt.input.backend.id),
+                  ),
+                )
               const accountEpoch = acp.accountEpoch(attempt.input.backend.providerID)
               const account = yield* backends.account(attempt.input.backend)
               attempt = {

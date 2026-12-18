@@ -142,7 +142,10 @@ export interface Interface {
     },
     InvalidListCursorError
   >
-  readonly create: (input: CreateInput) => Effect.Effect<SessionSchema.Info, NotFoundError>
+  readonly create: (
+    input: CreateInput,
+    options?: { readonly commit?: (sessionID: SessionSchema.ID) => Effect.Effect<void> },
+  ) => Effect.Effect<SessionSchema.Info, NotFoundError>
   readonly fork: (
     input: ForkInput,
   ) => Effect.Effect<SessionSchema.Info, NotFoundError | MessageNotFoundError | ForkEmptyError>
@@ -308,7 +311,7 @@ const layer = Layer.effect(
       Object.hasOwn(SessionEvent.Durable.cases, item.type)
 
     const result = Service.of({
-      create: Effect.fn("Session.create")(function* (input) {
+      create: Effect.fn("Session.create")(function* (input, options) {
         const sessionID = input.id ?? SessionSchema.ID.create()
         const recorded = yield* store.get(sessionID)
         if (recorded) return recorded
@@ -340,7 +343,10 @@ const layer = Layer.effect(
               permissions: input.permissions ?? parent?.permissions,
               model: input.model,
             },
-            { location },
+            {
+              location,
+              ...(options?.commit ? { commit: () => options.commit!(sessionID) } : {}),
+            },
           )
           .pipe(
             Effect.as({ type: "created" } as const),

@@ -78,6 +78,8 @@ type Input = {
   readonly unavailable?: string
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
   readonly retryAttempt?: number
+  readonly assistantMessageID?: SessionMessage.ID
+  readonly startSnapshot?: Snapshot.ID
   /** Asks whether a provider failure should be retried, for example after a plugin switched accounts. */
   readonly retryProviderFailure?: (
     attempt: number,
@@ -296,6 +298,7 @@ export const make = Effect.gen(function* () {
     retiring?: boolean
     activeTurns: number
     retireAfterTurn?: boolean
+    openedAtInvalidationSeq: number
     idle?: ReturnType<typeof setTimeout>
   }
   const sessions = new Map<SessionSchema.ID, SessionOwner>()
@@ -310,13 +313,32 @@ export const make = Effect.gen(function* () {
       pending.controller.abort(new Error(`Active ${integrationID} account changed`))
     }
   }
-  const invalidatedSessions = new Set<string>()
-  const invalidateSession = (peerSessionId: string) => {
-    if (invalidatedSessions.has(peerSessionId)) return
-    invalidatedSessions.add(peerSessionId)
+  let invalidationSeq = 0
+  const invalidatedSessions = new Map<string, number>()
+  const peerScopeKey = (backendID: string, accountKey: string | undefined, peerSessionId: string) =>
+    JSON.stringify([backendID, accountKey ?? "", peerSessionId])
+  const peerInvalidationSeq = (owner: Pick<SessionOwner, "backendID" | "accountKey" | "peer">) =>
+    invalidatedSessions.get(peerScopeKey(owner.backendID, owner.accountKey, owner.peer.sessionId)) ?? 0
+  const isOwnerInvalidated = (
+    owner: Pick<SessionOwner, "retireAfterTurn" | "backendID" | "accountKey" | "peer" | "openedAtInvalidationSeq">,
+  ) => owner.retireAfterTurn === true || peerInvalidationSeq(owner) > owner.openedAtInvalidationSeq
+  const invalidateSession = (backendID: string, accountKey: string | undefined, peerSessionId: string) => {
+    const scopeKey = peerScopeKey(backendID, accountKey, peerSessionId)
+    invalidationSeq += 1
+    invalidatedSessions.delete(scopeKey)
+    invalidatedSessions.set(scopeKey, invalidationSeq)
     if (invalidatedSessions.size > 512) {
-      const oldest = invalidatedSessions.values().next().value
+      const oldest = invalidatedSessions.keys().next().value
       if (oldest !== undefined) invalidatedSessions.delete(oldest)
+    }
+  }
+  const clearPeerInvalidation = (
+    owner: Pick<SessionOwner, "backendID" | "accountKey" | "peer" | "openedAtInvalidationSeq">,
+  ) => {
+    const scopeKey = peerScopeKey(owner.backendID, owner.accountKey, owner.peer.sessionId)
+    const recorded = invalidatedSessions.get(scopeKey)
+    if (recorded !== undefined && recorded <= owner.openedAtInvalidationSeq) {
+      invalidatedSessions.delete(scopeKey)
     }
   }
   const armIdle = (id: SessionSchema.ID, owner: SessionOwner, delay = IDLE_MS) => {
@@ -471,15 +493,15 @@ export const make = Effect.gen(function* () {
     try {
     if (accountChanged()) throw accountChangedError()
     if (verifyAccount) await verifyAccount()
-    const isCheckpointValid = () => saved !== undefined && !invalidatedSessions.has(saved.value.sessionId)
+    const isCheckpointValid = () =>
+      saved !== undefined && !invalidatedSessions.has(peerScopeKey(backend.id, account?.key, saved.value.sessionId))
     const resumeTarget = isCheckpointValid() ? saved!.value : external ? { sessionId: external.sessionId } : undefined
     const targetSessionId = resumeTarget?.sessionId
     let owner = sessions.get(sessionID)
     if (
       owner &&
       (owner.closed ||
-        owner.retireAfterTurn ||
-        invalidatedSessions.has(owner.peer.sessionId) ||
+        isOwnerInvalidated(owner) ||
         owner.backendID !== backend.id ||
         owner.accountKey !== account?.key)
     ) {
@@ -498,6 +520,7 @@ export const make = Effect.gen(function* () {
     const open = async (resume?: { sessionId: string; legacy?: boolean }) => {
       setupSignal.throwIfAborted()
       if (accountChanged()) throw accountChangedError()
+      const openedAtInvalidationSeq = invalidationSeq
       const bridge = bridgeSelection ? await AcpToolBridge.start(bridgeSelection, backend.bridgeToolMeta) : undefined
       const instructions = bridge && AcpToolBridge.routingInstructions(bridge.toolNames)
       const systemPromptMeta = backend.systemPromptMeta
@@ -561,6 +584,7 @@ export const make = Effect.gen(function* () {
         commands: () => advertisedCommands?.sessionId === peer.sessionId ? advertisedCommands.names : undefined,
         closed: false,
         activeTurns: 0,
+        openedAtInvalidationSeq,
       }
       sessions.set(sessionID, entry)
       void peer.closed
@@ -591,7 +615,7 @@ export const make = Effect.gen(function* () {
         if (strict || setupSignal.aborted || accountChanged()) throw error
         return rebuild()
       }
-      if ((!strict && !isCheckpointValid()) || restored.retireAfterTurn || invalidatedSessions.has(restored.peer.sessionId)) {
+      if ((!strict && !isCheckpointValid()) || isOwnerInvalidated(restored)) {
         await remove(sessionID, restored)
         if (strict) throw new Error("External ACP session was invalidated; refusing to create a replacement session")
         return rebuild()
@@ -647,9 +671,7 @@ export const make = Effect.gen(function* () {
       }
     }
     const invalidatedOwner = (candidate: NonNullable<typeof owner>) =>
-      candidate.retireAfterTurn === true ||
-      invalidatedSessions.has(candidate.peer.sessionId) ||
-      (offset > 0 && !isCheckpointValid())
+      isOwnerInvalidated(candidate) || (offset > 0 && !isCheckpointValid())
     if (!owner) owner = resumeTarget ? await restorePeer() : await rebuild()
     clearTimeout(owner.idle)
     owner.idle = undefined
@@ -775,9 +797,9 @@ export const make = Effect.gen(function* () {
   )
   const run = Effect.fn("SessionAcpTurn.run")(function* (input: Input) {
     const fragmentScope = yield* Effect.scope
-    const initialAssistantMessageID = SessionMessage.ID.create()
+    const initialAssistantMessageID = input.assistantMessageID ?? SessionMessage.ID.create()
     const initialStarted = yield* Clock.currentTimeMillis
-    const initialStart = yield* snapshots.capture()
+    const initialStart = input.startSnapshot ?? (yield* snapshots.capture())
     const key = mappingKey(input.sessionID, input.backend.id)
     const pending = pendingKey(input.sessionID)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
@@ -900,6 +922,11 @@ export const make = Effect.gen(function* () {
     const openSegments: Segment[] = [initialSegment]
     let unsentSteer: readonly SessionMessage.Info[] | undefined
     const dispatchedSteerIDs: SessionMessage.ID[] = []
+    const rejectedSteers: Array<{
+      readonly ids: readonly SessionMessage.ID[]
+      readonly error: { readonly type: "unknown"; readonly message: string }
+    }> = []
+    const rejectedSteerIDs = new Set<SessionMessage.ID>()
     let steeredThisRunOuter = false
     let steeredSinceSegmentStartOuter = false
     const steeredIDsSinceLastRolloverOuter: string[] = []
@@ -1981,7 +2008,7 @@ export const make = Effect.gen(function* () {
                           }
                           if (response.stopReason === "refusal") {
                             orderReconcilable = false
-                            invalidateSession(peer.sessionId)
+                            invalidateSession(input.backend.id, input.account?.key, peer.sessionId)
                             selectedOwner.retireAfterTurn = true
                             if (!owner.terminalPublished) {
                               owner.refused = true
@@ -2042,7 +2069,7 @@ export const make = Effect.gen(function* () {
                           if (response.stopReason === "refusal") {
                             record.refused = true
                             orderReconcilable = false
-                            invalidateSession(peer.sessionId)
+                            invalidateSession(input.backend.id, input.account?.key, peer.sessionId)
                             selectedOwner.retireAfterTurn = true
                           } else if (response.stopReason === "cancelled" && !signal.aborted) {
                             finishTurn({ ok: false, error: new Error("ACP agent cancelled the turn") })
@@ -2128,9 +2155,32 @@ export const make = Effect.gen(function* () {
                         if (steerQueued) continue
                         return
                       }
+                      // Validate/assemble steer prompt and attachments before entering dispatching so
+                      // unsupported attachments never poison KV dispatching or abort the active turn.
+                      const steeredIDs = steered.map((message) => message.id)
+                      let steerPrompt: ReturnType<typeof content>
+                      try {
+                        steerPrompt = content([], steered, input.model, peer.image, {
+                          backendID: input.backend.id,
+                          agent: { id: input.agent, instructions: input.agentInstructions, system: input.agentSystem },
+                          commands: selectedOwner.commands(),
+                        })
+                      } catch (error) {
+                        releaseUnwritten()
+                        for (const id of steeredIDs) rejectedSteerIDs.add(id)
+                        rejectedSteers.push({
+                          ids: steeredIDs,
+                          error: {
+                            type: "unknown",
+                            message: `${input.backend.name}: ${error instanceof Error ? error.message : String(error)}`,
+                          },
+                        })
+                        if (releaseSteering()) return
+                        if (steerQueued) continue
+                        return
+                      }
                       // Unconditionally recheck live eligibility (permissions, config, policy, and
                       // occupancy) and capture a fresh pre-write snapshot owned by currentSegment.
-                      const steeredIDs = steered.map((message) => message.id)
                       let candidateSnapshot: Snapshot.ID | undefined = segmentPreSteerSnapshot
                       let candidateSnapshotOwner: Segment | undefined = candidateSnapshot ? currentSegment : undefined
                       let candidateSnapshotActivity = candidateSnapshotOwner ? candidateSnapshotOwner.activityVersion : -1
@@ -2265,11 +2315,6 @@ export const make = Effect.gen(function* () {
                             }
                             segmentOverlappedSteer = true
                           }
-                          const steerPrompt = content([], steered, input.model, peer.image, {
-                            backendID: input.backend.id,
-                            agent: { id: input.agent, instructions: input.agentInstructions, system: input.agentSystem },
-                            commands: selectedOwner.commands(),
-                          })
                           if (trace) {
                             trace("prompt.steer", {
                               messageIDs: steerPrompt.userMessageIDs.map(traceID),
@@ -2592,7 +2637,9 @@ export const make = Effect.gen(function* () {
         const files = yield* snapshotDiff(currentSegment.startSnapshot, end)
         const persistedHandoff = yield* loadSteerHandoff(kv, unsentKey)
         const currentInputIDs = new Set(currentInputIDsList)
-        const filteredPersisted = persistedHandoff.pending.filter((id) => !currentInputIDs.has(id))
+        const filteredPersisted = persistedHandoff.pending.filter(
+          (id) => !currentInputIDs.has(id) && !rejectedSteerIDs.has(id),
+        )
         const resolvedUnsentIDs =
           unsentSteer && unsentSteer.length > 0
             ? unsentSteer.map((message) => message.id)
@@ -2646,6 +2693,38 @@ export const make = Effect.gen(function* () {
               ] as const,
             ] as const
           })
+        const settleRejectedSteers = Effect.gen(function* () {
+          for (const rejected of rejectedSteers) {
+            const rejectedID = SessionMessage.ID.create()
+            const rejectedStarted = yield* Clock.currentTimeMillis
+            yield* bus.publishAll([
+              [
+                SessionEvent.Step.Started,
+                {
+                  sessionID: input.sessionID,
+                  agent: input.agent,
+                  model: input.model,
+                  assistantMessageID: rejectedID,
+                  snapshot: end,
+                  started: rejectedStarted,
+                },
+                { metadata: { acpBackend: input.backend.id } },
+              ],
+              [
+                SessionEvent.Step.Failed,
+                {
+                  sessionID: input.sessionID,
+                  assistantMessageID: rejectedID,
+                  error: rejected.error,
+                  native: { acpBackend: input.backend.id },
+                  snapshot: end,
+                  files: [],
+                },
+                { commit: () => clearPendingSteer(kv, unsentKey, rejected.ids) },
+              ],
+            ])
+          }
+        })
         const combineFileBoundary = (unattributed: readonly string[]) => {
           const hasUnattributed = unattributed.length > 0
           const runStartID = currentSegment.ambiguousRunStartMessageID
@@ -2679,6 +2758,7 @@ export const make = Effect.gen(function* () {
             input.retryAttempt !== undefined &&
             input.retryProviderFailure &&
             dispatchedSteerIDs.length === 0 &&
+            rejectedSteers.length === 0 &&
             !openSegments.some((segment) => segment.output?.wrote() || segment.hadBridgeTool)
           ) {
             const decision = yield* input.retryProviderFailure(input.retryAttempt, error)
@@ -2690,7 +2770,11 @@ export const make = Effect.gen(function* () {
                 at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
                 error,
               })
-              return { retry: decision.delay ?? 0 }
+              return {
+                retry: decision.delay ?? 0,
+                assistantMessageID: currentSegment.assistantMessageID,
+                startSnapshot: currentSegment.startSnapshot,
+              }
             }
           }
           const unsentDetail = aborted
@@ -2734,6 +2818,7 @@ export const make = Effect.gen(function* () {
           } else if (clearDispatchedCommit) {
             yield* clearDispatchedCommit()
           }
+          if (!shuttingDown && rejectedSteers.length > 0) yield* settleRejectedSteers
           if (aborted) return yield* Effect.interrupt
           return yield* new StepFailedError({ error })
         }
@@ -2776,7 +2861,7 @@ export const make = Effect.gen(function* () {
           Effect.gen(function* () {
             currentSegment.refused = true
             currentSegment.provisionalTerminal = false
-            invalidateSession(peer.sessionId)
+            invalidateSession(input.backend.id, input.account?.key, peer.sessionId)
             completedOwner.retireAfterTurn = true
             if (completedOwner.activeTurns === 0) {
               yield* Effect.promise(() => remove(input.sessionID, completedOwner))
@@ -2819,6 +2904,7 @@ export const make = Effect.gen(function* () {
             } else {
               yield* bus.publishAll([refusalEvent])
             }
+            if (rejectedSteers.length > 0) yield* settleRejectedSteers
             return yield* new StepFailedError({ error })
           })
         if (response.stopReason === "refusal" || currentSegment.refused) {
@@ -2859,8 +2945,7 @@ export const make = Effect.gen(function* () {
           return yield* publishFinalRefusal()
         }
         const canCheckpoint =
-          !completedOwner.retireAfterTurn &&
-          !invalidatedSessions.has(peer.sessionId) &&
+          !isOwnerInvalidated(completedOwner) &&
           recorded?.type === "assistant" &&
           checkpointPrefix !== undefined
         const endedOrRefused = yield* bus
@@ -2906,16 +2991,17 @@ export const make = Effect.gen(function* () {
               commit: () =>
                 Effect.gen(function* () {
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
-                  if (canCheckpoint && !completedOwner.retireAfterTurn && !invalidatedSessions.has(peer.sessionId)) {
+                  if (canCheckpoint && !isOwnerInvalidated(completedOwner)) {
                     yield* kv.set(key, {
                       sessionId: peer.sessionId,
                       cursor: currentSegment.assistantMessageID,
                       ...(input.account?.key ? { accountKey: input.account.key } : {}),
                     })
+                    clearPeerInvalidation(completedOwner)
                   }
                   if (clearDispatchedCommit) yield* clearDispatchedCommit()
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
-                  if (canCheckpoint && (completedOwner.retireAfterTurn || invalidatedSessions.has(peer.sessionId))) {
+                  if (canCheckpoint && isOwnerInvalidated(completedOwner)) {
                     yield* kv.set(key, { sessionId: "", cursor: "" })
                     if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
                   }
@@ -2931,6 +3017,7 @@ export const make = Effect.gen(function* () {
         if (endedOrRefused === "refused") {
           return yield* publishFinalRefusal()
         }
+        if (rejectedSteers.length > 0) yield* settleRejectedSteers
         if (!canCheckpoint && (didSteer || openSegments.length > 1)) {
           if (completedOwner.activeTurns > 0) completedOwner.retireAfterTurn = true
           else yield* Effect.promise(() => remove(input.sessionID, completedOwner))

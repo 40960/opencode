@@ -19,6 +19,7 @@ import { FileAccess } from "../src/file-access.js"
 import { Flag } from "../src/flag.js"
 import { KV } from "../src/kv.js"
 import { Location } from "../src/location.js"
+import { LocationServiceMap } from "../src/location-service-map.js"
 import { Model } from "../src/model.js"
 import { Permission } from "../src/permission.js"
 import { Plugin } from "../src/plugin/service.js"
@@ -34,6 +35,18 @@ import { SessionAcpTurn } from "../src/session/acp/turn.js"
 import { SessionEvent } from "../src/session/event.js"
 import { SessionMessage } from "../src/session/message.js"
 import { SessionStore } from "../src/session/store.js"
+import { SessionTransfer } from "../src/session/transfer.js"
+import { SessionExecution } from "../src/session/execution.js"
+import { SessionRunnerLLM } from "../src/session/runner/llm.js"
+import { SessionTable } from "../src/session/sql.js"
+import { KVTable } from "../src/kv/sql.js"
+import { TestLLM } from "@opencode/ai/testing"
+import { LanguageModel } from "@opencode/ai/effect"
+import { ChatCompletions } from "@opencode/ai/apis"
+import { SessionRunnerModel } from "../src/session/runner/model.js"
+import { LayerNodePlatform } from "../src/effect/app-node-platform.js"
+import { Watcher } from "../src/filesystem/watcher.js"
+import { offlineModels } from "./fixture/models.js"
 import { ShellSelect } from "../src/shell/select.js"
 import { Snapshot } from "../src/snapshot.js"
 import { tmpdirScoped } from "./fixture/tmpdir.js"
@@ -1012,6 +1025,425 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
         sessionId: "shared-profile-id",
       }).pipe(Effect.provide(Layer.merge(profileALayer, disabledFlagLayer)), Effect.exit)
       expect(Exit.isFailure(disabledOpen)).toBe(true)
+    }),
+  )
+
+  it.live("rolls back session, binding, and target atomically when any external-open write fails", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const db = (yield* Database.Service).db
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        flag: undefined,
+        loadTools: async () => antigravityTools,
+      }
+      const locationLayer = Layer.mergeAll(
+        Layer.succeed(Location.Service, {
+          directory: AbsolutePath.make(dir),
+          project: { id: "global", directory: AbsolutePath.make(dir) },
+        } as unknown as Location.Interface),
+        AcpBackend.layer([backend]),
+        Layer.succeed(
+          Model.Service,
+          Model.Service.of({
+            available: () => Effect.succeed([ModelSchema.Info.default(ProviderSchema.ID.antigravity, model.id)]),
+          } as never),
+        ),
+      )
+
+      const countRows = Effect.gen(function* () {
+        const allSessions = yield* db.select({ id: SessionTable.id }).from(SessionTable).all().pipe(Effect.orDie)
+        const allKv = yield* db.select({ key: KVTable.key }).from(KVTable).all().pipe(Effect.orDie)
+        return {
+          sessions: allSessions.length,
+          bindings: allKv.filter((row) => row.key.startsWith("acp-external:")).length,
+          targets: allKv.filter((row) => row.key.startsWith("acp-external-target:")).length,
+        }
+      })
+
+      const before = yield* countRows
+
+      // 1. Fail when writing the external binding row: session creation must roll back completely.
+      yield* db
+        .run(
+          sql`CREATE TEMP TRIGGER fail_ext_binding BEFORE INSERT ON kv WHEN NEW.key LIKE 'acp-external:%' BEGIN SELECT RAISE(ABORT, 'injected binding failure'); END`,
+        )
+        .pipe(Effect.orDie)
+      const failBinding = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-atomic-1",
+      }).pipe(Effect.provide(locationLayer), Effect.exit)
+      yield* db.run(sql`DROP TRIGGER IF EXISTS temp.fail_ext_binding`).pipe(Effect.orDie)
+      expect(Exit.isFailure(failBinding)).toBe(true)
+      expect(yield* countRows).toEqual(before)
+
+      // 2. Fail when writing the reverse-index target row: both session and binding must roll back.
+      yield* db
+        .run(
+          sql`CREATE TEMP TRIGGER fail_ext_target BEFORE INSERT ON kv WHEN NEW.key LIKE 'acp-external-target:%' BEGIN SELECT RAISE(ABORT, 'injected target failure'); END`,
+        )
+        .pipe(Effect.orDie)
+      const failTarget = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-atomic-1",
+      }).pipe(Effect.provide(locationLayer), Effect.exit)
+      yield* db.run(sql`DROP TRIGGER IF EXISTS temp.fail_ext_target`).pipe(Effect.orDie)
+      expect(Exit.isFailure(failTarget)).toBe(true)
+      expect(yield* countRows).toEqual(before)
+
+      // 3. Retry succeeds cleanly with exactly one session, one binding, and one target.
+      const opened = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-atomic-1",
+      }).pipe(Effect.provide(locationLayer))
+      expect(opened.created).toBe(true)
+      expect(yield* countRows).toEqual({
+        sessions: before.sessions + 1,
+        bindings: before.bindings + 1,
+        targets: before.targets + 1,
+      })
+
+      // 4. Subsequent open is idempotent and returns the same session.
+      const reopened = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-atomic-1",
+      }).pipe(Effect.provide(locationLayer))
+      expect(reopened.created).toBe(false)
+      expect(reopened.session.id).toBe(opened.session.id)
+    }),
+  )
+
+  it.live("allows a bound external session to reconnect after refusal without cross-backend peer.sessionId pollution", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const sessions = yield* Session.Service
+      const store = yield* SessionStore.Service
+
+      let refuseNextExternal = true
+      const extConnects: Array<{ resume?: string }> = []
+      const backendA: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        id: "backend-a",
+        name: "Backend A",
+        providerID: ProviderSchema.ID.make("backend-a"),
+        flag: undefined,
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client, _signal, resume) => {
+          extConnects.push({ resume: resume?.sessionId })
+          const sessionId = resume?.sessionId ?? "shared-peer-id"
+          const closed = Promise.withResolvers<void>()
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            legacy: false,
+            closed: closed.promise,
+            close: async () => closed.resolve(),
+            cancel: async () => {},
+            select: async () => {},
+            prompt: async (_blocks, written) => {
+              written?.()
+              if (refuseNextExternal) {
+                refuseNextExternal = false
+                return { stopReason: "refusal" as const }
+              }
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `ok from ${sessionId}` },
+                },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+          }
+        },
+      }
+
+      let backendBConnects = 0
+      const backendB: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        id: "backend-b",
+        name: "Backend B",
+        providerID: ProviderSchema.ID.make("backend-b"),
+        flag: undefined,
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client, _signal, resume) => {
+          backendBConnects += 1
+          const sessionId = resume?.sessionId ?? "shared-peer-id"
+          const closed = Promise.withResolvers<void>()
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            legacy: false,
+            closed: closed.promise,
+            close: async () => closed.resolve(),
+            cancel: async () => {},
+            select: async () => {},
+            prompt: async (_blocks, written) => {
+              written?.()
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "ok from backend-b" },
+                },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+          }
+        },
+      }
+
+      const modelA = ModelSchema.Ref.make({ providerID: backendA.providerID, id: ModelSchema.ID.make("model-a") })
+      const modelB = ModelSchema.Ref.make({ providerID: backendB.providerID, id: ModelSchema.ID.make("model-b") })
+      const locationLayer = Layer.mergeAll(
+        Layer.succeed(Location.Service, {
+          directory: AbsolutePath.make(dir),
+          project: { id: "global", directory: AbsolutePath.make(dir) },
+        } as unknown as Location.Interface),
+        AcpBackend.layer([backendA, backendB]),
+        Layer.succeed(
+          Model.Service,
+          Model.Service.of({
+            available: () =>
+              Effect.succeed([
+                ModelSchema.Info.default(backendA.providerID, modelA.id),
+                ModelSchema.Info.default(backendB.providerID, modelB.id),
+              ]),
+          } as never),
+        ),
+      )
+
+      const turn = yield* SessionAcpTurn.make.pipe(Effect.provide(locationLayer))
+
+      // Part 1: Bound external session gets a refusal, then accepts a follow-up prompt on the same bound ID.
+      const opened = yield* SessionAcpExternal.openExternalSession({
+        backendID: backendA.id,
+        sessionId: "shared-peer-id",
+      }).pipe(Effect.provide(locationLayer))
+
+      const u1 = userMessage("refused prompt")
+      const refused = yield* turn
+        .run({
+          backend: backendA,
+          cwd: dir,
+          sessionID: opened.session.id,
+          agent: Agent.ID.make("build"),
+          model: modelA,
+          modelID: modelA.id,
+          prior: [],
+          current: [u1],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(refused)).toBe(true)
+      expect(extConnects).toEqual([{ resume: "shared-peer-id" }])
+
+      // Follow-up prompt must reconnect strictly to "shared-peer-id" and succeed.
+      const u2 = userMessage("follow-up after refusal")
+      yield* turn.run({
+        backend: backendA,
+        cwd: dir,
+        sessionID: opened.session.id,
+        agent: Agent.ID.make("build"),
+        model: modelA,
+        modelID: modelA.id,
+        prior: [],
+        current: [u2],
+      })
+      expect(extConnects).toEqual([{ resume: "shared-peer-id" }, { resume: "shared-peer-id" }])
+      const afterFollowUp = (yield* store.context(opened.session.id, "local")).at(-1)
+      expect(afterFollowUp?.type).toBe("assistant")
+      if (afterFollowUp?.type === "assistant") {
+        expect(afterFollowUp.error).toBeUndefined()
+        expect(JSON.stringify(afterFollowUp.content)).toContain("ok from shared-peer-id")
+      }
+
+      // Part 2: Another backend in the same Location sharing peer.sessionId "shared-peer-id"
+      // is NOT invalidated by backendA's refusal.
+      const sessionB = yield* sessions.create({
+        location: { directory: AbsolutePath.make(dir) },
+        title: "Backend B session",
+        model: modelB,
+      })
+      const bu1 = userMessage("backend B turn 1")
+      yield* turn.run({
+        backend: backendB,
+        cwd: dir,
+        sessionID: sessionB.id,
+        agent: Agent.ID.make("build"),
+        model: modelB,
+        modelID: modelB.id,
+        prior: [],
+        current: [bu1],
+      })
+      expect(backendBConnects).toBe(1)
+
+      // Trigger another refusal on backendA with the exact same peer.sessionId ("shared-peer-id").
+      refuseNextExternal = true
+      const refusedAgain = yield* turn
+        .run({
+          backend: backendA,
+          cwd: dir,
+          sessionID: opened.session.id,
+          agent: Agent.ID.make("build"),
+          model: modelA,
+          modelID: modelA.id,
+          prior: [],
+          current: [userMessage("refuse backend A again")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(refusedAgain)).toBe(true)
+
+      // Backend B must reuse its existing live peer + checkpoint (still 1 connect total!).
+      const bPrior = [bu1, ...(yield* store.context(sessionB.id, "local"))]
+      yield* turn.run({
+        backend: backendB,
+        cwd: dir,
+        sessionID: sessionB.id,
+        agent: Agent.ID.make("build"),
+        model: modelB,
+        modelID: modelB.id,
+        prior: bPrior,
+        current: [userMessage("backend B turn 2")],
+      })
+      expect(backendBConnects).toBe(1)
+    }),
+  )
+})
+
+describe("SessionTransfer external ACP cross-DB import", () => {
+  const transferIt = testEffect(Layer.empty)
+
+  transferIt.live("strips acpExternal metadata on cross-DB export/import so imported sessions continue normally", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const llm = TestLLM.testLayer({ fallback: TestLLM.text("continued after import", "done") })
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        flag: undefined,
+        loadTools: async () => antigravityTools,
+      }
+      const makeWorld = () =>
+        AppNodeBuilder.build(
+          LayerNode.group([
+            AcpBackend.node,
+            Agent.node,
+            Bus.node,
+            Database.node,
+            Environment.node,
+            FileAccess.node,
+            Flag.node,
+            KV.node,
+            Location.node,
+            LocationServiceMap.node,
+            Model.node,
+            Permission.node,
+            Provider.node,
+            Session.node,
+            SessionExecution.node,
+            SessionRunnerLLM.node,
+            SessionStore.node,
+            SessionTransfer.node,
+            ShellSelect.node,
+            Snapshot.node,
+          ]),
+          [
+            Location.node.replace(Location.boundNode({ directory: AbsolutePath.make(dir) })),
+            Flag.node.replace(Flag.testLayer([], { overrides: "acp_external_sessions" })),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            LayerNodePlatform.aiClient.replace(llm),
+            AcpBackend.node.replace(AcpBackend.layer([backend])),
+            SessionRunnerModel.node.replace(
+              Layer.succeed(SessionRunnerModel.Service, {
+                select: () =>
+                  Effect.succeed({
+                    info: ModelSchema.Info.default(
+                      ProviderSchema.ID.make("test"),
+                      ModelSchema.ID.make("test-model"),
+                    ),
+                    variant: undefined,
+                  }),
+                resolve: () =>
+                  Effect.succeed(
+                    SessionRunnerModel.resolved(
+                      LanguageModel.make({
+                        id: "test-model",
+                        provider: "test",
+                        api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+                      }),
+                      {
+                        capabilities: { tools: false, input: ["text"], output: ["text"] },
+                        cost: [],
+                        limit: { context: 200_000, output: 32_000 },
+                      },
+                    ),
+                  ),
+              }),
+            ),
+            offlineModels,
+          ],
+        )
+
+      const modelLayer = Layer.succeed(
+        Model.Service,
+        Model.Service.of({
+          available: () => Effect.succeed([ModelSchema.Info.default(ProviderSchema.ID.antigravity, model.id)]),
+        } as never),
+      )
+
+      // World A: open an external ACP session, add unrelated metadata, and export it.
+      const exported = yield* Effect.gen(function* () {
+        const opened = yield* SessionAcpExternal.openExternalSession({
+          backendID: backend.id,
+          sessionId: "ext-export-1",
+          title: "Exported external chat",
+        }).pipe(Effect.provide(modelLayer))
+        const sessions = yield* Session.Service
+        yield* sessions.setMetadata({
+          sessionID: opened.session.id,
+          metadata: { ...opened.session.metadata, keepMe: "yes" },
+        })
+        const transfer = yield* SessionTransfer.Service
+        return yield* transfer.export({ sessionID: opened.session.id })
+      }).pipe(Effect.provide(makeWorld()))
+
+      expect(exported.info.metadata?.acpExternal).toBeDefined()
+      expect(exported.info.metadata?.keepMe).toBe("yes")
+
+      // World B (fresh DB with no KV bindings): import and continue with an ordinary model.
+      const continued = yield* Effect.gen(function* () {
+        const transfer = yield* SessionTransfer.Service
+        const sessions = yield* Session.Service
+        const imported = yield* transfer.import({
+          data: exported,
+          location: { directory: AbsolutePath.make(dir) },
+        })
+        expect(imported.metadata?.acpExternal).toBeUndefined()
+        expect(imported.metadata?.keepMe).toBe("yes")
+        yield* sessions.switchModel({
+          sessionID: imported.id,
+          model: ModelSchema.Ref.make({
+            providerID: ProviderSchema.ID.make("test"),
+            id: ModelSchema.ID.make("test-model"),
+          }),
+        })
+        yield* sessions.prompt({ sessionID: imported.id, text: "keep going" })
+        yield* sessions.wait(imported.id)
+        return yield* sessions.context(imported.id)
+      }).pipe(Effect.provide(makeWorld()))
+
+      const idle = continued.findLast((message) => message.type === "idle")
+      expect(idle).toMatchObject({ type: "idle", outcome: "succeeded" })
+      const assistant = continued.findLast((message) => message.type === "assistant")
+      expect(assistant?.type).toBe("assistant")
+      if (assistant?.type === "assistant") {
+        expect(assistant.error).toBeUndefined()
+        expect(JSON.stringify(assistant.content)).toContain("continued after import")
+      }
     }),
   )
 })

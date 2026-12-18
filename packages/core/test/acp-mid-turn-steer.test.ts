@@ -5150,4 +5150,117 @@ rl.on("line", (line) => {
       )
     }),
   )
+
+  it.live("rejects unsupported inline-image mid-turn steer before dispatching without interrupting the active turn", () =>
+    Effect.gen(function* () {
+      const turn1 = yield* Deferred.make<FakePromptCall>()
+      const turn2 = yield* Deferred.make<FakePromptCall>()
+      const calls: FakePromptCall[] = []
+      yield* withFakeAcp(
+        ({ dir, inLocation }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Invalid attachment steer",
+              model: acpModel,
+            })
+
+            // Start Turn 1 (peer.image === false).
+            yield* sessions.prompt({ sessionID: session.id, text: "First turn" })
+            const first = yield* Deferred.await(turn1)
+
+            // Send a mid-turn steer with an inline image (no local file URI).
+            yield* sessions.prompt({
+              sessionID: session.id,
+              text: "Look at this image",
+              delivery: "steer",
+              files: [
+                {
+                  name: "inline.png",
+                  uri: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                },
+              ],
+            })
+
+            // Wait for the steer to be promoted and rejected before releasing Turn 1.
+            yield* waitTick(100)
+
+            // Neither steer RPC nor KV dispatching should have been written.
+            expect(calls.filter((c) => c.kind === "steer")).toHaveLength(0)
+            const handoffDuringTurn = yield* inLocation(
+              session,
+              KV.Service.use((kv) => kv.get(unsentSteerKey(session.id))),
+            )
+            expect(
+              handoffDuringTurn &&
+                typeof handoffDuringTurn === "object" &&
+                "dispatching" in handoffDuringTurn &&
+                Array.isArray(handoffDuringTurn.dispatching)
+                ? handoffDuringTurn.dispatching
+                : [],
+            ).toHaveLength(0)
+
+            // Complete Turn 1 cleanly.
+            first.resolve({ stopReason: "end_turn" })
+            yield* sessions.wait(session.id)
+
+            // KV handoff must now be completely cleared.
+            const handoffAfterTurn = yield* inLocation(
+              session,
+              KV.Service.use((kv) => kv.get(unsentSteerKey(session.id))),
+            )
+            expect(handoffAfterTurn).toBeUndefined()
+
+            // Verify Turn 1 succeeded and the invalid steer was settled separately with its attachment error.
+            const messages = yield* sessions.context(session.id)
+            const assistants = messages.filter(
+              (m): m is SessionMessage.Assistant => m.type === "assistant",
+            )
+            expect(assistants).toHaveLength(2)
+            expect(assistants[0]!.error).toBeUndefined()
+            expect(JSON.stringify(assistants[0]!.content)).toContain("reply:1")
+            expect(assistants[1]!.error?.message).toContain("ACP agent cannot accept attachment inline.png")
+
+            // A subsequent prompt must succeed without any "interrupted before confirmation" error.
+            yield* sessions.prompt({ sessionID: session.id, text: "Next clean turn" })
+            const second = yield* Deferred.await(turn2)
+            second.resolve({ stopReason: "end_turn" })
+            yield* sessions.wait(session.id)
+
+            const finalMessages = yield* sessions.context(session.id)
+            expect(JSON.stringify(finalMessages)).not.toContain("interrupted before confirmation")
+            const lastAssistant = finalMessages.findLast(
+              (m): m is SessionMessage.Assistant => m.type === "assistant",
+            )
+            expect(lastAssistant?.error).toBeUndefined()
+          }),
+        {
+          onCall: (peer, call) => {
+            calls.push(call)
+            call.notifyWritten()
+            if (call.text.includes("Next clean turn")) {
+              void peer.client.sessionUpdate({
+                sessionId: peer.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "reply:2" },
+                } as never,
+              })
+              Effect.runSync(Deferred.succeed(turn2, call))
+            } else if (call.text.includes("First turn")) {
+              void peer.client.sessionUpdate({
+                sessionId: peer.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "reply:1" },
+                } as never,
+              })
+              Effect.runSync(Deferred.succeed(turn1, call))
+            }
+          },
+        },
+      )
+    }),
+  )
 })

@@ -3,7 +3,7 @@ export * as SessionAcpExternal from "./external.js"
 import { Model as ModelSchema } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { and, eq } from "drizzle-orm"
-import { Effect, Exit, Option, Schema, Semaphore } from "effect"
+import { Effect, Option, Schema, Semaphore } from "effect"
 import { canonicalPath, listSessions, type ExternalSessionSummary } from "#acp-connection"
 import { Database } from "../../database/database.js"
 import { Flag } from "../../flag.js"
@@ -48,24 +48,34 @@ export function withTargetLock<A, E, R>(targetKey: string, effect: Effect.Effect
   )
 }
 
+const claimTargetWith = (
+  database: Option.Option<Database.Interface>,
+  kv: KV.Interface,
+  targetKey: string,
+  sessionID: string,
+) =>
+  Effect.gen(function* () {
+    if (Option.isSome(database)) {
+      const inserted = yield* database.value.db
+        .insert(KVTable)
+        .values({ key: targetKey, value: sessionID })
+        .onConflictDoNothing()
+        .returning({ key: KVTable.key })
+        .all()
+        .pipe(Effect.orDie)
+      return inserted.length > 0
+    }
+    const existing = yield* kv.get(targetKey)
+    if (existing !== undefined) return false
+    yield* kv.set(targetKey, sessionID)
+    return true
+  })
+
 /** Atomically claims `targetKey -> sessionID` if absent; returns false if another owner already holds it. */
 export const claimTargetIfAbsent = Effect.fnUntraced(function* (targetKey: string, sessionID: string) {
   const database = yield* Effect.serviceOption(Database.Service)
-  if (Option.isSome(database)) {
-    const inserted = yield* database.value.db
-      .insert(KVTable)
-      .values({ key: targetKey, value: sessionID })
-      .onConflictDoNothing()
-      .returning({ key: KVTable.key })
-      .all()
-      .pipe(Effect.orDie)
-    return inserted.length > 0
-  }
   const kv = yield* KV.Service
-  const existing = yield* kv.get(targetKey)
-  if (existing !== undefined) return false
-  yield* kv.set(targetKey, sessionID)
-  return true
+  return yield* claimTargetWith(database, kv, targetKey, sessionID)
 })
 
 /** Atomically removes `targetKey` only when it still points to `expectedSessionID`. */
@@ -193,6 +203,12 @@ export const listExternalSessions = Effect.fn("SessionAcpExternal.listExternalSe
   }
 })
 
+class ExternalTargetClaimConflict extends Error {
+  constructor() {
+    super("External ACP target already claimed")
+  }
+}
+
 export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSession")(function* (input: {
   readonly backendID: string
   readonly sessionId: string
@@ -206,6 +222,7 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
   const backends = yield* AcpBackend.Service
   const flags = yield* Effect.serviceOption(Flag.Service)
   yield* requireEnabled(flags)
+  const database = yield* Effect.serviceOption(Database.Service)
   const kv = yield* KV.Service
   const location = yield* Location.Service
   const models = yield* Effect.serviceOption(Model.Service)
@@ -297,11 +314,20 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
       const ref = LocationServiceMap.canonical(
         Location.Ref.make({ directory: location.directory, workspaceID }),
       )
-      // Protect creation -> binding -> target claim as an atomic unit with compensation
-      // so interruption or failure between writes never leaves an orphaned external wrapper.
-      return yield* Effect.uninterruptible(
-        Effect.gen(function* () {
-          const created = yield* sessions.create({
+      // Create the session, persist its binding, and claim the reverse-index target in one
+      // SQLite transaction so a crash or failure at any step rolls back atomically.
+      const binding: ExternalBinding = {
+        backendID: backend.id,
+        providerID: backend.providerID,
+        sessionId,
+        cwd,
+        ...(workspaceID ? { workspaceID } : {}),
+        ...(account?.key ? { accountKey: account.key } : {}),
+        ...(input.title?.trim() ? { title: input.title.trim() } : {}),
+      }
+      const created = yield* sessions
+        .create(
+          {
             location: ref,
             title,
             ...(model ? { model } : {}),
@@ -316,41 +342,38 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
                 ...(account?.key ? { accountKey: account.key } : {}),
               },
             },
-          })
-          const binding: ExternalBinding = {
-            backendID: backend.id,
-            providerID: backend.providerID,
-            sessionId,
-            cwd,
-            ...(workspaceID ? { workspaceID } : {}),
-            ...(account?.key ? { accountKey: account.key } : {}),
-            ...(input.title?.trim() ? { title: input.title.trim() } : {}),
-          }
-          const rollback = kv.remove(externalBindingKey(created.id)).pipe(
-            Effect.ignore,
-            Effect.andThen(sessions.remove(created.id).pipe(Effect.ignore)),
-          )
-          const claimed = yield* kv.set(externalBindingKey(created.id), binding).pipe(
-            Effect.andThen(claimTargetIfAbsent(targetKey, created.id)),
-            Effect.onExit((exit) => (Exit.isFailure(exit) ? rollback : Effect.void)),
-          )
-          if (!claimed) {
-            yield* rollback
-            const winner = yield* lookupExisting()
-            if (winner.found) return winner.found
-            return yield* new BackendUnavailableError({
-              backendID: backend.id,
-              message: `Concurrent external session open conflicted for ${sessionId}; retry`,
-            })
-          }
-          return {
-            session: created,
-            created: true,
-            backendID: backend.id,
-            externalSessionId: sessionId,
-          }
-        }),
-      )
+          },
+          {
+            commit: (createdID) =>
+              Effect.gen(function* () {
+                yield* kv.set(externalBindingKey(createdID), binding)
+                const claimed = yield* claimTargetWith(database, kv, targetKey, createdID)
+                if (!claimed) return yield* Effect.die(new ExternalTargetClaimConflict())
+              }),
+          },
+        )
+        .pipe(
+          Effect.map((session) => ({ _tag: "created" as const, session })),
+          Effect.catchDefect((defect) =>
+            defect instanceof ExternalTargetClaimConflict
+              ? Effect.succeed({ _tag: "conflict" as const })
+              : Effect.die(defect),
+          ),
+        )
+      if (created._tag === "conflict") {
+        const winner = yield* lookupExisting()
+        if (winner.found) return winner.found
+        return yield* new BackendUnavailableError({
+          backendID: backend.id,
+          message: `Concurrent external session open conflicted for ${sessionId}; retry`,
+        })
+      }
+      return {
+        session: created.session,
+        created: true,
+        backendID: backend.id,
+        externalSessionId: sessionId,
+      }
     }),
   )
 })

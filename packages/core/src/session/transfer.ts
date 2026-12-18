@@ -19,7 +19,7 @@ import { upsertProject } from "../project/sql.js"
 import { AbsolutePath, RelativePath } from "../schema.js"
 import { Session } from "../session.js"
 import { Slug } from "../util/slug.js"
-import { backendOf } from "./acp/mapping.js"
+import { backendOf, withoutExternalMetadata } from "./acp/mapping.js"
 import { SessionBlob } from "./blob.js"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
@@ -138,7 +138,7 @@ const layer = Layer.effect(
               title: input.data.info.title,
               agent: input.data.info.agent,
               model: input.data.info.model,
-              metadata: input.data.info.metadata,
+              metadata: withoutExternalMetadata(input.data.info.metadata),
               permissions: input.data.info.permissions,
             },
             {
