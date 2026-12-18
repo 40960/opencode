@@ -56,13 +56,16 @@ The plugin skips registration where opencode cannot start local processes
   - **Default login**: sign in with `agy login` in your default `HOME`.
   - **Managed in-app login** (`antigravity-login` OAuth integration method): OpenCode creates
     an isolated profile directory under `<dataDir>/antigravity-profiles/profile_<uuid>` (mode `0700`),
-    runs `agy login --no-browser` with `HOME` (and `USERPROFILE` on Windows) redirected there,
+    runs `agy login --no-browser` with `HOME` (and `USERPROFILE` on Windows) redirected there
+    and `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`,
     accepts the pasted authorization code or callback URL, and verifies sign-in with
     `agy login --status`. OpenCode stores only the profile path and optional email metadata
     (empty `access`/`refresh` tokens); revoking the credential removes its managed profile directory.
   - **External profile directory** (`antigravity-profile` external integration method): points
-    OpenCode at an existing isolated `HOME` (for example `HOME=~/.antigravity-profiles/work agy login`
-    on POSIX or `set "USERPROFILE=..." && agy login` on Windows), or empty for the default `HOME`.
+    OpenCode at an existing isolated `HOME` (for example
+    `HOME=~/.antigravity-profiles/work AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login`
+    on POSIX or `set "USERPROFILE=..." && set "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true" && agy login`
+    on Windows), or empty for the default `HOME`.
     Revoking does not delete user-managed directories.
 - When `agy` is missing or not signed in, discovery fails and the provider stays empty (or retains
   a previously cached catalog when `agy` is on `PATH`); the turn path reports
@@ -561,11 +564,21 @@ tree in place and emits a warning. This is not OS isolation: the linked
 application state is accessible, system policy still applies, and native
 actions may precede notifications. Chat and catalog launches are unchanged.
 
-**Login selection on Linux agy 1.5.30:** normal storage uses
+**Login selection on agy 1.5.30:** normal storage uses
 `.gemini/antigravity-unified-session`; forced storage
 (`AGY_CLI_FORCE_FILE_TOKEN_STORAGE` set to `1` or `true`, trimmed and
 case-insensitive) uses `.gemini/antigravity-cli/antigravity-oauth-token-unified-session`.
-Presence selects the unified filename. Only the normal marker is reproduced in
+Presence selects the unified filename. Isolated profiles set
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` across login, auth status, discovery,
+session connections, external session listing, and text launches so `agy` never
+attempts OS keychain writes under a redirected `HOME` (avoiding macOS "Keychain
+Not Found" prompts on refresh). Before launching `agy` for an isolated profile,
+OpenCode idempotently migrates legacy unified profiles by creating an empty
+`.gemini/antigravity-cli/antigravity-oauth-token-unified-session` (`wx`, `0600`)
+only when `.gemini` and `.gemini/antigravity-cli` are real directories and both
+`.gemini/antigravity-unified-session` and
+`.gemini/antigravity-cli/antigravity-oauth-token-unified` exist as regular files.
+Only the normal marker is reproduced in
 the temporary root. The forced marker stays in the shared directory. Explicit
 profiles use forced file storage when its selector agrees with the source.
 If selectors disagree for a normal explicit login, Linux retains normal

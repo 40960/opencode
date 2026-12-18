@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
+import { profileEnv } from "../src/plugin/provider/antigravity/profile.js"
 import { generateText, QuotaError } from "../src/session/acp/generate.js"
 import { withTextProfile } from "../src/plugin/provider/antigravity/text.js"
 import { tmpdir, tmpdirScoped } from "./fixture/tmpdir.js"
@@ -297,3 +298,47 @@ test("cleanup never descends into unexpected files inside a private settings dir
   expect(await fs.readdir(path.join(app, warnings[0]))).toEqual(["unexpected"])
   expect(await fs.readFile(path.join(app, "antigravity-oauth-token"), "utf8")).toBe("synthetic")
 })
+
+test.skipIf(process.platform === "win32")(
+  "legacy unified profiles migrate and pass macOS text-profile marker checks when launched via profileEnv",
+  async () => {
+    await using account = await tmpdir()
+    const source = path.join(account.path, ".gemini")
+    const app = path.join(source, "antigravity-cli")
+    await fs.mkdir(app, { recursive: true })
+    await fs.writeFile(path.join(source, "antigravity-unified-session"), "")
+    await fs.writeFile(path.join(app, "antigravity-oauth-token-unified"), "synthetic")
+
+    const original = Object.getOwnPropertyDescriptor(process, "platform")
+    Object.defineProperty(process, "platform", { value: "darwin", configurable: true })
+    try {
+      // Unforced isolated env still fails closed on macOS when markers conflict.
+      await expect(
+        withTextProfile(
+          ["mock-agy"],
+          { key: "legacy-unforced", env: { HOME: account.path } },
+          unexpectedCleanupFailure,
+          async () => "unexpected",
+        ),
+      ).rejects.toThrow("conflicting storage markers")
+
+      // profileEnv forces file storage and migrates the legacy unified marker before checking.
+      const env = profileEnv(account.path, { PATH: "/test" })
+      const result = await withTextProfile(
+        ["mock-agy", "acp"],
+        { key: "legacy-migrated", env },
+        unexpectedCleanupFailure,
+        async (profile) => {
+          expect(profile.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
+          expect(profile.env?.DBUS_SESSION_BUS_ADDRESS).toBeUndefined()
+          return "ok"
+        },
+      )
+      expect(result).toBe("ok")
+      expect(await Bun.file(path.join(app, "antigravity-oauth-token-unified-session")).exists()).toBe(true)
+      expect(await fs.readFile(path.join(app, "antigravity-oauth-token-unified"), "utf8")).toBe("synthetic")
+    } finally {
+      if (original) Object.defineProperty(process, "platform", original)
+    }
+  },
+)

@@ -2,7 +2,8 @@ import type { SessionConfigOption } from "@agentclientprotocol/sdk"
 import { Option, Schema } from "effect"
 import type { Agent } from "../../../agent.js"
 import { PermissionPolicy } from "../../../permission/policy.js"
-import { connect } from "#acp-connection"
+import { connect, listSessions } from "#acp-connection"
+import { ensureForcedFileStorageMarkerForEnv } from "./profile.js"
 
 const LegacyModels = Schema.Struct({
   currentModelId: Schema.String,
@@ -59,7 +60,13 @@ function choices(option: SessionConfigOption | undefined) {
   return option.options.flatMap((item) => ("options" in item ? item.options : [item]))
 }
 
+export async function listAntigravitySessions(...args: Parameters<typeof listSessions>) {
+  await ensureForcedFileStorageMarkerForEnv(args[3]?.env)
+  return listSessions(...args)
+}
+
 export async function connectAntigravity(...args: Parameters<typeof connect>) {
+  await ensureForcedFileStorageMarkerForEnv(args[6])
   const peer = await connect(...args)
   try {
     const resume = args[4]

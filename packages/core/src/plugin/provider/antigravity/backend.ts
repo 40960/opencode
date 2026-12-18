@@ -1,7 +1,7 @@
 import { Provider } from "@opencode/schema/provider"
 import type { AcpBackend } from "../../../session/acp/backend.js"
 import { antigravityCommand } from "./command.js"
-import { connectAntigravity } from "./connection.js"
+import { connectAntigravity, listAntigravitySessions } from "./connection.js"
 import { antigravityRoute, recordContextLimit } from "./models.js"
 import { resolveAntigravityAccount } from "./profile.js"
 import { withTextProfile } from "./text.js"
@@ -24,6 +24,7 @@ export const antigravityBackend: AcpBackend.Descriptor = {
   command: antigravityCommand,
   withTextProfile,
   connect: connectAntigravity,
+  listSessions: listAntigravitySessions,
   resolveAccount: resolveAntigravityAccount,
   systemPromptMeta(initialized, text) {
     const antigravity = initialized.agentCapabilities?._meta?.antigravity

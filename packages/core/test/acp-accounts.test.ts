@@ -18,6 +18,8 @@ import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.j
 import {
   antigravityCredentialLabel,
   authorizeAntigravityLogin,
+  ensureForcedFileStorageMarker,
+  ensureForcedFileStorageMarkerForEnv,
   extractLoginUrl,
   LOGIN_METHOD_ID,
   loginCommand,
@@ -42,7 +44,7 @@ import { FileAccess } from "../src/file-access.js"
 import { Permission } from "../src/permission.js"
 import { ShellSelect } from "../src/shell/select.js"
 import { testEffect } from "./lib/effect.js"
-import { tmpdirScoped } from "./fixture/tmpdir.js"
+import { tmpdir, tmpdirScoped } from "./fixture/tmpdir.js"
 
 const model = Model.Ref.make({ providerID: Provider.ID.antigravity, id: Model.ID.make("gemini-4-neon") })
 
@@ -67,8 +69,13 @@ describe("Antigravity profile helpers", () => {
 
   test("builds isolated profile env only when a home directory is configured", () => {
     expect(profileEnv(undefined, { PATH: "/usr/bin" })).toBeUndefined()
-    const env = profileEnv("/tmp/agy-work", { PATH: "/usr/bin", FOO: "bar" })
+    const env = profileEnv("/tmp/agy-work", {
+      PATH: "/usr/bin",
+      FOO: "bar",
+      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "false",
+    })
     expect(env?.HOME).toBe("/tmp/agy-work")
+    expect(env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
     expect(env?.PATH).toBe("/usr/bin")
     expect(env?.FOO).toBe("bar")
   })
@@ -97,6 +104,7 @@ describe("Antigravity profile helpers", () => {
     })
     expect(isolated?.key).toBe("cred_work")
     expect(isolated?.env?.HOME).toBe(path.resolve("/tmp/agy-work"))
+    expect(isolated?.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
 
     const oauth = resolveAntigravityAccount({
       id: "cred_oauth",
@@ -111,6 +119,7 @@ describe("Antigravity profile helpers", () => {
     })
     expect(oauth?.key).toBe("cred_oauth")
     expect(oauth?.env?.HOME).toBe(path.resolve("/tmp/agy-oauth"))
+    expect(oauth?.env?.AGY_CLI_FORCE_FILE_TOKEN_STORAGE).toBe("true")
     expect(
       antigravityCredentialLabel(
         Credential.OAuth.make({
@@ -128,7 +137,72 @@ describe("Antigravity profile helpers", () => {
   test("formats login command for default and isolated profile homes", () => {
     expect(loginCommand(undefined)).toBe("agy login")
     expect(loginCommand("/tmp/agy work")).toContain("/tmp/agy work")
+    expect(loginCommand("/tmp/agy work")).toContain("AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true")
     expect(loginCommand("/tmp/agy work")).toContain("agy login")
+  })
+
+  test("idempotently migrates only legacy unified file profiles without touching tokens or symlinks", async () => {
+    await using legacy = await tmpdir()
+    const gemini = path.join(legacy.path, ".gemini")
+    const app = path.join(gemini, "antigravity-cli")
+    await fs.mkdir(app, { recursive: true })
+    await fs.writeFile(path.join(gemini, "antigravity-unified-session"), "")
+    await fs.writeFile(path.join(app, "antigravity-oauth-token-unified"), "synthetic-token")
+
+    // Default / unforced envs never migrate.
+    await ensureForcedFileStorageMarkerForEnv(undefined)
+    await ensureForcedFileStorageMarkerForEnv({ HOME: legacy.path, USERPROFILE: legacy.path })
+    const forcedMarker = path.join(app, "antigravity-oauth-token-unified-session")
+    expect(await Bun.file(forcedMarker).exists()).toBe(false)
+
+    // Concurrent calls with forced profile env create the empty marker once and preserve token bytes.
+    await Promise.all([
+      ensureForcedFileStorageMarkerForEnv(profileEnv(legacy.path)),
+      ensureForcedFileStorageMarkerForEnv(profileEnv(legacy.path)),
+    ])
+    expect(await fs.readFile(forcedMarker, "utf8")).toBe("")
+    expect(await fs.readFile(path.join(app, "antigravity-oauth-token-unified"), "utf8")).toBe("synthetic-token")
+    if (process.platform !== "win32") expect((await fs.lstat(forcedMarker)).mode & 0o777).toBe(0o600)
+
+    // Pre-existing forced marker content is never overwritten.
+    await fs.writeFile(forcedMarker, "existing")
+    await ensureForcedFileStorageMarker(legacy.path)
+    expect(await fs.readFile(forcedMarker, "utf8")).toBe("existing")
+
+    // Plain-token profile (no legacy unified marker) is untouched.
+    await using plain = await tmpdir()
+    const plainApp = path.join(plain.path, ".gemini", "antigravity-cli")
+    await fs.mkdir(plainApp, { recursive: true })
+    await fs.writeFile(path.join(plainApp, "antigravity-oauth-token"), "plain-token")
+    await ensureForcedFileStorageMarker(plain.path)
+    expect(await Bun.file(path.join(plainApp, "antigravity-oauth-token-unified-session")).exists()).toBe(false)
+
+    // Legacy unified marker without a unified token file is untouched.
+    await using noToken = await tmpdir()
+    const noTokenGemini = path.join(noToken.path, ".gemini")
+    const noTokenApp = path.join(noTokenGemini, "antigravity-cli")
+    await fs.mkdir(noTokenApp, { recursive: true })
+    await fs.writeFile(path.join(noTokenGemini, "antigravity-unified-session"), "")
+    await ensureForcedFileStorageMarker(noToken.path)
+    expect(await Bun.file(path.join(noTokenApp, "antigravity-oauth-token-unified-session")).exists()).toBe(false)
+
+    // Symlinked directories are never followed.
+    await using linked = await tmpdir()
+    await using target = await tmpdir()
+    await fs.mkdir(path.join(linked.path, ".gemini"), { recursive: true })
+    await fs.writeFile(path.join(linked.path, ".gemini", "antigravity-unified-session"), "")
+    await fs.writeFile(path.join(target.path, "antigravity-oauth-token-unified"), "target-token")
+    await fs.symlink(
+      target.path,
+      path.join(linked.path, ".gemini", "antigravity-cli"),
+      process.platform === "win32" ? "junction" : "dir",
+    )
+    await ensureForcedFileStorageMarker(linked.path)
+    expect(await Bun.file(path.join(target.path, "antigravity-oauth-token-unified-session")).exists()).toBe(false)
+  })
+
+  test("antigravityBackend exposes a migration-aware listSessions wrapper", () => {
+    expect(typeof antigravityBackend.listSessions).toBe("function")
   })
 })
 

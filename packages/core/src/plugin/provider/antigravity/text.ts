@@ -3,6 +3,7 @@ import os from "node:os"
 import path from "node:path"
 import type { AcpBackend } from "../../../session/acp/backend.js"
 import { ProfileError } from "../../../session/acp/generate.js"
+import { ensureForcedFileStorageMarker } from "./profile.js"
 
 export const withTextProfile: NonNullable<AcpBackend.Descriptor["withTextProfile"]> = async (
   command,
@@ -118,6 +119,7 @@ async function prepare(root: string, selected?: NodeJS.ProcessEnv) {
 
   // agy 1.5.30 uses distinct markers for normal and forced file storage.
   // Mirror only the normal marker into the disposable Gemini root.
+  if (selected && forced) await ensureForcedFileStorageMarker(profileHome)
   const normal = "antigravity-unified-session"
   const fileMarker = await exists(path.join(directory, "antigravity-oauth-token-unified-session"))
   const unified = forced ? fileMarker : await exists(path.join(original, normal))

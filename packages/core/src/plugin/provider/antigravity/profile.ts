@@ -12,6 +12,10 @@ import { antigravityCommand } from "./command.js"
 export const LOGIN_METHOD_ID = IntegrationMethodID.make("antigravity-login")
 export const METHOD_ID = IntegrationMethodID.make("antigravity-profile")
 
+const NORMAL_UNIFIED_MARKER = "antigravity-unified-session"
+const FORCED_UNIFIED_MARKER = "antigravity-oauth-token-unified-session"
+const UNIFIED_TOKEN_FILE = "antigravity-oauth-token-unified"
+
 const AUTH_STATUS_TIMEOUT_MS = 10_000
 const LOGIN_START_TIMEOUT_MS = 15_000
 const LOGIN_COMPLETE_TIMEOUT_MS = 30_000
@@ -38,8 +42,69 @@ export function profileEnv(
   return {
     ...base,
     HOME: home,
+    AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true",
     ...(process.platform === "win32" ? { USERPROFILE: home } : {}),
   }
+}
+
+function getEnvValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
+  if (process.platform !== "win32" || env[key] !== undefined) return env[key]
+  const match = Object.keys(env).find((name) => name.toUpperCase() === key.toUpperCase())
+  return match ? env[match] : undefined
+}
+
+function isForcedFileStorage(env: NodeJS.ProcessEnv | undefined): boolean {
+  if (!env) return false
+  const flag = getEnvValue(env, "AGY_CLI_FORCE_FILE_TOKEN_STORAGE")?.trim().toLowerCase()
+  return flag === "true" || flag === "1"
+}
+
+function resolveEnvHome(env: NodeJS.ProcessEnv | undefined): string | undefined {
+  if (!env) return undefined
+  const raw =
+    process.platform === "win32"
+      ? (getEnvValue(env, "USERPROFILE") ?? getEnvValue(env, "HOME"))
+      : getEnvValue(env, "HOME")
+  const trimmed = raw?.trim()
+  return trimmed && path.isAbsolute(trimmed) ? trimmed : undefined
+}
+
+async function isRealDirectory(dir: string): Promise<boolean> {
+  return fs.lstat(dir).then(
+    (stat) => stat.isDirectory(),
+    () => false,
+  )
+}
+
+async function isRealFile(file: string): Promise<boolean> {
+  return fs.lstat(file).then(
+    (stat) => stat.isFile(),
+    () => false,
+  )
+}
+
+/**
+ * Idempotently migrates legacy isolated profiles created before forced file storage was enabled.
+ * Only writes an empty forced unified marker when `.gemini` and `.gemini/antigravity-cli` are real
+ * directories and both the legacy unified session marker and unified token file exist as regular files.
+ */
+export async function ensureForcedFileStorageMarker(home: string | undefined): Promise<void> {
+  if (!home) return
+  const gemini = path.join(home, ".gemini")
+  const app = path.join(gemini, "antigravity-cli")
+  if (!(await isRealDirectory(gemini)) || !(await isRealDirectory(app))) return
+  if (!(await isRealFile(path.join(gemini, NORMAL_UNIFIED_MARKER)))) return
+  if (!(await isRealFile(path.join(app, UNIFIED_TOKEN_FILE)))) return
+  await fs
+    .writeFile(path.join(app, FORCED_UNIFIED_MARKER), "", { flag: "wx", mode: 0o600 })
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "EEXIST") return
+    })
+}
+
+export async function ensureForcedFileStorageMarkerForEnv(env: NodeJS.ProcessEnv | undefined): Promise<void> {
+  if (!isForcedFileStorage(env)) return
+  await ensureForcedFileStorageMarker(resolveEnvHome(env))
 }
 
 export function isAntigravityCredential(value: Credential.Value | undefined): boolean {
@@ -78,8 +143,9 @@ function shellQuote(value: string) {
 
 export function loginCommand(home: string | undefined) {
   if (!home) return "agy login"
-  if (process.platform === "win32") return `set "USERPROFILE=${home}" && agy login`
-  return `HOME=${shellQuote(home)} agy login`
+  if (process.platform === "win32")
+    return `set "USERPROFILE=${home}" && set "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true" && agy login`
+  return `HOME=${shellQuote(home)} AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy login`
 }
 
 export function extractLoginUrl(output: string): string | undefined {
@@ -102,6 +168,7 @@ export async function checkAuthStatus(
   env: NodeJS.ProcessEnv | undefined,
   signal: AbortSignal,
 ): Promise<{ readonly signedIn: boolean; readonly message?: string; readonly output?: string }> {
+  await ensureForcedFileStorageMarkerForEnv(env)
   return new Promise((resolve) => {
     const child = execFile(
       command[0],
