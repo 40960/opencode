@@ -1530,6 +1530,227 @@ describe("ACP provider retry", () => {
       yield* Fiber.join(switching).pipe(Effect.timeout("5 seconds"))
       expect(peerClosed).toBe(true)
       expect(steerWrittenAfterClose).toBe(false)
+
+      const messages = yield* sessions.context(session.id)
+      const unconfirmedFailure = messages.find(
+        (message) =>
+          message.type === "assistant" &&
+          message.error?.message.includes("Mid-turn steer delivery was not confirmed"),
+      )
+      expect(unconfirmedFailure).toBeDefined()
+    }),
+  )
+
+  for (const change of ["agent", "model"] as const)
+    it.live(
+      `cancels quota retry and preserves file revert boundary when the user switches ${change} during backoff`,
+      () =>
+        Effect.gen(function* () {
+          const { project, server } = yield* makeWorld
+          yield* Effect.promise(() => initRepo(project))
+          const firstPath = path.join(project, "first.txt")
+          yield* Effect.promise(() => fs.writeFile(firstPath, "before\n"))
+          yield* Effect.promise(async () => {
+            const proc = Bun.spawn(["git", "add", "first.txt"], { cwd: project })
+            await proc.exited
+            const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+            await commit.exited
+          })
+
+          let promptCalls = 0
+          const retryScheduled = yield* Deferred.make<void>()
+          const backend: AcpBackend.Descriptor = {
+            id: PROVIDER_ID,
+            name: "Test ACP",
+            providerID: PROVIDER_ID,
+            command: ["test-acp"],
+            loadTools: async () => unmappedTools,
+            resolve: () => ({}),
+            noticePrefix: "⚠",
+            detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+            connect: async (_command, _cwd, client) => {
+              const sessionId = `retry-config-${promptCalls}`
+              return {
+                sessionId,
+                image: false,
+                mcpServers: [],
+                closed: new Promise<void>(() => {}),
+                prompt: async (_blocks, written) => {
+                  written?.()
+                  promptCalls += 1
+                  await fs.writeFile(firstPath, "first-attempt\n")
+                  await client.sessionUpdate({
+                    sessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "⚠ quota reached" },
+                    },
+                  })
+                  return { stopReason: "end_turn" as const }
+                },
+                cancel: async () => {},
+                close: async () => {},
+              }
+            },
+          }
+
+          const scope = yield* Scope.make()
+          yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+          const one = yield* server(scope, backend)
+          const sessions = Context.get(one, Session.Service)
+          const session = yield* sessions.create({
+            location: { directory: AbsolutePath.make(project) },
+            title: `Retry config change (${change})`,
+            agent: Agent.ID.make("build"),
+            model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+          })
+          const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+          yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+          yield* registerAcpModel(services, scope)
+          yield* Context.get(one, Bus.Service).subscribe(SessionEvent.RetryScheduled).pipe(
+            Stream.filter((event) => event.data.sessionID === session.id),
+            Stream.take(1),
+            Stream.runForEach(() => Deferred.succeed(retryScheduled, undefined)),
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          yield* PluginHooks.Service.use((hooks) =>
+            hooks.register("session", "retry", (event) =>
+              Effect.sync(() => {
+                if (event.decision.retry) return
+                event.decision = { retry: true, delay: 120 }
+              }),
+            ),
+          ).pipe(Effect.provide(services))
+
+          const prompt = yield* sessions.prompt({ sessionID: session.id, text: "edit file" })
+          yield* Deferred.await(retryScheduled)
+          if (change === "agent") {
+            yield* sessions.switchAgent({ sessionID: session.id, agent: Agent.ID.make("plan") })
+          } else {
+            yield* sessions.switchModel({
+              sessionID: session.id,
+              model: Model.Ref.make({ id: Model.ID.make("other-model"), providerID: PROVIDER_ID }),
+            })
+          }
+          yield* sessions.wait(session.id)
+
+          expect(promptCalls).toBe(1)
+          const messages = yield* sessions.context(session.id)
+          const assistant = messages.find((message) => message.type === "assistant")
+          expect(assistant?.error?.type).toBe("aborted")
+
+          const reverted = yield* sessions.revert.stage({
+            sessionID: session.id,
+            messageID: prompt.id,
+            files: true,
+          })
+          expect(reverted.messageID).toBe(prompt.id)
+          expect(yield* Effect.promise(() => fs.readFile(firstPath, "utf8"))).toBe("before\n")
+        }),
+    )
+
+  it.live("interrupts a steer waiting on a contested account lock without breaking the holder's lock", () =>
+    Effect.gen(function* () {
+      const { project, server, db } = yield* makeWorld
+      const integrationID = Integration.ID.make(PROVIDER_ID)
+      const credID = Credential.ID.make("cred_contested_lock")
+      const key = Credential.Key.make({ type: "key", key: "shared-test" })
+      const aPromptStarted = yield* Deferred.make<void>()
+      const bPromptStarted = yield* Deferred.make<void>()
+      const aSteerBlocked = yield* Deferred.make<void>()
+      const releaseASteer = yield* Deferred.make<void>()
+      const releaseATurn = yield* Deferred.make<void>()
+      const releaseBTurn = yield* Deferred.make<void>()
+      let peerCount = 0
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: (credential) =>
+          credential ? { key: credential.id, env: { TEST_ACP_ACCOUNT: credential.id } } : undefined,
+        connect: async (_command, _cwd, client, signal) => {
+          const which = ++peerCount
+          const sessionId = `contested-${which}`
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              if (which === 1) {
+                Effect.runSync(Deferred.succeed(aPromptStarted, undefined))
+                await Effect.runPromise(Deferred.await(releaseATurn), { signal })
+              } else {
+                Effect.runSync(Deferred.succeed(bPromptStarted, undefined))
+                await Effect.runPromise(Deferred.await(releaseBTurn), { signal })
+              }
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            steer: async (_blocks, written) => {
+              if (which === 1) {
+                Effect.runSync(Deferred.succeed(aSteerBlocked, undefined))
+                await Effect.runPromise(Deferred.await(releaseASteer), { signal })
+              }
+              written?.()
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const shared = { db, path: path.join(project, "shared-contested-lock.db") }
+      const one = yield* server(scope, backend, { steerFlag: true, database: shared })
+      const credentials = Context.get(one, Credential.Service)
+      yield* credentials.create({ id: credID, integrationID, value: key })
+      const sessions = Context.get(one, Session.Service)
+      const sessionA = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Holder session A",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const sessionB = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Waiter session B",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(sessionA.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+
+      yield* sessions.prompt({ sessionID: sessionA.id, text: "Run A" })
+      yield* Deferred.await(aPromptStarted)
+      yield* sessions.prompt({ sessionID: sessionB.id, text: "Run B" })
+      yield* Deferred.await(bPromptStarted)
+
+      // Session A acquires credential-switch lock and blocks waiting for its steer frame to write.
+      yield* sessions.prompt({ sessionID: sessionA.id, text: "Hold lock A", delivery: "steer" })
+      yield* Deferred.await(aSteerBlocked).pipe(Effect.timeout("5 seconds"))
+
+      // Session B submits a steer that blocks trying to acquire the same credential-switch lock.
+      yield* sessions.prompt({ sessionID: sessionB.id, text: "Contend lock B", delivery: "steer" })
+      yield* Effect.sleep("50 millis")
+
+      // Stopping Session B must abort quickly (well under the 5-minute lock timeout) without breaking A.
+      yield* sessions.interrupt(sessionB.id)
+      yield* sessions.wait(sessionB.id).pipe(Effect.timeout("5 seconds"))
+
+      yield* Deferred.succeed(releaseASteer, undefined)
+      yield* Deferred.succeed(releaseATurn, undefined)
+      yield* sessions.wait(sessionA.id).pipe(Effect.timeout("5 seconds"))
     }),
   )
 })

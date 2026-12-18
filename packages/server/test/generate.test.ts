@@ -161,6 +161,8 @@ it.live("returns HTTP 503 without launching agy when an isolated Antigravity pro
         has: (providerID) => Effect.succeed(providerID === Provider.ID.antigravity),
         owns: (providerID) => Effect.succeed(providerID === Provider.ID.antigravity),
         account: () => Effect.succeed({ key: "ambiguous", env: profileEnv(profileHome) }),
+        persistedAccountKey: () => Effect.succeed("ambiguous"),
+        withAccountLock: (_providerID, effect) => effect,
       }),
     )
     const handler = yield* ServerFetch.make(

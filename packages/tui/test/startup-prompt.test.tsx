@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test"
+import fs from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
 import { createAppFixture } from "./fixture/app"
 import { json } from "./fixture/tui-client"
 import type { TuiInput } from "../src/app"
@@ -186,4 +189,107 @@ test("cold-start --prompt waits for config before skipping configured ACP, while
   expect(explicit.prompts[0]?.text).toBe("EXPLICIT_ACP")
   expect(explicit.prompts[0]?.model).toEqual({ providerID: "custom-acp", id: "acp-model" })
   explicit.configGate.resolve()
+})
+
+test("cold-start --prompt surfaces a config error instead of hanging, while recent preferences bypass config wait", async () => {
+  const recentState = await fs.mkdtemp(path.join(os.tmpdir(), "tui-recent-state-"))
+  try {
+    await fs.writeFile(
+      path.join(recentState, "model.json"),
+      JSON.stringify({ recent: [{ providerID: "custom-acp", modelID: "acp-model" }], favorite: [], variant: {} }),
+    )
+    const configGate = Promise.withResolvers<void>()
+    const recentPrompts: { sessionID: string; text: string; model?: { providerID: string; id: string } }[] = []
+    const recentModels = new Map<string, { providerID: string; id: string }>()
+    const recentSessions: SessionInput[] = []
+    takeDraft(undefined)
+    await using recentSetup = await createAppFixture({
+      args: { prompt: "RECENT_ACP" },
+      state: recentState,
+      config: { animations: false },
+      fetch: async (url, request) => {
+        if (url.pathname === "/api/config") {
+          await configGate.promise
+          return json([])
+        }
+        if (url.pathname === "/api/agent")
+          return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+        if (url.pathname === "/api/provider")
+          return json({
+            location,
+            data: [
+              { id: "custom-acp", name: "Custom ACP", package: "" },
+              { id: "demo", name: "Demo", package: "@ai-sdk/test" },
+            ],
+          })
+        if (url.pathname === "/api/model")
+          return json({
+            location,
+            data: [
+              { id: "acp-model", providerID: "custom-acp", name: "ACP Model", variants: [] },
+              { id: "model", providerID: "demo", name: "Demo Model", variants: [] },
+            ],
+          })
+        if (url.pathname === "/api/session" && request.method === "POST") {
+          const record: SessionInput & { model?: { providerID: string; id: string } } = await request.json()
+          recentSessions.push(record)
+          if (record.id && record.model) recentModels.set(record.id, record.model)
+          return json({ data: sessionInfo(record) })
+        }
+        if (/^\/api\/session\/[^/]+\/model$/.test(url.pathname)) {
+          const body: { model?: { providerID: string; id: string } } = await request.json()
+          const id = url.pathname.split("/")[3] ?? ""
+          if (body.model) recentModels.set(id, body.model)
+          return new Response(null, { status: 204 })
+        }
+        if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
+          const body: { text: string } = await request.json()
+          const sessionID = url.pathname.split("/")[3] ?? ""
+          recentPrompts.push({ sessionID, text: body.text, model: recentModels.get(sessionID) })
+          return json({ data: {} })
+        }
+        if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
+          return json({ data: [], cursor: {} })
+        if (/^\/api\/session\/[^/]+\/agent$/.test(url.pathname)) return new Response(null, { status: 204 })
+        if (/^\/api\/session\/[^/]+$/.test(url.pathname)) {
+          const record = recentSessions.find((item) => item.id === url.pathname.split("/")[3])
+          if (!record) return json({ message: "not found" }, { status: 404 })
+          return json({ data: sessionInfo(record) })
+        }
+        return undefined
+      },
+    })
+    await recentSetup.waitForFrame(() => recentPrompts.length === 1, { maxPasses: 120 })
+    expect(recentPrompts[0]?.text).toBe("RECENT_ACP")
+    expect(recentPrompts[0]?.model).toEqual({ providerID: "custom-acp", id: "acp-model" })
+    configGate.resolve()
+  } finally {
+    await fs.rm(recentState, { recursive: true, force: true })
+  }
+
+  const failedPrompts: string[] = []
+  takeDraft(undefined)
+  await using failedSetup = await createAppFixture({
+    args: { prompt: "FAIL_CONFIG" },
+    config: { animations: false },
+    fetch: async (url) => {
+      if (url.pathname === "/api/config") return new Response("boom", { status: 500 })
+      if (url.pathname === "/api/agent")
+        return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+      if (url.pathname === "/api/provider")
+        return json({ location, data: [{ id: "custom-acp", name: "Custom ACP", package: "" }] })
+      if (url.pathname === "/api/model")
+        return json({
+          location,
+          data: [{ id: "acp-model", providerID: "custom-acp", name: "ACP Model", variants: [] }],
+        })
+      if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
+        failedPrompts.push(url.pathname)
+        return json({ data: {} })
+      }
+      return undefined
+    },
+  })
+  await failedSetup.waitForFrame((frame) => frame.includes("Failed to load project configuration"), { maxPasses: 200 })
+  expect(failedPrompts).toHaveLength(0)
 })

@@ -246,6 +246,7 @@ const makeRuntime = (
             list: () => Effect.succeed([backend]),
             getById: (id) => Effect.succeed(id === backend.id ? backend : undefined),
             account: () => Effect.succeed(undefined),
+            persistedAccountKey: () => Effect.succeed(undefined),
             withAccountLock: (_providerID, effect) => effect,
           }),
         ),

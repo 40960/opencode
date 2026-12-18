@@ -953,6 +953,7 @@ export const make = Effect.gen(function* () {
     const openSegments: Segment[] = [initialSegment]
     let unsentSteer: readonly SessionMessage.Info[] | undefined
     const dispatchedSteerIDs: SessionMessage.ID[] = []
+    const confirmedSteerIDs = new Set<SessionMessage.ID>()
     const rejectedSteers: Array<{
       readonly ids: readonly SessionMessage.ID[]
       readonly error: { readonly type: "unknown"; readonly message: string }
@@ -2456,6 +2457,7 @@ export const make = Effect.gen(function* () {
                           unclaimedSteerRpcs.push(nextSeq)
                           nextRpc = peer.steer!(steerPrompt.blocks, () => {
                             record.written = true
+                            for (const id of steeredIDs) confirmedSteerIDs.add(id)
                             releaseUnwritten()
                             void runSerialized(() => {
                               armSteerAttribution(steeredIDs)
@@ -2491,42 +2493,55 @@ export const make = Effect.gen(function* () {
                                 return outcome
                               }),
                             )
+                        let lockedOutcome:
+                          | "dispatched"
+                          | "retry"
+                          | "ineligible"
+                          | "aborted"
+                          | "settled-carry"
+                          | "settled-fail"
+                          | undefined
                         const dispatchEffect = input.commitSteerDispatch
-                          ? Effect.gen(function* () {
-                              const outcome = yield* commitEffect
-                              if (outcome === "dispatched" && nextWritten) {
-                                const pendingWrite = nextWritten
-                                yield* Effect.callback<void>((resume) => {
-                                  let done = false
-                                  const finish = () => {
-                                    if (done) return
-                                    done = true
-                                    steerSignal.removeEventListener("abort", onAbort)
-                                    resume(Effect.void)
-                                  }
-                                  const onAbort = () => {
-                                    // Turn is ending while the steer frame is still unwritten: close the peer before
-                                    // releasing the account lock so the queued frame cannot be written after a switch.
-                                    void remove(input.sessionID, selectedOwner).finally(finish)
-                                  }
-                                  if (steerSignal.aborted) {
-                                    onAbort()
-                                    return
-                                  }
-                                  steerSignal.addEventListener("abort", onAbort, { once: true })
-                                  void pendingWrite.then(finish)
-                                  return Effect.sync(() => {
-                                    steerSignal.removeEventListener("abort", onAbort)
+                          ? Effect.uninterruptible(
+                              Effect.gen(function* () {
+                                const outcome = yield* commitEffect
+                                lockedOutcome = outcome
+                                if (outcome === "dispatched" && nextWritten) {
+                                  const pendingWrite = nextWritten
+                                  yield* Effect.callback<void>((resume) => {
+                                    let done = false
+                                    const finish = () => {
+                                      if (done) return
+                                      done = true
+                                      steerSignal.removeEventListener("abort", onAbort)
+                                      resume(Effect.void)
+                                    }
+                                    const onAbort = () => {
+                                      // Turn is ending while the steer frame is still unwritten: close the peer before
+                                      // releasing the account lock so the queued frame cannot be written after a switch.
+                                      void remove(input.sessionID, selectedOwner).finally(finish)
+                                    }
+                                    if (steerSignal.aborted) {
+                                      onAbort()
+                                      return
+                                    }
+                                    steerSignal.addEventListener("abort", onAbort, { once: true })
+                                    void pendingWrite.then(finish)
+                                    return Effect.sync(() => {
+                                      steerSignal.removeEventListener("abort", onAbort)
+                                    })
                                   })
-                                })
-                              }
-                              return outcome
-                            })
+                                }
+                                return outcome
+                              }),
+                            )
                           : commitEffect
-                        // Hold the account transition lock until the queued steer frame is actually written.
+                        // Waiting to acquire the account lock responds to steerSignal abort, while once
+                        // acquired dispatchEffect runs uninterruptibly until written or peer close.
                         const dispatchOutcome = await runEffect(
                           input.withAccountLock ? input.withAccountLock(dispatchEffect) : dispatchEffect,
-                        )
+                          { signal: steerSignal },
+                        ).catch(() => lockedOutcome ?? ("aborted" as const))
                         if (dispatchOutcome === "dispatched") break
                         if (dispatchOutcome === "retry") {
                           candidateSnapshot = undefined
@@ -2818,24 +2833,62 @@ export const make = Effect.gen(function* () {
             : filteredPersisted.length > 0
               ? filteredPersisted
               : undefined
+        const confirmedDispatchedIDs = dispatchedSteerIDs.filter((id) => confirmedSteerIDs.has(id))
+        const unconfirmedDispatchedIDs = dispatchedSteerIDs.filter((id) => !confirmedSteerIDs.has(id))
         const clearAttemptCommit =
-          dispatchedSteerIDs.length > 0 || input.retryBoundary
+          confirmedDispatchedIDs.length > 0 || input.retryBoundary
             ? () =>
                 Effect.gen(function* () {
-                  if (dispatchedSteerIDs.length > 0) yield* clearDispatchingSteer(kv, unsentKey, dispatchedSteerIDs)
+                  if (confirmedDispatchedIDs.length > 0)
+                    yield* clearDispatchingSteer(kv, unsentKey, confirmedDispatchedIDs)
                   if (input.retryBoundary) yield* kv.remove(retryKey)
                 })
             : undefined
         const clearHandoffCommit = (clearPending: boolean) => {
-          const hasDispatched = dispatchedSteerIDs.length > 0
+          const hasDispatched = confirmedDispatchedIDs.length > 0
           const hasPending = clearPending && resolvedUnsentIDs !== undefined && resolvedUnsentIDs.length > 0
           if (!hasDispatched && !hasPending) return undefined
           return () =>
             Effect.gen(function* () {
-              if (hasDispatched) yield* clearDispatchingSteer(kv, unsentKey, dispatchedSteerIDs)
+              if (hasDispatched) yield* clearDispatchingSteer(kv, unsentKey, confirmedDispatchedIDs)
               if (hasPending) yield* clearPendingSteer(kv, unsentKey, resolvedUnsentIDs)
             })
         }
+        const unconfirmedFailureEvents = (aborted: boolean, detail: string) =>
+          Effect.gen(function* () {
+            if (unconfirmedDispatchedIDs.length === 0) return [] as const
+            const unconfirmedID = SessionMessage.ID.create()
+            const unconfirmedStarted = yield* Clock.currentTimeMillis
+            const unconfirmedError = aborted
+              ? ({ type: "aborted", message: detail } as const)
+              : ({ type: "unknown", message: detail } as const)
+            return [
+              [
+                SessionEvent.Step.Started,
+                {
+                  sessionID: input.sessionID,
+                  agent: input.agent,
+                  model: input.model,
+                  assistantMessageID: unconfirmedID,
+                  snapshot: end,
+                  started: unconfirmedStarted,
+                },
+                { metadata: { acpBackend: input.backend.id } },
+              ] as const,
+              [
+                SessionEvent.Step.Failed,
+                {
+                  sessionID: input.sessionID,
+                  assistantMessageID: unconfirmedID,
+                  error: unconfirmedError,
+                  native: { acpBackend: input.backend.id },
+                  snapshot: end,
+                  files: [],
+                },
+                { commit: () => clearDispatchingSteer(kv, unsentKey, unconfirmedDispatchedIDs) },
+              ] as const,
+            ] as const
+          })
         const unsentFailureEvents = (aborted: boolean, detail: string) =>
           Effect.gen(function* () {
             if (!resolvedUnsentIDs || resolvedUnsentIDs.length === 0) return [] as const
@@ -2974,9 +3027,15 @@ export const make = Effect.gen(function* () {
             yield* currentSegment.publisher.failUnsettledTools(error)
             yield* currentSegment.publisher.failAssistant(error)
           }
-          // Shutdown preserves the execution claim. Leave pending steers for restart, but
-          // still retire dispatched IDs with the interrupted assistant below.
+          const unconfirmedDetail = aborted
+            ? "Mid-turn steer delivery was not confirmed before the turn was interrupted; it was not automatically replayed"
+            : `Mid-turn steer delivery was not confirmed before the active ACP turn failed: ${error.message}`
+          // Shutdown preserves the execution claim. Leave pending and unconfirmed-dispatch steers for
+          // restart recovery, while still retiring confirmed-written IDs with the interrupted assistant.
           const unsentEvents = shuttingDown ? ([] as const) : yield* unsentFailureEvents(aborted, unsentDetail)
+          const unconfirmedEvents = shuttingDown
+            ? ([] as const)
+            : yield* unconfirmedFailureEvents(aborted, unconfirmedDetail)
           const primaryEvent = !currentSegment.ended
             ? ([
                 SessionEvent.Step.Failed,
@@ -2997,17 +3056,32 @@ export const make = Effect.gen(function* () {
                 clearAttemptCommit ? { commit: clearAttemptCommit } : undefined,
               ] as const)
             : undefined
-          // Commit the active turn's failure and any unsent steer disposition + KV retirement atomically.
-          if (primaryEvent && unsentEvents.length === 2) {
-            yield* bus.publishAll([primaryEvent, unsentEvents[0], unsentEvents[1]])
-          } else if (primaryEvent) {
-            yield* bus.publishAll([primaryEvent])
+          // Commit the active turn's failure and any unsent/unconfirmed steer dispositions + KV retirement atomically.
+          if (primaryEvent) {
+            yield* bus.publishAll([primaryEvent, ...unconfirmedEvents, ...unsentEvents])
+          } else if (unconfirmedEvents.length === 2 && unsentEvents.length === 2) {
+            const combined = clearHandoffCommit(true)
+            yield* bus.publishAll([
+              unconfirmedEvents[0],
+              unconfirmedEvents[1],
+              unsentEvents[0],
+              [unsentEvents[1][0], unsentEvents[1][1], combined ? { commit: combined } : unsentEvents[1][2]],
+            ])
           } else if (unsentEvents.length === 2) {
             const combined = clearHandoffCommit(true)
             yield* bus.publishAll([
               unsentEvents[0],
               [unsentEvents[1][0], unsentEvents[1][1], combined ? { commit: combined } : unsentEvents[1][2]],
             ])
+          } else if (unconfirmedEvents.length === 2) {
+            const combined = clearHandoffCommit(false)
+            const commit = combined
+              ? () =>
+                  combined().pipe(
+                    Effect.andThen(unconfirmedEvents[1][2].commit()),
+                  )
+              : unconfirmedEvents[1][2].commit
+            yield* bus.publishAll([unconfirmedEvents[0], [unconfirmedEvents[1][0], unconfirmedEvents[1][1], { commit }]])
           } else if (clearAttemptCommit) {
             yield* clearAttemptCommit()
           }

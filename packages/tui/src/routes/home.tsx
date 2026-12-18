@@ -15,6 +15,7 @@ import { useTheme } from "../context/theme"
 import { useUpdateNotification } from "../context/update-notification"
 import { useExit } from "../context/exit"
 import { FadeInText } from "../component/fade-in-text"
+import { useToast } from "../ui/toast"
 
 const placeholder = {
   normal: ["Fix a TODO in the codebase", "What is the tech stack of this project?", "Fix broken tests"],
@@ -31,6 +32,7 @@ export function Home() {
   const editor = useEditorContext()
   const data = useData()
   const location = useLocation()
+  const toast = useToast()
   const dimensions = useTerminalDimensions()
   const [logoWidth, setLogoWidth] = createSignal(0)
   // Global MCP elicitations can arrive without a session route, so keep them reachable from Home.
@@ -75,6 +77,14 @@ export function Home() {
     if (sent) return
     if (!r || !text) return
     if (!local.model.ready || !local.model.catalogReady) return
+    if (!local.model.current() && location.configError) {
+      sent = true
+      toast.show({
+        variant: "error",
+        message: "Failed to load project configuration; select a model manually or retry.",
+      })
+      return
+    }
     if (!local.agent.current() || !local.model.current()) return
     if (r.current.text !== text) return
     sent = true

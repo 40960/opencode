@@ -91,7 +91,7 @@ export interface Interface {
   readonly owns: (providerID: Provider.ID, modelPackage?: string) => Effect.Effect<boolean>
   readonly account: (backend: Descriptor, purpose?: "text" | "dispatch") => Effect.Effect<Account | undefined>
   /** Reads only persisted SQLite/in-memory active account key without filesystem I/O. */
-  readonly persistedAccountKey?: (backend: Descriptor) => Effect.Effect<string | undefined>
+  readonly persistedAccountKey: (backend: Descriptor) => Effect.Effect<string | undefined>
   /** Serializes a dispatch that depends on the selected account with persisted credential switches. */
   readonly withAccountLock: <A, E, R>(
     providerID: Provider.ID,

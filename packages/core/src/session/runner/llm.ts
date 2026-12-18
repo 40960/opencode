@@ -182,6 +182,7 @@ const layer = Layer.effect(
       assistantMessageID: SessionMessage.ID,
       backend?: string,
       boundary?: RetryBoundary,
+      error: { readonly type: "aborted"; readonly message: string } = { type: "aborted", message: "Step interrupted" },
     ) =>
       bus.publish(
         SessionEvent.Step.Failed,
@@ -194,7 +195,7 @@ const layer = Layer.effect(
               }
             : { assistantMessageID }),
           sessionID,
-          error: { type: "aborted", message: "Step interrupted" },
+          error,
           ...(backend === undefined && !(boundary?.ranges?.length)
             ? {}
             : {
@@ -910,9 +911,7 @@ const layer = Layer.effect(
                                   () =>
                                     Effect.gen(function* () {
                                       if (lifecycle.isClosed() || !steerUsageAllowed(getUsage())) return undefined
-                                      const committedKey = backends.persistedAccountKey
-                                        ? yield* backends.persistedAccountKey(backend)
-                                        : (yield* backends.account(backend, "dispatch"))?.key
+                                      const committedKey = yield* backends.persistedAccountKey(backend)
                                       if (
                                         committedKey !== attemptAccount.account?.key ||
                                         acp.accountEpoch(backend.providerID) !== attemptAccount.accountEpoch
@@ -987,10 +986,20 @@ const layer = Layer.effect(
                             Effect.map((checked) => checked !== undefined),
                             Effect.catch(() => Effect.succeed(false)),
                           )
+                    const validateRetry = () =>
+                      Effect.gen(function* () {
+                        const currentSession = yield* store.get(sessionID)
+                        if (!matchesCommittedSession(currentSession)) return false
+                        const activeCwd = yield* cwd.current(sessionID)
+                        if (activeCwd && !activeCwd.environment.local) return false
+                        const effectiveCwd = activeCwd?.absolute ?? currentSession!.location.directory
+                        return effectiveCwd === target.cwd
+                      })
                     return {
                       _tag: "Acp" as const,
                       activeCwd: target.active,
                       attemptAccount,
+                      validateRetry,
                       input: {
                         sessionID,
                         agent: selected.agent.id,
@@ -1105,6 +1114,17 @@ const layer = Layer.effect(
                   // retired, so resolve again to dispatch the same input on whatever is active now.
                   if (outcome.retry > 0)
                     yield* restore(Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000))))
+                  if (!(yield* restore(attempt.validateRetry()))) {
+                    yield* settleAssistant(
+                      sessionID,
+                      pendingRetry.assistantMessageID,
+                      attempt.input.backend.id,
+                      pendingRetry,
+                      { type: "aborted", message: "Retry cancelled because session configuration changed" },
+                    )
+                    pendingRetry = undefined
+                    break
+                  }
                   const accountEpoch = acp.accountEpoch(attempt.input.backend.providerID)
                   const account = yield* restore(backends.account(attempt.input.backend))
                   const nextAccount = account?.unavailable ? undefined : account
