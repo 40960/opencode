@@ -3,8 +3,11 @@ import { useSettingsCommand } from "@/settings/command"
 import { useCommand } from "@/shell/commands/command"
 import { useLanguage } from "@/runtime/i18n/language"
 import { projectSearchCommand } from "@/shell/titlebar/titlebar"
+import { useExternalSessionCommand } from "@/session/commands/use-external-session-command"
 
 export function useNewSessionCommands(input: {
+  ownerKey: () => string
+  directory: () => string | undefined
   restoreFocus: (cursor?: number) => void
   project: {
     empty: () => boolean
@@ -18,6 +21,7 @@ export function useNewSessionCommands(input: {
   const command = useCommand()
   const dialog = useDialog()
   const language = useLanguage()
+  const externalSession = useExternalSessionCommand({ ownerKey: input.ownerKey, directory: input.directory })
 
   useSettingsCommand()
   command.register("palette", () => [
@@ -32,6 +36,10 @@ export function useNewSessionCommands(input: {
     },
   ])
   command.register("new-session", () => [
+    ...externalSession().map((option) => ({
+      ...option,
+      category: language.t("command.category.session"),
+    })),
     {
       id: "input.focus",
       title: language.t("command.input.focus"),

@@ -226,13 +226,25 @@ describe("ACP history handoff", () => {
     expect(content([], [userMessage("/plan explain the change")], model, false, options).blocks).toEqual([
       { type: "text", text: "/plan explain the change" },
     ])
-    const withRuntime = { ...options, runtimeInstructions: "runtime fixture" }
+    const withRuntime = {
+      ...options,
+      runtimeInstructions: "runtime fixture",
+      instructions: "project instructions fixture",
+      mcpInstructions: "<mcp_instructions>fixture</mcp_instructions>",
+      contextInstructions: "plugin context fixture",
+    }
     const command = content([], [userMessage("/plan explain the change")], model, false, withRuntime)
     expect(command.blocks).toEqual([{ type: "text", text: "/plan explain the change" }])
     expect(command.runtimeInstructionsSent).toBe(false)
+    expect(command.instructionsSent).toBe(false)
+    expect(command.mcpInstructionsSent).toBe(false)
+    expect(command.contextInstructionsSent).toBe(false)
     const ordinary = content([], [userMessage("Explain the change")], model, false, withRuntime)
     expect(ordinary.blocks[0]).toEqual({ type: "text", text: "runtime fixture" })
     expect(ordinary.runtimeInstructionsSent).toBe(true)
+    expect(ordinary.instructionsSent).toBe(true)
+    expect(ordinary.mcpInstructionsSent).toBe(true)
+    expect(ordinary.contextInstructionsSent).toBe(true)
     for (const input of ["/tmp is the project root", "/tmp/report.txt is the input"]) {
       expect(content([], [userMessage(input)], model, false, options).blocks[0]).toMatchObject({
         text: expect.stringContaining("system fixture"),

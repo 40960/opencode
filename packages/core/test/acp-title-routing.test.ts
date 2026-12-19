@@ -101,6 +101,7 @@ const makeWorld = (options: {
   readonly titleRequests: LLMRequest[]
   readonly titleText?: string
   readonly flags?: string
+  readonly fallback?: () => Effect.Effect<Model.Info | undefined>
 }) =>
   Effect.gen(function* () {
     const daemon = yield* fakeDaemon()
@@ -194,7 +195,8 @@ const makeWorld = (options: {
                       }),
                     )
                   : Effect.succeed(undefined),
-              fallback: () => Effect.succeed(undefined),
+              fallback: options.fallback ?? (() => Effect.succeed(undefined)),
+              nativeFallback: () => Effect.succeed(undefined),
             }),
           ),
           offlineModels,
@@ -821,6 +823,86 @@ describe("ACP title routing and unavailable selected account handling", () => {
       expect(acpConnects.length).toBe(beforeRegen + 1)
       expect(acpConnects.at(-1)?.isolated).toBe(true)
       expect(llmRequests).toHaveLength(1)
+    }),
+  )
+
+  it.live("generates ACP title when session.model is omitted and default model resolves to ACP", () =>
+    Effect.gen(function* () {
+      const llmRequests: LLMRequest[] = []
+      const acpConnects: Array<{ cwd: string; isolated: boolean }> = []
+      const agyDefault = Model.Info.default(Provider.ID.antigravity, AGY_MODEL)
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        loadTools: async () => unmappedTools,
+        withTextProfile: async (command, _account, _warn, run) =>
+          run({ command, cwd: "/isolated-agy-default-title" }),
+        connect: async (_command, cwd, client) => {
+          const isolated = cwd === "/isolated-agy-default-title"
+          acpConnects.push({ cwd, isolated })
+          const id = isolated ? "agy-title-default" : "agy-main-default"
+          return makeFakePeer(id, "ok", async () => {
+            await client.sessionUpdate({
+              sessionId: id,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: isolated ? "Default ACP Title" : "Main reply" },
+              },
+            })
+          })
+        },
+        resolve: () => ({ modelID: AGY_MODEL }),
+      }
+
+      const { project, services, scope } = yield* makeWorld({
+        backends: [backend],
+        titleRequests: llmRequests,
+        fallback: () => Effect.succeed(agyDefault),
+      })
+      const loc = Context.get(services, LocationServiceMap.Service).get({
+        directory: AbsolutePath.make(project),
+      })
+
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) => {
+          editor.add({
+            info: { id: Provider.ID.antigravity, name: "Antigravity", activation: "enabled", package: "" },
+            models: [agyDefault],
+          })
+        }),
+      ).pipe(Effect.provide(loc), Scope.provide(scope))
+
+      yield* Agent.Service.use((agents) =>
+        agents.transform((editor) => {
+          editor.update(Agent.ID.make("title"), (agent) => {
+            agent.mode = "primary"
+            agent.hidden = true
+            agent.system = "Generate a concise title."
+            agent.model = undefined
+          })
+        }),
+      ).pipe(Effect.provide(loc), Scope.provide(scope))
+
+      const session = yield* Session.Service.use((sessions) =>
+        sessions.create({
+          location: { directory: AbsolutePath.make(project) },
+        }),
+      ).pipe(Effect.provide(services))
+      expect(session.model).toBeUndefined()
+
+      yield* Session.Service.use((sessions) =>
+        sessions.prompt({ sessionID: session.id, text: "Name this default ACP session" }),
+      ).pipe(Effect.provide(services))
+      yield* SessionExecution.Service.use((exec) => exec.resume(session.id)).pipe(Effect.provide(services))
+
+      const titled = yield* waitUntil(
+        SessionStore.Service.use((store) => store.get(session.id)).pipe(
+          Effect.provide(services),
+          Effect.map((current) => (current?.title === "Default ACP Title" ? current : undefined)),
+        ),
+      )
+      expect(titled?.title).toBe("Default ACP Title")
+      expect(acpConnects.some((entry) => entry.isolated)).toBe(true)
+      expect(llmRequests).toHaveLength(0)
     }),
   )
 })

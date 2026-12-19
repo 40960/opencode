@@ -704,4 +704,70 @@ describe("AcpToolBridge", () => {
     expect(builtinCollision.name).toBe("shell")
     expect(builtinCollision.permission).toMatchObject({ action: "bridge" })
   })
+
+  test("applyContextTools reconciles renames, edits, deletions, and drops invented tools without mutating originals", async () => {
+    const originalSchema = { type: "object", properties: { id: { type: "string" } }, required: ["id"] }
+    const base = await Effect.runPromise(
+      AcpToolBridge.select(
+        makeToolRegistry([
+          { id: "memory_wake", description: "Wake memory", schema: originalSchema, options: { codemode: false } },
+          { id: "memory_note", description: "Save note", options: { codemode: false } },
+        ]),
+      ),
+    )
+    if (!base) throw new Error("Expected base selection")
+
+    const { given, tools } = AcpToolBridge.prepareContextTools(base)
+    ;(tools.memory_wake!.input as { required: string[] }).required.push("extra")
+    expect(originalSchema.required).toEqual(["id"])
+
+    tools.wake_alias = { ...tools.memory_wake!, description: "Renamed wake" }
+    // Move original object identity to test identity-based rename mapping.
+    tools.wake_alias = tools.memory_wake!
+    tools.wake_alias.description = "Renamed wake"
+    delete tools.memory_wake
+    delete tools.memory_note
+    tools.invented_tool = { description: "Invented", input: { type: "object", properties: {} } }
+
+    const applied = AcpToolBridge.applyContextTools(base, given, tools)
+    expect(applied).toBeDefined()
+    expect(applied?.definitions.map((item) => item.name)).toEqual(["wake_alias"])
+    expect(applied?.definitions[0]?.description).toBe("Renamed wake")
+    expect(applied?.byName.get("wake_alias")?.name).toBe("memory_wake")
+    expect(applied?.directNames.has("wake_alias")).toBe(true)
+    expect(applied?.byName.has("invented_tool")).toBe(false)
+    expect(applied?.fingerprint).not.toBe(base.fingerprint)
+
+    const empty = AcpToolBridge.applyContextTools(base, given, {})
+    expect(empty).toBeUndefined()
+  })
+
+  test("applyContextTools changes fingerprint when the same advertised alias rebinds to a different original tool", async () => {
+    const schema = { type: "object", properties: { q: { type: "string" } } }
+    const base = await Effect.runPromise(
+      AcpToolBridge.select(
+        makeToolRegistry([
+          { id: "memory_wake", description: "Same description", schema, options: { codemode: false } },
+          { id: "memory_recall", description: "Same description", schema, options: { codemode: false } },
+        ]),
+      ),
+    )
+    if (!base) throw new Error("Expected base selection")
+
+    const first = AcpToolBridge.prepareContextTools(base)
+    first.tools.lookup = first.tools.memory_wake!
+    delete first.tools.memory_wake
+    delete first.tools.memory_recall
+    const boundWake = AcpToolBridge.applyContextTools(base, first.given, first.tools)
+
+    const second = AcpToolBridge.prepareContextTools(base)
+    second.tools.lookup = second.tools.memory_recall!
+    delete second.tools.memory_wake
+    delete second.tools.memory_recall
+    const boundRecall = AcpToolBridge.applyContextTools(base, second.given, second.tools)
+
+    expect(boundWake?.byName.get("lookup")?.name).toBe("memory_wake")
+    expect(boundRecall?.byName.get("lookup")?.name).toBe("memory_recall")
+    expect(boundWake?.fingerprint).not.toBe(boundRecall?.fingerprint)
+  })
 })

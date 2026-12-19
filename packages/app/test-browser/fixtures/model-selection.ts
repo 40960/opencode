@@ -349,59 +349,42 @@ test("new-session drafts remember each agent's model and hand off inactive choic
   expect(local.model.current()?.id).toBe("c")
 })
 
-test("composer fallback excludes inherited ACP models but keeps explicit selections and API overrides", () => {
+test("composer fallback selects ACP models in normal catalog order on cold start", () => {
   const f = fixture()
   f.set("route", "id", undefined)
-  f.set("providers", [{ id: "antigravity", name: "Antigravity", package: "", activation: "enabled" }])
-  f.set(
-    "models",
-    f.state.models.slice(0, 1).map((model) => ({ ...model, providerID: "antigravity" })),
-  )
+  f.set("providers", [
+    { id: "antigravity", name: "Antigravity", package: "", activation: "enabled" },
+    { id: "provider", name: "Provider", package: "@ai-sdk/test", activation: "enabled" },
+  ])
+  f.set("models", [
+    { ...f.state.models[0], providerID: "antigravity", id: "agy-a", modelID: "agy-a" },
+    f.state.models[0],
+  ])
   const { composer } = f.mount(true)
 
   if (!composer) throw new Error("missing draft composer")
-  expect(composer.current()).toBeUndefined()
-
-  composer.set({ providerID: "antigravity", modelID: "a" })
-  expect(composer.current()?.id).toBe("a")
-
-  const custom = fixture()
-  custom.set("route", "id", undefined)
-  custom.set("providers", [{ id: "antigravity", name: "API", package: "@ai-sdk/test", activation: "enabled" }])
-  custom.set(
-    "models",
-    custom.state.models.slice(0, 1).map((model) => ({ ...model, providerID: "antigravity" })),
-  )
-  expect(custom.mount(true).composer?.current()?.id).toBe("a")
-
-  const override = fixture()
-  override.set("route", "id", undefined)
-  override.set("providers", [{ id: "antigravity", name: "ACP", package: "", activation: "enabled" }])
-  override.set(
-    "models",
-    override.state.models
-      .slice(0, 1)
-      .map((model) => ({ ...model, providerID: "antigravity", package: "@ai-sdk/test" })),
-  )
-  expect(override.mount(true).composer?.current()?.id).toBe("a")
+  expect(composer.current()?.provider.id).toBe("antigravity")
+  expect(composer.current()?.id).toBe("agy-a")
 
   const configured = fixture({
     configProviders: { "custom-acp": { acp: { command: ["custom-acp"] } } },
   })
 
   configured.set("route", "id", undefined)
-  configured.set("providers", [{ id: "custom-acp", name: "Custom ACP", package: "", activation: "enabled" }])
-  configured.set(
-    "models",
-    configured.state.models.slice(0, 1).map((model) => ({ ...model, providerID: "custom-acp" })),
-  )
+  configured.set("providers", [
+    { id: "custom-acp", name: "Custom ACP", package: "", activation: "enabled" },
+    { id: "provider", name: "Provider", package: "@ai-sdk/test", activation: "enabled" },
+  ])
+  configured.set("models", [
+    { ...configured.state.models[0], providerID: "custom-acp", id: "acp-a", modelID: "acp-a" },
+    configured.state.models[0],
+  ])
 
   const configuredComposer = configured.mount(true).composer
 
   if (!configuredComposer) throw new Error("missing draft composer")
-  expect(configuredComposer.current()).toBeUndefined()
-  configuredComposer.set({ providerID: "custom-acp", modelID: "a" })
-  expect(configuredComposer.current()?.id).toBe("a")
+  expect(configuredComposer.current()?.provider.id).toBe("custom-acp")
+  expect(configuredComposer.current()?.id).toBe("acp-a")
 })
 
 test("a draft speed switch uses the target's legacy variant instead of its sibling's", () => {

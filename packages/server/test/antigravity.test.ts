@@ -32,10 +32,10 @@ import { Provider } from "@opencode/schema/provider"
 import { Permission } from "@opencode/schema/permission"
 import type { Form } from "@opencode/schema/form"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
-import { mappingKey } from "@opencode/core/session/acp/mapping"
+import { externalTargetKey, mappingKey } from "@opencode/core/session/acp/mapping"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
 import { antigravityBackend } from "../../core/src/plugin/provider/antigravity/backend"
-import { connect } from "../../core/src/session/acp/connection"
+import { canonicalPath, connect } from "../../core/src/session/acp/connection"
 import { withEnv } from "../../core/test/fixture/env"
 
 // The fixture shadows the official executable via a POSIX shebang.
@@ -832,14 +832,19 @@ test("switches providers through the session API and preserves ACP context", () 
       const fixedReply = yield* assistant()
       if (!fixedReply) throw new Error("Expected the fixed ACP agent reply")
       expect(fixedReply.native?.acpBackend).toBe(fixedAgent.id)
-      expect(yield* fixedMapping).toEqual({ sessionId: remembered, cursor: fixedReply.id })
+      const expectedFixedMapping = {
+        sessionId: remembered,
+        cursor: fixedReply.id,
+        targetKey: externalTargetKey(fixedAgent.id, canonicalPath(tmp.path), remembered),
+      }
+      expect(yield* fixedMapping).toEqual(expectedFixedMapping)
       expect(yield* savedMapping).toEqual(agyBeforeSwitch)
 
       yield* send("antigravity", "gemini-two", "recall")
       yield* wait()
       expect(yield* acpSession()).toBe(remembered)
       expect(yield* last()).toContain("remember acp-pineapple")
-      expect(yield* fixedMapping).toEqual({ sessionId: remembered, cursor: fixedReply.id })
+      expect(yield* fixedMapping).toEqual(expectedFixedMapping)
 
       yield* send(fixedAgent.providerID, "fixed", "second fixed prompt")
       yield* wait()

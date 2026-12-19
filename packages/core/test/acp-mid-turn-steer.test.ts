@@ -27,7 +27,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { AcpBackend, type Peer } from "@opencode/core/session/acp/backend"
 import { connect } from "@opencode/core/session/acp/connection"
-import { Mapping, mappingKey, unsentSteerKey } from "@opencode/core/session/acp/mapping"
+import { Mapping, mappingKey, pendingKey, unsentSteerKey } from "@opencode/core/session/acp/mapping"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
@@ -5579,5 +5579,124 @@ rl.on("line", (line) => {
         },
       )
     }),
+  )
+
+  it.live(
+    "runs main turn, retry validation, mid-turn steer, and activePendingAcp when session.model is omitted and default resolves to ACP",
+    () =>
+    Effect.gen(function* () {
+      const p1Started = yield* Deferred.make<FakePromptCall>()
+      const p2Received = yield* Deferred.make<FakePromptCall>()
+      let activePeer: FakePeerRecord | undefined
+      yield* withFakeAcp(
+        ({ dir, fake, inLocation }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const kv = yield* KV.Service
+            // Session has NO durable session.model; default model resolves to the ACP provider.
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Unpinned Default ACP",
+            })
+            expect(session.model).toBeUndefined()
+            yield* inLocation(
+              session,
+              Model.Service.use((models) => models.transform((editor) => editor.default.set(providerID, modelID))),
+            )
+
+            // First prompt exercises assertSessionCurrent -> validateRetry without session.model,
+            // then mid-turn steer exercises matchesSteerConfig, checkSteerEligible, and matchesCommittedSession.
+            yield* sessions.prompt({ sessionID: session.id, text: "Unpinned first prompt" })
+            const p1 = yield* Deferred.await(p1Started).pipe(Effect.timeout("5 seconds"))
+            const peer1 = activePeer!
+            peer1.client.sessionUpdate({
+              sessionId: peer1.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "m1",
+                content: { type: "text", text: "A1" },
+              } as never,
+            })
+
+            yield* sessions.prompt({ sessionID: session.id, text: "Unpinned steer prompt", delivery: "steer" })
+            const p2 = yield* Deferred.await(p2Received).pipe(Effect.timeout("5 seconds"))
+            p1.resolve({ stopReason: "end_turn" })
+            peer1.client.sessionUpdate({
+              sessionId: peer1.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "m2",
+                content: { type: "text", text: "A2" },
+              } as never,
+            })
+            p2.resolve({ stopReason: "end_turn" })
+
+            yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+            const messages = yield* store.context(session.id, "local")
+            const assistants = messages.filter((m): m is SessionMessage.Assistant => m.type === "assistant")
+            expect(assistants.map(textOf)).toEqual(["A1", "A2"])
+            expect(assistants.every((m) => m.error === undefined)).toBe(true)
+
+            // Fresh unpinned session with 0 assistant messages and an in-flight pendingKey + queued compaction:
+            // activePendingAcp must recognize the default-ACP session and defer compaction ahead of the pending input.
+            const fresh = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Unpinned Pending ACP",
+            })
+            expect(fresh.model).toBeUndefined()
+            const pendingID = SessionMessage.ID.create()
+            yield* sessions.prompt({
+              sessionID: fresh.id,
+              id: pendingID,
+              text: "Pending unpinned prompt",
+              resume: false,
+            })
+            yield* kv.set(pendingKey(fresh.id), {
+              firstID: pendingID,
+              eligibleID: pendingID,
+            })
+            yield* sessions.compact({ sessionID: fresh.id })
+            yield* sessions.wait(fresh.id).pipe(Effect.timeout("5 seconds"))
+
+            const freshMessages = yield* store.context(fresh.id, "local")
+            expect(freshMessages.some((m) => m.type === "assistant" && textOf(m) === "FRESH_OK")).toBe(true)
+            expect(fake.peers.length).toBeGreaterThanOrEqual(1)
+          }),
+        {
+          onConnect: (peer) => {
+            activePeer = peer
+          },
+          onCall: (peer, call) => {
+            if (call.text.includes("Unpinned first prompt")) {
+              call.notifyWritten()
+              Effect.runSync(Deferred.succeed(p1Started, call))
+              return
+            }
+            if (call.text.includes("Unpinned steer prompt")) {
+              call.notifyWritten()
+              Effect.runSync(Deferred.succeed(p2Received, call))
+              return
+            }
+            if (call.text.includes("Pending unpinned prompt")) {
+              call.notifyWritten()
+              peer.client.sessionUpdate({
+                sessionId: peer.sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "m_fresh",
+                  content: { type: "text", text: "FRESH_OK" },
+                } as never,
+              })
+              call.resolve({ stopReason: "end_turn" })
+              return
+            }
+            call.notifyWritten()
+            call.resolve({ stopReason: "end_turn" })
+          },
+        },
+      )
+    }),
+    { timeout: 15_000 },
   )
 })

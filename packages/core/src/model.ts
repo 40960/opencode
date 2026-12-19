@@ -1,4 +1,3 @@
-import { AcpBackend } from "./session/acp/backend.js"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "./provider.js"
 import type { DeepMutable } from "./schema.js"
@@ -139,7 +138,6 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const providers = yield* Provider.Service
-    const backends = yield* AcpBackend.Service
     const bus = yield* Bus.Service
     const location = yield* Location.Service
     const { db } = yield* Database.Service
@@ -355,14 +353,12 @@ const layer = Layer.effect(
       ),
       default: Effect.fn("Model.default")(function* () {
         const value = yield* read()
-        const isAcpModel = (model: Info) => backends.has(model.providerID, undefined, model.package)
-        const enabled = Effect.fnUntraced(function* (selected: { providerID: string; modelID: string } | undefined) {
+        const enabled = (selected: { providerID: string; modelID: string } | undefined) => {
           const model =
             selected && value.byProvider.get(Provider.ID.make(selected.providerID))?.get(ID.make(selected.modelID))
-          if (!model?.enabled) return undefined
-          return (yield* isAcpModel(model)) ? undefined : model
-        })
-        const configured = yield* enabled(value.data.defaultModel)
+          return model?.enabled ? model : undefined
+        }
+        const configured = enabled(value.data.defaultModel)
         if (configured) return configured
         // Without a configured default, follow the last unarchived top-level Session, across all projects.
         const recent = yield* db
@@ -373,14 +369,10 @@ const layer = Layer.effect(
           .limit(1)
           .get()
           .pipe(Effect.orDie)
-        const recentModel = yield* enabled(
-          recent?.model ? { providerID: recent.model.providerID, modelID: recent.model.id } : undefined,
+        return (
+          enabled(recent?.model ? { providerID: recent.model.providerID, modelID: recent.model.id } : undefined) ??
+          value.available.find(supportsText)
         )
-        if (recentModel) return recentModel
-        for (const model of value.available) {
-          if (supportsText(model) && !(yield* isAcpModel(model))) return model
-        }
-        return undefined
       }),
       small: Effect.fn("Model.small")(function* (providerID) {
         const value = yield* read()
@@ -402,7 +394,7 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [AcpBackend.node, Provider.node, Bus.node, Location.node, Database.node],
+  deps: [Provider.node, Bus.node, Location.node, Database.node],
 })
 
 // Signed out, only free OpenCode models are enabled. Clients default to the first available model, so keep
@@ -414,14 +406,11 @@ const PREFERRED_FREE = [
 ]
 
 function preferFree(models: Info[]) {
-  const native = models.filter(
-    (model) => model.package || !AcpBackend.builtins.some((backend) => backend.providerID === model.providerID),
-  )
-  const freeOnly = native.every(
+  const freeOnly = models.every(
     (model) => model.providerID === Provider.ID.opencode && !model.cost.some((cost) => cost.input > 0),
   )
   if (!freeOnly) return models
-  const picks = PREFERRED_FREE.flatMap((id) => native.find((model) => model.id === id) ?? [])
+  const picks = PREFERRED_FREE.flatMap((id) => models.find((model) => model.id === id) ?? [])
   return [...picks, ...models.filter((model) => !picks.includes(model))]
 }
 

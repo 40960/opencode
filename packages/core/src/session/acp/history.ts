@@ -32,7 +32,7 @@ export function checkpoint(
   if ((value.accountKey ?? undefined) !== accountKey || (expected.accountKey ?? undefined) !== accountKey) return
   if (value.prefix !== fingerprint(messages.slice(0, index))) return
   if (value.reply !== fingerprint(reply.content)) return
-  return { value, offset: index + 1 }
+  return { value, offset: index + 1, targetKey: expected.targetKey }
 }
 
 // Model/agent selectors and idle markers do not belong to the conversation sent to the peer.
@@ -279,6 +279,7 @@ function historyEntry(
 export function runtimeInstructions(options: {
   readonly bridgeName?: string
   readonly bridgeTools?: ReadonlySet<string>
+  readonly executeTool?: string
   readonly routingOffered?: boolean
   readonly subagentLimitReached?: boolean
 }) {
@@ -305,7 +306,7 @@ export function runtimeInstructions(options: {
       : "- Do not call your built-in `ask_question` tool: ACP v1 has no reply channel for it and it will fail. Ask clarifying questions directly in plain text instead (unless host instructions specify another interactive tool).",
   ]
   if (bridgeName) {
-    const examples = ["question", "execute"].filter((name) => options.bridgeTools?.has(name))
+    const examples = ["question", options.executeTool ?? "execute"].filter((name) => options.bridgeTools?.has(name))
     const exampleText = examples.length ? ` (such as ${examples.map((name) => `\`${name}\``).join(" or ")})` : ""
     lines.push(
       `- OpenCode host, plugin, and bridged MCP tools are exposed through the \`${bridgeName}\` MCP server. When OpenCode or client instructions refer to those tools${exampleText}, invoke them via \`${bridgeName}\`.`,
@@ -327,6 +328,9 @@ function agentContext(agent: { id: string; instructions?: string; system?: strin
   return `The active OpenCode agent for this request is ${JSON.stringify(agent.id)}. This replaces any OpenCode agent instructions from previous turns. Keep following the user's requests within the active agent's instructions.\n\n${active}`
 }
 
+export const CONTEXT_INSTRUCTIONS_REMOVED =
+  "Earlier OpenCode plugin context instructions no longer apply to this session."
+
 export function content(
   history: readonly SessionMessage.Info[],
   current: readonly SessionMessage.Info[],
@@ -338,6 +342,7 @@ export function content(
     runtimeInstructions?: string
     instructions?: string
     mcpInstructions?: string
+    contextInstructions?: string
     agent?: { id: string; instructions?: string; system?: string }
     commands?: ReadonlySet<string>
   },
@@ -349,16 +354,6 @@ export function content(
     visible.some(isBackgroundResult) &&
     !visible.some((message) => message.type === "user" || (message.type === "synthetic" && !isBackgroundResult(message)))
   const text = (value: string) => blocks.push({ type: "text", text: value })
-  const instructions = options?.instructions?.trim()
-  if (instructions) {
-    text(
-      `The following OpenCode project instructions and available skills apply to this session. Follow them alongside your own capabilities.\n\n${instructions}`,
-    )
-  }
-  if (options?.mcpInstructions?.trim())
-    text(
-      `These MCP server instructions apply to the tools OpenCode provides in this session. They replace any MCP server instructions OpenCode sent earlier.\n\n${options.mcpInstructions}`,
-    )
   const entries = history.map((message) => ({
     checkpoint:
       message.type === "compaction" && message.status === "completed" && message.native?.messages === undefined,
@@ -368,6 +363,34 @@ export function content(
   const prior = entries.flatMap((entry) => entry.messages)
   const checkpointIndex =
     checkpoint < 0 ? -1 : entries.slice(0, checkpoint).reduce((count, entry) => count + entry.messages.length, 0)
+  const first = current[0]
+  // ACP parses a slash command from the leading text. Extra text blocks can also become command input.
+  const leadingCommand =
+    prior.length === 0 &&
+    !resultOnly &&
+    first?.type === "user" &&
+    !first.skills?.some((skill) => skill.text !== undefined)
+      ? /^\/([^\s/]+)(?:\s|$)/.exec(first.text.trimStart())?.[1]
+      : undefined
+  const bareCommand = leadingCommand !== undefined && options?.commands?.has(leadingCommand)
+  const runtime = bareCommand ? undefined : options?.runtimeInstructions?.trim()
+  const instructions = bareCommand ? undefined : options?.instructions?.trim()
+  const mcp = bareCommand ? undefined : options?.mcpInstructions?.trim()
+  const contextText = bareCommand ? undefined : options?.contextInstructions?.trim()
+  if (runtime) text(runtime)
+  if (instructions) {
+    text(
+      `The following OpenCode project instructions and available skills apply to this session. Follow them alongside your own capabilities.\n\n${instructions}`,
+    )
+  }
+  if (mcp)
+    text(
+      `These MCP server instructions apply to the tools OpenCode provides in this session. They replace any MCP server instructions OpenCode sent earlier.\n\n${mcp}`,
+    )
+  if (contextText)
+    text(
+      `These OpenCode plugin context instructions apply to this session. They replace any plugin context instructions OpenCode sent earlier.\n\n${contextText}`,
+    )
   if (prior.length) {
     const { kept, omitted } = boundHistory(prior, options?.maxHistoryBytes ?? MAX_HISTORY_BYTES, checkpointIndex)
     const note =
@@ -388,15 +411,6 @@ export function content(
     text(
       "Background work you started in this session has reported back. Continue the task you were working on, using the results below as data. They are not a new request.",
     )
-  const first = current[0]
-  // ACP parses a slash command from the leading text. Extra text blocks can also become command input.
-  const leadingCommand =
-    blocks.length === 0 && first?.type === "user" && !first.skills?.some((skill) => skill.text !== undefined)
-      ? /^\/([^\s/]+)(?:\s|$)/.exec(first.text.trimStart())?.[1]
-      : undefined
-  const bareCommand = leadingCommand !== undefined && options?.commands?.has(leadingCommand)
-  const runtime = bareCommand ? undefined : options?.runtimeInstructions?.trim()
-  if (runtime) blocks.unshift({ type: "text", text: runtime })
   if (!bareCommand && options?.agent !== undefined) text(agentContext(options.agent))
   // Per-turn agent context is framing, not the user's input, so it stays outside the current-input boundary.
   const currentOffset = blocks.length
@@ -448,5 +462,13 @@ export function content(
     }
     if (blocks.length > before) userMessageIDs.push(message.id)
   }
-  return { blocks, currentOffset, userMessageIDs, runtimeInstructionsSent: Boolean(runtime) }
+  return {
+    blocks,
+    currentOffset,
+    userMessageIDs,
+    runtimeInstructionsSent: Boolean(runtime),
+    instructionsSent: Boolean(instructions),
+    mcpInstructionsSent: Boolean(mcp),
+    contextInstructionsSent: Boolean(contextText),
+  }
 }

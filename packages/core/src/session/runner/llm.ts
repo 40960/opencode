@@ -44,6 +44,7 @@ import { makeLocationNode } from "@opencode/util/effect/app-node"
 import { aiClient } from "../../effect/app-node-platform.js"
 import { StepFailedError } from "../error.js"
 import { SessionRunnerRetry } from "./retry.js"
+import { SessionRunnerModel } from "./model.js"
 import { SessionStep } from "./step.js"
 import { PersistentPty } from "../../persistent-pty/index.js"
 import { ToolOutput } from "../../tool-output.js"
@@ -166,6 +167,7 @@ const layer = Layer.effect(
     const agents = yield* Agent.Service
     const snapshots = yield* Snapshot.Service
     const models = yield* Model.Service
+    const runnerModel = yield* SessionRunnerModel.Service
     const backends = yield* AcpBackend.Service
     const skills = yield* Skill.Service
     const environment = yield* Environment.Service
@@ -359,7 +361,8 @@ const layer = Layer.effect(
                 const raw = yield* kv.get(pendingStorageKey)
                 if (!Schema.is(PendingInput)(raw)) return undefined
                 const session = yield* store.get(sessionID)
-                if (!session?.model || !(yield* acpBackend(session.model))) return undefined
+                const pendingModel = session ? yield* effectiveModel(session) : undefined
+                if (!pendingModel || !(yield* acpBackend(pendingModel))) return undefined
                 const priorMessages = transcript(yield* store.context(sessionID, "local"))
                 if (yield* hasInFlightPending(priorMessages, raw)) return raw
                 yield* kv.remove(pendingStorageKey)
@@ -417,7 +420,7 @@ const layer = Layer.effect(
                   Effect.gen(function* () {
                     yield* plugins.awaitActivation
                     const selected = yield* context.select(sessionID)
-                    const model = selected.session.model
+                    const model = selected.session.model ?? selected.model
                     const backend = yield* acpBackend(model)
                     const externalCheck = yield* checkExternalRoute(selected.session, model, backend)
                     if (externalCheck.isExternal && externalCheck.error) {
@@ -523,7 +526,7 @@ const layer = Layer.effect(
               const ready = yield* restore(
                 Effect.gen(function* () {
                   const selected = yield* prepareContext(sessionID)
-                  const model = selected.session.model
+                  const model = selected.session.model ?? selected.model
                   const backend = yield* acpBackend(model)
                   const externalCheck = yield* checkExternalRoute(selected.session, model, backend)
                   const savedPendingRaw = model && backend ? yield* kv.get(pendingStorageKey) : undefined
@@ -787,11 +790,13 @@ const layer = Layer.effect(
                       selected.agent.info.permissions,
                       selected.session.permissions ?? [],
                     )
+                    const selectedModelOf = (candidate: SessionContext.Selection) =>
+                      candidate.session.model ?? candidate.model
                     const matchesSteerConfig = (candidate: SessionContext.Selection) => {
                       if (candidate.session.revert) return false
                       if (candidate.agent.id !== selected.agent.id) return false
                       if (candidate.session.location.directory !== selected.session.location.directory) return false
-                      const candidateModel = candidate.session.model
+                      const candidateModel = selectedModelOf(candidate)
                       if (
                         !candidateModel ||
                         candidateModel.providerID !== model.providerID ||
@@ -813,7 +818,8 @@ const layer = Layer.effect(
                         if (lifecycle.isClosed()) return undefined
                         const currentSelected = yield* prepareContext(sessionID)
                         if (!matchesSteerConfig(currentSelected)) return undefined
-                        const currentModel = currentSelected.session.model!
+                        const currentModel = selectedModelOf(currentSelected)
+                        if (!currentModel) return undefined
                         const currentTarget = yield* resolveAcp(
                           currentSelected,
                           sessionID,
@@ -869,11 +875,13 @@ const layer = Layer.effect(
                       const ceiling = compaction.autoCeiling(contextSize)
                       return ceiling === undefined || liveUsage.used < ceiling
                     }
-                    const matchesCommittedSession = (currentSession: SessionSchema.Info | undefined) => {
+                    const matchesCommittedSession = Effect.fnUntraced(function* (
+                      currentSession: SessionSchema.Info | undefined,
+                    ) {
                       if (!currentSession || currentSession.revert) return false
                       if (currentSession.agent !== selected.session.agent) return false
                       if (currentSession.location.directory !== selected.session.location.directory) return false
-                      const candidateModel = currentSession.model
+                      const candidateModel = yield* effectiveModel(currentSession)
                       if (
                         !candidateModel ||
                         candidateModel.providerID !== model.providerID ||
@@ -886,7 +894,7 @@ const layer = Layer.effect(
                         currentSession.permissions ?? [],
                       )
                       return isDeepStrictEqual(candidatePolicy, toolPolicy)
-                    }
+                    })
                     const midTurnSteerEnabled = !target.unavailable && (yield* flags.enabled("acp_mid_turn_steer"))
                     const steerConfigAllowed = () => !lifecycle.isClosed()
                     const commitSteerDispatch = !midTurnSteerEnabled
@@ -945,7 +953,7 @@ const layer = Layer.effect(
                                       )
                                         return undefined
                                       const currentSession = yield* store.get(sessionID)
-                                      if (!matchesCommittedSession(currentSession)) return undefined
+                                      if (!(yield* matchesCommittedSession(currentSession))) return undefined
                                       const activeCwd = yield* cwd.current(sessionID)
                                       if (activeCwd && !activeCwd.environment.local) return undefined
                                       const effectiveCwd = activeCwd?.absolute ?? currentSession!.location.directory
@@ -1020,7 +1028,7 @@ const layer = Layer.effect(
                           if (!currentSession || currentSession.revert) return undefined
                           if (currentSession.agent !== selected.session.agent) return undefined
                           if (currentSession.location.directory !== selected.session.location.directory) return undefined
-                          const candidateModel = currentSession.model
+                          const candidateModel = yield* effectiveModel(currentSession)
                           if (
                             !candidateModel ||
                             candidateModel.providerID !== model.providerID ||
@@ -1257,6 +1265,17 @@ const layer = Layer.effect(
             : Effect.void,
         ),
       )
+    })
+
+    const effectiveModel = Effect.fnUntraced(function* (session: SessionSchema.Info) {
+      if (session.model) return session.model
+      const picked = yield* runnerModel.select(session, models.available).pipe(Effect.orElseSucceed(() => undefined))
+      if (!picked) return undefined
+      return Model.Ref.make({
+        providerID: picked.info.providerID,
+        id: picked.info.id,
+        ...(picked.variant === undefined ? {} : { variant: picked.variant }),
+      })
     })
 
     const acpBackend = Effect.fnUntraced(function* (model: Model.Ref | undefined) {
@@ -1752,6 +1771,7 @@ export const node = makeLocationNode({
     Environments.node,
     aiClient,
     SessionContext.node,
+    SessionRunnerModel.node,
     SessionModelTransport.node,
     SessionStore.node,
     SessionInbox.node,

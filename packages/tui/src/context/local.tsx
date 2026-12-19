@@ -228,24 +228,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (resolved) return resolved
         }
 
-        const configEntries = data.location.config.list(location.ref)
-        if (configEntries === undefined) return undefined
-
-        // Model packages inherit the provider route; an omitted package is not a native override.
-        const nativeProviders = new Set(
-          (providers() ?? []).flatMap((provider) => (provider.package ? [provider.id] : [])),
-        )
-        const acpCandidates = new Set([
-          "antigravity",
-          ...configEntries.flatMap((entry) =>
-            entry.type === "document"
-              ? Object.entries(entry.info.providers ?? {}).flatMap(([id, item]) => (item.acp ? [id] : []))
-              : [],
-          ),
-        ])
-        const model = models()?.find(
-          (item) => !acpCandidates.has(item.providerID) || nativeProviders.has(item.providerID) || !!item.package,
-        )
+        const model = models()?.[0]
         if (!model) return undefined
         return {
           providerID: model.providerID,

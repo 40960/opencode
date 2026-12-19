@@ -13,7 +13,7 @@ import { aiClient } from "../effect/app-node-platform.js"
 import { SessionContext } from "./context.js"
 import { SessionEvent } from "./event.js"
 import { SessionHistory } from "./history.js"
-import type { SessionRunnerModel } from "./runner/model.js"
+import { SessionRunnerModel } from "./runner/model.js"
 import { SessionSchema } from "./schema.js"
 import { SessionUsage } from "./usage.js"
 import { SessionStore } from "./store.js"
@@ -68,6 +68,7 @@ export const layer = Layer.effect(
     const environment = yield* Environment.Service
     const flags = yield* Flag.Service
     const models = yield* Model.Service
+    const runnerModel = yield* SessionRunnerModel.Service
     const cwd = yield* SessionCwd.make
     // Generations in flight per session; a rename committed meanwhile marks them stale, even when it keeps the same text.
     const inFlight = new Map<SessionSchema.ID, Set<{ renamed: boolean }>>()
@@ -142,12 +143,26 @@ export const layer = Layer.effect(
         .find((line) => line.length > 0)
     })
 
+    const resolvedSessionModel = Effect.fnUntraced(function* (session: SessionSchema.Info) {
+      if (session.model) return session.model
+      const picked = yield* runnerModel.select(session, models.available).pipe(Effect.orElseSucceed(() => undefined))
+      if (!picked) return undefined
+      return Model.Ref.make({
+        providerID: picked.info.providerID,
+        id: picked.info.id,
+        ...(picked.variant === undefined ? {} : { variant: picked.variant }),
+      })
+    })
+
     const acpTitle = Effect.fnUntraced(function* (
       session: SessionSchema.Info,
       prompt: string,
       explicitModel?: Model.Ref,
     ) {
-      const model = explicitModel ?? (yield* agents.get(Agent.ID.make("title")))?.model ?? session.model
+      const model =
+        explicitModel ??
+        (yield* agents.get(Agent.ID.make("title")))?.model ??
+        (yield* resolvedSessionModel(session))
       if (!model) return { routed: false as const }
       const info = yield* models.get(model.providerID, model.id)
       const explicitAcp = explicitModel ? yield* backends.owns(model.providerID, info?.package) : false
@@ -269,5 +284,6 @@ export const node = makeLocationNode({
     Environments.node,
     Flag.node,
     Model.node,
+    SessionRunnerModel.node,
   ],
 })

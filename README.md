@@ -1,3 +1,10 @@
+> [!NOTE]
+> **OpenCode ACP** — fork of [OpenCode](https://github.com/anomalyco/opencode) with full Google Antigravity & local ACP agent support (HTTP MCP tool bridge, multi-account profiles, mid-turn steering, external session discovery, and config-driven local ACP providers).
+>
+> - [GitHub Releases](https://github.com/40960/opencode/releases) — prebuilt binaries for Linux (x64), macOS (arm64), and Windows (x64)
+> - [Antigravity ACP Guide](./services/site/src/docs/content/antigravity-acp.mdx) — setup, configuration, and OpenChamber integration
+> - [Release & Compatibility Table](./docs/antigravity-acp-releases.md) — fork version scheme, compatibility matrix & verification status
+
 <p align="center">
   <a href="https://opencode.ai">
     <picture>
