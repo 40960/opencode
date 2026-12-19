@@ -83,7 +83,7 @@ const makeWorld = Effect.gen(function* () {
     repos: path.join(data, "repos"),
   })
   const database = yield* Layer.build(Database.layer())
-  const llm = yield* Layer.build(TestLLM.testLayer({ fallback: TestLLM.text("Done", "done") }))
+  const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
   const project = (yield* tmpdirScoped()).path
   const spawns: ChildProcess.Command[] = []
   const server = (

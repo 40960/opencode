@@ -125,7 +125,7 @@ function makeFakeBackend(options?: {
 const waitTick = (ms = 50) => Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, ms)))
 
 const makeRuntime = (directory: string, backend: AcpBackend.Descriptor) => {
-  const llm = TestLLM.testLayer({ fallback: TestLLM.text("Parent ack", "parent-ack") })
+  const llm = TestLLM.layer({ fallback: TestLLM.text("Parent ack", "parent-ack") })
   return Layer.merge(
     llm,
     AppNodeBuilder.build(

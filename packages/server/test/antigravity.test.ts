@@ -1425,12 +1425,12 @@ test("switches providers through the session API and preserves ACP context", () 
         yield* call<SessionMessage.Info[]>(`/api/session/${inheritedChild.id}/message?order=asc&limit=200`)
       ).findLast((item) => item.type === "assistant")
       if (!inheritedChildReply) throw new Error("No inherited ACP child assistant reply")
-      // At default subagent_depth=1, the ACP child session must not be offered the subagent tool.
+      // At default subagent_depth=2 (v2.6.4+), a depth-1 ACP child session is still offered the subagent tool.
       const childBridgeTools = JSON.parse(
         reply(inheritedChildReply).slice(reply(inheritedChildReply).lastIndexOf("bridge-tools:") + "bridge-tools:".length),
       ).result.tools as { name: string }[]
       expect(childBridgeTools.some((tool) => tool.name === "shell")).toBe(true)
-      expect(childBridgeTools.some((tool) => tool.name === "subagent")).toBe(false)
+      expect(childBridgeTools.some((tool) => tool.name === "subagent")).toBe(true)
       expect(
         inheritedReport.findLast((item) => item.startsWith("Background work you started") && item.includes("bridge-tools:")),
       ).toContain("gemini-one:")

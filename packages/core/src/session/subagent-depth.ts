@@ -10,11 +10,13 @@ export const reached = Effect.fnUntraced(function* <E>(
   sessions: { readonly get: (id: SessionSchema.ID) => Effect.Effect<SessionSchema.Info | undefined, E> },
   config: Config.Interface,
 ) {
-  const limit = Config.latest(yield* config.entries(), "experimental")?.subagent_depth ?? 1
-  let current: SessionSchema.Info | undefined = parent
+  const limit = Config.latest(yield* config.entries(), "experimental")?.subagent_depth ?? 2
+  let current = parent
   for (let depth = 0; depth < limit; depth++) {
-    if (!current?.parentID) return undefined
-    current = yield* sessions.get(current.parentID)
+    if (!current.parentID) return undefined
+    const next = yield* sessions.get(current.parentID)
+    if (!next) return undefined
+    current = next
   }
   return limit
 })

@@ -8,6 +8,7 @@ import { Workspace } from "@opencode/schema/workspace"
 import { AbsolutePath, PositiveInt, RelativePath } from "@opencode/schema/schema"
 import { Database } from "../database/database.js"
 import { KVTable } from "../kv/sql.js"
+import { ProjectTable } from "../project/sql.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { pendingKey } from "./acp/mapping.js"
 import { SessionHistory } from "./history.js"
@@ -76,6 +77,16 @@ export interface Interface {
     readonly sessionID: Session.ID
     readonly afterSeq?: number
   }) => Effect.Effect<SessionMessage.Assistant | undefined, MessageDecodeError>
+  /**
+   * The final completed, error-free assistant message of each turn (idle-delimited)
+   * above the sequence bound, oldest first. Intermediate tool-calling narration in a
+   * turn is skipped. Switching to every assistant message is a one-line change in the
+   * reducer below.
+   */
+  readonly turnFinalAssistantsAfter: (input: {
+    readonly sessionID: Session.ID
+    readonly afterSeq?: number
+  }) => Effect.Effect<ReadonlyArray<SessionMessage.Assistant>, MessageDecodeError>
   readonly message: (
     messageID: SessionMessage.ID,
   ) => Effect.Effect<{ readonly sessionID: Session.ID; readonly message: SessionMessage.Info } | undefined>
@@ -171,7 +182,18 @@ const layer = Layer.effect(
         if ("directory" in input) conditions.push(eq(SessionTable.directory, input.directory))
         if (input.workspaceID) conditions.push(eq(SessionTable.workspace_id, input.workspaceID))
         if ("project" in input) conditions.push(eq(SessionTable.project_id, input.project))
-        if ("project" in input && input.subpath !== undefined) conditions.push(eq(SessionTable.path, input.subpath))
+        if ("project" in input && input.subpath !== undefined) {
+          const exact = eq(SessionTable.path, input.subpath)
+          // V1 could leave path unset. Only the project's own directory proves that such a row is at the root.
+          const root =
+            input.subpath === ""
+              ? db
+                  .select({ worktree: ProjectTable.worktree })
+                  .from(ProjectTable)
+                  .where(eq(ProjectTable.id, input.project))
+              : undefined
+          conditions.push(root ? or(exact, and(isNull(SessionTable.path), eq(SessionTable.directory, root)))! : exact)
+        }
         if (input.search) conditions.push(sql`${SessionTable.title} GLOB ${titlePattern(input.search)}`)
         if (input.parentID !== undefined)
           conditions.push(
@@ -254,6 +276,35 @@ const layer = Layer.effect(
           if (rows.length < 20) return undefined
           cursorSeq = rows[rows.length - 1]!.seq
         }
+      }),
+      turnFinalAssistantsAfter: Effect.fn("SessionStore.turnFinalAssistantsAfter")(function* (input) {
+        const rows = yield* db
+          .select()
+          .from(SessionMessageTable)
+          .where(
+            and(
+              eq(SessionMessageTable.session_id, input.sessionID),
+              inArray(SessionMessageTable.type, ["assistant", "idle"]),
+              input.afterSeq === undefined ? undefined : gt(SessionMessageTable.seq, input.afterSeq),
+            ),
+          )
+          .orderBy(asc(SessionMessageTable.seq))
+          .all()
+          .pipe(Effect.orDie)
+        const messages = yield* SessionHistory.decodeMessageRows(db, rows)
+        const finals: SessionMessage.Assistant[] = []
+        let last: SessionMessage.Assistant | undefined
+        for (const message of messages) {
+          if (message.type === "assistant") {
+            last = message
+            continue
+          }
+          if (message.type !== "idle") continue
+          if (last?.time.completed !== undefined && last.error === undefined) finals.push(last)
+          last = undefined
+        }
+        if (last?.time.completed !== undefined && last.error === undefined) finals.push(last)
+        return finals
       }),
       message: Effect.fn("SessionStore.message")(function* (messageID) {
         const row = yield* messageRow(messageID)

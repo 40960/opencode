@@ -76,7 +76,7 @@ jobs:
           OPENCODE_TARGET: ${{ matrix.target }}
           NODE_OPTIONS: ${{ runner.os == 'Windows' && '--max-old-space-size=4096' || '' }}
           GH_TOKEN: ${{ github.token }}
-        run: bun run script/build.ts --single --skip-install
+        run: bun run script/build.ts --single --skip-install --skip-web-ui
 
       - name: Smoke test binary
         working-directory: packages/cli

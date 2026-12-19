@@ -36,7 +36,14 @@ it.live("reports full_codemode on by default in dev builds", () =>
     expect(result.status).toBe(200)
     expect(result.body).toEqual({
       location: expect.objectContaining({ directory: result.project }),
-      data: { full_codemode: true, mcp_apps: true, env_secrets: false, acp_external_sessions: true },
+      data: {
+        full_codemode: true,
+        mcp_apps: true,
+        env_secrets: false,
+        sidebar_multi_select: true,
+        no_project: true,
+        acp_external_sessions: true,
+      },
     })
   }),
 )
@@ -48,6 +55,8 @@ it.live("reports full_codemode off by default in releases", () =>
       full_codemode: false,
       mcp_apps: false,
       env_secrets: false,
+      sidebar_multi_select: false,
+      no_project: false,
       acp_external_sessions: false,
     })
   }),
@@ -67,12 +76,16 @@ it.live("follows the project's opencode.json", () =>
       full_codemode: true,
       mcp_apps: false,
       env_secrets: false,
+      sidebar_multi_select: false,
+      no_project: false,
       acp_external_sessions: true,
     })
     expect(off.body.data).toEqual({
       full_codemode: false,
       mcp_apps: true,
       env_secrets: false,
+      sidebar_multi_select: true,
+      no_project: true,
       acp_external_sessions: false,
     })
   }),
@@ -90,12 +103,16 @@ it.live("lets OPENCODE_FLAGS override config", () =>
       full_codemode: true,
       mcp_apps: false,
       env_secrets: false,
+      sidebar_multi_select: false,
+      no_project: false,
       acp_external_sessions: false,
     })
     expect(off.body.data).toEqual({
       full_codemode: false,
       mcp_apps: true,
       env_secrets: false,
+      sidebar_multi_select: true,
+      no_project: true,
       acp_external_sessions: true,
     })
   }),
@@ -104,6 +121,13 @@ it.live("lets OPENCODE_FLAGS override config", () =>
 it.live("only reports allowlisted flags", () =>
   Effect.gen(function* () {
     const result = yield* request({ channel: "dev", overrides: "all" })
-    expect(Object.keys(result.body.data)).toEqual(["full_codemode", "mcp_apps", "env_secrets", "acp_external_sessions"])
+    expect(Object.keys(result.body.data)).toEqual([
+      "full_codemode",
+      "mcp_apps",
+      "env_secrets",
+      "sidebar_multi_select",
+      "no_project",
+      "acp_external_sessions",
+    ])
   }),
 )

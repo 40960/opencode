@@ -883,7 +883,7 @@ export const make = Effect.gen(function* () {
         }
         const { given, tools: hookTools } = AcpToolBridge.prepareContextTools(baseBridgeSelection)
         const hookMessages = messages.flatMap((message) =>
-          toLLMMessages([message], input.model, input.model.providerID, input.backend.id).map((item) =>
+          toLLMMessages([message], input.model, input.model.providerID, undefined, undefined, input.backend.id).map((item) =>
             SessionHookMessage.toHook(
               message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
             ),
@@ -1496,7 +1496,7 @@ export const make = Effect.gen(function* () {
                         ).pipe(
                           Effect.map((allowed): AskDecision => ({ allowed })),
                           Effect.catchDefect((defect) =>
-                            defect instanceof Permission.DeclinedError
+                            defect instanceof Permission.DeclinedError || defect instanceof Permission.CancelledError
                               ? Effect.succeed<AskDecision>({ allowed: false, denial: { kind: "declined" } })
                               : Effect.die(defect),
                           ),

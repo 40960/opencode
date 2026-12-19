@@ -252,7 +252,7 @@ function makeFakeBackend(options?: FakeBackendOptions) {
 }
 
 const makeRuntime = (directory: string, backend: AcpBackend.Descriptor, options?: FakeBackendOptions) => {
-  const llm = TestLLM.testLayer({ fallback: TestLLM.text("Native ok", "native-ok") })
+  const llm = TestLLM.layer({ fallback: TestLLM.text("Native ok", "native-ok") })
   return Layer.merge(
     llm,
     AppNodeBuilder.build(

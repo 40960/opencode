@@ -3,14 +3,16 @@ export * as SessionRunnerModel from "./model.js"
 import { AcpBackend } from "../acp/backend.js"
 import { Flag } from "../../flag.js"
 import { makeLocationNode } from "@opencode/util/effect/app-node"
-import { LanguageModel } from "@opencode/ai/effect"
+import type { LanguageModel } from "@opencode/ai/effect"
 import { Model } from "@opencode/schema/model"
-import { Provider } from "@opencode/schema/provider"
 import { Context, Effect, Layer, Schema } from "effect"
 import type { SessionRequestKind } from "@opencode/plugin/effect/session"
 import { Agent } from "../../agent.js"
+import { Identity } from "../../identity.js"
+import { Integration } from "../../integration.js"
 import { ModelResolver } from "../../model-resolver.js"
 import { PluginHooks } from "../../plugin/hooks.js"
+import { Provider } from "../../provider.js"
 import { SessionSchema } from "../schema.js"
 import { SessionStore } from "../store.js"
 
@@ -45,7 +47,7 @@ export interface Interface {
     options?: { readonly nativeOnly?: boolean },
   ) => Effect.Effect<
     { readonly info: Model.Info; readonly variant: Model.VariantID | undefined },
-    ModelNotSelectedError | ModelUnavailableError
+    ModelNotSelectedError | ModelUnavailableError | Integration.AuthorizationError
   >
   /** Availability is sampled lazily for each explicitly selected model resolution. */
   readonly resolve: (
@@ -63,6 +65,7 @@ export const resolved = (
   options: {
     readonly capabilities: Model.Capabilities
     readonly variant?: Model.VariantID
+    readonly credentialID?: Resolved["credentialID"]
     readonly cost: Model.Info["cost"]
     readonly limit: Model.Info["limit"]
     readonly compaction?: Provider.Compaction
@@ -75,6 +78,7 @@ export const resolved = (
     providerID: Provider.ID.make(model.provider),
     ...(options.variant === undefined ? {} : { variant: options.variant }),
   }),
+  credentialID: options.credentialID,
   capabilities: options.capabilities,
   cost: options.cost,
   limit: options.limit,
@@ -91,6 +95,8 @@ const layer = Layer.effect(
     const agents = yield* Agent.Service
     const hooks = yield* PluginHooks.Service
     const store = yield* SessionStore.Service
+    const providers = yield* Provider.Service
+    const identities = yield* Identity.Service
     const allowedImplicit = Effect.fnUntraced(function* (model: Model.Info, nativeOnly: boolean) {
       if (!nativeOnly) return true
       return ModelResolver.hasPackage(model) && !(yield* backends.has(model.providerID, flags, model.package))
@@ -109,6 +115,10 @@ const layer = Layer.effect(
       if (session.model) {
         const info = yield* find(session.model)
         if (info) return { info, variant: session.model.variant }
+        // A provider that uses an identity has no models while it is signed out, so it asks for the sign-in, as chat does.
+        const named = (yield* providers.get(session.model.providerID))?.experimental?.identity
+        if (named !== undefined)
+          yield* identities.token(named).pipe(Effect.mapError((cause) => new Integration.AuthorizationError({ cause })))
         return yield* new ModelUnavailableError({ providerID: session.model.providerID, modelID: session.model.id })
       }
       const agent = (yield* agents.select(session.agent)).info?.model
@@ -154,5 +164,5 @@ const layer = Layer.effect(
 export const node = makeLocationNode({
   service: Service,
   layer,
-  deps: [AcpBackend.node, Flag.node, ModelResolver.node, Agent.node, PluginHooks.node, SessionStore.node],
+  deps: [AcpBackend.node, Flag.node, ModelResolver.node, Agent.node, PluginHooks.node, SessionStore.node, Provider.node, Identity.node],
 })
