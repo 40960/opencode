@@ -1342,6 +1342,7 @@ export const make = Effect.gen(function* () {
                 let segmentPreSteerSnapshot: Snapshot.ID | undefined
                 let rpcSeq = 1
                 let acceptingSteers = peer.steer !== undefined && input.steer !== undefined
+                let peerCancelled = false
                 let activeSteer: Promise<void> | undefined
 
                 let steering = false
@@ -2245,6 +2246,7 @@ export const make = Effect.gen(function* () {
                               )
                             }
                           } else if (response.stopReason === "cancelled" && !signal.aborted) {
+                            peerCancelled = true
                             finishTurn({ ok: false, error: new Error("ACP agent cancelled the turn") })
                           }
                           if (owner.deferredClose && owner.outstandingRpcs.size === 0 && !owner.usageFinalized) {
@@ -2269,6 +2271,7 @@ export const make = Effect.gen(function* () {
                             invalidateSession(input.backend.id, input.account?.key, peer.sessionId)
                             selectedOwner.retireAfterTurn = true
                           } else if (response.stopReason === "cancelled" && !signal.aborted) {
+                            peerCancelled = true
                             finishTurn({ ok: false, error: new Error("ACP agent cancelled the turn") })
                           }
                         }
@@ -2780,6 +2783,17 @@ export const make = Effect.gen(function* () {
                       }
                     }
                   }
+                  // Final synchronous gate right before peer.prompt(...) with zero async gap:
+                  // catches any abort, shutdown, account switch, or catalog drift arriving during
+                  // the last await (including snapshots.capture()) without looping async re-verifies.
+                  signal.throwIfAborted()
+                  if (closing || input.interruption?.() !== undefined) throw new Error("Step interrupted")
+                  if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
+                    throw new Error(`Active ${input.backend.name} account changed`)
+                  }
+                  if (sessionStale || catalogVersion !== verifiedCatalogVersion) {
+                    throw new Error("Retry cancelled because session configuration changed")
+                  }
                   if (trace) {
                     const current = prompt.blocks.slice(prompt.currentOffset)
                     trace("prompt.assembled", {
@@ -2814,10 +2828,7 @@ export const make = Effect.gen(function* () {
                   selectedOwner.client.sessionUpdate = () => {}
                   signal.throwIfAborted()
                   if (response.stopReason === "cancelled") {
-                    await Promise.allSettled(pendingPermissions)
-                    await eventChain
-                    currentSegment.output?.settleDeniedTools()
-                    await drainWrites()
+                    peerCancelled = true
                     throw new Error("ACP agent cancelled the turn")
                   }
                   await Promise.allSettled(pendingPermissions)
@@ -2907,6 +2918,12 @@ export const make = Effect.gen(function* () {
                   permissionFenceWaiters.clear()
                   await Promise.allSettled(pendingPermissions)
                   await eventChain.catch(() => {})
+                  if (peerCancelled && !signal.aborted && !closing && input.interruption?.() === undefined) {
+                    for (const segment of openSegments) {
+                      if (!segment.ended) segment.output?.settleDeniedTools()
+                    }
+                    await drainWrites().catch(() => {})
+                  }
                   for (const segment of openSegments) {
                     if (!segment.ended) segment.output?.end()
                     if (segment !== currentSegment && segment.deferredClose && !segment.usageFinalized) {

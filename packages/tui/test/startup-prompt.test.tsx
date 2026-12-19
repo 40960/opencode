@@ -495,14 +495,15 @@ test("new-session --model, configured default, agent model, and recent resolve l
     readonly configModel?: string
     readonly agentModel?: { providerID: string; id: string; variant?: string }
     readonly recent?: Array<{ providerID: string; modelID: string }>
+    readonly variant?: Record<string, string>
   }) => {
     takeDraft(undefined)
     const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "tui-legacy-new-"))
     try {
-      if (options.recent) {
+      if (options.recent || options.variant) {
         await fs.writeFile(
           path.join(stateDir, "model.json"),
-          JSON.stringify({ recent: options.recent, favorite: [], variant: {} }),
+          JSON.stringify({ recent: options.recent ?? [], favorite: [], variant: options.variant ?? {} }),
         )
       }
       const sessions: SessionInput[] = []
@@ -627,6 +628,21 @@ test("new-session --model, configured default, agent model, and recent resolve l
   expect(obsoleteSubmitted?.providerID).toBe("antigravity")
   expect(obsoleteSubmitted?.id).toBe("gemini-3.5-pro")
   expect(obsoleteSubmitted?.variant).toBeUndefined()
+  // Canonical agent.model.variant ("low") is a default: saved preference ("high" or explicit "default") wins.
+  const prefHigh = await runNewSession({
+    args: { prompt: "PREF_HIGH_WINS" },
+    agentModel: { providerID: "antigravity", id: "gemini-3.5-pro", variant: "low" },
+    variant: { "antigravity/gemini-3.5-pro": "high" },
+  })
+  expect(prefHigh).toEqual({ providerID: "antigravity", id: "gemini-3.5-pro", variant: "high" })
+  const prefDefault = await runNewSession({
+    args: { prompt: "PREF_DEFAULT_WINS" },
+    agentModel: { providerID: "antigravity", id: "gemini-3.5-pro", variant: "low" },
+    variant: { "antigravity/gemini-3.5-pro": "default" },
+  })
+  expect(prefDefault?.providerID).toBe("antigravity")
+  expect(prefDefault?.id).toBe("gemini-3.5-pro")
+  expect(prefDefault?.variant).toBeUndefined()
 })
 
 test("Home manual effort override beats startup low alias and session without durable model preserves startup effort", async () => {

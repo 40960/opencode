@@ -174,9 +174,7 @@ fn sync(tui: &Tui, location: Option<Location>) {
             let mut tries = 0;
             loop {
                 let target = config_target.clone();
-                let read = config_remote
-                    .call(move |data| data.catalog_sync(Catalog::Config, target.as_ref()))
-                    .await;
+                let read = config_remote.call(move |data| data.catalog_sync(Catalog::Config, target.as_ref())).await;
                 match match read {
                     Ok(task) => task.await,
                     Err(error) => Err(error),

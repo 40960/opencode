@@ -217,7 +217,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           if (parsed) return parsed
         }
 
-        const configured = resolveSelectable(configuredModel())
+        const configuredRaw = configuredModel()
+        const configured = resolveSelectable(
+          configuredRaw ? { providerID: configuredRaw.providerID, modelID: configuredRaw.modelID } : undefined,
+        )
         if (configured) return configured
 
         for (const item of preferences.recent) {
@@ -256,7 +259,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         for (const candidate of [
           a ? selectionState.newSessionModelByLocationAgent[locationAgentKey(a.id)] : undefined,
           cliModel,
-          a?.model ? { providerID: a.model.providerID, modelID: a.model.id, variant: a.model.variant } : undefined,
+          a?.model ? { providerID: a.model.providerID, modelID: a.model.id } : undefined,
           fallbackModel(),
         ]) {
           const resolved = resolveSelectable(candidate)

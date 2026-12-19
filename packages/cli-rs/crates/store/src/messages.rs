@@ -862,11 +862,7 @@ impl State {
     pub(crate) fn on_step_ended(&mut self, event: &SessionStepEnded) {
         let data = &event.data;
         let omit_usage = data.finish == SessionMessageAssistantFinish::ToolCalls
-            && data
-                .native
-                .as_ref()
-                .and_then(|native| native.get("usageReported"))
-                .and_then(serde_json::Value::as_bool)
+            && data.native.as_ref().and_then(|native| native.get("usageReported")).and_then(serde_json::Value::as_bool)
                 == Some(false);
         self.edit_assistant(&data.session_id, &data.assistant_message_id, |assistant| {
             assistant.time.completed = Some(event.created);

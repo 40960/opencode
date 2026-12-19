@@ -1,9 +1,13 @@
 import { expect } from "bun:test"
 import path from "node:path"
-import { Context, Deferred, Effect, Schedule } from "effect"
+import { Context, Deferred, Effect, Layer, Schedule } from "effect"
 import { Bus } from "@opencode/core/bus"
 import { Config } from "@opencode/core/config"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { Provider } from "@opencode/core/provider"
+import { Snapshot } from "@opencode/core/snapshot"
+import { Model as ModelSchema } from "@opencode/schema/model"
+import { Provider as ProviderSchema } from "@opencode/schema/provider"
 import { Location } from "@opencode/schema/location"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { SessionEvent } from "@opencode/schema/session-event"
@@ -167,14 +171,14 @@ test("routes and prompts a config-driven local ACP provider through real Instanc
   }),
 )
 
-test("blocks stale stdio ACP peer from receiving prompt when opencode.json env hot-reloads during Step.Started", () =>
+test("blocks stale stdio ACP peer from receiving prompt when opencode.json command/env hot-reloads during Step.Started", () =>
   Effect.gen(function* () {
     const tmp = yield* tmpdirScoped()
     const isoHome = path.join(tmp.path, "home")
     const dbPath = path.join(tmp.path, "isolated-hotreload.db")
     const fixtureScript = path.join(import.meta.dir, "fixture", "acp-config-agent.ts")
     const configPath = path.join(tmp.path, "opencode.json")
-    const writeConfig = (sentinel: string) =>
+    const writeConfig = (sentinel: string, commandMarker?: string) =>
       Bun.write(
         configPath,
         JSON.stringify(
@@ -183,7 +187,7 @@ test("blocks stale stdio ACP peer from receiving prompt when opencode.json env h
               "my-local-acp": {
                 name: "My Local ACP",
                 acp: {
-                  command: [process.execPath, fixtureScript],
+                  command: [process.execPath, fixtureScript, ...(commandMarker ? [commandMarker] : [])],
                   env: { CUSTOM_ACP_SENTINEL: sentinel },
                 },
               },
@@ -286,18 +290,21 @@ test("blocks stale stdio ACP peer from receiving prompt when opencode.json env h
           yield* call(`/api/session/${session.id}/prompt`, { text: "must not reach stale peer" })
           yield* Deferred.await(stepStarted).pipe(Effect.timeout("10 seconds"))
 
-          yield* Effect.promise(() => writeConfig("changed-env"))
+          yield* Effect.promise(() => writeConfig("changed-env", "changed-command"))
           yield* Deferred.await(configReloaded).pipe(Effect.timeout("10 seconds"))
           yield* Config.Service.use((config) => config.entries()).pipe(
             Effect.provide(services),
             Effect.repeat({
               schedule: Schedule.spaced("50 millis"),
               until: (entries) =>
-                entries.some(
-                  (entry) =>
-                    entry.type === "document" &&
-                    entry.info.providers?.["my-local-acp"]?.acp?.env?.CUSTOM_ACP_SENTINEL === "changed-env",
-                ),
+                entries.some((entry) => {
+                  if (entry.type !== "document") return false
+                  const acp = entry.info.providers?.["my-local-acp"]?.acp
+                  return (
+                    acp?.env?.CUSTOM_ACP_SENTINEL === "changed-env" &&
+                    acp.command.at(-1) === "changed-command"
+                  )
+                }),
             }),
             Effect.timeout("10 seconds"),
           )
@@ -306,6 +313,207 @@ test("blocks stale stdio ACP peer from receiving prompt when opencode.json env h
           yield* call(`/api/experimental/session/${session.id}/wait`, {})
 
           // Old stdio peer must have received 0 session/prompt calls (state file never written)
+          expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, ".acp-config-state.json")).exists())).toBe(
+            false,
+          )
+          const msgs = yield* call<SessionMessage.Info[]>(`/api/session/${session.id}/message?order=asc&limit=20`)
+          const text = msgs
+            .filter((m) => m.type === "assistant")
+            .flatMap((m) => m.content)
+            .filter((p) => p.type === "text")
+            .map((p) => p.text)
+            .join("")
+          expect(text).not.toContain("env=from-local-config")
+        }),
+    )
+  }),
+  20_000,
+)
+
+test("blocks stale stdio ACP peer when opencode.json command/env hot-reloads during late snapshot capture", () =>
+  Effect.gen(function* () {
+    const tmp = yield* tmpdirScoped()
+    const isoHome = path.join(tmp.path, "home")
+    const dbPath = path.join(tmp.path, "isolated-late-capture.db")
+    const fixtureScript = path.join(import.meta.dir, "fixture", "acp-config-agent.ts")
+    const configPath = path.join(tmp.path, "opencode.json")
+    const writeConfig = (sentinel: string, commandMarker?: string) =>
+      Bun.write(
+        configPath,
+        JSON.stringify(
+          {
+            providers: {
+              "my-local-acp": {
+                name: "My Local ACP",
+                acp: {
+                  command: [process.execPath, fixtureScript, ...(commandMarker ? [commandMarker] : [])],
+                  env: { CUSTOM_ACP_SENTINEL: sentinel },
+                },
+              },
+            },
+          },
+          null,
+          2,
+        ),
+      )
+
+    yield* withEnv(
+      {
+        HOME: isoHome,
+        XDG_CONFIG_HOME: path.join(isoHome, ".config"),
+        XDG_DATA_HOME: path.join(isoHome, ".local", "share"),
+        XDG_CACHE_HOME: path.join(isoHome, ".cache"),
+        XDG_STATE_HOME: path.join(isoHome, ".local", "state"),
+        OPENCODE_CONFIG: undefined,
+        OPENCODE_CONFIG_CONTENT: undefined,
+        OPENCODE_CONFIG_DIR: undefined,
+        OPENCODE_ACP_TRACE: undefined,
+      },
+      () =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() => writeConfig("from-local-config"))
+
+          const secondCapturePaused = yield* Deferred.make<void>()
+          const releaseSecondCapture = yield* Deferred.make<void>()
+          let captureCount = 0
+
+          const server = yield* serveRoutes(
+            {
+              database: { path: dbPath },
+              config: { directory: tmp.path, claude: false },
+              fs: { filewatcher: true },
+              models: { fetch: false },
+            },
+            [
+              Snapshot.node.replace(
+                Snapshot.node.mapLayer((base) =>
+                  Layer.effect(
+                    Snapshot.Service,
+                    Effect.map(Snapshot.Service, (snapshot) => ({
+                      ...snapshot,
+                      capture: () =>
+                        Effect.gen(function* () {
+                          captureCount += 1
+                          if (captureCount === 2) {
+                            yield* Deferred.succeed(secondCapturePaused, undefined)
+                            yield* Deferred.await(releaseSecondCapture)
+                          }
+                          return yield* snapshot.capture()
+                        }),
+                    })),
+                  ).pipe(Layer.provide(base)),
+                ),
+              ),
+            ],
+          )
+
+          const call = <T = unknown>(route: string, payload?: object, method = "POST") =>
+            Effect.promise(async () => {
+              const url = new URL(route, "http://opencode.local")
+              url.searchParams.set("location[directory]", tmp.path)
+              const response = await server.fetch(
+                url,
+                payload === undefined
+                  ? undefined
+                  : {
+                      method,
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify(payload),
+                    },
+              )
+              if (!response.ok) throw new Error(`${route} returned ${response.status}: ${await response.text()}`)
+              return response.status === 204 ? (undefined as T) : ((await response.json()).data as T)
+            })
+
+          yield* server.pluginsLoaded(tmp.path)
+          yield* call<Model.Info[]>("/api/model").pipe(
+            Effect.flatMap((data) =>
+              data.some((m) => m.providerID === "my-local-acp" && m.id === "default")
+                ? Effect.succeed(data)
+                : Effect.fail("waiting for models"),
+            ),
+            Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 80 }),
+          )
+
+          const session = yield* call<{ id: string }>("/api/session", {
+            location: { directory: tmp.path },
+            title: "Late snapshot capture hot-reload guard",
+            agent: "build",
+            model: { providerID: "my-local-acp", id: "default" },
+          })
+
+          const bus = Context.get(server.context, Bus.Service)
+          const services = Context.get(server.context, LocationServiceMap.Service).get(
+            Location.Ref.make({ directory: AbsolutePath.make(tmp.path) }),
+          )
+          const stepStarted = yield* Deferred.make<void>()
+          const releaseStep = yield* Deferred.make<void>()
+          const configReloaded = yield* Deferred.make<void>()
+          let pausedStep = false
+
+          const unlistenStep = yield* bus.listen((event) => {
+            if (
+              !pausedStep &&
+              event.type === SessionEvent.Step.Started.type &&
+              (event.data as { readonly sessionID?: string }).sessionID === session.id
+            ) {
+              pausedStep = true
+              return Deferred.succeed(stepStarted, undefined).pipe(Effect.andThen(Deferred.await(releaseStep)))
+            }
+            return Effect.void
+          })
+          const unlistenConfig = yield* bus.listen((event) => {
+            if (event.type === Config.Event.Updated.type) {
+              return Deferred.succeed(configReloaded, undefined).pipe(Effect.asVoid)
+            }
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() =>
+            Deferred.succeed(releaseStep, undefined).pipe(
+              Effect.andThen(Deferred.succeed(releaseSecondCapture, undefined)),
+              Effect.andThen(unlistenStep),
+              Effect.andThen(unlistenConfig),
+            ),
+          )
+
+          yield* call(`/api/session/${session.id}/prompt`, { text: "must not reach stale peer" })
+          yield* Deferred.await(stepStarted).pipe(Effect.timeout("10 seconds"))
+
+          // 1. Fire an unrelated native provider refresh during Step.Started so dispatch enters late re-verify.
+          const unrelatedID = ProviderSchema.ID.make("unrelated-late-refresh")
+          yield* Provider.Service.use((providers) =>
+            providers.transform((editor) =>
+              editor.add({
+                info: { id: unrelatedID, name: "Unrelated", activation: "enabled", package: "@ai-sdk/test" },
+                models: [ModelSchema.Info.default(unrelatedID, ModelSchema.ID.make("u-1"))],
+              }),
+            ),
+          ).pipe(Effect.provide(services))
+          yield* Deferred.succeed(releaseStep, undefined)
+
+          // 2. Late re-verify passes and enters the second snapshots.capture(); now hot-reload command and env.
+          yield* Deferred.await(secondCapturePaused).pipe(Effect.timeout("10 seconds"))
+          yield* Effect.promise(() => writeConfig("changed-env", "changed-command"))
+          yield* Deferred.await(configReloaded).pipe(Effect.timeout("10 seconds"))
+          yield* Config.Service.use((config) => config.entries()).pipe(
+            Effect.provide(services),
+            Effect.repeat({
+              schedule: Schedule.spaced("50 millis"),
+              until: (entries) =>
+                entries.some((entry) => {
+                  if (entry.type !== "document") return false
+                  const acp = entry.info.providers?.["my-local-acp"]?.acp
+                  return (
+                    acp?.env?.CUSTOM_ACP_SENTINEL === "changed-env" &&
+                    acp.command.at(-1) === "changed-command"
+                  )
+                }),
+            }),
+            Effect.timeout("10 seconds"),
+          )
+          yield* Deferred.succeed(releaseSecondCapture, undefined)
+          yield* call(`/api/experimental/session/${session.id}/wait`, {})
+
           expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, ".acp-config-state.json")).exists())).toBe(
             false,
           )

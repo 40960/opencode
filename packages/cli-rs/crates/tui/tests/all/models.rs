@@ -1164,7 +1164,9 @@ fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not
             Box::pin(async move {
                 if method == "GET" && (path == "/api/event" || path == "/api/global/event") {
                     let first = futures_util::stream::once(async {
-                        Ok(bytes::Bytes::from_static(b"data: {\"id\":\"evt_connected\",\"type\":\"server.connected\",\"data\":{}}\n\n"))
+                        Ok(bytes::Bytes::from_static(
+                            b"data: {\"id\":\"evt_connected\",\"type\":\"server.connected\",\"data\":{}}\n\n",
+                        ))
                     });
                     return Ok(Response {
                         status: 200,
@@ -1203,7 +1205,10 @@ fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not
                     ("GET", "/api/model") => (200, support::list(&dir, json!([custom, agy, demo]))),
                     ("GET", "/api/agent") => (
                         200,
-                        support::list(&dir, json!([{ "id": "build", "name": "Build", "mode": "primary", "permissions": [] }])),
+                        support::list(
+                            &dir,
+                            json!([{ "id": "build", "name": "Build", "mode": "primary", "permissions": [] }]),
+                        ),
                     ),
                     _ => (200, support::list(&dir, json!([]))),
                 };
@@ -1459,9 +1464,11 @@ fn fallback_restores_legacy_antigravity_effort_id_and_submits_with_preserved_var
         opencode_tui::Args { model: Some("antigravity/gemini-3.5-pro-low".into()), ..Default::default() },
     );
     let flag_local = flag_h.tui.local.clone();
-    assert!(flag_h.app.wait_until(WAIT, || {
-        flag_local.ready() && flag_local.catalog_ready() && flag_local.selection().is_some()
-    }));
+    assert!(
+        flag_h.app.wait_until(WAIT, || {
+            flag_local.ready() && flag_local.catalog_ready() && flag_local.selection().is_some()
+        })
+    );
     // Explicit --model beats conflicting agent.model (demo/demo-1).
     let flag_sel = flag_local.selection().unwrap();
     assert_eq!(flag_sel.model, Model::new("antigravity", "gemini-3.5-pro"));
@@ -1488,55 +1495,118 @@ fn fallback_restores_legacy_antigravity_effort_id_and_submits_with_preserved_var
         home_submitted.lock().unwrap(),
     );
 
-    // Obsolete/delisted agent.model.variant is stripped against current catalog on Home startup.
-    let obs_agy = support::merge(
-        support::model("antigravity", "gemini-3.5-pro", "Gemini 3.5 Pro"),
-        json!({
-            "modelID": "gemini-3.5-pro-high",
-            "variants": [
-                { "id": "high", "settings": { "acpModelID": "gemini-3.5-pro-high" } },
-                { "id": "low", "settings": { "acpModelID": "gemini-3.5-pro-low" } }
-            ]
-        }),
-    );
-    let obs_fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
-        ("GET", "/api/location") => (200, support::location(new_dir)),
-        ("GET", "/api/config") => (200, json!([])),
-        ("GET", "/api/agent") => (
-            200,
-            support::list(
-                new_dir,
-                json!([support::merge(
-                    support::agent("build", "primary", false),
-                    json!({ "model": { "providerID": "antigravity", "id": "gemini-3.5-pro", "variant": "obsolete" } }),
-                )]),
+    // Helper: mount Home with agent.model + optional saved variant preference and assert actual submitted model.
+    let run_home_submit = |agent_variant: &str, saved_pref: Option<&str>| -> Value {
+        let agy_m = support::merge(
+            support::model("antigravity", "gemini-3.5-pro", "Gemini 3.5 Pro"),
+            json!({
+                "modelID": "gemini-3.5-pro-high",
+                "variants": [
+                    { "id": "high", "settings": { "acpModelID": "gemini-3.5-pro-high" } },
+                    { "id": "low", "settings": { "acpModelID": "gemini-3.5-pro-low" } }
+                ]
+            }),
+        );
+        let agent_variant = agent_variant.to_owned();
+        let created: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let submitted: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let created_c = created.clone();
+        let submitted_c = submitted.clone();
+        let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+            ("GET", "/api/location") => (200, support::location(new_dir)),
+            ("GET", "/api/config") => (200, json!([])),
+            ("GET", "/api/agent") => (
+                200,
+                support::list(
+                    new_dir,
+                    json!([support::merge(
+                        support::agent("build", "primary", false),
+                        json!({ "model": { "providerID": "antigravity", "id": "gemini-3.5-pro", "variant": agent_variant } }),
+                    )]),
+                ),
             ),
-        ),
-        ("GET", "/api/provider") => (
-            200,
-            support::list(
-                new_dir,
-                json!([{ "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" }]),
+            ("GET", "/api/provider") => (
+                200,
+                support::list(
+                    new_dir,
+                    json!([{ "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" }]),
+                ),
             ),
-        ),
-        ("GET", "/api/model") => (200, support::list(new_dir, json!([obs_agy.clone()]))),
-        _ => support::base(seen, new_dir),
-    });
-    let obs_home = opencode_util::temp::tempdir().unwrap();
-    let obs_deps = Deps {
-        directory: new_dir.into(),
-        roots: support::roots(support::home_paths(obs_home.path()), "test"),
-        route: Route::Home,
-        ..support::deps(Arc::new(obs_fake))
+            ("GET", "/api/model") => (200, support::list(new_dir, json!([agy_m.clone()]))),
+            ("POST", "/api/session") => {
+                created_c.lock().unwrap().push(seen.body.clone());
+                let id = seen.body["id"].as_str().unwrap_or("ses_var_test");
+                (
+                    200,
+                    json!({ "data": {
+                        "id": id,
+                        "title": "Home",
+                        "projectID": "project",
+                        "cost": 0,
+                        "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                        "time": { "created": 1, "updated": 1 },
+                        "location": { "directory": new_dir },
+                        "agent": "build"
+                    } }),
+                )
+            }
+            ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/model") => {
+                created_c.lock().unwrap().push(seen.body.clone());
+                (204, Value::Null)
+            }
+            ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/agent") => (204, Value::Null),
+            ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/prompt") => {
+                submitted_c.lock().unwrap().push(seen.body.clone());
+                (200, json!({ "data": {} }))
+            }
+            _ => support::base(seen, new_dir),
+        });
+        let home_dir = opencode_util::temp::tempdir().unwrap();
+        let home_paths = support::home_paths(home_dir.path());
+        if let Some(pref) = saved_pref {
+            std::fs::create_dir_all(&home_paths.state).unwrap();
+            std::fs::write(
+                home_paths.state.join("model.json"),
+                json!({ "recent": [], "favorite": [], "variant": { "antigravity/gemini-3.5-pro": pref } }).to_string(),
+            )
+            .unwrap();
+        }
+        let deps = Deps {
+            directory: new_dir.into(),
+            roots: support::roots(home_paths, "test"),
+            route: Route::Home,
+            ..support::deps(Arc::new(fake))
+        };
+        let h = support::mount_on(TestApp::new(100, 34), deps, opencode_tui::Args::default());
+        let local = h.tui.local.clone();
+        assert!(h.app.wait_until(WAIT, || local.ready() && local.catalog_ready() && local.selection().is_some()));
+        h.app.type_text("hello variant");
+        h.app.press("return");
+        assert!(h.app.wait_until(WAIT, || !submitted.lock().unwrap().is_empty()));
+        created
+            .lock()
+            .unwrap()
+            .iter()
+            .chain(submitted.lock().unwrap().iter())
+            .find_map(|body| body.get("model").cloned())
+            .expect("expected submitted model")
     };
-    let obs_h = support::mount_on(TestApp::new(100, 34), obs_deps, opencode_tui::Args::default());
-    let obs_local = obs_h.tui.local.clone();
-    assert!(obs_h.app.wait_until(WAIT, || {
-        obs_local.ready() && obs_local.catalog_ready() && obs_local.selection().is_some()
-    }));
-    let obs_sel = obs_local.selection().unwrap();
-    assert_eq!(obs_sel.model, Model::new("antigravity", "gemini-3.5-pro"));
-    assert_eq!(obs_sel.variant, None);
+
+    // 1. Obsolete agent.model.variant is stripped on actual Home submission.
+    let obs_model = run_home_submit("obsolete", None);
+    assert_eq!(obs_model["providerID"], "antigravity");
+    assert_eq!(obs_model["id"], "gemini-3.5-pro");
+    assert!(obs_model.get("variant").is_none() || obs_model["variant"].is_null(), "got {obs_model}");
+
+    // 2. Saved preference "high" beats canonical agent.model default "low" on actual Home submission.
+    let high_model = run_home_submit("low", Some("high"));
+    assert_eq!(high_model, json!({ "providerID": "antigravity", "id": "gemini-3.5-pro", "variant": "high" }));
+
+    // 3. Explicit saved preference "default" beats canonical agent.model default "low" on actual Home submission.
+    let def_model = run_home_submit("low", Some("default"));
+    assert_eq!(def_model["providerID"], "antigravity");
+    assert_eq!(def_model["id"], "gemini-3.5-pro");
+    assert!(def_model.get("variant").is_none() || def_model["variant"].is_null(), "got {def_model}");
 }
 
 fn assert_no_writes(fixture: &Server) {

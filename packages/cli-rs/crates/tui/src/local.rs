@@ -578,10 +578,8 @@ impl Local {
     fn resolve_selectable(&self, model: &Model, variant: Option<String>) -> Option<Selection> {
         if self.is_valid(model) {
             let variant = model_pref::normalize_variant(variant.as_deref()).map(str::to_owned);
-            let valid_variant = variant.filter(|v| {
-                self.model_info(model)
-                    .is_some_and(|info| info.variants.iter().any(|item| item.id == *v))
-            });
+            let valid_variant = variant
+                .filter(|v| self.model_info(model).is_some_and(|info| info.variants.iter().any(|item| item.id == *v)));
             return Some(Selection { model: model.clone(), variant: valid_variant });
         }
         self.catalog(|data| {
@@ -605,7 +603,7 @@ impl Local {
             return Some(resolved);
         }
         if let Some(configured) = self.configured()
-            && let Some(resolved) = self.resolve_selectable(&configured.model, configured.variant)
+            && let Some(resolved) = self.resolve_selectable(&configured.model, None)
         {
             return Some(resolved);
         }
@@ -625,8 +623,7 @@ impl Local {
                 .filter(|provider| !provider.package.is_empty())
                 .map(|provider| provider.id.0.as_str())
                 .collect();
-            let mut acp_candidates: std::collections::HashSet<&str> =
-                std::collections::HashSet::from(["antigravity"]);
+            let mut acp_candidates: std::collections::HashSet<&str> = std::collections::HashSet::from(["antigravity"]);
             for entry in config {
                 if let opencode_api::generated::ConfigEntry::Document(document) = entry
                     && let Some(configured) = document.info.providers.as_ref()
@@ -664,12 +661,12 @@ impl Local {
         {
             return Some(resolved);
         }
-        let configured = agent.as_ref().and_then(|agent| agent.model.as_ref()).map(|model| Selection {
-            model: Model::new(&model.provider_id.0, &model.id),
-            variant: model_pref::normalize_variant(model.variant.as_deref()).map(str::to_owned),
-        });
+        let configured = agent
+            .as_ref()
+            .and_then(|agent| agent.model.as_ref())
+            .map(|model| Model::new(&model.provider_id.0, &model.id));
         if let Some(configured) = configured
-            && let Some(resolved) = self.resolve_selectable(&configured.model, configured.variant)
+            && let Some(resolved) = self.resolve_selectable(&configured, None)
         {
             return Some(resolved);
         }

@@ -1,5 +1,5 @@
 import { describe, expect } from "bun:test"
-import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
+import { Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { TestLLM } from "@opencode/ai/testing"
@@ -5485,6 +5485,94 @@ rl.on("line", (line) => {
                   content: { type: "text", text: "initial reply" },
                 } as never,
               })
+              Effect.runSync(Deferred.succeed(p1Started, call))
+            }
+          },
+        },
+      )
+    }),
+  )
+
+  it.live("retains confirmed permission denial on unsettled tool when older RPC cancels after steer is written", () =>
+    Effect.gen(function* () {
+      const p1Started = yield* Deferred.make<FakePromptCall>()
+      const p2Written = yield* Deferred.make<FakePromptCall>()
+
+      yield* withFakeAcp(
+        ({ dir, fake, inLocation }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const bus = yield* Bus.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Old RPC cancel with unsettled denied tool",
+              model: acpModel,
+              permissions: [{ action: "shell", resource: "*", effect: "ask" }],
+            })
+            yield* bus.subscribe(Permission.Event.Asked).pipe(
+              Stream.filter((event) => event.data.sessionID === session.id),
+              Stream.take(1),
+              Stream.runForEach((event) =>
+                inLocation(
+                  session,
+                  Permission.Service.use((permissions) =>
+                    permissions.reply({ requestID: event.data.id, reply: "reject", message: "Use read-only check" }),
+                  ),
+                ).pipe(Effect.ignore),
+              ),
+              Effect.forkScoped({ startImmediately: true }),
+            )
+
+            yield* sessions.prompt({ sessionID: session.id, text: "First tool prompt" })
+            const p1 = yield* Deferred.await(p1Started).pipe(Effect.timeout("5 seconds"))
+            const peer = fake.peers[0]!
+            const toolCall = {
+              toolCallId: "old-rpc-denied-1",
+              title: "rm -rf /tmp/x",
+              kind: "execute" as const,
+              rawInput: { command: "rm -rf /tmp/x" },
+            }
+            peer.client.sessionUpdate({
+              sessionId: peer.sessionId,
+              update: { sessionUpdate: "tool_call", status: "pending", ...toolCall },
+            })
+            yield* Effect.promise(async () =>
+              await peer.client.requestPermission({
+                sessionId: peer.sessionId,
+                toolCall,
+                options: [
+                  { optionId: "allow", name: "Allow", kind: "allow_once" },
+                  { optionId: "reject", name: "Reject", kind: "reject_once" },
+                ],
+              }),
+            )
+
+            yield* sessions.prompt({ sessionID: session.id, text: "Steer while tool unsettled", delivery: "steer" })
+            yield* Deferred.await(p2Written).pipe(Effect.timeout("5 seconds"))
+
+            // Old RPC returns cancelled without sending a terminal tool_call_update.
+            p1.resolve({ stopReason: "cancelled" })
+            yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+
+            const messages = yield* store.context(session.id, "local")
+            const assistants = messages.filter((m): m is SessionMessage.Assistant => m.type === "assistant")
+            const tool = assistants.flatMap((m) => m.content).find((part) => part.type === "tool")
+            expect(tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "").toContain(
+              "[Permission rejected by user: Use read-only check]",
+            )
+            expect(assistants.flatMap((m) => m.content).filter((part) => part.type === "text")).toHaveLength(0)
+            expect(assistants.some((m) => m.error?.message.includes("ACP agent cancelled the turn"))).toBe(true)
+            expect(assistants.some((m) => m.error?.message.includes("Step interrupted"))).toBe(false)
+          }),
+        {
+          onCall: (_peer, call) => {
+            call.notifyWritten()
+            if (call.text.includes("Steer while tool unsettled")) {
+              Effect.runSync(Deferred.succeed(p2Written, call))
+              return
+            }
+            if (call.text.includes("First tool prompt")) {
               Effect.runSync(Deferred.succeed(p1Started, call))
             }
           },
