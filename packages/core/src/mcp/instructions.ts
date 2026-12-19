@@ -18,19 +18,19 @@ const Summary = Schema.Struct({
 })
 type Summary = typeof Summary.Type
 
-const entries = (servers: ReadonlyArray<Summary>) =>
+const entries = (servers: ReadonlyArray<Summary>, executeTool = "execute") =>
   servers.flatMap((server) => {
     const result = [`  <server name="${server.server}">`]
     if (server.codemode !== false)
       result.push(
-        `    Use tools from this server through \`execute\` under \`tools[${JSON.stringify(McpTool.namespace(server.server))}]\`.`,
+        `    Use tools from this server through \`${executeTool}\` under \`tools[${JSON.stringify(McpTool.namespace(server.server))}]\`.`,
       )
     result.push(...server.instructions.split("\n").map((line) => `    ${line}`), "  </server>")
     return result
   })
 
-const render = (servers: ReadonlyArray<Summary>) =>
-  ["<mcp_instructions>", ...entries(servers), "</mcp_instructions>"].join("\n")
+const render = (servers: ReadonlyArray<Summary>, executeTool = "execute") =>
+  ["<mcp_instructions>", ...entries(servers, executeTool), "</mcp_instructions>"].join("\n")
 
 const update = Instructions.listUpdate<Summary>({
   key: (server) => server.server,
@@ -59,7 +59,10 @@ function catalogPaths(
 export interface Interface {
   /** Lists instructions for MCP servers that have at least one tool in the Session's tool snapshot. */
   readonly load: (tools: Pick<Tool.Snapshot, "definitions" | "codeModeCatalog">) => Effect.Effect<Instructions.List>
-  readonly render: (tools: Pick<Tool.Snapshot, "definitions" | "codeModeCatalog">) => Effect.Effect<string | undefined>
+  readonly render: (
+    tools: Pick<Tool.Snapshot, "definitions" | "codeModeCatalog">,
+    options?: { readonly executeTool?: string },
+  ) => Effect.Effect<string | undefined>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/McpInstructions") {}
@@ -106,9 +109,9 @@ export const layer = Layer.effect(
           },
         })
       }),
-      render: Effect.fn("McpInstructions.render")(function* (snapshot) {
+      render: Effect.fn("McpInstructions.render")(function* (snapshot, options) {
         const servers = yield* visible(snapshot)
-        return servers.length ? render(servers) : undefined
+        return servers.length ? render(servers, options?.executeTool) : undefined
       }),
     })
   }),

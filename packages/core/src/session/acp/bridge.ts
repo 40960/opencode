@@ -187,7 +187,7 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
     definitions,
     byName,
     directNames,
-    fingerprint: computeFingerprint(definitions, directNames),
+    fingerprint: computeFingerprint(definitions, directNames, byName),
   }
 })
 
@@ -261,7 +261,7 @@ export function applyContextTools(
     definitions,
     byName,
     directNames,
-    fingerprint: computeFingerprint(definitions, directNames),
+    fingerprint: computeFingerprint(definitions, directNames, byName),
   }
 }
 
@@ -327,10 +327,16 @@ export async function start(
   }
 }
 
-function computeFingerprint(definitions: ReadonlyArray<ToolDefinition>, directNames: ReadonlySet<string>) {
+function computeFingerprint(
+  definitions: ReadonlyArray<ToolDefinition>,
+  directNames: ReadonlySet<string>,
+  byName: ReadonlyMap<string, ToolDefinition>,
+) {
   const hash = createHash("sha256")
   for (const item of definitions) {
     hash.update(item.name)
+    hash.update("\0")
+    hash.update(byName.get(item.name)?.name ?? item.name)
     hash.update("\0")
     hash.update(directNames.has(item.name) ? "1" : "0")
     hash.update("\0")

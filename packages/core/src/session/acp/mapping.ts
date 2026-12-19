@@ -78,6 +78,14 @@ export const PendingInput = Schema.Struct({
 })
 export type PendingInput = typeof PendingInput.Type
 
+export const ExternalContextState = Schema.Struct({
+  sessionId: Schema.String,
+  accountKey: Schema.optionalKey(Schema.String),
+  contextInstructions: Schema.optionalKey(Schema.String),
+  mcpInstructions: Schema.optionalKey(Schema.String),
+})
+export type ExternalContextState = typeof ExternalContextState.Type
+
 export const Checkpoint = Schema.Struct({
   sessionId: Schema.String,
   openCodeSessionID: Schema.String,
@@ -89,6 +97,8 @@ export const Checkpoint = Schema.Struct({
   mcpInstructions: Schema.optionalKey(Schema.String),
   runtimeInstructions: Schema.optionalKey(Schema.String),
   contextInstructions: Schema.optionalKey(Schema.String),
+  // Absent on checkpoints where project instructions were already delivered (or written before tracking deferral).
+  instructionsSent: Schema.optionalKey(Schema.Boolean),
   accountKey: Schema.optionalKey(Schema.String),
   // Absent on checkpoints written before peers could mirror OpenCode's agent mode.
   agentMode: Schema.optionalKey(Schema.Boolean),
@@ -110,6 +120,10 @@ export const mappingKey = (sessionID: string, backend: string) =>
 
 // Uses the same prefix so deleting a session removes any pending ACP recovery marker automatically.
 export const pendingKey = (sessionID: string) => `${mappingPrefix(sessionID)}$pending`
+
+// Tracks wire-confirmed plugin context state for an external ACP session independently of local recovery cursors.
+export const externalContextKey = (sessionID: string, backend: string) =>
+  `${mappingPrefix(sessionID)}$external-context:${backend}`
 
 export const AcpFileRange = Schema.Struct({
   start: Schema.optionalKey(Snapshot.ID),

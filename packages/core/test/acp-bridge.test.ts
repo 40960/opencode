@@ -741,4 +741,33 @@ describe("AcpToolBridge", () => {
     const empty = AcpToolBridge.applyContextTools(base, given, {})
     expect(empty).toBeUndefined()
   })
+
+  test("applyContextTools changes fingerprint when the same advertised alias rebinds to a different original tool", async () => {
+    const schema = { type: "object", properties: { q: { type: "string" } } }
+    const base = await Effect.runPromise(
+      AcpToolBridge.select(
+        makeToolRegistry([
+          { id: "memory_wake", description: "Same description", schema, options: { codemode: false } },
+          { id: "memory_recall", description: "Same description", schema, options: { codemode: false } },
+        ]),
+      ),
+    )
+    if (!base) throw new Error("Expected base selection")
+
+    const first = AcpToolBridge.prepareContextTools(base)
+    first.tools.lookup = first.tools.memory_wake!
+    delete first.tools.memory_wake
+    delete first.tools.memory_recall
+    const boundWake = AcpToolBridge.applyContextTools(base, first.given, first.tools)
+
+    const second = AcpToolBridge.prepareContextTools(base)
+    second.tools.lookup = second.tools.memory_recall!
+    delete second.tools.memory_wake
+    delete second.tools.memory_recall
+    const boundRecall = AcpToolBridge.applyContextTools(base, second.given, second.tools)
+
+    expect(boundWake?.byName.get("lookup")?.name).toBe("memory_wake")
+    expect(boundRecall?.byName.get("lookup")?.name).toBe("memory_recall")
+    expect(boundWake?.fingerprint).not.toBe(boundRecall?.fingerprint)
+  })
 })

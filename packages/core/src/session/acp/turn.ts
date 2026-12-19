@@ -45,8 +45,10 @@ import {
   clearDispatchingSteer,
   clearPendingSteer,
   ExternalBinding,
+  ExternalContextState,
   ExternalMetadata,
   externalBindingKey,
+  externalContextKey,
   externalTargetKey,
   loadSteerHandoff,
   Mapping,
@@ -621,11 +623,13 @@ export const make = Effect.gen(function* () {
       return entry
     }
     let offset = isCheckpointValid() ? saved!.offset : 0
+    let resumed = owner !== undefined
     const rebuild = () => {
       setupSignal.throwIfAborted()
       if (accountChanged()) throw accountChangedError()
       // Restoration has not sent a prompt or enabled tools, so rebuilding is safe.
       offset = 0
+      resumed = false
       return open()
     }
     const restorePeer = async () => {
@@ -651,6 +655,7 @@ export const make = Effect.gen(function* () {
         if (strict) throw new Error("ACP agent lost mode selection support for resumed session")
         return rebuild()
       }
+      resumed = true
       return restored
     }
     const bounded = async (peer: Peer, action: () => Promise<void>, timeout: string) => {
@@ -762,7 +767,7 @@ export const make = Effect.gen(function* () {
     }
     clearTimeout(owner.idle)
     owner.activeTurns += 1
-    return { owner, offset }
+    return { owner, offset, resumed }
     } finally {
       pendingConnects.delete(pendingConnect)
     }
@@ -835,9 +840,11 @@ export const make = Effect.gen(function* () {
     const priorRetryRanges = () =>
       input.retryBoundary ? [...(input.retryBoundary.ranges ?? []), retryRange(input.retryBoundary)] : []
     const key = mappingKey(input.sessionID, input.backend.id)
+    const extContextKey = externalContextKey(input.sessionID, input.backend.id)
     const pending = pendingKey(input.sessionID)
     const retryKey = retryBoundaryKey(input.sessionID)
     const mapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
+    const savedExternalContext = Schema.decodeUnknownOption(ExternalContextState)(yield* kv.get(extContextKey))
     const externalBindingRaw = yield* kv.get(externalBindingKey(input.sessionID))
     const externalBindingDecoded = Schema.decodeUnknownOption(ExternalBinding)(externalBindingRaw)
     const externalTargetOwner = Option.isSome(externalBindingDecoded)
@@ -881,42 +888,56 @@ export const make = Effect.gen(function* () {
           includeSubagentList: !runContextHooks,
         })
       : undefined
-    let bridgeSelection = baseBridgeSelection
-    let contextInstructions: string | undefined
-    if (runContextHooks && Option.isSome(pluginHooks)) {
-      const { given, tools: hookTools } = AcpToolBridge.prepareContextTools(baseBridgeSelection)
-      const hookMessages = [...input.prior, ...input.current].flatMap((message) =>
-        toLLMMessages([message], input.model, input.model.providerID, input.backend.id).map((item) =>
-          SessionHookMessage.toHook(
-            message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
+    const evaluateContext = (messages: readonly SessionMessage.Info[]) =>
+      Effect.gen(function* () {
+        if (!Option.isSome(pluginHooks)) {
+          return { selection: baseBridgeSelection, contextInstructions: undefined as string | undefined }
+        }
+        const active = yield* pluginHooks.value.has("session", "context", input.model.providerID)
+        if (!active) {
+          return { selection: baseBridgeSelection, contextInstructions: undefined as string | undefined }
+        }
+        const { given, tools: hookTools } = AcpToolBridge.prepareContextTools(baseBridgeSelection)
+        const hookMessages = messages.flatMap((message) =>
+          toLLMMessages([message], input.model, input.model.providerID, input.backend.id).map((item) =>
+            SessionHookMessage.toHook(
+              message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
+            ),
           ),
-        ),
-      )
-      const shaped = yield* pluginHooks.value.trigger("session", "context", {
-        sessionID: input.sessionID,
-        agent: input.agent,
-        model: input.model,
-        system: [],
-        messages: hookMessages,
-        options: {},
-        tools: hookTools,
+        )
+        const shaped = yield* pluginHooks.value.trigger("session", "context", {
+          sessionID: input.sessionID,
+          agent: input.agent,
+          model: input.model,
+          system: [],
+          messages: hookMessages,
+          options: {},
+          tools: hookTools,
+        })
+        const selection = AcpToolBridge.applyContextTools(baseBridgeSelection, given, shaped.tools, subagents)
+        const systemText = shaped.system
+          .map((part) => (typeof part?.text === "string" ? part.text.trim() : ""))
+          .filter(Boolean)
+          .join("\n\n")
+        return { selection, contextInstructions: systemText || undefined }
       })
-      bridgeSelection = AcpToolBridge.applyContextTools(baseBridgeSelection, given, shaped.tools, subagents)
-      const systemText = shaped.system
-        .map((part) => (typeof part?.text === "string" ? part.text.trim() : ""))
-        .filter(Boolean)
-        .join("\n\n")
-      contextInstructions = systemText || undefined
-    }
-    const offersExecute =
-      bridgeSelection !== undefined &&
-      Array.from(bridgeSelection.byName.values()).some((item) => item.name === "execute")
+    const initialContext = runContextHooks
+      ? yield* evaluateContext([...input.prior, ...input.current])
+      : { selection: baseBridgeSelection, contextInstructions: undefined }
+    const bridgeSelection = initialContext.selection
+    const contextInstructions = initialContext.contextInstructions
+    const executeTool = bridgeSelection
+      ? Array.from(bridgeSelection.byName.entries()).find(([, item]) => item.name === "execute")?.[0]
+      : undefined
     const mcpInstructions =
       bridgeSelection && Option.isSome(mcpInstructionsService)
-        ? yield* mcpInstructionsService.value.render({
-            definitions: bridgeSelection.definitions,
-            codeModeCatalog: offersExecute ? bridgeSelection.snapshot.codeModeCatalog : undefined,
-          })
+        ? yield* mcpInstructionsService.value.render(
+            {
+              definitions: Array.from(bridgeSelection.byName.values()),
+              codeModeCatalog: executeTool !== undefined ? bridgeSelection.snapshot.codeModeCatalog : undefined,
+            },
+            executeTool ? { executeTool } : undefined,
+          )
         : undefined
     const context = yield* Effect.context<never>()
     const runEffect = Effect.runPromiseWith(context)
@@ -1055,6 +1076,7 @@ export const make = Effect.gen(function* () {
           mcpInstructions?: string
           runtimeInstructions?: string
           contextInstructions?: string
+          instructionsSent: boolean
           steeredThisRun: boolean
           steeredSinceSegmentStart: boolean
           orderReconcilable: boolean
@@ -1129,7 +1151,7 @@ export const make = Effect.gen(function* () {
                   : undefined
                 const tools = await input.backend.loadTools()
                 signal.throwIfAborted()
-                const { owner: selectedOwner, offset } = await preparePeer({
+                const { owner: selectedOwner, offset, resumed } = await preparePeer({
                   sessionID: input.sessionID,
                   backend: input.backend,
                   cwd: input.cwd,
@@ -1175,25 +1197,45 @@ export const make = Effect.gen(function* () {
                 try {
                 const peer = selectedOwner.peer
                 const offered = selectedOwner.bridge && peer.mcpServers.includes(selectedOwner.bridge.name)
+                const matchedExternalContext =
+                  external &&
+                  Option.isSome(savedExternalContext) &&
+                  savedExternalContext.value.sessionId === peer.sessionId &&
+                  (savedExternalContext.value.accountKey ?? undefined) === input.account?.key
+                    ? savedExternalContext.value
+                    : undefined
                 const current = offered ? mcpInstructions : undefined
                 const recordedMcp = current === undefined ? undefined : fingerprint([current])
+                const priorMcpHash = !resumed
+                  ? undefined
+                  : offset > 0
+                    ? (saved?.value.mcpInstructions ?? matchedExternalContext?.mcpInstructions)
+                    : matchedExternalContext?.mcpInstructions
                 const sendMcp =
-                  current !== undefined && (offset === 0 || saved?.value.mcpInstructions !== recordedMcp)
+                  current !== undefined && (!resumed || priorMcpHash !== recordedMcp)
                     ? current
-                    : current === undefined && offset > 0 && saved?.value.mcpInstructions !== undefined
+                    : current === undefined && resumed && priorMcpHash !== undefined
                       ? McpInstructions.REMOVED
                       : undefined
                 const recordedContext =
                   contextInstructions === undefined ? undefined : fingerprint([contextInstructions])
+                const priorContextHash = !resumed
+                  ? undefined
+                  : offset > 0
+                    ? (saved?.value.contextInstructions ?? matchedExternalContext?.contextInstructions)
+                    : matchedExternalContext?.contextInstructions
                 const sendContext =
-                  contextInstructions !== undefined && (offset === 0 || saved?.value.contextInstructions !== recordedContext)
+                  contextInstructions !== undefined && (!resumed || priorContextHash !== recordedContext)
                     ? contextInstructions
-                    : contextInstructions === undefined && offset > 0 && saved?.value.contextInstructions !== undefined
+                    : contextInstructions === undefined && resumed && priorContextHash !== undefined
                       ? CONTEXT_INSTRUCTIONS_REMOVED
                       : undefined
+                const priorInstructionsSent = offset === 0 ? false : saved?.value.instructionsSent !== false
+                const sendInstructions = !priorInstructionsSent ? input.instructions : undefined
                 const runtime = runtimeInstructions({
                   bridgeName: offered ? selectedOwner.bridge?.name : undefined,
                   bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
+                  executeTool,
                   routingOffered: selectedOwner.routingOffered,
                   subagentLimitReached,
                 })
@@ -1225,12 +1267,33 @@ export const make = Effect.gen(function* () {
                 const prompt = content(promptPrior, input.current, input.model, peer.image, {
                   backendID: input.backend.id,
                   runtimeInstructions: runtimeHash !== priorRuntimeHash ? runtime : undefined,
-                  instructions: offset === 0 ? input.instructions : undefined,
+                  instructions: sendInstructions,
                   mcpInstructions: sendMcp,
                   contextInstructions: sendContext,
                   agent: { id: input.agent, instructions: input.agentInstructions, system: input.agentSystem },
                   commands: selectedOwner.commands(),
                 })
+                const nextInstructionsSent =
+                  priorInstructionsSent || !sendInstructions?.trim() || prompt.instructionsSent
+                const nextMcpHash = sendMcp === undefined || prompt.mcpInstructionsSent ? recordedMcp : priorMcpHash
+                const initialContextHash =
+                  sendContext === undefined || prompt.contextInstructionsSent ? recordedContext : priorContextHash
+                let activeContextHash = initialContextHash
+                const persistExternalContext = (contextHash: string | undefined, mcpHash: string | undefined) => {
+                  if (!external) return
+                  enqueue(
+                    Effect.uninterruptible(
+                      contextHash === undefined && mcpHash === undefined
+                        ? kv.remove(extContextKey)
+                        : kv.set(extContextKey, {
+                            sessionId: peer.sessionId,
+                            ...(input.account?.key ? { accountKey: input.account.key } : {}),
+                            ...(contextHash === undefined ? {} : { contextInstructions: contextHash }),
+                            ...(mcpHash === undefined ? {} : { mcpInstructions: mcpHash }),
+                          }),
+                    ),
+                  )
+                }
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
                 let configStale = false
@@ -1394,6 +1457,7 @@ export const make = Effect.gen(function* () {
                 const unwrittenSteerIDs: SessionMessage.ID[] = []
                 let orderReconcilable = true
                 const steeredIDsSinceLastRollover: SessionMessage.ID[] = []
+                const dispatchedSteerMessages: SessionMessage.Info[] = []
                 let segmentPreSteerSnapshot: Snapshot.ID | undefined
                 let rpcSeq = 1
                 let acceptingSteers = peer.steer !== undefined && input.steer !== undefined
@@ -1515,8 +1579,12 @@ export const make = Effect.gen(function* () {
                   (!ignorePermission && peer.permissionPending?.() === true)
 
                 let lockWaitAbort: AbortController | undefined
+                let hookWaitAbort: AbortController | undefined
                 const notifySteerWaiters = () => {
-                  if (settledCurrent) lockWaitAbort?.abort()
+                  if (settledCurrent) {
+                    lockWaitAbort?.abort()
+                    hookWaitAbort?.abort()
+                  }
                   for (const notify of [...permissionFenceWaiters]) notify()
                   permissionFenceWaiters.clear()
                 }
@@ -2410,6 +2478,63 @@ export const make = Effect.gen(function* () {
                         if (steerQueued) continue
                         return
                       }
+                      // Re-evaluate plugin context hooks for the steered batch. If hooks alter the
+                      // bridged tool set, defer to the next full turn because an active peer cannot
+                      // safely swap its MCP bridge mid-turn.
+                      let steerSendContext: string | undefined
+                      let nextSteerContextHash = activeContextHash
+                      if (Option.isSome(pluginHooks)) {
+                        const attemptHookAbort = new AbortController()
+                        hookWaitAbort = attemptHookAbort
+                        if (readSettled() !== undefined) attemptHookAbort.abort()
+                        const hookSignal = AbortSignal.any([steerSignal, attemptHookAbort.signal])
+                        let evaluated:
+                          | {
+                              readonly selection: AcpToolBridge.Selection | undefined
+                              readonly contextInstructions: string | undefined
+                            }
+                          | undefined
+                        try {
+                          evaluated = await runEffect(
+                            evaluateContext([
+                              ...effectivePrior,
+                              ...input.current,
+                              ...dispatchedSteerMessages,
+                              ...steered,
+                            ]),
+                            { signal: hookSignal },
+                          ).catch(() => undefined)
+                        } finally {
+                          if (hookWaitAbort === attemptHookAbort) hookWaitAbort = undefined
+                        }
+                        const outcomeAfterHook = readSettled()
+                        if (signal.aborted || turnSettled || outcomeAfterHook) {
+                          releaseUnwritten()
+                          unsentSteer = steered
+                          steering = false
+                          settledCurrent = undefined
+                          finishTurn(outcomeAfterHook ?? { ok: false, error: signal.reason })
+                          return
+                        }
+                        if (!evaluated || evaluated.selection?.fingerprint !== selectedOwner.bridge?.fingerprint) {
+                          releaseUnwritten()
+                          unsentSteer = steered
+                          acceptingSteers = false
+                          releaseSteering()
+                          return
+                        }
+                        const steeredHash =
+                          evaluated.contextInstructions === undefined
+                            ? undefined
+                            : fingerprint([evaluated.contextInstructions])
+                        if (evaluated.contextInstructions !== undefined && activeContextHash !== steeredHash) {
+                          steerSendContext = evaluated.contextInstructions
+                          nextSteerContextHash = steeredHash
+                        } else if (evaluated.contextInstructions === undefined && activeContextHash !== undefined) {
+                          steerSendContext = CONTEXT_INSTRUCTIONS_REMOVED
+                          nextSteerContextHash = undefined
+                        }
+                      }
                       // Validate/assemble steer prompt and attachments before entering dispatching so
                       // unsupported attachments never poison KV dispatching or abort the active turn.
                       const steeredIDs = steered.map((message) => message.id)
@@ -2417,6 +2542,7 @@ export const make = Effect.gen(function* () {
                       try {
                         steerPrompt = content([], steered, input.model, peer.image, {
                           backendID: input.backend.id,
+                          contextInstructions: steerSendContext,
                           agent: { id: input.agent, instructions: input.agentInstructions, system: input.agentSystem },
                           commands: selectedOwner.commands(),
                         })
@@ -2582,6 +2708,12 @@ export const make = Effect.gen(function* () {
                           for (const message of steered) {
                             expectedEntries.push({ id: message.id, hash: fingerprint([message]) })
                           }
+                          dispatchedSteerMessages.push(...steered)
+                          const steerCommittedContextHash =
+                            steerSendContext === undefined || steerPrompt.contextInstructionsSent
+                              ? nextSteerContextHash
+                              : activeContextHash
+                          activeContextHash = steerCommittedContextHash
                           for (const id of steeredIDs) dispatchedSteerIDs.push(id)
                           steeredThisRun = true
                           steeredThisRunOuter = true
@@ -2608,8 +2740,15 @@ export const make = Effect.gen(function* () {
                             armed = true
                             armSteerAttribution(steeredIDs)
                           }
+                          let externalContextPersisted = false
+                          const confirmSteerContext = () => {
+                            if (externalContextPersisted) return
+                            externalContextPersisted = true
+                            persistExternalContext(steerCommittedContextHash, nextMcpHash)
+                          }
                           nextRpc = peer.steer!(steerPrompt.blocks, () => {
                             record.written = true
+                            confirmSteerContext()
                             for (const id of steeredIDs) confirmedSteerIDs.add(id)
                             releaseUnwritten()
                             void runSerialized(armOnce)
@@ -2619,6 +2758,7 @@ export const make = Effect.gen(function* () {
                           nextWritten = Promise.race([written.promise, peer.closed.catch(() => undefined)])
                           void nextRpc.then(
                             () => {
+                              confirmSteerContext()
                               for (const id of steeredIDs) confirmedSteerIDs.add(id)
                               if (!record.written) {
                                 segmentOverlappedSteer = true
@@ -2881,6 +3021,7 @@ export const make = Effect.gen(function* () {
                   }
                   const initialRpc = peer.prompt(prompt.blocks, () => {
                     dispatched = true
+                    persistExternalContext(initialContextHash, nextMcpHash)
                     if (retainedRetryBoundary) {
                       retainedRetryBoundary = undefined
                       enqueue(kv.remove(retryKey))
@@ -2969,9 +3110,10 @@ export const make = Effect.gen(function* () {
                     usage: finalUsage,
                     usageUpdate: latestUsageUpdate,
                     segmentUsageUpdate: currentSegment.usageUpdate,
-                    mcpInstructions: recordedMcp,
+                    mcpInstructions: nextMcpHash,
                     runtimeInstructions: prompt.runtimeInstructionsSent ? runtimeHash : priorRuntimeHash,
-                    contextInstructions: recordedContext,
+                    contextInstructions: activeContextHash,
+                    instructionsSent: nextInstructionsSent,
                     steeredThisRun,
                     steeredSinceSegmentStart,
                     orderReconcilable,
@@ -3365,6 +3507,7 @@ export const make = Effect.gen(function* () {
           mcpInstructions: recordedMcp,
           runtimeInstructions: recordedRuntime,
           contextInstructions: recordedContext,
+          instructionsSent: recordedInstructionsSent,
           steeredThisRun: didSteer,
           steeredSinceSegmentStart: finalSteeredWithoutRollover,
           orderReconcilable: finalOrderReconcilable,
@@ -3523,6 +3666,7 @@ export const make = Effect.gen(function* () {
                         ...(recordedMcp === undefined ? {} : { mcpInstructions: recordedMcp }),
                         ...(recordedRuntime === undefined ? {} : { runtimeInstructions: recordedRuntime }),
                         ...(recordedContext === undefined ? {} : { contextInstructions: recordedContext }),
+                        ...(recordedInstructionsSent ? {} : { instructionsSent: false }),
                         ...(input.account?.key ? { accountKey: input.account.key } : {}),
                         agentMode: peer.selectAgent !== undefined,
                         ...(usageUpdate ? { contextSize: usageUpdate.size, contextUsed: usageUpdate.used } : {}),
