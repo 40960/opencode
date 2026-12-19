@@ -15,6 +15,7 @@ import { Bus } from "./bus.js"
 import { Watcher } from "./filesystem/watcher.js"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
+import { EnvironmentHost } from "./environment/host.js"
 import { Location } from "./location.js"
 import { AbsolutePath } from "./schema.js"
 import { ConfigVariable } from "./config/variable.js"
@@ -27,6 +28,7 @@ import { Connection } from "@opencode/schema/connection"
 import { WellKnown } from "./wellknown.js"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
+import { ConfigHost } from "#config-host"
 
 const decodeOptions = { errors: "all", onExcessProperty: "ignore" } as const
 const decodeInfo = Schema.decodeUnknownOption(Info, decodeOptions)
@@ -146,6 +148,7 @@ export const layer = (options?: Options) =>
     Service,
     Effect.gen(function* () {
       const fs = yield* FSUtil.Service
+      const host = yield* EnvironmentHost.Service
       const location = yield* Location.Service
       const watcher = yield* Watcher.Service
       const bus = yield* Bus.Service
@@ -301,6 +304,27 @@ export const layer = (options?: Options) =>
         return info ? [new Document({ type: "document", path: plist, info })] : []
       })
 
+      const loadRegistry = Effect.fn("Config.loadRegistry")(function* (references: Set<string>) {
+        const value = yield* Effect.tryPromise({ try: () => ConfigHost.registryConfig(), catch: String }).pipe(
+          Effect.catch((error) =>
+            Effect.logWarning("failed to read managed registry config", {
+              source: ConfigDiscovery.registryKey,
+              error,
+            }).pipe(Effect.as(undefined)),
+          ),
+        )
+        if (value === undefined) return []
+        const text = yield* ConfigVariable.substitute({
+          type: "virtual",
+          source: ConfigDiscovery.registryKey,
+          dir: ConfigDiscovery.systemDirectory(),
+          text: value,
+          references,
+        })
+        const info = yield* parseInfo(text, ConfigDiscovery.registryKey)
+        return info ? [new Document({ type: "document", info })] : []
+      })
+
       const loadDirectory = Effect.fnUntraced(function* (directory: AbsolutePath, references: Set<string>) {
         return [
           ...(yield* Effect.forEach(ConfigDiscovery.names, (file) =>
@@ -339,12 +363,13 @@ export const layer = (options?: Options) =>
             : []
 
         // Managed settings load last so they override everything, and MDM
-        // preferences outrank the system directory as in V1. Policies evaluate
-        // in reverse load order, so managed policies split off and load first
-        // to keep final file-based authority.
+        // preferences and Group Policy outrank the system directory as in V1.
+        // Policies evaluate in reverse load order, so managed policies split
+        // off and load first to keep final file-based authority.
         const managed = [
           ...(sources.system?.present ? yield* loadDirectory(sources.system.path, references).pipe(Effect.orDie) : []),
           ...(sources.preferences ? yield* loadPreferences(sources.preferences, references).pipe(Effect.orDie) : []),
+          ...(sources.registry ? yield* loadRegistry(references).pipe(Effect.orDie) : []),
         ]
         const managedPolicies = managed
           .flatMap((entry) =>
@@ -435,6 +460,12 @@ export const layer = (options?: Options) =>
       const requestReload = PubSub.publish(reloads, undefined).pipe(Effect.asVoid)
       const watched = yield* FiberMap.make<string>()
       const reconcile = Effect.fn("Config.reconcileWatches")(function* (sources: ConfigDiscovery.Sources) {
+        // Config.node builds concurrently with FileSystem.node; skip watching ancestor/global roots when a local
+        // location directory is missing so failed Location boots do not subscribe before FileSystem rejects them.
+        if (location.workspaceID === undefined && host.available && !(yield* fs.isDir(location.directory))) {
+          yield* FiberMap.clear(watched)
+          return
+        }
         const plan = ConfigWatch.plan(sources)
         for (const key of Array.from(watched, ([key]) => key)) {
           if (!plan.has(key)) yield* FiberMap.remove(watched, key)
@@ -601,6 +632,7 @@ export function configured(options?: Options) {
     deps: [
       Watcher.node,
       Bus.node,
+      EnvironmentHost.node,
       FSUtil.node,
       Global.node,
       Location.node,

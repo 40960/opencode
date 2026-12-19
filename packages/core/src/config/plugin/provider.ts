@@ -6,9 +6,8 @@ import { define } from "@opencode/plugin/effect/plugin"
 import { Document, type Entry } from "@opencode/schema/config"
 import { ConfigProvider } from "@opencode/schema/config/provider"
 import { Money } from "@opencode/schema/money"
-import { Effect, Stream } from "effect"
+import { Effect } from "effect"
 import { Config } from "../../config.js"
-import { Flag } from "../../flag.js"
 import { Model } from "../../model.js"
 import { Provider } from "../../provider.js"
 import { Variant } from "../../variant.js"
@@ -24,24 +23,17 @@ export const Plugin = define({
   id: "opencode.config.provider",
   effect: Effect.fn(function* (ctx) {
     const config = yield* Config.Service
-    const flags = yield* Flag.Service
     const loaded = yield* ConfigEntryObserver.observe(
       config,
       ctx.event,
       ctx.integration.reload().pipe(Effect.andThen(ctx.provider.reload())),
     )
-    yield* flags.changes().pipe(
-      Stream.filter((changed) => changed.has("identities")),
-      Stream.runForEach(() => ctx.integration.reload().pipe(Effect.andThen(ctx.provider.reload()))),
-      Effect.forkScoped({ startImmediately: true }),
-    )
     // A provider that names an identity sends that identity's token. Its sign-in is the identity's (see
     // ConfigIdentityPlugin), so it gets no key method of its own, and no entry when it has no integration of its own.
-    const identity = (item: ConfigProvider.Info) => (flags.current().identities.enabled ? item.identity : undefined)
     yield* ctx.integration.transform((integrations) => {
       for (const [id, provider, local] of configuredProviders(loaded.entries)) {
         const integrationID = id
-        if (identity(provider) && !integrations.get(integrationID)) continue
+        if (provider.identity && !integrations.get(integrationID)) continue
         if (local && provider.acp && provider.env === undefined) continue
         if (!integrations.get(integrationID)) {
           integrations.method.update({
@@ -90,7 +82,7 @@ export const Plugin = define({
             discovered.add(model.id)
           }
         }
-        const named = identity(item)
+        const named = item.identity
         if (named)
           providers.update(providerID, (provider) => {
             provider.experimental = { ...provider.experimental, identity: named }
@@ -152,6 +144,10 @@ export const Plugin = define({
     yield* ctx.model.transform((models) => {
       const configuredDefault = sources.defaultModel
       if (configuredDefault !== undefined) models.default.set(configuredDefault.providerID, configuredDefault.model)
+      // The provider transform already seeded each alias from its base, so only start again from the base when an
+      // earlier transform removed the model, or when a later document resets a model an earlier one configured.
+      // Otherwise edits from external model transforms would be lost.
+      const configured = new Set<string>()
       for (const [item, definition] of sources.models) {
         const providerID = definition.providerID
         for (const [id, config] of Object.entries(item.models ?? {})) {
@@ -163,7 +159,9 @@ export const Plugin = define({
               : definitionSource
           const existing = models.get(providerID, id)
           const hadVariants = (existing?.variants.length ?? 0) > 0
-          const inherit = source?.inherit || !existing
+          const key = JSON.stringify([providerID, id])
+          const inherit = !existing || (source?.inherit === true && configured.has(key))
+          configured.add(key)
           overlay(
             models,
             providerPackage,
@@ -314,6 +312,12 @@ function overlay(
     if (config.releaseDate !== undefined) model.time = { released: Date.parse(config.releaseDate) }
     if (config.compatibility !== undefined) model.compatibility = { ...model.compatibility, ...config.compatibility }
     if (config.package !== undefined) model.package = config.package
+    if (config.realtime !== undefined)
+      model.realtime = {
+        protocol: config.realtime.protocol,
+        ...(config.realtime.transports === undefined ? {} : { transports: [...config.realtime.transports] }),
+        ...(config.realtime.auth === undefined ? {} : { auth: config.realtime.auth }),
+      }
     if (config.settings !== undefined) model.settings = Provider.mergeOverlay(model.settings, config.settings)
     if (config.headers !== undefined) model.headers = Provider.mergeHeaders(model.headers, config.headers)
     if (config.body !== undefined) model.body = Provider.mergeOverlay(model.body, config.body)

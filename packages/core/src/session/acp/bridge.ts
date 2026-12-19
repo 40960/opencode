@@ -151,7 +151,7 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
       if (item.name === "execute" && snapshot.codeModeCatalog)
         return new ToolDefinition({
           ...item,
-          description: `${item.description}\n\n${CodeModeInstructions.render(CodeModeCatalog.summarize(snapshot.codeModeCatalog))}`,
+          description: `${item.description}\n\n${CodeModeInstructions.render(CodeModeCatalog.build(snapshot.codeModeCatalog))}`,
         })
       if (item.name === "shell")
         return new ToolDefinition({ ...item, description: `${item.description}\n\n${SHELL_NOTE}` })

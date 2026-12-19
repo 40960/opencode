@@ -79,7 +79,7 @@ const makeWorld = Effect.gen(function* () {
     repos: path.join(data, "repos"),
   })
   const database = yield* Layer.build(Database.layer())
-  const llm = yield* Layer.build(TestLLM.testLayer({ fallback: TestLLM.text("Done", "done") }))
+  const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
   const project = (yield* tmpdirScoped()).path
   const spawns: ChildProcess.Command[] = []
   const server = (
@@ -137,15 +137,16 @@ const makeWorld = Effect.gen(function* () {
           ...(options?.onToolBatchSplitFlag
             ? [
                 Flag.node.replace(
-                  Layer.succeed(
+                  Layer.effect(
                     Flag.Service,
-                    Flag.Service.of({
-                      enabled: (key: Flag.Key) =>
-                        key === "acp_tool_batch_split" ? options.onToolBatchSplitFlag!() : Effect.succeed(true),
-                      all: () => Effect.succeed([]),
-                      changes: () => Stream.empty,
-                    } as never),
-                  ),
+                    Effect.map(Flag.Service, (base) =>
+                      Flag.Service.of({
+                        ...base,
+                        enabled: (key: Flag.Key) =>
+                          key === "acp_tool_batch_split" ? options.onToolBatchSplitFlag!() : Effect.succeed(true),
+                      }),
+                    ),
+                  ).pipe(Layer.provide(Flag.testLayer())),
                 ),
               ]
             : options?.steerFlag

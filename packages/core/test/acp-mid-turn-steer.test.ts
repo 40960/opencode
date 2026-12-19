@@ -194,7 +194,7 @@ const makeRuntime = (
   steerFlag: boolean | "default" = true,
   channel?: string,
 ) => {
-  const llm = TestLLM.testLayer({ fallback: TestLLM.text("ok", "ok") })
+  const llm = TestLLM.layer({ fallback: TestLLM.text("ok", "ok") })
   const flagOverrides = [
     machines ? "machines" : undefined,
     steerFlag === "default" ? undefined : steerFlag ? "acp_mid_turn_steer" : "-acp_mid_turn_steer",

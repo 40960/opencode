@@ -2,7 +2,8 @@ import { describe, expect } from "bun:test"
 import path from "path"
 import { Context, Deferred, Effect, Exit, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
-import { AI, LanguageModel, StreamEvent, type LLMRequest } from "@opencode/ai/effect"
+import { AI, StreamEvent, type LLMRequest } from "@opencode/ai/effect"
+import { languageModel } from "../../ai/test/lib/model"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestAI } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
@@ -56,7 +57,7 @@ const TITLE_PROVIDER = Provider.ID.make("title-llm")
 const TITLE_MODEL = Model.ID.make("fast-title")
 const AGY_MODEL = Model.ID.make("gemini-4-neon")
 
-const titleLanguageModel = LanguageModel.make({
+const titleLanguageModel = languageModel({
   id: TITLE_MODEL,
   provider: TITLE_PROVIDER,
   api: ChatCompletions.with({ baseURL: "https://api.example.com/v1", metadataKey: "openai" }),

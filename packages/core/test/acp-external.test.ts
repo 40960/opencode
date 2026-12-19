@@ -42,7 +42,7 @@ import { SessionRunnerLLM } from "../src/session/runner/llm.js"
 import { SessionTable } from "../src/session/sql.js"
 import { KVTable } from "../src/kv/sql.js"
 import { TestLLM } from "@opencode/ai/testing"
-import { LanguageModel } from "@opencode/ai/effect"
+import { languageModel } from "../../ai/test/lib/model"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { SessionRunnerModel } from "../src/session/runner/model.js"
 import { LayerNodePlatform } from "../src/effect/app-node-platform.js"
@@ -1780,7 +1780,7 @@ describe("SessionTransfer external ACP cross-DB import", () => {
   transferIt.live("strips acpExternal metadata on cross-DB export/import so imported sessions continue normally", () =>
     Effect.gen(function* () {
       const dir = (yield* tmpdirScoped()).path
-      const llm = TestLLM.testLayer({ fallback: TestLLM.text("continued after import", "done") })
+      const llm = TestLLM.layer({ fallback: TestLLM.text("continued after import", "done") })
       const backend: AcpBackend.Descriptor = {
         ...antigravityBackend,
         flag: undefined,
@@ -1829,7 +1829,7 @@ describe("SessionTransfer external ACP cross-DB import", () => {
                 resolve: () =>
                   Effect.succeed(
                     SessionRunnerModel.resolved(
-                      LanguageModel.make({
+                      languageModel({
                         id: "test-model",
                         provider: "test",
                         api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),

@@ -883,7 +883,7 @@ export const make = Effect.gen(function* () {
         }
         const { given, tools: hookTools } = AcpToolBridge.prepareContextTools(baseBridgeSelection)
         const hookMessages = messages.flatMap((message) =>
-          toLLMMessages([message], input.model, input.model.providerID, input.backend.id).map((item) =>
+          toLLMMessages([message], input.model, input.model.providerID, undefined, undefined, input.backend.id).map((item) =>
             SessionHookMessage.toHook(
               message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
             ),

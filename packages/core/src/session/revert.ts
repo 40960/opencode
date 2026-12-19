@@ -18,7 +18,7 @@ import { SessionMessageTable } from "./sql.js"
 interface BoundaryInput {
   readonly sessionID: SessionSchema.ID
   readonly messageID: SessionMessage.ID
-  readonly restoreFiles: boolean
+  readonly files?: boolean
 }
 
 const AcpFileBoundary = Schema.Struct({
@@ -40,27 +40,34 @@ export const stage = Effect.fn("SessionRevert.stage")(function* (input: {
   const bus = yield* Bus.Service
 
   return yield* Effect.gen(function* () {
+    const revertFiles = input.files !== false
     const snapshot = yield* Snapshot.Service
     const next = yield* plan(database.db, snapshot, {
       sessionID: input.session.id,
       messageID: input.messageID,
-      restoreFiles: input.files !== false,
+      files: revertFiles,
     })
     if (input.beforeRestore !== undefined) yield* input.beforeRestore
-    const original = input.session.revert?.snapshot ?? (yield* snapshot.capture())
+    const original = revertFiles
+      ? (input.session.revert?.snapshot ?? (yield* snapshot.capture()))
+      : input.session.revert?.snapshot
     const restore = new Map<RelativePath, Snapshot.ID>()
     if (original) {
       for (const file of input.session.revert?.files ?? []) restore.set(RelativePath.make(file.file), original)
     }
-    if (input.files !== false) for (const [file, tree] of next) restore.set(file, tree)
+    if (revertFiles) for (const [file, tree] of next) restore.set(file, tree)
     if (restore.size) yield* snapshot.restore({ files: restore })
-    const paths = input.files === false ? [] : Array.from(next.keys())
-    const files = original
-      ? yield* snapshot.diff({ from: original, to: (yield* snapshot.capture()) ?? original, paths })
-      : []
+    const files =
+      revertFiles && original
+        ? yield* snapshot.diff({
+            from: original,
+            to: (yield* snapshot.capture()) ?? original,
+            paths: Array.from(next.keys()),
+          })
+        : []
     const revert = {
       messageID: input.messageID,
-      snapshot: original,
+      snapshot: revertFiles ? original : undefined,
       files,
     } satisfies SessionSchema.Info["revert"]
     yield* bus.publish(SessionEvent.RevertEvent.Staged, {
@@ -108,6 +115,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
     .get()
     .pipe(Effect.orDie)
   if (!boundary) return yield* new MessageNotFoundError(input)
+  if (input.files === false) return new Map<RelativePath, Snapshot.ID>()
   const rows = yield* db
     .select()
     .from(SessionMessageTable)
@@ -127,7 +135,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
   const files = new Map<RelativePath, Snapshot.ID>()
   const overlappingRunStarts = new Set<string>()
   for (const message of assistants) {
-    if (input.restoreFiles) {
+    {
       for (const raw of [message.native?.acpFileBoundary, message.metadata?.acpFileBoundary]) {
         const marker = decodeFileBoundary(raw)
         if (marker._tag === "Some" && marker.value.runStartMessageID) {
@@ -144,7 +152,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
         : undefined
     const retryRecoveryUnverified =
       message.native?.acpRetryRecoveryUnverified === true || message.metadata?.acpRetryRecoveryUnverified === true
-    if (input.restoreFiles && retryRecoveryUnverified) {
+    if (retryRecoveryUnverified) {
       return yield* new Snapshot.Error({
         operation: "restore",
         message:
@@ -165,7 +173,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       nativeStart === undefined &&
       (message.native?.acpStartSnapshotUnverified === true ||
         (message.metadata?.acpStartSnapshotUnverified === true && !staleMetadataStartCovered))
-    if (input.restoreFiles && startUnverified) {
+    if (startUnverified) {
       return yield* new Snapshot.Error({
         operation: "restore",
         message:
@@ -173,14 +181,13 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       })
     }
     if (!messageStart) {
-      if (input.restoreFiles && decodedRanges?._tag === "Some" && decodedRanges.value.length > 0)
+      if (decodedRanges?._tag === "Some" && decodedRanges.value.length > 0)
         return yield* new Snapshot.Error({
           operation: "restore",
           message: "Cannot restore files across an incomplete retried ACP turn; pass files: false",
         })
       continue
     }
-    if (!input.restoreFiles) continue
     // Only ACP turns require strict [start, end] file boundary enforcement; preserve non-ACP revert behavior.
     const isAcpAssistant =
       backendOf(message) !== undefined ||
@@ -264,7 +271,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       }
     }
   }
-  if (input.restoreFiles) {
+  {
     if (overlappingRunStarts.size > 0) {
       const starts = yield* db
         .select({ seq: SessionMessageTable.seq })

@@ -89,6 +89,10 @@ export const AcpHandler = HttpApiBuilder.group(Api, "server.acp", (handlers) =>
                 }),
             ),
             Effect.catchTag(
+              "Session.FolderNotFoundError",
+              (error) => new InvalidRequestError({ message: error.message }),
+            ),
+            Effect.catchTag(
               "SessionAcpExternal.InvalidSessionIdError",
               (error) =>
                 new InvalidRequestError({
