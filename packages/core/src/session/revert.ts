@@ -142,9 +142,20 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       typeof message.native?.acpStartSnapshot === "string"
         ? Snapshot.ID.make(message.native.acpStartSnapshot)
         : undefined
+    const messageStart = nativeStart ?? message.snapshot?.start
+    const priorRangesComplete =
+      decodedRanges?._tag === "Some" &&
+      decodedRanges.value.length > 0 &&
+      decodedRanges.value.every((range) => range.start !== undefined && range.snapshot !== undefined)
+    const staleMetadataStartCovered =
+      message.native?.acpStartSnapshotUnverified !== true &&
+      priorRangesComplete &&
+      messageStart !== undefined &&
+      message.snapshot?.end !== undefined
     const startUnverified =
       nativeStart === undefined &&
-      (message.native?.acpStartSnapshotUnverified === true || message.metadata?.acpStartSnapshotUnverified === true)
+      (message.native?.acpStartSnapshotUnverified === true ||
+        (message.metadata?.acpStartSnapshotUnverified === true && !staleMetadataStartCovered))
     if (input.restoreFiles && startUnverified) {
       return yield* new Snapshot.Error({
         operation: "restore",
@@ -152,7 +163,6 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
           "Cannot restore files because a retried ACP attempt could not capture its starting snapshot; pass files: false",
       })
     }
-    const messageStart = nativeStart ?? message.snapshot?.start
     if (!messageStart) {
       if (input.restoreFiles && decodedRanges?._tag === "Some" && decodedRanges.value.length > 0)
         return yield* new Snapshot.Error({

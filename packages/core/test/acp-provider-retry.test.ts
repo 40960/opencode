@@ -2965,6 +2965,124 @@ describe("ACP provider retry", () => {
       }),
     )
 
+  it.live("uses complete attempt ranges when a stale unverified marker survives a successful quota retry", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      yield* Effect.promise(() => initRepo(project))
+      const peerPath = path.join(project, "stale-marker-peer.txt")
+      const manualPath = path.join(project, "stale-marker-manual.txt")
+      yield* Effect.promise(() => fs.writeFile(peerPath, "before\n"))
+      yield* Effect.promise(async () => {
+        const add = Bun.spawn(["git", "add", path.basename(peerPath)], { cwd: project })
+        await add.exited
+        const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+        await commit.exited
+      })
+
+      let connects = 0
+      let firstAttemptCaptures = 0
+      let secondAttemptStarted = false
+      let publishRefresh = () => Effect.void
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        noticePrefix: "⚠",
+        detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+        connect: async (_command, _cwd, client) => {
+          const which = ++connects
+          const sessionId = `stale-marker-${which}`
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              await fs.writeFile(peerPath, which === 1 ? "attempt-one\n" : "attempt-two\n")
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: which === 1 ? "⚠ quota reached" : "done" },
+                },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend, {
+        snapshotCapture: (capture) => () =>
+          Effect.gen(function* () {
+            if (connects === 1) {
+              firstAttemptCaptures += 1
+              if (firstAttemptCaptures === 1) {
+                yield* publishRefresh()
+                return undefined
+              }
+              return yield* capture()
+            }
+            if (connects === 2 && !secondAttemptStarted) {
+              secondAttemptStarted = true
+              yield* Effect.promise(() => fs.writeFile(manualPath, "manual-between-attempts\n"))
+            }
+            return yield* capture()
+          }),
+      })
+      const sessions = Context.get(one, Session.Service)
+      const bus = Context.get(one, Bus.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Complete retry ranges override stale marker",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      publishRefresh = () =>
+        bus.publish(Provider.Event.Updated, {}).pipe(Effect.provide(services), Effect.asVoid, Effect.orDie)
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            if (event.decision.retry) return
+            event.decision = { retry: true, delay: 0 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      const prompt = yield* sessions.prompt({ sessionID: session.id, text: "edit across retry" })
+      yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.findLast((message) => message.type === "assistant")
+      expect(assistant?.type === "assistant" ? assistant.metadata?.acpStartSnapshotUnverified : undefined).toBe(
+        true,
+      )
+      expect(assistant?.type === "assistant" ? assistant.native?.acpStartSnapshot : undefined).toBeUndefined()
+      expect(assistant?.type === "assistant" ? assistant.native?.acpStartSnapshotUnverified : undefined).toBeUndefined()
+      expect(assistant?.type === "assistant" ? assistant.native?.acpFileRanges : undefined).toMatchObject([
+        { start: expect.any(String), snapshot: expect.any(String) },
+      ])
+      expect(assistant?.type === "assistant" ? assistant.snapshot : undefined).toMatchObject({
+        start: expect.any(String),
+        end: expect.any(String),
+      })
+
+      yield* sessions.revert.stage({ sessionID: session.id, messageID: prompt.id, files: true })
+      expect(yield* Effect.promise(() => fs.readFile(peerPath, "utf8"))).toBe("before\n")
+      expect(yield* Effect.promise(() => fs.readFile(manualPath, "utf8"))).toBe("manual-between-attempts\n")
+    }),
+  )
+
   it.live("refuses files: true revert when retry start snapshot capture fails even if end snapshot succeeds", () =>
     Effect.gen(function* () {
       const { project, server } = yield* makeWorld
