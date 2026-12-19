@@ -896,4 +896,93 @@ describe("ACP permission denial surfacing", () => {
       )
     }),
   )
+
+  liveIt.live("retains confirmed permission denial reason on unsettled tool when peer returns cancelled without terminal", () =>
+    Effect.gen(function* () {
+      const world = yield* makeTurnWorld
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Perm Cancelled ACP",
+        providerID: PROVIDER_ID,
+        command: ["perm-cancelled-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "acp_perm_cancelled_unsettled"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              const call = {
+                toolCallId: "call_cancelled_denied",
+                name: "run_command",
+                title: "Run shell",
+                kind: "execute" as const,
+                status: "pending" as const,
+                rawInput: { command: "rm -rf /tmp/x" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+              await client.requestPermission({
+                sessionId,
+                toolCall: call,
+                options: [
+                  { optionId: "allow", name: "Allow", kind: "allow_once" },
+                  { optionId: "reject", name: "Reject", kind: "reject_once" },
+                ],
+              })
+              return { stopReason: "cancelled" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* world.buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const bus = Context.get(runtime, Bus.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(world.project) },
+        title: "Cancelled without terminal after denial",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "shell", resource: "*", effect: "ask" }],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Perm Cancelled ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* bus.subscribe(Permission.Event.Asked).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.take(1),
+        Stream.runForEach((event) =>
+          Permission.Service.use((permissions) =>
+            permissions.reply({ requestID: event.data.id, reply: "reject", message: "Use read-only check" }),
+          ).pipe(Effect.provide(services), Effect.ignore),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+
+      yield* sessions.prompt({ sessionID: session.id, text: "check" })
+      yield* sessions.wait(session.id)
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      const tool = assistant.content.find((part) => part.type === "tool")
+      expect(tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "").toContain(
+        "[Permission rejected by user: Use read-only check]",
+      )
+      expect(assistant.content.filter((part) => part.type === "text")).toHaveLength(0)
+    }),
+  )
 })

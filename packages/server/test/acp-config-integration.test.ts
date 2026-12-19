@@ -1,6 +1,12 @@
 import { expect } from "bun:test"
 import path from "node:path"
-import { Effect, Schedule } from "effect"
+import { Context, Deferred, Effect, Schedule } from "effect"
+import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { Location } from "@opencode/schema/location"
+import { AbsolutePath } from "@opencode/schema/schema"
+import { SessionEvent } from "@opencode/schema/session-event"
 import { tmpdirScoped } from "../../core/test/fixture/tmpdir"
 import { it } from "../../core/test/lib/effect"
 import { withEnv } from "../../core/test/fixture/env"
@@ -159,4 +165,160 @@ test("routes and prompts a config-driven local ACP provider through real Instanc
         }),
     )
   }),
+)
+
+test("blocks stale stdio ACP peer from receiving prompt when opencode.json env hot-reloads during Step.Started", () =>
+  Effect.gen(function* () {
+    const tmp = yield* tmpdirScoped()
+    const isoHome = path.join(tmp.path, "home")
+    const dbPath = path.join(tmp.path, "isolated-hotreload.db")
+    const fixtureScript = path.join(import.meta.dir, "fixture", "acp-config-agent.ts")
+    const configPath = path.join(tmp.path, "opencode.json")
+    const writeConfig = (sentinel: string) =>
+      Bun.write(
+        configPath,
+        JSON.stringify(
+          {
+            providers: {
+              "my-local-acp": {
+                name: "My Local ACP",
+                acp: {
+                  command: [process.execPath, fixtureScript],
+                  env: { CUSTOM_ACP_SENTINEL: sentinel },
+                },
+              },
+            },
+          },
+          null,
+          2,
+        ),
+      )
+
+    yield* withEnv(
+      {
+        HOME: isoHome,
+        XDG_CONFIG_HOME: path.join(isoHome, ".config"),
+        XDG_DATA_HOME: path.join(isoHome, ".local", "share"),
+        XDG_CACHE_HOME: path.join(isoHome, ".cache"),
+        XDG_STATE_HOME: path.join(isoHome, ".local", "state"),
+        OPENCODE_CONFIG: undefined,
+        OPENCODE_CONFIG_CONTENT: undefined,
+        OPENCODE_CONFIG_DIR: undefined,
+        OPENCODE_ACP_TRACE: undefined,
+      },
+      () =>
+        Effect.gen(function* () {
+          yield* Effect.promise(() => writeConfig("from-local-config"))
+
+          const server = yield* serveRoutes({
+            database: { path: dbPath },
+            config: { directory: tmp.path, claude: false },
+            fs: { filewatcher: true },
+            models: { fetch: false },
+          })
+
+          const call = <T = unknown>(route: string, payload?: object, method = "POST") =>
+            Effect.promise(async () => {
+              const url = new URL(route, "http://opencode.local")
+              url.searchParams.set("location[directory]", tmp.path)
+              const response = await server.fetch(
+                url,
+                payload === undefined
+                  ? undefined
+                  : {
+                      method,
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify(payload),
+                    },
+              )
+              if (!response.ok) throw new Error(`${route} returned ${response.status}: ${await response.text()}`)
+              return response.status === 204 ? (undefined as T) : ((await response.json()).data as T)
+            })
+
+          yield* server.pluginsLoaded(tmp.path)
+          const models = yield* call<Model.Info[]>("/api/model").pipe(
+            Effect.flatMap((data) =>
+              data.some((m) => m.providerID === "my-local-acp" && m.id === "default")
+                ? Effect.succeed(data)
+                : Effect.fail("waiting for models"),
+            ),
+            Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 80 }),
+          )
+          expect(models.some((m) => m.providerID === "my-local-acp" && m.id === "default")).toBe(true)
+
+          const session = yield* call<{ id: string }>("/api/session", {
+            location: { directory: tmp.path },
+            title: "Step.Started hot-reload guard",
+            agent: "build",
+            model: { providerID: "my-local-acp", id: "default" },
+          })
+
+          const bus = Context.get(server.context, Bus.Service)
+          const services = Context.get(server.context, LocationServiceMap.Service).get(
+            Location.Ref.make({ directory: AbsolutePath.make(tmp.path) }),
+          )
+          const stepStarted = yield* Deferred.make<void>()
+          const releaseStep = yield* Deferred.make<void>()
+          const configReloaded = yield* Deferred.make<void>()
+          let paused = false
+
+          const unlistenStep = yield* bus.listen((event) => {
+            if (
+              !paused &&
+              event.type === SessionEvent.Step.Started.type &&
+              (event.data as { readonly sessionID?: string }).sessionID === session.id
+            ) {
+              paused = true
+              return Deferred.succeed(stepStarted, undefined).pipe(Effect.andThen(Deferred.await(releaseStep)))
+            }
+            return Effect.void
+          })
+          const unlistenConfig = yield* bus.listen((event) => {
+            if (event.type === Config.Event.Updated.type) {
+              return Deferred.succeed(configReloaded, undefined).pipe(Effect.asVoid)
+            }
+            return Effect.void
+          })
+          yield* Effect.addFinalizer(() =>
+            Deferred.succeed(releaseStep, undefined).pipe(Effect.andThen(unlistenStep), Effect.andThen(unlistenConfig)),
+          )
+
+          yield* call(`/api/session/${session.id}/prompt`, { text: "must not reach stale peer" })
+          yield* Deferred.await(stepStarted).pipe(Effect.timeout("10 seconds"))
+
+          yield* Effect.promise(() => writeConfig("changed-env"))
+          yield* Deferred.await(configReloaded).pipe(Effect.timeout("10 seconds"))
+          yield* Config.Service.use((config) => config.entries()).pipe(
+            Effect.provide(services),
+            Effect.repeat({
+              schedule: Schedule.spaced("50 millis"),
+              until: (entries) =>
+                entries.some(
+                  (entry) =>
+                    entry.type === "document" &&
+                    entry.info.providers?.["my-local-acp"]?.acp?.env?.CUSTOM_ACP_SENTINEL === "changed-env",
+                ),
+            }),
+            Effect.timeout("10 seconds"),
+          )
+
+          yield* Deferred.succeed(releaseStep, undefined)
+          yield* call(`/api/experimental/session/${session.id}/wait`, {})
+
+          // Old stdio peer must have received 0 session/prompt calls (state file never written)
+          expect(yield* Effect.promise(() => Bun.file(path.join(tmp.path, ".acp-config-state.json")).exists())).toBe(
+            false,
+          )
+          const msgs = yield* call<SessionMessage.Info[]>(`/api/session/${session.id}/message?order=asc&limit=20`)
+          const text = msgs
+            .filter((m) => m.type === "assistant")
+            .flatMap((m) => m.content)
+            .filter((p) => p.type === "text")
+            .map((p) => p.text)
+            .join("")
+          expect(text).not.toContain("env=from-local-config")
+        }),
+    )
+  }),
+  20_000,
 )

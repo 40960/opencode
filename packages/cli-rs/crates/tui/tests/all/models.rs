@@ -1487,6 +1487,56 @@ fn fallback_restores_legacy_antigravity_effort_id_and_submits_with_preserved_var
         home_created.lock().unwrap(),
         home_submitted.lock().unwrap(),
     );
+
+    // Obsolete/delisted agent.model.variant is stripped against current catalog on Home startup.
+    let obs_agy = support::merge(
+        support::model("antigravity", "gemini-3.5-pro", "Gemini 3.5 Pro"),
+        json!({
+            "modelID": "gemini-3.5-pro-high",
+            "variants": [
+                { "id": "high", "settings": { "acpModelID": "gemini-3.5-pro-high" } },
+                { "id": "low", "settings": { "acpModelID": "gemini-3.5-pro-low" } }
+            ]
+        }),
+    );
+    let obs_fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/api/location") => (200, support::location(new_dir)),
+        ("GET", "/api/config") => (200, json!([])),
+        ("GET", "/api/agent") => (
+            200,
+            support::list(
+                new_dir,
+                json!([support::merge(
+                    support::agent("build", "primary", false),
+                    json!({ "model": { "providerID": "antigravity", "id": "gemini-3.5-pro", "variant": "obsolete" } }),
+                )]),
+            ),
+        ),
+        ("GET", "/api/provider") => (
+            200,
+            support::list(
+                new_dir,
+                json!([{ "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" }]),
+            ),
+        ),
+        ("GET", "/api/model") => (200, support::list(new_dir, json!([obs_agy.clone()]))),
+        _ => support::base(seen, new_dir),
+    });
+    let obs_home = opencode_util::temp::tempdir().unwrap();
+    let obs_deps = Deps {
+        directory: new_dir.into(),
+        roots: support::roots(support::home_paths(obs_home.path()), "test"),
+        route: Route::Home,
+        ..support::deps(Arc::new(obs_fake))
+    };
+    let obs_h = support::mount_on(TestApp::new(100, 34), obs_deps, opencode_tui::Args::default());
+    let obs_local = obs_h.tui.local.clone();
+    assert!(obs_h.app.wait_until(WAIT, || {
+        obs_local.ready() && obs_local.catalog_ready() && obs_local.selection().is_some()
+    }));
+    let obs_sel = obs_local.selection().unwrap();
+    assert_eq!(obs_sel.model, Model::new("antigravity", "gemini-3.5-pro"));
+    assert_eq!(obs_sel.variant, None);
 }
 
 fn assert_no_writes(fixture: &Server) {

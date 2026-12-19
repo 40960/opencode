@@ -8,6 +8,7 @@ import { AI } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { Config } from "@opencode/core/config"
 import { Credential } from "@opencode/core/credential"
 import { CredentialTable } from "@opencode/core/credential/sql"
 import { Database } from "@opencode/core/database/database"
@@ -3487,6 +3488,273 @@ describe("ACP provider retry", () => {
           .map((part) => part.text)
           .join(""),
       ).toBe("ok")
+    }),
+  )
+
+  it.live("closes stale peer with 0 prompts when launcher profile changes during Step.Started, while allowing unrelated refresh", () =>
+    Effect.gen(function* () {
+      // Subcase A: launcher profile changes during Step.Started -> old peer closed with 0 prompts
+      const worldA = yield* makeWorld
+      let currentKey = "config:step-v1"
+      const peersA: Array<{ readonly id: number; prompts: number; closed: boolean }> = []
+      const stepPausedA = yield* Deferred.make<void>()
+      const releaseStepA = yield* Deferred.make<void>()
+      const backendA: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Step Reload ACP",
+        providerID: PROVIDER_ID,
+        command: ["step-reload-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: currentKey }),
+        connect: async () => {
+          const peerInfo = { id: peersA.length + 1, prompts: 0, closed: false }
+          peersA.push(peerInfo)
+          return {
+            sessionId: `step-reload-${peerInfo.id}`,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              peerInfo.prompts += 1
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {
+              peerInfo.closed = true
+            },
+          }
+        },
+      }
+      const scopeA = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scopeA, Exit.void))
+      const oneA = yield* worldA.server(scopeA, backendA)
+      const sessionsA = Context.get(oneA, Session.Service)
+      const busA = Context.get(oneA, Bus.Service)
+      const sessionA = yield* sessionsA.create({
+        location: { directory: AbsolutePath.make(worldA.project) },
+        title: "Step.Started launcher reload",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const servicesA = Context.get(oneA, LocationServiceMap.Service).get(sessionA.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(servicesA))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Step Reload ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(servicesA), Scope.provide(scopeA))
+
+      let pausedA = false
+      const unlistenA = yield* busA.listen((event) => {
+        if (
+          !pausedA &&
+          event.type === SessionEvent.Step.Started.type &&
+          (event.data as { readonly sessionID?: string }).sessionID === sessionA.id
+        ) {
+          pausedA = true
+          return Deferred.succeed(stepPausedA, undefined).pipe(Effect.andThen(Deferred.await(releaseStepA)))
+        }
+        return Effect.void
+      })
+      yield* Effect.addFinalizer(() => Deferred.succeed(releaseStepA, undefined).pipe(Effect.andThen(unlistenA)))
+
+      yield* sessionsA.prompt({ sessionID: sessionA.id, text: "hello" })
+      yield* Deferred.await(stepPausedA).pipe(Effect.timeout("5 seconds"))
+      currentKey = "config:step-v2"
+      yield* busA.publish(Config.Event.Updated, {}).pipe(Effect.provide(servicesA))
+      yield* Deferred.succeed(releaseStepA, undefined)
+      yield* sessionsA.wait(sessionA.id).pipe(Effect.timeout("5 seconds"))
+      expect(peersA[0]?.closed).toBe(true)
+      expect(peersA[0]?.prompts).toBe(0)
+
+      // Subcase B: unrelated native provider refreshes during Step.Started -> allowed & manual edit preserved on revert
+      const worldB = yield* makeWorld
+      yield* Effect.promise(() => initRepo(worldB.project))
+      const peerFile = path.join(worldB.project, "peer-step.txt")
+      const manualFile = path.join(worldB.project, "manual-step.txt")
+      yield* Effect.promise(() => fs.writeFile(peerFile, "before\n"))
+      yield* Effect.promise(async () => {
+        const proc = Bun.spawn(["git", "add", "peer-step.txt"], { cwd: worldB.project })
+        await proc.exited
+        const commit = Bun.spawn(["git", "commit", "-m", "init"], { cwd: worldB.project })
+        await commit.exited
+      })
+      let promptsB = 0
+      const stepPausedB = yield* Deferred.make<void>()
+      const releaseStepB = yield* Deferred.make<void>()
+      const backendB: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Step Unrelated ACP",
+        providerID: PROVIDER_ID,
+        command: ["step-unrelated-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "step-unrelated-1"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              promptsB += 1
+              await fs.writeFile(peerFile, "peer-changed\n")
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scopeB = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scopeB, Exit.void))
+      const oneB = yield* worldB.server(scopeB, backendB)
+      const sessionsB = Context.get(oneB, Session.Service)
+      const busB = Context.get(oneB, Bus.Service)
+      const sessionB = yield* sessionsB.create({
+        location: { directory: AbsolutePath.make(worldB.project) },
+        title: "Step.Started unrelated refresh",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const servicesB = Context.get(oneB, LocationServiceMap.Service).get(sessionB.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(servicesB))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Step Unrelated ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(servicesB), Scope.provide(scopeB))
+
+      let pausedB = false
+      const unlistenB = yield* busB.listen((event) => {
+        if (
+          !pausedB &&
+          event.type === SessionEvent.Step.Started.type &&
+          (event.data as { readonly sessionID?: string }).sessionID === sessionB.id
+        ) {
+          pausedB = true
+          return Deferred.succeed(stepPausedB, undefined).pipe(Effect.andThen(Deferred.await(releaseStepB)))
+        }
+        return Effect.void
+      })
+      yield* Effect.addFinalizer(() => Deferred.succeed(releaseStepB, undefined).pipe(Effect.andThen(unlistenB)))
+
+      const promptB = yield* sessionsB.prompt({ sessionID: sessionB.id, text: "hello" })
+      yield* Deferred.await(stepPausedB).pipe(Effect.timeout("5 seconds"))
+      yield* Effect.promise(() => fs.writeFile(manualFile, "manual-during-step\n"))
+      const unrelatedID = Provider.ID.make("unrelated-during-step")
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: unrelatedID, name: "Unrelated", activation: "enabled", package: "@ai-sdk/test" },
+            models: [Model.Info.default(unrelatedID, Model.ID.make("u-1"))],
+          }),
+        ),
+      ).pipe(Effect.provide(servicesB), Scope.provide(scopeB))
+      yield* Deferred.succeed(releaseStepB, undefined)
+      yield* sessionsB.wait(sessionB.id).pipe(Effect.timeout("5 seconds"))
+
+      expect(promptsB).toBe(1)
+      yield* sessionsB.revert.stage({ sessionID: sessionB.id, messageID: promptB.id, files: true })
+      expect(yield* Effect.promise(() => fs.readFile(peerFile, "utf8"))).toBe("before\n")
+      expect(yield* Effect.promise(() => fs.readFile(manualFile, "utf8"))).toBe("manual-during-step\n")
+    }),
+  )
+
+  it.live("aborts dispatch when same-ID agent.system instructions change while final hook waits", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      const hookEntered = yield* Deferred.make<void>()
+      const releaseHook = yield* Deferred.make<void>()
+      let connects = 0
+      let prompts = 0
+      let closed = false
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Agent System Reload ACP",
+        providerID: PROVIDER_ID,
+        command: ["agent-system-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        connect: async () => {
+          connects += 1
+          return {
+            sessionId: `agent-sys-${connects}`,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              prompts += 1
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {
+              closed = true
+            },
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Same-ID agent.system hot-reload",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Agent System Reload ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "experimental.model.resolve", () =>
+          Effect.gen(function* () {
+            if (connects === 1) {
+              yield* Deferred.succeed(hookEntered, undefined)
+              yield* Deferred.await(releaseHook)
+            }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "check instructions" })
+      yield* Deferred.await(hookEntered).pipe(Effect.timeout("5 seconds"))
+      yield* Agent.Service.use((agents) =>
+        agents.transform((editor) => {
+          editor.update(Agent.ID.make("build"), (agent) => {
+            agent.system = "NEW_CRITICAL_SYSTEM_INSTRUCTION"
+          })
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* Deferred.succeed(releaseHook, undefined)
+      yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+
+      expect(closed).toBe(true)
+      expect(prompts).toBe(0)
     }),
   )
 })

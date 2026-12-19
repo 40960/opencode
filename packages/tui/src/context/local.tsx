@@ -202,7 +202,12 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       function resolveSelectable(selection: ModelSelection | undefined): ModelSelection | undefined {
         if (!selection) return
-        if (isModelValid(selection)) return selection
+        if (isModelValid(selection)) {
+          const variant = normalizeModelVariant(selection.variant)
+          const validVariant =
+            variant && findModel(selection)?.variants.some((item) => item.id === variant) ? variant : undefined
+          return { providerID: selection.providerID, modelID: selection.modelID, variant: validVariant }
+        }
         return resolveLegacyAntigravity(selection)
       }
 

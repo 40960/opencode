@@ -1016,7 +1016,9 @@ export const make = Effect.gen(function* () {
         }>
       | undefined
     let assistantStarted = false
+    let dispatched = false
     let retryStartUnverified = Boolean(input.retryBoundary?.unverifiedStart)
+    let lateRefreshedStart: Snapshot.ID | undefined
     let retainedRetryBoundary = input.retryBoundary
     const priorRanges = priorRetryRanges()
     const publishedRetryRanges = (segment: Segment) =>
@@ -1177,7 +1179,8 @@ export const make = Effect.gen(function* () {
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
                 let configStale = false
-                let catalogDirty = false
+                let catalogVersion = 0
+                let verifiedCatalogVersion = 0
                 let sessionStale = false
                 const configMutatingTypes = new Set<string>([
                   Config.Event.Updated.type,
@@ -1211,7 +1214,7 @@ export const make = Effect.gen(function* () {
                         (loc.workspaceID ?? undefined) === (self.workspaceID ?? undefined))
                     ) {
                       configStale = true
-                      catalogDirty = true
+                      catalogVersion += 1
                     }
                     return
                   }
@@ -1245,13 +1248,12 @@ export const make = Effect.gen(function* () {
                 // while a hook waits can never be misattributed to this attempt. Location-wide catalog
                 // notifications trigger a bounded re-verification of relevant fields rather than blindly
                 // cancelling dispatch when an unrelated provider refreshes.
-                await assertSessionCurrent()
-                catalogDirty = false
-                await assertAccountCurrent()
-                if (catalogDirty && !sessionStale) {
-                  catalogDirty = false
+                for (let pass = 0; pass < 2; pass++) {
+                  const targetVersion = catalogVersion
                   await assertSessionCurrent()
                   await assertAccountCurrent()
+                  verifiedCatalogVersion = targetVersion
+                  if (catalogVersion === verifiedCatalogVersion || sessionStale) break
                 }
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
@@ -1307,7 +1309,7 @@ export const make = Effect.gen(function* () {
                 const reported = new Set<string>()
                 let latestUsageUpdate: UsageSnapshot | undefined
                 const getLatestUsage = () => latestUsageUpdate
-                let dispatched = false
+                dispatched = false
                 const permissionLifetime = new AbortController()
                 const permissionSignal = AbortSignal.any([signal, permissionLifetime.signal])
                 const steerLifetime = new AbortController()
@@ -1545,6 +1547,9 @@ export const make = Effect.gen(function* () {
                         acpBackend: input.backend.id,
                         usageReported: segUsage != null || useOccupancyFallback,
                         ...(segRanges.length > 0 ? { acpFileRanges: segRanges } : {}),
+                        ...(seg === initialSegment && lateRefreshedStart !== undefined
+                          ? { acpStartSnapshot: lateRefreshedStart }
+                          : {}),
                         ...(segUnverifiedStart ? { acpStartSnapshotUnverified: true } : {}),
                         ...(seg.ambiguousRunStartMessageID
                           ? {
@@ -2741,6 +2746,40 @@ export const make = Effect.gen(function* () {
                     await remove(input.sessionID, selectedOwner)
                     throw new Error("Retry cancelled because session configuration changed")
                   }
+                  if (catalogVersion !== verifiedCatalogVersion) {
+                    // A late location-wide catalog event arrived between startAssistant/Step.Started and write:
+                    // run one bounded re-verification of relevant fields (launcher profile, permissions, agent
+                    // system instructions) and refresh the starting snapshot so edits during re-verify are never
+                    // misattributed to this peer.
+                    const lateVersion = catalogVersion
+                    await assertAccountCurrent()
+                    await assertSessionCurrent()
+                    verifiedCatalogVersion = lateVersion
+                    signal.throwIfAborted()
+                    if (closing || input.interruption?.() !== undefined) throw new Error("Step interrupted")
+                    if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
+                      await remove(input.sessionID, selectedOwner)
+                      throw new Error(`Active ${input.backend.name} account changed`)
+                    }
+                    if (sessionStale || catalogVersion !== verifiedCatalogVersion) {
+                      await remove(input.sessionID, selectedOwner)
+                      throw new Error("Retry cancelled because session configuration changed")
+                    }
+                    const refreshed = await runEffect(snapshots.capture())
+                    initialSnapshot.value = refreshed
+                    initialSegment.startSnapshot = refreshed
+                    lateRefreshedStart = refreshed
+                    if (refreshed === undefined) {
+                      initialAssistantMetadata.acpStartSnapshotUnverified = true
+                      retryStartUnverified = true
+                    }
+                    if (retainedRetryBoundary) {
+                      retainedRetryBoundary = {
+                        ...retainedRetryBoundary,
+                        ...(refreshed === undefined ? { unverifiedStart: true } : { start: refreshed, snapshot: refreshed }),
+                      }
+                    }
+                  }
                   if (trace) {
                     const current = prompt.blocks.slice(prompt.currentOffset)
                     trace("prompt.assembled", {
@@ -2774,7 +2813,13 @@ export const make = Effect.gen(function* () {
                   selectedOwner.client.requestPermission = cancelled
                   selectedOwner.client.sessionUpdate = () => {}
                   signal.throwIfAborted()
-                  if (response.stopReason === "cancelled") throw new Error("ACP agent cancelled the turn")
+                  if (response.stopReason === "cancelled") {
+                    await Promise.allSettled(pendingPermissions)
+                    await eventChain
+                    currentSegment.output?.settleDeniedTools()
+                    await drainWrites()
+                    throw new Error("ACP agent cancelled the turn")
+                  }
                   await Promise.allSettled(pendingPermissions)
                   await eventChain
                   // Attach any remaining unclaimed steered RPCs (coalesced or untagged) to the final segment.
@@ -2931,12 +2976,12 @@ export const make = Effect.gen(function* () {
           retainedRetryBoundary?.snapshot !== undefined && settledSnapshot === undefined
         const end = retainedRetryBoundary
           ? retainedRetryBoundary.snapshot
-          : assistantStarted
+          : dispatched
             ? yield* snapshots.capture()
             : undefined
         const files = retainedRetryBoundary
           ? retainedRetryBoundary.files
-          : assistantStarted
+          : dispatched
             ? yield* snapshotDiff(currentSegment.startSnapshot, end)
             : []
         const persistedHandoff = yield* loadSteerHandoff(kv, unsentKey)
@@ -3167,6 +3212,9 @@ export const make = Effect.gen(function* () {
                     ...(publishedRetryRanges(currentSegment).length > 0
                       ? { acpFileRanges: publishedRetryRanges(currentSegment) }
                       : {}),
+                    ...(currentSegment === initialSegment && lateRefreshedStart !== undefined
+                      ? { acpStartSnapshot: lateRefreshedStart }
+                      : {}),
                     ...(currentSegment === initialSegment && retryStartUnverified
                       ? { acpStartSnapshotUnverified: true }
                       : {}),
@@ -3273,6 +3321,9 @@ export const make = Effect.gen(function* () {
                   ...(publishedRetryRanges(currentSegment).length > 0
                     ? { acpFileRanges: publishedRetryRanges(currentSegment) }
                     : {}),
+                  ...(currentSegment === initialSegment && lateRefreshedStart !== undefined
+                    ? { acpStartSnapshot: lateRefreshedStart }
+                    : {}),
                   ...(currentSegment === initialSegment && retryStartUnverified
                     ? { acpStartSnapshotUnverified: true }
                     : {}),
@@ -3357,6 +3408,9 @@ export const make = Effect.gen(function* () {
                 ...(fileBoundary ? { acpFileBoundary: fileBoundary } : {}),
                 ...(publishedRetryRanges(currentSegment).length > 0
                   ? { acpFileRanges: publishedRetryRanges(currentSegment) }
+                  : {}),
+                ...(currentSegment === initialSegment && lateRefreshedStart !== undefined
+                  ? { acpStartSnapshot: lateRefreshedStart }
                   : {}),
                 ...(currentSegment === initialSegment && retryStartUnverified
                   ? { acpStartSnapshotUnverified: true }

@@ -166,9 +166,13 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
         for (const file of message.snapshot.files) if (!files.has(file)) files.set(file, message.snapshot.start)
       continue
     }
+    const effectiveStart =
+      typeof message.native?.acpStartSnapshot === "string"
+        ? Snapshot.ID.make(message.native.acpStartSnapshot)
+        : message.snapshot.start
     const ranges = [
       ...(decodedRanges?._tag === "Some" ? decodedRanges.value : []),
-      { start: message.snapshot.start, snapshot: message.snapshot.end, files: message.snapshot.files },
+      { start: effectiveStart, snapshot: message.snapshot.end, files: message.snapshot.files },
     ]
     for (const range of ranges) {
       if (range.files !== undefined && range.snapshot === undefined) {

@@ -577,7 +577,12 @@ impl Local {
 
     fn resolve_selectable(&self, model: &Model, variant: Option<String>) -> Option<Selection> {
         if self.is_valid(model) {
-            return Some(Selection { model: model.clone(), variant });
+            let variant = model_pref::normalize_variant(variant.as_deref()).map(str::to_owned);
+            let valid_variant = variant.filter(|v| {
+                self.model_info(model)
+                    .is_some_and(|info| info.variants.iter().any(|item| item.id == *v))
+            });
+            return Some(Selection { model: model.clone(), variant: valid_variant });
         }
         self.catalog(|data| {
             let data = data?;

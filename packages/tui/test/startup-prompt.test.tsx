@@ -493,7 +493,7 @@ test("new-session --model, configured default, agent model, and recent resolve l
   const runNewSession = async (options: {
     readonly args: TuiInput["args"]
     readonly configModel?: string
-    readonly agentModel?: { providerID: string; id: string }
+    readonly agentModel?: { providerID: string; id: string; variant?: string }
     readonly recent?: Array<{ providerID: string; modelID: string }>
   }) => {
     takeDraft(undefined)
@@ -619,6 +619,14 @@ test("new-session --model, configured default, agent model, and recent resolve l
       agentModel: { providerID: "demo", id: "demo-1" },
     }),
   ).toEqual(expected)
+  // Obsolete/delisted agent.model.variant is stripped against current catalog instead of submitted.
+  const obsoleteSubmitted = await runNewSession({
+    args: { prompt: "OBSOLETE_VARIANT" },
+    agentModel: { providerID: "antigravity", id: "gemini-3.5-pro", variant: "obsolete" },
+  })
+  expect(obsoleteSubmitted?.providerID).toBe("antigravity")
+  expect(obsoleteSubmitted?.id).toBe("gemini-3.5-pro")
+  expect(obsoleteSubmitted?.variant).toBeUndefined()
 })
 
 test("Home manual effort override beats startup low alias and session without durable model preserves startup effort", async () => {

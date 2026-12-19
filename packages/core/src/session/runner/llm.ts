@@ -797,6 +797,7 @@ const layer = Layer.effect(
                         candidateModel.variant !== model.variant
                       )
                         return false
+                      if (candidate.agent.info.system !== selected.agent.info.system) return false
                       const candidatePolicy = Permission.Policy.fromRules(
                         candidate.agent.info.permissions,
                         candidate.session.permissions ?? [],
@@ -1027,6 +1028,7 @@ const layer = Layer.effect(
                             return undefined
                           const currentAgent = yield* agents.resolve(currentSession.agent)
                           if (!currentAgent || currentAgent.id !== selected.agent.id) return undefined
+                          if (currentAgent.system !== selected.agent.info.system) return undefined
                           const candidatePolicy = Permission.Policy.fromRules(
                             currentAgent.permissions,
                             currentSession.permissions ?? [],
