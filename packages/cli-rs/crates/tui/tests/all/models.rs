@@ -1390,9 +1390,23 @@ fn fallback_restores_legacy_antigravity_effort_id_and_submits_with_preserved_var
         }),
     );
     let new_demo = support::model("demo", "demo-1", "Demo 1");
+    let home_created: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let home_created_clone = home_created.clone();
+    let home_submitted: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let home_submitted_clone = home_submitted.clone();
     let flag_fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
         ("GET", "/api/location") => (200, support::location(new_dir)),
         ("GET", "/api/config") => (200, json!([])),
+        ("GET", "/api/agent") => (
+            200,
+            support::list(
+                new_dir,
+                json!([support::merge(
+                    support::agent("build", "primary", false),
+                    json!({ "model": { "providerID": "demo", "id": "demo-1" } }),
+                )]),
+            ),
+        ),
         ("GET", "/api/provider") => (
             200,
             support::list(
@@ -1404,6 +1418,32 @@ fn fallback_restores_legacy_antigravity_effort_id_and_submits_with_preserved_var
             ),
         ),
         ("GET", "/api/model") => (200, support::list(new_dir, json!([new_agy.clone(), new_demo.clone()]))),
+        ("POST", "/api/session") => {
+            home_created_clone.lock().unwrap().push(seen.body.clone());
+            let id = seen.body["id"].as_str().unwrap_or("ses_home_new");
+            (
+                200,
+                json!({ "data": {
+                    "id": id,
+                    "title": "Home",
+                    "projectID": "project",
+                    "cost": 0,
+                    "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                    "time": { "created": 1, "updated": 1 },
+                    "location": { "directory": new_dir },
+                    "agent": "build"
+                } }),
+            )
+        }
+        ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/model") => {
+            home_created_clone.lock().unwrap().push(seen.body.clone());
+            (204, Value::Null)
+        }
+        ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/agent") => (204, Value::Null),
+        ("POST", path) if path.starts_with("/api/session/") && path.ends_with("/prompt") => {
+            home_submitted_clone.lock().unwrap().push(seen.body.clone());
+            (200, json!({ "data": {} }))
+        }
         _ => support::base(seen, new_dir),
     });
     let flag_home = opencode_util::temp::tempdir().unwrap();
@@ -1422,9 +1462,31 @@ fn fallback_restores_legacy_antigravity_effort_id_and_submits_with_preserved_var
     assert!(flag_h.app.wait_until(WAIT, || {
         flag_local.ready() && flag_local.catalog_ready() && flag_local.selection().is_some()
     }));
+    // Explicit --model beats conflicting agent.model (demo/demo-1).
     let flag_sel = flag_local.selection().unwrap();
     assert_eq!(flag_sel.model, Model::new("antigravity", "gemini-3.5-pro"));
     assert_eq!(flag_sel.variant.as_deref(), Some("low"));
+    // Manual Home effort switch low -> high actually updates selection AND submits variant: "high".
+    flag_local.set_variant(Some("high"));
+    assert_eq!(flag_local.variant().as_deref(), Some("high"));
+    flag_h.app.type_text("hi home");
+    flag_h.app.press("return");
+    assert!(
+        flag_h.app.wait_until(Duration::from_secs(3), || !home_submitted.lock().unwrap().is_empty()),
+        "no prompt submitted; created={:?}, screen={}",
+        home_created.lock().unwrap(),
+        flag_h.app.text(),
+    );
+    assert!(
+        home_created.lock().unwrap().iter().chain(home_submitted.lock().unwrap().iter()).any(|body| {
+            body["model"]["providerID"] == "antigravity"
+                && body["model"]["id"] == "gemini-3.5-pro"
+                && body["model"]["variant"] == "high"
+        }),
+        "expected model high in created={:?} submitted={:?}",
+        home_created.lock().unwrap(),
+        home_submitted.lock().unwrap(),
+    );
 }
 
 fn assert_no_writes(fixture: &Server) {

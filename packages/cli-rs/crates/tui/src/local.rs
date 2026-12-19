@@ -109,7 +109,7 @@ struct State {
     ready: bool,
     agent: Option<String>,
     agent_drafts: HashMap<String, Option<String>>,
-    new_session: HashMap<String, Model>,
+    new_session: HashMap<String, Selection>,
     selections: HashMap<String, HashMap<String, Selection>>,
     /// Per session: the agent and selection key a submit committed, until the session reports them
     /// (`pendingSelectionCommits`).
@@ -649,14 +649,24 @@ impl Local {
         let chosen = agent
             .as_ref()
             .and_then(|agent| self.state.borrow().new_session.get(&self.location_agent_key(&agent.id.0)).cloned());
-        let configured = agent
-            .as_ref()
-            .and_then(|agent| agent.model.as_ref())
-            .map(|model| Model::new(&model.provider_id.0, &model.id));
-        for candidate in [chosen, configured].into_iter().flatten() {
-            if let Some(resolved) = self.resolve_selectable(&candidate, None) {
-                return Some(resolved);
-            }
+        if let Some(chosen) = chosen
+            && let Some(resolved) = self.resolve_selectable(&chosen.model, chosen.variant)
+        {
+            return Some(resolved);
+        }
+        if let Some(startup) = self.startup_model.borrow().clone()
+            && let Some(resolved) = self.resolve_selectable(&startup, None)
+        {
+            return Some(resolved);
+        }
+        let configured = agent.as_ref().and_then(|agent| agent.model.as_ref()).map(|model| Selection {
+            model: Model::new(&model.provider_id.0, &model.id),
+            variant: model_pref::normalize_variant(model.variant.as_deref()).map(str::to_owned),
+        });
+        if let Some(configured) = configured
+            && let Some(resolved) = self.resolve_selectable(&configured.model, configured.variant)
+        {
+            return Some(resolved);
         }
         self.fallback()
     }
@@ -776,18 +786,26 @@ impl Local {
     }
 
     fn select_model(&self, model: &Model) -> bool {
+        self.select_selection(&Selection { model: model.clone(), variant: None })
+    }
+
+    fn select_selection(&self, selected: &Selection) -> bool {
         if let Some(routed) = self.route() {
             let current = self.session_selection(&routed);
-            let selection = match current {
-                Some(current) if current.model == *model => current,
-                _ => self.preferred(model),
+            let selection = if selected.variant.is_some() {
+                selected.clone()
+            } else {
+                match current {
+                    Some(current) if current.model == selected.model => current,
+                    _ => self.preferred(&selected.model),
+                }
             };
             self.set_session_draft(&routed, selection);
             return true;
         }
         let Some(agent) = self.agent() else { return false };
         let key = self.location_agent_key(&agent.id.0);
-        self.state.borrow_mut().new_session.insert(key, model.clone());
+        self.state.borrow_mut().new_session.insert(key, selected.clone());
         true
     }
 
@@ -867,19 +885,22 @@ impl Local {
     }
 
     pub fn set(&self, model: &Model, recent: bool) {
-        if !self.is_valid(model) || !self.select_model(model) {
+        let Some(resolved) = self.resolve_selectable(model, None) else {
+            return;
+        };
+        if !self.select_selection(&resolved) {
             return;
         }
         if recent {
-            self.add_recent(model);
+            self.add_recent(&resolved.model);
         }
         self.notify();
     }
 
     /// Adds `model` to the recent models when it is listed, without selecting it.
     pub(crate) fn add_recent_valid(&self, model: &Model) {
-        if self.is_valid(model) {
-            self.add_recent(model);
+        if let Some(resolved) = self.resolve_selectable(model, None) {
+            self.add_recent(&resolved.model);
             self.notify();
         }
     }
@@ -975,11 +996,12 @@ impl Local {
 
     pub fn set_variant(&self, value: Option<&str>) {
         let Some(current) = self.selection() else { return };
+        let next = model_pref::normalize_variant(value).map(str::to_owned);
         if let Some(routed) = self.route() {
-            self.set_session_draft(
-                &routed,
-                Selection { variant: model_pref::normalize_variant(value).map(str::to_owned), ..current.clone() },
-            );
+            self.set_session_draft(&routed, Selection { variant: next, ..current.clone() });
+        } else if let Some(agent) = self.agent() {
+            let key = self.location_agent_key(&agent.id.0);
+            self.state.borrow_mut().new_session.insert(key, Selection { variant: next, ..current.clone() });
         }
         let model = current.model;
         self.state.borrow_mut().preference.variant.insert(model.key(), value.unwrap_or("default").to_owned());

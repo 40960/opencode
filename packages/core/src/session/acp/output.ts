@@ -326,9 +326,13 @@ export function output(
       for (const entry of tools.values()) {
         if (entry.settled || !entry.published) continue
         const denial = denials.get(entry.id)
-        if (!denial) continue
+        const notices = [
+          ...(unsupported.has(entry.id) ? [UNSUPPORTED_PERMISSION] : []),
+          ...(denial ? [formatPermissionDenial(denial)] : []),
+        ]
+        if (notices.length === 0) continue
         entry.settled = true
-        const text = formatPermissionDenial(denial)
+        const text = notices.join("\n")
         if (options?.fail) {
           options.fail(entry.id, entry.name, { text, metadata: { status: "failed" } })
         } else {
@@ -422,7 +426,7 @@ export function output(
         )
       }
       if (!matches() || !translated.permission) {
-        const entry = existing ?? tool(request.toolCall, true)
+        const entry = existing?.published ? existing : tool(existing ? existing.update : request.toolCall, true)
         if (!entry.review) unsupported.add(entry.id)
         return denied()
       }

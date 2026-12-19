@@ -612,4 +612,48 @@ test("new-session --model, configured default, agent model, and recent resolve l
       recent: [{ providerID: "antigravity", modelID: "gemini-3.5-pro-low" }],
     }),
   ).toEqual(expected)
+  // Explicit --model beats a conflicting agent.model on Home startup.
+  expect(
+    await runNewSession({
+      args: { prompt: "FLAG_WINS", model: "antigravity/gemini-3.5-pro-low" },
+      agentModel: { providerID: "demo", id: "demo-1" },
+    }),
+  ).toEqual(expected)
+})
+
+test("Home manual effort override beats startup low alias and session without durable model preserves startup effort", async () => {
+  const { renderLocal, model, session } = await import("./fixture/local")
+  const agyModel = {
+    ...model("gemini-3.5-pro", ["high", "low"]),
+    providerID: "antigravity",
+    modelID: "gemini-3.5-pro-high",
+    variants: [
+      { id: "high", settings: { acpModelID: "gemini-3.5-pro-high" } },
+      { id: "low", settings: { acpModelID: "gemini-3.5-pro-low" } },
+    ],
+  }
+  const agyProvider = [{ id: "antigravity", name: "Antigravity", activation: "enabled", package: "" }]
+
+  // 1. Startup with --model ...-low and stale saved preference "high":
+  //    Home starts at "low", entering a session without durable model preserves "low",
+  //    and manually switching effort to "high" on Home actually sets "high".
+  await using setup = await renderLocal({
+    args: { model: "antigravity/gemini-3.5-pro-low" },
+    models: [agyModel, { ...model("demo-1"), providerID: "demo" }],
+    sessions: [session("ses_nodurable")],
+    preferences: { variant: { "antigravity/gemini-3.5-pro": "high" } },
+    fetch: (url) =>
+      url.pathname === "/api/provider"
+        ? json({ location: { directory: url.searchParams.get("location[directory]") }, data: agyProvider })
+        : undefined,
+  })
+  expect(setup.local.model.current()).toEqual({ providerID: "antigravity", modelID: "gemini-3.5-pro" })
+  expect(setup.local.model.variant.selected()).toBe("low")
+
+  setup.route.navigate({ type: "session", sessionID: "ses_nodurable" })
+  expect(setup.local.model.variant.selected()).toBe("low")
+
+  setup.route.navigate({ type: "home" })
+  setup.local.model.variant.set("high")
+  expect(setup.local.model.variant.selected()).toBe("high")
 })

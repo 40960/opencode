@@ -813,7 +813,7 @@ export const make = Effect.gen(function* () {
     const fragmentScope = yield* Effect.scope
     const initialAssistantMessageID = input.retryBoundary?.assistantMessageID ?? SessionMessage.ID.create()
     const initialStarted = yield* Clock.currentTimeMillis
-    const initialStart = input.retryBoundary ? input.startSnapshot : yield* snapshots.capture()
+    const initialStart = input.retryBoundary ? input.startSnapshot : undefined
     const initialSnapshot = { value: initialStart as Snapshot.ID | undefined }
     const initialAssistantMetadata: Record<string, unknown> = { acpBackend: input.backend.id }
     const retryRange = (boundary: Pick<RetryBoundary, "start" | "snapshot" | "files">): AcpFileRange => ({
@@ -1177,6 +1177,8 @@ export const make = Effect.gen(function* () {
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
                 let configStale = false
+                let catalogDirty = false
+                let sessionStale = false
                 const configMutatingTypes = new Set<string>([
                   Config.Event.Updated.type,
                   Agent.Event.Updated.type,
@@ -1209,17 +1211,20 @@ export const make = Effect.gen(function* () {
                         (loc.workspaceID ?? undefined) === (self.workspaceID ?? undefined))
                     ) {
                       configStale = true
+                      catalogDirty = true
                     }
                     return
                   }
                   if (event.type === Credential.Event.Switched.type) {
                     if ((event.data as { readonly integrationID?: string }).integrationID === input.backend.providerID) {
                       configStale = true
+                      sessionStale = true
                     }
                     return
                   }
                   if ((event.data as { readonly sessionID?: string }).sessionID === input.sessionID) {
                     configStale = true
+                    sessionStale = true
                   }
                 }
                 const trackConfigStale =
@@ -1237,12 +1242,20 @@ export const make = Effect.gen(function* () {
                   : undefined
                 // Run all async validation (including experimental.model.resolve hooks and fresh launcher
                 // profile checks) BEFORE capturing this attempt's starting file snapshot so edits made
-                // while a hook waits can never be misattributed to this attempt.
+                // while a hook waits can never be misattributed to this attempt. Location-wide catalog
+                // notifications trigger a bounded re-verification of relevant fields rather than blindly
+                // cancelling dispatch when an unrelated provider refreshes.
                 await assertSessionCurrent()
+                catalogDirty = false
                 await assertAccountCurrent()
+                if (catalogDirty && !sessionStale) {
+                  catalogDirty = false
+                  await assertSessionCurrent()
+                  await assertAccountCurrent()
+                }
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
-                if (configStale) {
+                if (sessionStale) {
                   await remove(input.sessionID, selectedOwner)
                   throw new Error("Retry cancelled because session configuration changed")
                 }
@@ -1253,14 +1266,18 @@ export const make = Effect.gen(function* () {
                 await runEffect(
                   Effect.uninterruptible(
                     Effect.gen(function* () {
+                      // Capture the true starting snapshot right before dispatch for BOTH initial launch
+                      // and retry so user edits made during connect or async hooks are never attributed here.
+                      const fresh = yield* snapshots.capture()
+                      initialSnapshot.value = fresh
+                      initialSegment.startSnapshot = fresh
+                      if (fresh === undefined) {
+                        initialAssistantMetadata.acpStartSnapshotUnverified = true
+                      }
                       let freshBoundary: RetryBoundary | undefined
                       if (retainedRetryBoundary) {
-                        const fresh = yield* snapshots.capture()
-                        initialSnapshot.value = fresh
-                        initialSegment.startSnapshot = fresh
                         if (fresh === undefined) {
                           retryStartUnverified = true
-                          initialAssistantMetadata.acpStartSnapshotUnverified = true
                         }
                         if (priorRanges.length > 0) initialAssistantMetadata.acpFileRanges = priorRanges
                         freshBoundary = {
@@ -2720,7 +2737,7 @@ export const make = Effect.gen(function* () {
                     await remove(input.sessionID, selectedOwner)
                     throw new Error(`Active ${input.backend.name} account changed`)
                   }
-                  if (configStale) {
+                  if (sessionStale) {
                     await remove(input.sessionID, selectedOwner)
                     throw new Error("Retry cancelled because session configuration changed")
                   }
@@ -2793,9 +2810,14 @@ export const make = Effect.gen(function* () {
                   const quota = currentSegment.output?.end(
                     response.stopReason === "end_turn" ? input.backend.detectQuotaBanner : undefined,
                   )
-                  if (!quota && response.stopReason === "end_turn" && !signal.aborted && !currentSegment.refused) {
+                  if (!quota && !signal.aborted) {
                     currentSegment.output?.settleDeniedTools()
-                    if (currentSegment.output && !currentSegment.output.wroteText()) {
+                    if (
+                      response.stopReason === "end_turn" &&
+                      !currentSegment.refused &&
+                      currentSegment.output &&
+                      !currentSegment.output.wroteText()
+                    ) {
                       const denials = currentSegment.output.permissionDenials()
                       if (denials.length > 0) {
                         currentSegment.output.appendText(formatPermissionDenialSummary(denials))
@@ -2907,10 +2929,16 @@ export const make = Effect.gen(function* () {
         const settledSnapshot = retainedRetryBoundary?.snapshot !== undefined ? yield* snapshots.capture() : undefined
         const settledSnapshotUnverified =
           retainedRetryBoundary?.snapshot !== undefined && settledSnapshot === undefined
-        const end = retainedRetryBoundary ? retainedRetryBoundary.snapshot : yield* snapshots.capture()
+        const end = retainedRetryBoundary
+          ? retainedRetryBoundary.snapshot
+          : assistantStarted
+            ? yield* snapshots.capture()
+            : undefined
         const files = retainedRetryBoundary
           ? retainedRetryBoundary.files
-          : yield* snapshotDiff(currentSegment.startSnapshot, end)
+          : assistantStarted
+            ? yield* snapshotDiff(currentSegment.startSnapshot, end)
+            : []
         const persistedHandoff = yield* loadSteerHandoff(kv, unsentKey)
         const currentInputIDs = new Set(currentInputIDsList)
         const filteredPersisted = persistedHandoff.pending.filter(

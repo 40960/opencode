@@ -22,6 +22,7 @@ import { antigravityBackend, antigravityOutputError } from "../src/plugin/provid
 import { antigravityNativeMode } from "../src/plugin/provider/antigravity/connection.js"
 import { antigravityRoute } from "../src/plugin/provider/antigravity/models.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
+import { unmappedTools } from "@opencode/core/session/acp/tool"
 import { Provider } from "../src/provider.js"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { AbsolutePath } from "../src/schema.js"
@@ -729,6 +730,170 @@ describe("ACP permission denial surfacing", () => {
           .map((part) => part.text)
           .join(""),
       ).toBe("Let me check...")
+    }),
+  )
+
+  liveIt.live("retains permission denial reason on unsettled tool when turn ends with max_tokens and settles unmapped pending tool", () =>
+    Effect.gen(function* () {
+      // Case A: max_tokens stopReason still settles denied tool with user feedback (no end_turn fallback text)
+      const worldA = yield* makeTurnWorld
+      const maxTokensBackend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Perm MaxTokens ACP",
+        providerID: PROVIDER_ID,
+        command: ["perm-max-tokens-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "acp_perm_max_tokens"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              const call = {
+                toolCallId: "call_max_tokens",
+                name: "run_command",
+                title: "Run shell",
+                kind: "execute" as const,
+                status: "pending" as const,
+                rawInput: { command: "rm -rf /tmp/x" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+              await client.requestPermission({
+                sessionId,
+                toolCall: call,
+                options: [
+                  { optionId: "allow", name: "Allow", kind: "allow_once" },
+                  { optionId: "reject", name: "Reject", kind: "reject_once" },
+                ],
+              })
+              return { stopReason: "max_tokens" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scopeA = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scopeA, Exit.void))
+      const runtimeA = yield* worldA.buildServer(scopeA, maxTokensBackend)
+      const sessionsA = Context.get(runtimeA, Session.Service)
+      const busA = Context.get(runtimeA, Bus.Service)
+      const sessionA = yield* sessionsA.create({
+        location: { directory: AbsolutePath.make(worldA.project) },
+        title: "Permission denial on max_tokens",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "shell", resource: "*", effect: "ask" }],
+      })
+      const servicesA = Context.get(runtimeA, LocationServiceMap.Service).get(sessionA.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(servicesA))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Perm MaxTokens ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(servicesA), Scope.provide(scopeA))
+      yield* busA.subscribe(Permission.Event.Asked).pipe(
+        Stream.filter((event) => event.data.sessionID === sessionA.id),
+        Stream.take(1),
+        Stream.runForEach((event) =>
+          Permission.Service.use((permissions) =>
+            permissions.reply({ requestID: event.data.id, reply: "reject", message: "Use read-only check" }),
+          ).pipe(Effect.provide(servicesA), Effect.ignore),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      yield* sessionsA.prompt({ sessionID: sessionA.id, text: "check" })
+      yield* sessionsA.wait(sessionA.id)
+      const messagesA = yield* sessionsA.context(sessionA.id)
+      const assistantA = messagesA.find((message) => message.type === "assistant")!
+      const toolA = assistantA.content.find((part) => part.type === "tool")
+      expect(toolA?.type === "tool" && toolA.state.status === "error" ? toolA.state.error.message : "").toContain(
+        "[Permission rejected by user: Use read-only check]",
+      )
+      expect(assistantA.content.filter((part) => part.type === "text")).toHaveLength(0)
+
+      // Case B: configured ACP unmappedTools with existing pending tool_call and no terminal update
+      const worldB = yield* makeTurnWorld
+      const unmappedBackend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Perm Unmapped ACP",
+        providerID: PROVIDER_ID,
+        command: ["perm-unmapped-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "acp_perm_unmapped"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "call_unmapped",
+                  title: "custom_unmapped",
+                  status: "pending",
+                  rawInput: {},
+                },
+              })
+              await client.requestPermission({
+                sessionId,
+                toolCall: {
+                  toolCallId: "call_unmapped",
+                  title: "custom_unmapped",
+                  rawInput: { arg: 1 },
+                },
+                options: [
+                  { optionId: "allow", name: "Allow", kind: "allow_once" },
+                  { optionId: "reject", name: "Reject", kind: "reject_once" },
+                ],
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scopeB = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scopeB, Exit.void))
+      const runtimeB = yield* worldB.buildServer(scopeB, unmappedBackend)
+      const sessionsB = Context.get(runtimeB, Session.Service)
+      const sessionB = yield* sessionsB.create({
+        location: { directory: AbsolutePath.make(worldB.project) },
+        title: "Unmapped pending tool denial without terminal",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const servicesB = Context.get(runtimeB, LocationServiceMap.Service).get(sessionB.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(servicesB))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Perm Unmapped ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(servicesB), Scope.provide(scopeB))
+      yield* sessionsB.prompt({ sessionID: sessionB.id, text: "run unmapped" })
+      yield* sessionsB.wait(sessionB.id)
+      const messagesB = yield* sessionsB.context(sessionB.id)
+      const assistantB = messagesB.find((message) => message.type === "assistant")!
+      const toolB = assistantB.content.find((part) => part.type === "tool")
+      expect(toolB?.type === "tool" && toolB.state.status === "error" ? toolB.state.error.message : "").toContain(
+        "[Rejected by OpenCode: this ACP action has no matching OpenCode permission, so it is denied by default.]",
+      )
     }),
   )
 })

@@ -91,7 +91,7 @@ export async function renderLocal(
     { width: 100, height: 30, kittyKeyboard: true },
   )
   await waitForModel(() => local !== undefined && local.model.ready)
-  await data.location.sync()
+  await Promise.all([data.location.sync(), data.location.config.sync()])
   return {
     ...setup,
     local,

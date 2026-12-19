@@ -154,7 +154,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         variant: {},
       })
       const [selectionState, setSelectionState] = createStore<{
-        newSessionModelByLocationAgent: Record<string, ModelPreferenceModel | undefined>
+        newSessionModelByLocationAgent: Record<string, ModelSelection | undefined>
         selectionBySessionAgent: Record<string, Record<string, ModelSelection | undefined> | undefined>
       }>({
         newSessionModelByLocationAgent: {},
@@ -247,9 +247,11 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
 
       const newSessionModel = createMemo<ModelSelection | undefined>(() => {
         const a = agent.current()
+        const cliModel = args.model ? resolveSelectable(parse(args.model)) : undefined
         for (const candidate of [
           a ? selectionState.newSessionModelByLocationAgent[locationAgentKey(a.id)] : undefined,
-          a?.model ? { providerID: a.model.providerID, modelID: a.model.id } : undefined,
+          cliModel,
+          a?.model ? { providerID: a.model.providerID, modelID: a.model.id, variant: a.model.variant } : undefined,
           fallbackModel(),
         ]) {
           const resolved = resolveSelectable(candidate)
@@ -257,12 +259,14 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         }
       })
 
+      const finishNewSession = (model: ModelSelection): ModelSelection =>
+        model.variant !== undefined ? model : preferredSelection(model)
+
       const currentSelection = createMemo<ModelSelection | undefined>(() => {
         if (route.data.type === "session") return sessionSelection(route.data.sessionID)
         const model = newSessionModel()
         if (!model) return
-        if (model.variant) return model
-        return preferredSelection(model)
+        return finishNewSession(model)
       })
 
       const currentModel = createMemo(() => {
@@ -323,7 +327,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           }
         }
         const model = newSessionModel()
-        return model && preferredSelection(model)
+        return model && finishNewSession(model)
       }
 
       function setSessionSelection(sessionID: string, agentID: string, selection: ModelSelection | undefined) {
@@ -349,15 +353,17 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         )
       }
 
-      function selectModel(model: ModelPreferenceModel) {
+      function selectModel(model: ModelSelection) {
         if (route.data.type === "session") {
           const sessionID = route.data.sessionID
           const current = sessionSelection(sessionID)
           setSessionDraft(
             sessionID,
-            current?.providerID === model.providerID && current.modelID === model.modelID
-              ? current
-              : preferredSelection(model),
+            model.variant !== undefined
+              ? model
+              : current?.providerID === model.providerID && current.modelID === model.modelID
+                ? current
+                : preferredSelection(model),
           )
           return true
         }
@@ -498,11 +504,13 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         },
         set(model: { providerID: string; modelID: string }, options?: { recent?: boolean }) {
           batch(() => {
-            if (!isModelValid(model)) return
-            if (!selectModel(model)) return
+            const resolved = resolveSelectable(model)
+            if (!resolved) return
+            if (!selectModel(resolved)) return
             if (options?.recent) {
-              setPreferences("recent", recentModels(model, preferences.recent))
-              void repository.addRecent(model).catch(() => undefined)
+              const canonical = { providerID: resolved.providerID, modelID: resolved.modelID }
+              setPreferences("recent", recentModels(canonical, preferences.recent))
+              void repository.addRecent(canonical).catch(() => undefined)
             }
           })
         },
@@ -531,8 +539,18 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           set(value: string | undefined) {
             const m = currentSelection()
             if (!m) return
+            const next = normalizeModelVariant(value)
             if (route.data.type === "session") {
-              setSessionDraft(route.data.sessionID, { ...m, variant: normalizeModelVariant(value) })
+              setSessionDraft(route.data.sessionID, { ...m, variant: next })
+            } else {
+              const current = agent.current()
+              if (current) {
+                setSelectionState("newSessionModelByLocationAgent", locationAgentKey(current.id), {
+                  providerID: m.providerID,
+                  modelID: m.modelID,
+                  variant: next,
+                })
+              }
             }
             setPreferences("variant", modelPreferenceKey(m), value ?? "default")
             void repository.saveVariant(m, value).catch(() => undefined)

@@ -3300,4 +3300,193 @@ describe("ACP provider retry", () => {
         expect(targetPeer?.prompts).toBe(0)
       }),
     )
+
+  it.live("preserves manual edits made while the initial experimental.model.resolve hook hangs and reverts only peer edits", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      yield* Effect.promise(() => initRepo(project))
+      const peerPath = path.join(project, "peer-initial-hook.txt")
+      const manualPath = path.join(project, "manual-initial-hook.txt")
+      yield* Effect.promise(() => fs.writeFile(peerPath, "before\n"))
+      yield* Effect.promise(async () => {
+        const proc = Bun.spawn(["git", "add", "peer-initial-hook.txt"], { cwd: project })
+        await proc.exited
+        const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+        await commit.exited
+      })
+
+      const hookEntered = yield* Deferred.make<void>()
+      const releaseHook = yield* Deferred.make<void>()
+      let connects = 0
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        providerID: PROVIDER_ID,
+        name: "Initial Hook Snapshot ACP",
+        command: ["initial-hook-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          connects += 1
+          const sessionId = `acp_initial_hook_${connects}`
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              await fs.writeFile(peerPath, "peer-edited\n")
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Initial hook snapshot protection",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Initial Hook Snapshot ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "experimental.model.resolve", () =>
+          Effect.gen(function* () {
+            if (connects === 1) {
+              yield* Deferred.succeed(hookEntered, undefined)
+              yield* Deferred.await(releaseHook)
+            }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      const prompt = yield* sessions.prompt({ sessionID: session.id, text: "edit peer file" })
+      yield* Deferred.await(hookEntered).pipe(Effect.timeout("5 seconds"))
+      yield* Effect.promise(() => fs.writeFile(manualPath, "user-manual-initial\n"))
+      yield* Deferred.succeed(releaseHook, undefined)
+      yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+
+      expect(yield* Effect.promise(() => fs.readFile(peerPath, "utf8"))).toBe("peer-edited\n")
+      expect(yield* Effect.promise(() => fs.readFile(manualPath, "utf8"))).toBe("user-manual-initial\n")
+
+      yield* sessions.revert.stage({ sessionID: session.id, messageID: prompt.id, files: true })
+      expect(yield* Effect.promise(() => fs.readFile(peerPath, "utf8"))).toBe("before\n")
+      expect(yield* Effect.promise(() => fs.readFile(manualPath, "utf8"))).toBe("user-manual-initial\n")
+    }),
+  )
+
+  it.live("does not cancel initial dispatch when an unrelated provider refreshes on the same location during final hook", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      const hookEntered = yield* Deferred.make<void>()
+      const releaseHook = yield* Deferred.make<void>()
+      let connects = 0
+      let prompts = 0
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        providerID: PROVIDER_ID,
+        name: "Unrelated Refresh ACP",
+        command: ["unrelated-refresh-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          connects += 1
+          const sessionId = `acp_unrelated_${connects}`
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              prompts += 1
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Unrelated provider refresh during initial hook",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Unrelated Refresh ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "experimental.model.resolve", () =>
+          Effect.gen(function* () {
+            if (connects === 1) {
+              yield* Deferred.succeed(hookEntered, undefined)
+              yield* Deferred.await(releaseHook)
+            }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "hello" })
+      yield* Deferred.await(hookEntered).pipe(Effect.timeout("5 seconds"))
+      // Register an unrelated native provider on the exact same Location while the hook waits.
+      const unrelatedID = Provider.ID.make("unrelated-native-provider")
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: unrelatedID, name: "Unrelated Native", activation: "enabled", package: "@ai-sdk/test" },
+            models: [Model.Info.default(unrelatedID, Model.ID.make("unrelated-1"))],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* Deferred.succeed(releaseHook, undefined)
+      yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+
+      expect(prompts).toBe(1)
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      expect(assistant.error).toBeUndefined()
+      expect(
+        assistant.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join(""),
+      ).toBe("ok")
+    }),
+  )
 })
