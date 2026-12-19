@@ -16,6 +16,7 @@ import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { Agent } from "@opencode/core/agent"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Flag } from "@opencode/core/flag"
+import { Location } from "@opencode/core/location"
 import { ModelResolver } from "@opencode/core/model-resolver"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -29,6 +30,7 @@ import { AISDK } from "@opencode/core/aisdk"
 import { Npm } from "@opencode/util/npm"
 import { withEnv } from "./fixture/env"
 import { noIdentities } from "./fixture/identity"
+import { location } from "./fixture/location"
 import { it } from "./lib/effect"
 import { languageModel } from "../../ai/test/lib/model"
 
@@ -2516,6 +2518,23 @@ describe("ModelResolver", () => {
             Layer.mock(PluginHooks.Service, {
               trigger: ((_scope: string, _event: string, input: { model: Model.Ref }) =>
                 Effect.succeed({ model: input.model })) as never,
+            }),
+          ),
+          Location.node.replace(
+            Layer.succeed(Location.Service, Location.Service.of(location({ directory: session.location.directory }))),
+          ),
+          Identity.node.replace(noIdentities),
+          Provider.node.replace(
+            Layer.mock(Provider.Service, {
+              available: () =>
+                Effect.succeed([
+                  Provider.Info.make({ ...Provider.Info.empty(agyID), activation: "enabled", package: "" }),
+                  Provider.Info.make({
+                    ...Provider.Info.empty(nativeModel.providerID),
+                    activation: "enabled",
+                    package: "@opencode/ai/providers/openai-compatible",
+                  }),
+                ]),
             }),
           ),
           SessionStore.node.replace(

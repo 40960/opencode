@@ -157,11 +157,11 @@ export const Plugin = {
             })
             .pipe(Effect.flatMap((messages) => SubagentCompletion.joinTexts(sessionID, messages, sessions.messages)))
         : sessions.messages({ sessionID, order: "asc" }).pipe(
-            Effect.map((messages) => {
+            Effect.flatMap((messages) => {
               const index =
                 cursor?.afterID === undefined ? -1 : messages.findIndex((message) => message.id === cursor.afterID)
-              if (cursor?.afterID !== undefined && index === -1) return SubagentCompletion.NO_TEXT
-              const finals: SessionMessage.Info[] = []
+              if (cursor?.afterID !== undefined && index === -1) return Effect.succeed(SubagentCompletion.NO_TEXT)
+              const finals: SessionMessage.Assistant[] = []
               let last: SessionMessage.Info | undefined
               for (const message of messages.slice(index + 1)) {
                 if (message.type === "assistant") {
@@ -175,7 +175,7 @@ export const Plugin = {
               }
               if (last?.type === "assistant" && last.time.completed !== undefined && last.error === undefined)
                 finals.push(last)
-              return SubagentCompletion.texts(finals)
+              return SubagentCompletion.joinTexts(sessionID, finals, sessions.messages)
             }),
           )
 

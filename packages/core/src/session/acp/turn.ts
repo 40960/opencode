@@ -1496,7 +1496,7 @@ export const make = Effect.gen(function* () {
                         ).pipe(
                           Effect.map((allowed): AskDecision => ({ allowed })),
                           Effect.catchDefect((defect) =>
-                            defect instanceof Permission.DeclinedError
+                            defect instanceof Permission.DeclinedError || defect instanceof Permission.CancelledError
                               ? Effect.succeed<AskDecision>({ allowed: false, denial: { kind: "declined" } })
                               : Effect.die(defect),
                           ),
