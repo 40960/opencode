@@ -98,7 +98,7 @@ test("a home startup prompt is submitted once and not refilled by a later home v
   expect(run.prompts.map((item) => item.text)).toEqual(["HOME_ONCE", "NEXT_PROMPT"])
 })
 
-test("cold-start --prompt waits for config before skipping configured ACP, while explicit --model does not wait", async () => {
+test("cold-start --prompt selects configured ACP in catalog order without waiting for config", async () => {
   const launchWithSlowConfig = async (args: TuiInput["args"]) => {
     takeDraft(undefined)
     const configGate = Promise.withResolvers<void>()
@@ -171,16 +171,13 @@ test("cold-start --prompt waits for config before skipping configured ACP, while
     return { setup, prompts, configGate }
   }
 
-  // Cold-start fallback without explicit/recent preference waits for config and skips custom-acp.
+  // Cold-start fallback selects the first catalog model (custom-acp/acp-model) without waiting for config.
   const cold = await launchWithSlowConfig({ prompt: "COLD_START" })
   await using coldSetup = cold.setup
-  await coldSetup.waitForFrame((frame) => frame.includes("COLD_START"), { maxPasses: 60 })
-  expect(cold.prompts).toHaveLength(0)
-
-  cold.configGate.resolve()
   await coldSetup.waitForFrame(() => cold.prompts.length === 1, { maxPasses: 120 })
   expect(cold.prompts[0]?.text).toBe("COLD_START")
-  expect(cold.prompts[0]?.model).toEqual({ providerID: "demo", id: "model" })
+  expect(cold.prompts[0]?.model).toEqual({ providerID: "custom-acp", id: "acp-model" })
+  cold.configGate.resolve()
 
   // Explicit --model does not wait for config to arrive.
   const explicit = await launchWithSlowConfig({ prompt: "EXPLICIT_ACP", model: "custom-acp/acp-model" })
@@ -281,7 +278,7 @@ test("cold-start --prompt surfaces a config error instead of hanging, while rece
       if (url.pathname === "/api/model")
         return json({
           location,
-          data: [{ id: "acp-model", providerID: "custom-acp", name: "ACP Model", variants: [] }],
+          data: [],
         })
       if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
         failedPrompts.push(url.pathname)
@@ -360,12 +357,10 @@ test("cold-start --prompt surfaces a config error instead of hanging, while rece
       return undefined
     },
   })
-  await siblingSetup.waitForFrame((frame) => frame.includes("SIBLING_FAIL_OK"), { maxPasses: 60 })
-  expect(siblingPrompts).toHaveLength(0)
-  slowConfigGate.resolve()
   await siblingSetup.waitForFrame(() => siblingPrompts.length === 1, { maxPasses: 120 })
   expect(siblingPrompts[0]?.text).toBe("SIBLING_FAIL_OK")
-  expect(siblingPrompts[0]?.model).toEqual({ providerID: "demo", id: "model" })
+  expect(siblingPrompts[0]?.model).toEqual({ providerID: "custom-acp", id: "acp-model" })
+  slowConfigGate.resolve()
 })
 
 test("restoring a historical session with a legacy Antigravity effort ID preserves effort on submit and rejects invalid IDs", async () => {

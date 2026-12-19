@@ -47,6 +47,7 @@ import { ThinkingSignature } from "./thinking-signature.js"
 export interface Selection {
   readonly session: SessionSchema.Info
   readonly agent: Agent.Selection & { readonly info: Agent.Info }
+  readonly model?: Model.Ref
   readonly instructions: Instructions.List
   readonly tools: Tool.Snapshot
   readonly replModeKey?: string
@@ -74,7 +75,7 @@ export interface Interface {
   readonly load: (selection: Selection) => Effect.Effect<Loaded, SessionRunnerModel.Error>
   readonly resolveModel: (
     session: SessionSchema.Info,
-    request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
+    request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID; readonly nativeOnly?: boolean },
   ) => Effect.Effect<SessionRunnerModel.Resolved, SessionRunnerModel.Error>
   /** Selects auxiliary title capabilities without instruction or tool preflight. */
   readonly selectTitle: (session: SessionSchema.Info) => Effect.Effect<
@@ -123,7 +124,7 @@ const layer = Layer.effect(
 
     const resolveModel = (
       session: SessionSchema.Info,
-      request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
+      request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID; readonly nativeOnly?: boolean },
     ) => models.resolve(session, model.available, request).pipe(Effect.map(signatures.apply))
 
     const selectTitle = Effect.fn("SessionContext.selectTitle")(function* (session: SessionSchema.Info) {
@@ -227,6 +228,15 @@ const layer = Layer.effect(
       return {
         session,
         agent: { ...agent, info: agent.info },
+        ...(selected
+          ? {
+              model: Model.Ref.make({
+                providerID: selected.info.providerID,
+                id: selected.info.id,
+                ...(selected.variant === undefined ? {} : { variant: selected.variant }),
+              }),
+            }
+          : {}),
         // Ordered from most to least shared across sessions so the baseline stays a reusable
         // prompt-cache prefix: user-level catalog and guidance, then project instructions, then
         // the date and environment, which vary by day and directory.

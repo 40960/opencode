@@ -143,7 +143,6 @@ export function createComposerModelSelection(input: {
   agent: () => { name: string; model?: ModelKey; variant?: string } | undefined
 }) {
   const sdk = useWorkspaceLocation()
-  const data = useData()
   const models = useModels()
   const local = useLocal()
   const prompt = useComposerState()
@@ -173,38 +172,12 @@ export function createComposerModelSelection(input: {
 
   const recent = () => models.recent.list().find(valid)
 
-  const fallback = () => {
-    const location = { directory: sdk().directory }
-
-    const configuredAcp = new Set(
-      (data.location.config.list(location) ?? []).flatMap((entry) =>
-        entry.type === "document"
-          ? Object.entries(entry.info.providers ?? {}).flatMap(([id, item]) => (item.acp ? [id] : []))
-          : [],
-      ),
-    )
-
-    const acpProviders = new Set(
-      (data.location.provider.list(location) ?? []).flatMap((provider) =>
-        provider.package === "" && (provider.id === "antigravity" || configuredAcp.has(provider.id))
-          ? [provider.id]
-          : [],
-      ),
-    )
-
-    const catalog = data.location.model.list(location)
-
-    return providers.connected().flatMap((provider) => {
-      // Model packages inherit the provider route; an omitted package is not a native override.
-      const modelID = Object.values(provider.models).find(
-        (model) =>
-          !acpProviders.has(provider.id) ||
-          !!catalog?.find((item) => item.providerID === provider.id && item.id === model.id)?.package,
-      )?.id
+  const fallback = () =>
+    providers.connected().flatMap((provider) => {
+      const modelID = Object.values(provider.models)[0]?.id
 
       return modelID ? [{ providerID: provider.id, modelID }] : []
     })[0]
-  }
 
   const key = () => {
     if (!configuredModel.ready()) return

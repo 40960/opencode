@@ -42,6 +42,7 @@ export interface Interface {
   readonly select: (
     session: SessionSchema.Info,
     available: () => Effect.Effect<ReadonlyArray<Model.Info>>,
+    options?: { readonly nativeOnly?: boolean },
   ) => Effect.Effect<
     { readonly info: Model.Info; readonly variant: Model.VariantID | undefined },
     ModelNotSelectedError | ModelUnavailableError
@@ -50,7 +51,7 @@ export interface Interface {
   readonly resolve: (
     session: SessionSchema.Info,
     available: () => Effect.Effect<ReadonlyArray<Model.Info>>,
-    request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID },
+    request: { readonly kind: SessionRequestKind; readonly agent: Agent.ID; readonly nativeOnly?: boolean },
   ) => Effect.Effect<Resolved, Error>
 }
 
@@ -90,11 +91,17 @@ const layer = Layer.effect(
     const agents = yield* Agent.Service
     const hooks = yield* PluginHooks.Service
     const store = yield* SessionStore.Service
+    const allowedImplicit = Effect.fnUntraced(function* (model: Model.Info, nativeOnly: boolean) {
+      if (!nativeOnly) return true
+      return ModelResolver.hasPackage(model) && !(yield* backends.has(model.providerID, flags, model.package))
+    })
     // Location plugins populate and filter the catalog asynchronously during layer startup.
     const select = Effect.fn("SessionRunnerModel.select")(function* (
       session: SessionSchema.Info,
       available: () => Effect.Effect<ReadonlyArray<Model.Info>>,
+      options?: { readonly nativeOnly?: boolean },
     ) {
+      const nativeOnly = options?.nativeOnly === true
       const find = (ref: Model.Ref) =>
         available().pipe(
           Effect.map((models) => models.find((model) => model.providerID === ref.providerID && model.id === ref.id)),
@@ -106,22 +113,22 @@ const layer = Layer.effect(
       }
       const agent = (yield* agents.select(session.agent)).info?.model
       const preferred = agent && (yield* find(agent))
-      if (preferred && !(yield* backends.has(preferred.providerID, flags, preferred.package)))
+      if (preferred && (yield* allowedImplicit(preferred, nativeOnly)))
         return { info: preferred, variant: agent.variant }
       // The server default follows the latest Session used anywhere, so a Session without a model stays on the model
       // its last step ran on instead of moving to a newer default mid-conversation.
       const ran = yield* store.lastModel(session.id)
       const previous = ran && (yield* find(ran))
-      if (previous && !(yield* backends.has(previous.providerID, flags, previous.package)))
+      if (previous && (yield* allowedImplicit(previous, nativeOnly)))
         return { info: previous, variant: ran.variant }
-      const info = yield* resolver.fallback()
+      const info = nativeOnly ? yield* resolver.nativeFallback() : yield* resolver.fallback()
       if (info) return { info, variant: undefined }
       return yield* new ModelNotSelectedError({ sessionID: session.id })
     })
     return Service.of({
       select,
       resolve: Effect.fn("SessionRunnerModel.resolve")(function* (session, available, request) {
-        const selected = yield* select(session, available)
+        const selected = yield* select(session, available, request.nativeOnly ? { nativeOnly: true } : undefined)
         const ref = Model.Ref.make({
           providerID: selected.info.providerID,
           id: selected.info.id,

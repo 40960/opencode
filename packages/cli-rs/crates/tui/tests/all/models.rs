@@ -1094,7 +1094,7 @@ fn a_closed_go_upsell_is_freed() {
 }
 
 #[test]
-fn fallback_skips_acp_models_but_keeps_explicit_and_recent_acp_selections() {
+fn fallback_selects_acp_models_in_catalog_order_and_keeps_explicit_selections() {
     let dir = "/tmp/opencode/acp-fallback";
     let agy = support::model("antigravity", "agy-1", "AGY 1");
     let custom = support::model("custom-acp", "acp-1", "ACP 1");
@@ -1139,16 +1139,16 @@ fn fallback_skips_acp_models_but_keeps_explicit_and_recent_acp_selections() {
     assert!(h.app.wait_until(WAIT, || {
         local.ready() && local.catalog_ready() && !local.providers(|providers| providers.is_empty())
     }));
-    assert_eq!(local.current(), Some(Model::new("demo", "demo-1")));
+    assert_eq!(local.current(), Some(Model::new("antigravity", "agy-1")));
 
-    // Explicit selection still picks ACP and records it in recent.
+    // Explicit selection still picks another ACP model and records it in recent.
     let explicit = Model::new("custom-acp", "acp-1");
     local.set(&explicit, true);
     assert_eq!(local.current(), Some(explicit));
 }
 
 #[test]
-fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not_wait() {
+fn fallback_selects_configured_acp_without_waiting_for_config() {
     struct GatedConfigServer {
         dir: String,
         rx: tokio::sync::watch::Receiver<bool>,
@@ -1202,7 +1202,10 @@ fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not
                             ]),
                         ),
                     ),
-                    ("GET", "/api/model") => (200, support::list(&dir, json!([custom, agy, demo]))),
+                    ("GET", "/api/model") => (
+                        200,
+                        support::list(&dir, if fail_config { json!([]) } else { json!([custom, agy, demo]) }),
+                    ),
                     ("GET", "/api/agent") => (
                         200,
                         support::list(
@@ -1231,11 +1234,11 @@ fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not
     assert!(h.app.wait_until(WAIT, || {
         local.ready() && local.catalog_ready() && !local.providers(|providers| providers.is_empty())
     }));
-    // Config has not arrived yet: preference-free fallback must wait (return None), not pick custom-acp.
-    assert_eq!(local.current(), None);
+    // Config has not arrived yet: cold-start fallback selects the first catalog model (custom-acp/acp-1) immediately.
+    assert_eq!(local.current(), Some(Model::new("custom-acp", "acp-1")));
 
     let _ = tx.send(true);
-    assert!(h.app.wait_until(WAIT, || local.current() == Some(Model::new("demo", "demo-1"))));
+    assert!(h.app.wait_until(WAIT, || local.current() == Some(Model::new("custom-acp", "acp-1"))));
 
     // With a recent preference, local.current() resolves immediately even while /api/config is still pending.
     let (recent_tx, recent_rx) = tokio::sync::watch::channel(false);
