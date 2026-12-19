@@ -3,8 +3,9 @@ import { sql } from "drizzle-orm"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Model as ModelSchema } from "@opencode/schema/model"
 import { Provider as ProviderSchema } from "@opencode/schema/provider"
+import { Workspace } from "@opencode/schema/workspace"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { DateTime, Effect, Exit, Fiber, Layer } from "effect"
+import { DateTime, Deferred, Effect, Exit, Fiber, Layer } from "effect"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { Agent } from "../src/agent.js"
@@ -1329,6 +1330,446 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
         current: [userMessage("backend B turn 2")],
       })
       expect(backendBConnects).toBe(1)
+    }),
+  )
+
+  it.live("scopes refusal invalidation by cwd and workspaceID for same backend and account, and keeps legacy Mapping fallback", () =>
+    Effect.gen(function* () {
+      const dirA = (yield* tmpdirScoped()).path
+      const dirB = (yield* tmpdirScoped()).path
+      const sessions = yield* Session.Service
+      const store = yield* SessionStore.Service
+      const kv = yield* KV.Service
+
+      const prompts: Array<{ cwd: string; resume?: string; text: string }> = []
+      let refuseExternalOnce = false
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        id: "scoped-backend",
+        name: "Scoped Backend",
+        providerID: ProviderSchema.ID.make("scoped-backend"),
+        flag: undefined,
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: "alpha" }),
+        listSessions: async () => ({
+          supportsList: true,
+          sessions: [{ sessionId: "shared", cwd: dirA }],
+        }),
+        connect: async (_command, cwd, client, _signal, resume) => {
+          const closed = Promise.withResolvers<void>()
+          return {
+            sessionId: "shared",
+            image: false,
+            mcpServers: [],
+            closed: closed.promise,
+            close: async () => closed.resolve(),
+            cancel: async () => {},
+            select: async () => {},
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              prompts.push({ cwd, resume: resume?.sessionId, text })
+              if (text.includes("trigger refusal") || refuseExternalOnce) {
+                refuseExternalOnce = false
+                return { stopReason: "refusal" as const }
+              }
+              await client.sessionUpdate({
+                sessionId: "shared",
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "continued" } },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+          }
+        },
+      }
+      const scopedModel = ModelSchema.Ref.make({ providerID: backend.providerID, id: ModelSchema.ID.make("m1") })
+      const wrkA = Workspace.ID.make("wrk_a")
+      const wrkB = Workspace.ID.make("wrk_b")
+      const layer = Layer.mergeAll(
+        Layer.succeed(Location.Service, {
+          directory: AbsolutePath.make(dirA),
+          workspaceID: wrkA,
+          project: { id: "global", directory: AbsolutePath.make(dirA) },
+        } as unknown as Location.Interface),
+        AcpBackend.layer([backend]),
+        Layer.succeed(
+          Model.Service,
+          Model.Service.of({
+            available: () => Effect.succeed([ModelSchema.Info.default(backend.providerID, scopedModel.id)]),
+          } as never),
+        ),
+      )
+
+      const turn = yield* SessionAcpTurn.make.pipe(Effect.provide(layer))
+
+      // 1. Trigger refusal in (dirA, wrk_a) for (backend, account="alpha", peerSessionId="shared").
+      const refusedSession = yield* sessions.create({
+        location: { directory: AbsolutePath.make(dirA), workspaceID: wrkA },
+        model: scopedModel,
+      })
+      const refusedExit = yield* turn
+        .run({
+          backend,
+          account: { key: "alpha" },
+          cwd: dirA,
+          sessionID: refusedSession.id,
+          agent: Agent.ID.make("build"),
+          model: scopedModel,
+          prior: [],
+          current: [userMessage("trigger refusal")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(refusedExit)).toBe(true)
+
+      // 2. Check legacy Mapping (no targetKey) across:
+      //    - different cwd (dirB, wrk_a) -> NOT invalidated, resumes "shared" and upgrades Mapping with targetKey
+      //    - different workspaceID in same dir (dirA, wrk_b) -> NOT invalidated, resumes "shared" and upgrades Mapping with targetKey
+      //    - same (dirA, wrk_a) -> invalidated, rebuilds fresh without resume
+      for (const [targetDir, workspaceID, shouldResume] of [
+        [dirB, wrkA, true],
+        [dirA, wrkB, true],
+        [dirA, wrkA, false],
+      ] as const) {
+        const s = yield* sessions.create({
+          location: { directory: AbsolutePath.make(targetDir), workspaceID },
+          model: scopedModel,
+        })
+        const seedUser = userMessage("checkpoint seed")
+        yield* SessionAcpTurn.make.pipe(
+          Effect.flatMap((seed) =>
+            seed.run({
+              backend,
+              account: { key: "alpha" },
+              cwd: targetDir,
+              sessionID: s.id,
+              agent: Agent.ID.make("build"),
+              model: scopedModel,
+              prior: [],
+              current: [seedUser],
+            }),
+          ),
+          Effect.scoped,
+        )
+        const reply = (yield* store.context(s.id, "local")).at(-1)!
+        const key = mappingKey(s.id, backend.id)
+        // Restore legacy Mapping shape without targetKey to verify backward-compatible fallback.
+        yield* kv.set(key, { sessionId: "shared", cursor: reply.id, accountKey: "alpha" })
+
+        yield* turn.run({
+          backend,
+          account: { key: "alpha" },
+          cwd: targetDir,
+          sessionID: s.id,
+          agent: Agent.ID.make("build"),
+          model: scopedModel,
+          prior: [seedUser, reply],
+          current: [userMessage("follow up")],
+        })
+        const lastPrompt = prompts.at(-1)!
+        expect(lastPrompt.resume).toBe(shouldResume ? "shared" : undefined)
+        expect(lastPrompt.text).toContain("follow up")
+        expect(lastPrompt.text.includes("checkpoint seed")).toBe(!shouldResume)
+        expect(yield* kv.get(key)).toMatchObject({
+          sessionId: "shared",
+          targetKey: externalTargetKey(backend.id, canonicalPath(targetDir), "shared", "alpha", workspaceID),
+        })
+      }
+
+      // 3. A bound external session in (dirA, wrk_a) can still reconnect after refusal and succeeds.
+      const opened = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "shared",
+      }).pipe(Effect.provide(layer))
+      refuseExternalOnce = true
+      const extRefused = yield* turn
+        .run({
+          backend,
+          account: { key: "alpha" },
+          cwd: dirA,
+          sessionID: opened.session.id,
+          agent: Agent.ID.make("build"),
+          model: scopedModel,
+          prior: [],
+          current: [userMessage("external refused")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(extRefused)).toBe(true)
+
+      yield* turn.run({
+        backend,
+        account: { key: "alpha" },
+        cwd: dirA,
+        sessionID: opened.session.id,
+        agent: Agent.ID.make("build"),
+        model: scopedModel,
+        prior: [],
+        current: [userMessage("external reconnect")],
+      })
+      expect(prompts.at(-1)?.resume).toBe("shared")
+      expect(yield* kv.get(mappingKey(opened.session.id, backend.id))).toMatchObject({
+        sessionId: "shared",
+        targetKey: externalTargetKey(backend.id, canonicalPath(dirA), "shared", "alpha", wrkA),
+      })
+    }),
+  )
+
+  it.live("does not let a late refusal from an old workspace clear the new workspace Mapping after session move", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const sessions = yield* Session.Service
+      const store = yield* SessionStore.Service
+      const kv = yield* KV.Service
+      const bus = yield* Bus.Service
+
+      const wrkA = Workspace.ID.make("wrk_old")
+      const wrkB = Workspace.ID.make("wrk_new")
+      const p1Dispatched = Promise.withResolvers<void>()
+      const p1Gate = Promise.withResolvers<{ stopReason: "refusal" }>()
+      let steerQueued = true
+
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        id: "late-refusal-move",
+        name: "Late Refusal Move",
+        providerID: ProviderSchema.ID.make("late-refusal-move"),
+        flag: undefined,
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const closed = Promise.withResolvers<void>()
+          return {
+            sessionId: "shared-late",
+            image: false,
+            mcpServers: [],
+            closed: closed.promise,
+            close: async () => closed.resolve(),
+            cancel: async () => {},
+            select: async () => {},
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              if (text.includes("first prompt in wrk_old")) {
+                await client.sessionUpdate({
+                  sessionId: "shared-late",
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    messageId: "m-1",
+                    content: { type: "text", text: "A1 partial" },
+                  } as never,
+                })
+                p1Dispatched.resolve()
+                return await p1Gate.promise
+              }
+              await client.sessionUpdate({
+                sessionId: "shared-late",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "m-new",
+                  content: { type: "text", text: `reply to ${text}` },
+                } as never,
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            steer: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              await client.sessionUpdate({
+                sessionId: "shared-late",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: "m-2",
+                  content: { type: "text", text: `reply to ${text}` },
+                } as never,
+              })
+              return { stopReason: "end_turn" as const }
+            },
+          }
+        },
+      }
+      const lateModel = ModelSchema.Ref.make({ providerID: backend.providerID, id: ModelSchema.ID.make("m1") })
+      const turn = yield* SessionAcpTurn.make
+
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(dir), workspaceID: wrkA },
+        model: lateModel,
+      })
+      const steerMsg = userMessage("steer in wrk_old")
+
+      // Turn 1 in wrk_old: RPC #1 stays pending while steered RPC #2 rolls over and completes the turn,
+      // leaving segment 1 with provisionalTerminal = true and Mapping pointing to wrk_old.
+      const turn1Fiber = yield* turn
+        .run({
+          backend,
+          account: { key: "alpha" },
+          cwd: dir,
+          sessionID: session.id,
+          agent: Agent.ID.make("build"),
+          model: lateModel,
+          prior: [],
+          current: [userMessage("first prompt in wrk_old")],
+          steer: () => {
+            if (!steerQueued) return Effect.succeed(undefined)
+            steerQueued = false
+            return Effect.succeed([steerMsg])
+          },
+        })
+        .pipe(Effect.forkChild)
+
+      yield* Effect.promise(() => p1Dispatched.promise)
+      // Wake the steer listener on the active turn.
+      yield* bus.publish(SessionEvent.InboxEnqueued, {
+        inboxID: steerMsg.id,
+        sessionID: session.id,
+        item: { type: "user", delivery: "steer", payload: { text: "steer in wrk_old" } },
+      })
+      yield* Fiber.join(turn1Fiber)
+
+      const key = mappingKey(session.id, backend.id)
+      const newTargetKey = externalTargetKey(backend.id, canonicalPath(dir), "shared-late", "alpha", wrkB)
+
+      // Move session to wrk_new and complete a turn there using the same peer.sessionId & accountKey.
+      yield* bus.publish(SessionEvent.Moved, {
+        sessionID: session.id,
+        projectID: session.projectID,
+        location: { directory: AbsolutePath.make(dir), workspaceID: wrkB },
+      })
+      yield* turn.run({
+        backend,
+        account: { key: "alpha" },
+        cwd: dir,
+        sessionID: session.id,
+        agent: Agent.ID.make("build"),
+        model: lateModel,
+        prior: [],
+        current: [userMessage("prompt in wrk_new")],
+      })
+      const newMapping = yield* kv.get(key)
+      expect(newMapping).toMatchObject({ sessionId: "shared-late", targetKey: newTargetKey })
+
+      // Now let the late RPC #1 from wrk_old settle with a refusal.
+      const lateFailed = yield* Deferred.make<void>()
+      const unlisten = yield* bus.listen((event) => {
+        if (event.type !== SessionEvent.Step.Failed.type) return Effect.void
+        const data = event.data as { readonly sessionID?: string; readonly native?: { readonly acpLateRefusal?: boolean } }
+        if (data.sessionID === session.id && data.native?.acpLateRefusal === true) {
+          return Deferred.succeed(lateFailed, undefined).pipe(Effect.asVoid)
+        }
+        return Effect.void
+      })
+      yield* Effect.addFinalizer(() => unlisten)
+
+      p1Gate.resolve({ stopReason: "refusal" })
+      yield* Deferred.await(lateFailed)
+
+      // The new workspace's Mapping must remain intact (not wiped by the old workspace's late refusal).
+      expect(yield* kv.get(key)).toEqual(newMapping)
+      const assistants = (yield* store.context(session.id, "local")).filter((m) => m.type === "assistant")
+      expect(assistants.some((a) => a.finish === "content-filter")).toBe(true)
+    }),
+  )
+
+  it.live("cleans up external binding, reverse target, and mapping via projector on delete while turn closes the live peer", () =>
+    Effect.gen(function* () {
+      const location = yield* Location.Service
+      const dir = location.directory
+      const sessions = yield* Session.Service
+      const kv = yield* KV.Service
+
+      let closedCount = 0
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        id: "delete-cleanup",
+        name: "Delete Cleanup",
+        providerID: ProviderSchema.ID.make("delete-cleanup"),
+        flag: undefined,
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        listSessions: async () => ({
+          supportsList: true,
+          sessions: [
+            { sessionId: "ext-with-turn", cwd: dir },
+            { sessionId: "ext-no-turn", cwd: dir },
+          ],
+        }),
+        connect: async (_command, _cwd, client, _signal, resume) => {
+          const closed = Promise.withResolvers<void>()
+          const sessionId = resume?.sessionId ?? "ext-with-turn"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: closed.promise,
+            close: async () => {
+              closedCount += 1
+              closed.resolve()
+            },
+            cancel: async () => {},
+            select: async () => {},
+            prompt: async (_blocks, written) => {
+              written?.()
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+          }
+        },
+      }
+      const delModel = ModelSchema.Ref.make({ providerID: backend.providerID, id: ModelSchema.ID.make("m1") })
+      const runtimeLayer = Layer.mergeAll(
+        AcpBackend.layer([backend]),
+        Layer.succeed(
+          Model.Service,
+          Model.Service.of({
+            available: () => Effect.succeed([ModelSchema.Info.default(backend.providerID, delModel.id)]),
+          } as never),
+        ),
+      )
+
+      // Case 1: Delete WITHOUT any SessionAcpTurn instance running -> projector alone removes binding & reverse index.
+      const withoutTurn = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-no-turn",
+      }).pipe(Effect.provide(runtimeLayer))
+      const noTurnTarget = externalTargetKey(backend.id, canonicalPath(dir), "ext-no-turn")
+      expect(yield* kv.get(externalBindingKey(withoutTurn.session.id))).toBeDefined()
+      expect(yield* kv.get(noTurnTarget)).toBe(withoutTurn.session.id)
+      yield* sessions.remove(withoutTurn.session.id)
+      expect(yield* kv.get(externalBindingKey(withoutTurn.session.id))).toBeUndefined()
+      expect(yield* kv.get(noTurnTarget)).toBeUndefined()
+
+      // Case 2: Delete WITH an active SessionAcpTurn peer -> projector removes binding/reverse/mapping and turn closes peer.
+      const turn = yield* SessionAcpTurn.make.pipe(Effect.provide(runtimeLayer))
+      const withTurn = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-with-turn",
+      }).pipe(Effect.provide(runtimeLayer))
+      yield* turn.run({
+        backend,
+        cwd: dir,
+        sessionID: withTurn.session.id,
+        agent: Agent.ID.make("build"),
+        model: delModel,
+        prior: [],
+        current: [userMessage("open peer")],
+      })
+      const withTurnTarget = externalTargetKey(backend.id, canonicalPath(dir), "ext-with-turn")
+      expect(yield* kv.get(mappingKey(withTurn.session.id, backend.id))).toMatchObject({
+        sessionId: "ext-with-turn",
+        targetKey: withTurnTarget,
+      })
+      expect(closedCount).toBe(0)
+
+      yield* sessions.remove(withTurn.session.id)
+      for (let attempt = 0; attempt < 50 && closedCount === 0; attempt++) {
+        yield* Effect.sleep("5 millis")
+      }
+      expect(closedCount).toBe(1)
+      expect(yield* kv.get(externalBindingKey(withTurn.session.id))).toBeUndefined()
+      expect(yield* kv.get(withTurnTarget)).toBeUndefined()
+      expect(yield* kv.get(mappingKey(withTurn.session.id, backend.id))).toBeUndefined()
     }),
   )
 })

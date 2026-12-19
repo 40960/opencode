@@ -61,7 +61,6 @@ import {
   retryBoundaryKey,
   unsentSteerKey,
 } from "./mapping.js"
-import { removeTargetIfOwned } from "./external.js"
 import {
   cancelled,
   formatPermissionDenialSummary,
@@ -311,10 +310,9 @@ export const make = Effect.gen(function* () {
     Location.Ref.make({ directory: location.directory, workspaceID: location.workspaceID }),
   )
   type SessionOwner = {
+    targetKey: string
     cwd: string
-    backendID: string
     providerID: string
-    accountKey?: string
     peer: Peer
     client: Client
     bridge?: AcpToolBridge.Instance
@@ -342,30 +340,33 @@ export const make = Effect.gen(function* () {
   }
   let invalidationSeq = 0
   const invalidatedSessions = new Map<string, number>()
-  const peerScopeKey = (backendID: string, accountKey: string | undefined, peerSessionId: string) =>
-    JSON.stringify([backendID, accountKey ?? "", peerSessionId])
-  const peerInvalidationSeq = (owner: Pick<SessionOwner, "backendID" | "accountKey" | "peer">) =>
-    invalidatedSessions.get(peerScopeKey(owner.backendID, owner.accountKey, owner.peer.sessionId)) ?? 0
+  const peerScopeKey = (
+    backendID: string,
+    cwd: string,
+    peerSessionId: string,
+    accountKey?: string,
+    workspaceID?: string,
+  ) => externalTargetKey(backendID, canonicalPath(cwd), peerSessionId, accountKey, workspaceID)
+  const peerInvalidationSeq = (owner: Pick<SessionOwner, "targetKey">) =>
+    invalidatedSessions.get(owner.targetKey) ?? 0
   const isOwnerInvalidated = (
-    owner: Pick<SessionOwner, "retireAfterTurn" | "backendID" | "accountKey" | "peer" | "openedAtInvalidationSeq">,
+    owner: Pick<SessionOwner, "retireAfterTurn" | "targetKey" | "openedAtInvalidationSeq">,
   ) => owner.retireAfterTurn === true || peerInvalidationSeq(owner) > owner.openedAtInvalidationSeq
-  const invalidateSession = (backendID: string, accountKey: string | undefined, peerSessionId: string) => {
-    const scopeKey = peerScopeKey(backendID, accountKey, peerSessionId)
+  const invalidateSession = (targetKey: string) => {
     invalidationSeq += 1
-    invalidatedSessions.delete(scopeKey)
-    invalidatedSessions.set(scopeKey, invalidationSeq)
+    invalidatedSessions.delete(targetKey)
+    invalidatedSessions.set(targetKey, invalidationSeq)
     if (invalidatedSessions.size > 512) {
       const oldest = invalidatedSessions.keys().next().value
       if (oldest !== undefined) invalidatedSessions.delete(oldest)
     }
   }
   const clearPeerInvalidation = (
-    owner: Pick<SessionOwner, "backendID" | "accountKey" | "peer" | "openedAtInvalidationSeq">,
+    owner: Pick<SessionOwner, "targetKey" | "openedAtInvalidationSeq">,
   ) => {
-    const scopeKey = peerScopeKey(owner.backendID, owner.accountKey, owner.peer.sessionId)
-    const recorded = invalidatedSessions.get(scopeKey)
+    const recorded = invalidatedSessions.get(owner.targetKey)
     if (recorded !== undefined && recorded <= owner.openedAtInvalidationSeq) {
-      invalidatedSessions.delete(scopeKey)
+      invalidatedSessions.delete(owner.targetKey)
     }
   }
   const armIdle = (id: SessionSchema.ID, owner: SessionOwner, delay = IDLE_MS) => {
@@ -479,6 +480,7 @@ export const make = Effect.gen(function* () {
     return binding.value
   }
   const preparePeer = async (options: {
+    workspaceID?: string
     sessionID: SessionSchema.ID
     backend: AcpBackend.Descriptor
     cwd: string
@@ -520,8 +522,12 @@ export const make = Effect.gen(function* () {
     try {
     if (accountChanged()) throw accountChangedError()
     if (verifyAccount) await verifyAccount()
+    const targetKey = (id: string) => peerScopeKey(backend.id, cwd, id, account?.key, options.workspaceID)
+    const savedKey = saved ? targetKey(saved.value.sessionId) : undefined
     const isCheckpointValid = () =>
-      saved !== undefined && !invalidatedSessions.has(peerScopeKey(backend.id, account?.key, saved.value.sessionId))
+      savedKey !== undefined &&
+      (saved?.targetKey === undefined || saved.targetKey === savedKey) &&
+      !invalidatedSessions.has(savedKey)
     const resumeTarget = isCheckpointValid() ? saved!.value : external ? { sessionId: external.sessionId } : undefined
     const targetSessionId = resumeTarget?.sessionId
     let owner = sessions.get(sessionID)
@@ -529,8 +535,7 @@ export const make = Effect.gen(function* () {
       owner &&
       (owner.closed ||
         isOwnerInvalidated(owner) ||
-        owner.backendID !== backend.id ||
-        owner.accountKey !== account?.key)
+        owner.targetKey !== targetKey(owner.peer.sessionId))
     ) {
       await remove(sessionID, owner)
       owner = undefined
@@ -600,10 +605,9 @@ export const make = Effect.gen(function* () {
       }
       const routingOffered = metadataSent && !!bridge && peer.mcpServers.includes(bridge.name)
       const entry: SessionOwner = {
+        targetKey: targetKey(peer.sessionId),
         cwd,
-        backendID: backend.id,
         providerID: backend.providerID,
-        accountKey: account?.key,
         peer,
         client,
         bridge,
@@ -772,22 +776,6 @@ export const make = Effect.gen(function* () {
       pendingConnects.delete(pendingConnect)
     }
   }
-  const clearExternalReverseTarget = Effect.fnUntraced(function* (sessionID: string) {
-    const binding = Schema.decodeUnknownOption(ExternalBinding)(yield* kv.get(externalBindingKey(sessionID)))
-    if (Option.isNone(binding)) return
-    const targetKey = externalTargetKey(
-      binding.value.backendID,
-      canonicalPath(binding.value.cwd),
-      binding.value.sessionId,
-      binding.value.accountKey,
-      binding.value.workspaceID,
-    )
-    yield* removeTargetIfOwned(targetKey, sessionID)
-  })
-  const clearExternalBinding = Effect.fnUntraced(function* (sessionID: string) {
-    yield* clearExternalReverseTarget(sessionID)
-    yield* kv.remove(externalBindingKey(sessionID))
-  })
   yield* Effect.addFinalizer(() => {
     closing = true
     for (const pending of [...pendingConnects]) {
@@ -800,13 +788,9 @@ export const make = Effect.gen(function* () {
       if (event.type === "session.moved") {
         const destination = LocationServiceMap.canonical(event.data.location)
         if (destination.directory === self.directory && destination.workspaceID === self.workspaceID) return Effect.void
-        // Reverse-index ownership on move is maintained synchronously by SessionProjector;
-        // here we only close any live peer bound to the old location.
-        return Effect.promise(() => remove(event.data.sessionID))
       }
-      return Effect.promise(() => remove(event.data.sessionID)).pipe(
-        Effect.andThen(clearExternalBinding(event.data.sessionID)),
-      )
+      // SessionProjector updates bindings and reverse claims transactionally. Only close the live peer here.
+      return Effect.promise(() => remove(event.data.sessionID))
     }),
     Effect.forkScoped({ startImmediately: true }),
   )
@@ -1152,6 +1136,7 @@ export const make = Effect.gen(function* () {
                 const tools = await input.backend.loadTools()
                 signal.throwIfAborted()
                 const { owner: selectedOwner, offset, resumed } = await preparePeer({
+                  workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   sessionID: input.sessionID,
                   backend: input.backend,
                   cwd: input.cwd,
@@ -2329,7 +2314,7 @@ export const make = Effect.gen(function* () {
                           }
                           if (response.stopReason === "refusal") {
                             orderReconcilable = false
-                            invalidateSession(input.backend.id, input.account?.key, peer.sessionId)
+                            invalidateSession(selectedOwner.targetKey)
                             selectedOwner.retireAfterTurn = true
                             if (!owner.terminalPublished) {
                               owner.refused = true
@@ -2355,7 +2340,10 @@ export const make = Effect.gen(function* () {
                                           const currentMapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
                                           if (
                                             Option.isSome(currentMapping) &&
-                                            currentMapping.value.sessionId === peer.sessionId
+                                            (currentMapping.value.targetKey !== undefined
+                                              ? currentMapping.value.targetKey === selectedOwner.targetKey
+                                              : currentMapping.value.sessionId === peer.sessionId &&
+                                                (currentMapping.value.accountKey ?? undefined) === input.account?.key)
                                           ) {
                                             yield* kv.set(key, { sessionId: "", cursor: "" })
                                           }
@@ -2391,7 +2379,7 @@ export const make = Effect.gen(function* () {
                           if (response.stopReason === "refusal") {
                             record.refused = true
                             orderReconcilable = false
-                            invalidateSession(input.backend.id, input.account?.key, peer.sessionId)
+                            invalidateSession(selectedOwner.targetKey)
                             selectedOwner.retireAfterTurn = true
                           } else if (response.stopReason === "cancelled" && !signal.aborted) {
                             peerCancelled = true
@@ -3537,7 +3525,7 @@ export const make = Effect.gen(function* () {
           Effect.gen(function* () {
             currentSegment.refused = true
             currentSegment.provisionalTerminal = false
-            invalidateSession(input.backend.id, input.account?.key, peer.sessionId)
+            invalidateSession(completedOwner.targetKey)
             completedOwner.retireAfterTurn = true
             if (completedOwner.activeTurns === 0) {
               yield* Effect.promise(() => remove(input.sessionID, completedOwner))
@@ -3689,6 +3677,7 @@ export const make = Effect.gen(function* () {
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
                   if (canCheckpoint && !isOwnerInvalidated(completedOwner)) {
                     yield* kv.set(key, {
+                      targetKey: completedOwner.targetKey,
                       sessionId: peer.sessionId,
                       cursor: currentSegment.assistantMessageID,
                       ...(input.account?.key ? { accountKey: input.account.key } : {}),
@@ -3811,6 +3800,7 @@ export const make = Effect.gen(function* () {
                   ? acquireExternalTarget(external, input.backend.name, input.sessionID)
                   : undefined
                 const { owner, offset } = await preparePeer({
+                  workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   sessionID: input.sessionID,
                   backend: input.backend,
                   cwd: input.cwd,

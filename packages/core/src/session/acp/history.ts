@@ -32,7 +32,7 @@ export function checkpoint(
   if ((value.accountKey ?? undefined) !== accountKey || (expected.accountKey ?? undefined) !== accountKey) return
   if (value.prefix !== fingerprint(messages.slice(0, index))) return
   if (value.reply !== fingerprint(reply.content)) return
-  return { value, offset: index + 1 }
+  return { value, offset: index + 1, targetKey: expected.targetKey }
 }
 
 // Model/agent selectors and idle markers do not belong to the conversation sent to the peer.
