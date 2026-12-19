@@ -2798,6 +2798,12 @@ export const make = Effect.gen(function* () {
                       retainedRetryBoundary = refreshedBoundary
                     }
                   }
+                  if (retainedRetryBoundary) {
+                    // Persist the in-flight attempt before wire dispatch. If the process dies after written() but
+                    // before the queued boundary removal commits, recovery must not treat this as an empty range.
+                    retainedRetryBoundary = { ...retainedRetryBoundary, dispatching: true }
+                    await runEffect(kv.set(retryKey, retainedRetryBoundary))
+                  }
                   // Final synchronous gate right before peer.prompt(...) with zero async gap:
                   // catches any abort, shutdown, account switch, or catalog drift arriving during
                   // the last await (including snapshots.capture()) without looping async re-verifies.

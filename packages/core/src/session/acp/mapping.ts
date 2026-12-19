@@ -126,6 +126,7 @@ export const RetryBoundary = Schema.Struct({
   files: Schema.optionalKey(Schema.Array(RelativePath)),
   ranges: Schema.optionalKey(AcpFileRanges),
   unverifiedStart: Schema.optionalKey(Schema.Boolean),
+  dispatching: Schema.optionalKey(Schema.Boolean),
 })
 export type RetryBoundary = typeof RetryBoundary.Type
 export const retryBoundaryKey = (sessionID: string) => `${mappingPrefix(sessionID)}$retry-boundary`

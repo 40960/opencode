@@ -142,6 +142,15 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       typeof message.native?.acpStartSnapshot === "string"
         ? Snapshot.ID.make(message.native.acpStartSnapshot)
         : undefined
+    const retryRecoveryUnverified =
+      message.native?.acpRetryRecoveryUnverified === true || message.metadata?.acpRetryRecoveryUnverified === true
+    if (input.restoreFiles && retryRecoveryUnverified) {
+      return yield* new Snapshot.Error({
+        operation: "restore",
+        message:
+          "Cannot restore files because a written ACP retry was interrupted before its file boundary was recorded; pass files: false",
+      })
+    }
     const messageStart = nativeStart ?? message.snapshot?.start
     const priorRangesComplete =
       decodedRanges?._tag === "Some" &&

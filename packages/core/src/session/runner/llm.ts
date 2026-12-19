@@ -205,6 +205,7 @@ const layer = Layer.effect(
             ...(backend === undefined &&
             !(boundary?.ranges?.length) &&
             !boundary?.unverifiedStart &&
+            !boundary?.dispatching &&
             !hasSettledSnapshot &&
             !settledSnapshotUnverified
               ? {}
@@ -213,6 +214,7 @@ const layer = Layer.effect(
                     ...(backend === undefined ? {} : { acpBackend: backend }),
                     ...(boundary?.ranges?.length ? { acpFileRanges: boundary.ranges } : {}),
                     ...(boundary?.unverifiedStart ? { acpStartSnapshotUnverified: true } : {}),
+                    ...(boundary?.dispatching ? { acpRetryRecoveryUnverified: true } : {}),
                     ...(hasSettledSnapshot ? { acpSettledSnapshot: settledSnapshot } : {}),
                     ...(settledSnapshotUnverified ? { acpSettledSnapshotUnverified: true } : {}),
                   },

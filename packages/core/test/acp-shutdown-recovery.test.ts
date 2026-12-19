@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { eq } from "drizzle-orm"
+import fs from "node:fs/promises"
 import path from "path"
 import { Context, Effect, Exit, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
@@ -26,7 +27,7 @@ import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
-import { mappingKey, pendingKey, unsentSteerKey } from "@opencode/core/session/acp/mapping"
+import { mappingKey, pendingKey, retryBoundaryKey, unsentSteerKey } from "@opencode/core/session/acp/mapping"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -34,10 +35,12 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { Shell } from "@opencode/core/shell"
+import { Snapshot } from "@opencode/core/snapshot"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Global } from "@opencode/util/global"
 import { recordingEnvironmentLayer } from "./fixture/environment"
+import { initRepo } from "./fixture/git"
 import { tempGlobalLayer } from "./fixture/global"
 import { offlineModels } from "./fixture/models"
 import { fakeDaemon } from "./fixture/persistent-pty-daemon"
@@ -1127,6 +1130,159 @@ describe("ACP shutdown and restart recovery", () => {
         }
       }),
     30_000,
+  )
+
+  it.live("fails file revert closed when restart settles a written retry before its boundary cleanup", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      yield* Effect.promise(() => initRepo(project))
+      const priorPath = path.join(project, "prior.txt")
+      const currentPath = path.join(project, "current-only.txt")
+      yield* Effect.promise(() => fs.writeFile(priorPath, "before\n"))
+      yield* Effect.promise(async () => {
+        const add = Bun.spawn(["git", "add", "prior.txt"], { cwd: project })
+        await add.exited
+        const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+        await commit.exited
+      })
+
+      let connects = 0
+      let blockedKey = ""
+      let crashed = false
+      const retryRemoveBlocked = Promise.withResolvers<void>()
+      const releaseRetryRemove = Promise.withResolvers<void>()
+      const currentEdited = Promise.withResolvers<void>()
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        noticePrefix: "⚠",
+        detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+        connect: async (_command, _cwd, client) => {
+          const which = ++connects
+          const sessionId = `retry-written-crash-${which}`
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              if (which === 1) {
+                await fs.writeFile(priorPath, "attempt-one\n")
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "⚠ quota reached" },
+                  },
+                })
+                return { stopReason: "end_turn" as const }
+              }
+              await fs.writeFile(currentPath, "attempt-two-only\n")
+              currentEdited.resolve()
+              return new Promise<never>(() => {})
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const blockRetryRemove = KV.node.replace(
+        KV.node.mapLayer((base) =>
+          Layer.effect(
+            KV.Service,
+            Effect.map(KV.Service, (kv) => ({
+              ...kv,
+              remove: (key: string) =>
+                key === blockedKey
+                  ? Effect.sync(() => retryRemoveBlocked.resolve()).pipe(
+                      Effect.andThen(Effect.promise(() => releaseRetryRemove.promise)),
+                    )
+                  : kv.remove(key),
+            })),
+          ).pipe(Layer.provide(base)),
+        ),
+      )
+      const dropCrashTerminal = Bus.node.replace(
+        Bus.node.mapLayer((base) =>
+          Layer.effect(
+            Bus.Service,
+            Effect.map(Bus.Service, (bus) => ({
+              ...bus,
+              publish: (definition, data, options) =>
+                crashed && definition.type === SessionEvent.Step.Failed.type
+                  ? Effect.interrupt
+                  : bus.publish(definition, data, options),
+              publishAll: (events) =>
+                crashed && events.some(([definition]) => definition.type === SessionEvent.Step.Failed.type)
+                  ? Effect.interrupt
+                  : bus.publishAll(events),
+            })),
+          ).pipe(Layer.provide(base)),
+        ),
+      )
+
+      const first = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(first, Exit.void))
+      const one = yield* server(first, backend, [blockRetryRemove, dropCrashTerminal])
+      const sessionsOne = Context.get(one, Session.Service)
+      const session = yield* sessionsOne.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Written retry crash before boundary cleanup",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      blockedKey = retryBoundaryKey(session.id)
+      const servicesOne = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(servicesOne))
+      yield* registerAcpModel(servicesOne, first)
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            if (event.decision.retry) return
+            event.decision = { retry: true, delay: 0 }
+          }),
+        ),
+      ).pipe(Effect.provide(servicesOne), Scope.provide(first))
+
+      const prompt = yield* sessionsOne.prompt({ sessionID: session.id, text: "edit across crash" })
+      yield* Effect.promise(() => Promise.all([retryRemoveBlocked.promise, currentEdited.promise]))
+      expect(yield* Context.get(one, KV.Service).get(blockedKey)).toBeDefined()
+      crashed = true
+      yield* Context.get(one, SessionExecution.Service).beginShutdown ?? Effect.void
+      releaseRetryRemove.resolve()
+      yield* Scope.close(first, Exit.void)
+
+      const second = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(second, Exit.void))
+      const two = yield* server(second, backend)
+      const sessionsTwo = Context.get(two, Session.Service)
+      const servicesTwo = Context.get(two, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(servicesTwo))
+      yield* registerAcpModel(servicesTwo, second)
+      yield* Context.get(two, SessionRestart.Service).resumeSuspendedSessions
+      yield* Effect.yieldNow
+      yield* Context.get(two, SessionExecution.Service).awaitIdle(session.id).pipe(Effect.timeout("5 seconds"))
+      const recovered = (yield* sessionsTwo.context(session.id)).findLast((message) => message.type === "assistant")
+      expect(recovered?.type === "assistant" ? recovered.native?.acpRetryRecoveryUnverified : undefined).toBe(true)
+
+      const failure = yield* Effect.flip(
+        sessionsTwo.revert.stage({ sessionID: session.id, messageID: prompt.id, files: true }),
+      )
+      expect(failure).toBeInstanceOf(Snapshot.Error)
+      expect(yield* Effect.promise(() => fs.readFile(priorPath, "utf8"))).toBe("attempt-one\n")
+      expect(yield* Effect.promise(() => fs.readFile(currentPath, "utf8"))).toBe("attempt-two-only\n")
+      const transcriptOnly = yield* sessionsTwo.revert.stage({
+        sessionID: session.id,
+        messageID: prompt.id,
+        files: false,
+      })
+      expect(transcriptOnly.messageID).toBe(prompt.id)
+    }),
   )
 
   it.live(
