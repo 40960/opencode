@@ -1010,25 +1010,30 @@ const layer = Layer.effect(
                           )
                     const validateRetry = () =>
                       Effect.gen(function* () {
-                        const currentSession = yield* store.get(sessionID)
-                        if (!currentSession || currentSession.revert) return false
-                        if (currentSession.agent !== selected.session.agent) return false
-                        if (currentSession.location.directory !== selected.session.location.directory) return false
-                        const candidateModel = currentSession.model
-                        if (
-                          !candidateModel ||
-                          candidateModel.providerID !== model.providerID ||
-                          candidateModel.id !== model.id ||
-                          candidateModel.variant !== model.variant
-                        )
-                          return false
-                        const currentAgent = yield* agents.resolve(currentSession.agent)
-                        if (!currentAgent || currentAgent.id !== selected.agent.id) return false
-                        const candidatePolicy = Permission.Policy.fromRules(
-                          currentAgent.permissions,
-                          currentSession.permissions ?? [],
-                        )
-                        if (!isDeepStrictEqual(candidatePolicy, toolPolicy)) return false
+                        const checkSession = Effect.gen(function* () {
+                          const currentSession = yield* store.get(sessionID)
+                          if (!currentSession || currentSession.revert) return undefined
+                          if (currentSession.agent !== selected.session.agent) return undefined
+                          if (currentSession.location.directory !== selected.session.location.directory) return undefined
+                          const candidateModel = currentSession.model
+                          if (
+                            !candidateModel ||
+                            candidateModel.providerID !== model.providerID ||
+                            candidateModel.id !== model.id ||
+                            candidateModel.variant !== model.variant
+                          )
+                            return undefined
+                          const currentAgent = yield* agents.resolve(currentSession.agent)
+                          if (!currentAgent || currentAgent.id !== selected.agent.id) return undefined
+                          const candidatePolicy = Permission.Policy.fromRules(
+                            currentAgent.permissions,
+                            currentSession.permissions ?? [],
+                          )
+                          if (!isDeepStrictEqual(candidatePolicy, toolPolicy)) return undefined
+                          return candidateModel
+                        })
+                        const candidateModel = yield* checkSession
+                        if (!candidateModel) return false
                         const currentModelInfo = yield* models.get(candidateModel.providerID, candidateModel.id)
                         const currentBackend = yield* backends.get(
                           candidateModel.providerID,
@@ -1048,10 +1053,12 @@ const layer = Layer.effect(
                           rechecked.modelID !== target.modelID ||
                           rechecked.model.providerID !== target.model.providerID ||
                           rechecked.model.id !== target.model.id ||
-                          rechecked.model.variant !== target.model.variant
+                          rechecked.model.variant !== target.model.variant ||
+                          rechecked.cwd !== target.cwd
                         )
                           return false
-                        return rechecked.cwd === target.cwd
+                        // Recheck persisted session & live agent policy after async resolveAcp completes.
+                        return (yield* checkSession) !== undefined
                       })
                     return {
                       _tag: "Acp" as const,
@@ -1339,15 +1346,18 @@ const layer = Layer.effect(
         (!active || active.environment.local) &&
         (!backend.flag || (yield* flags.enabled(backend.flag)))
       const sameProvider = resolved.providerID === model.providerID
+      const available = enabled && sameProvider ? (yield* models.available()).filter((info) => !info.package) : []
       const target =
         enabled && sameProvider
-          ? backend.resolve(
-              (resolved.id === model.id ? yield* models.available() : yield* models.all()).filter(
-                (info) => !info.package,
-              ),
-              resolved,
-              selected.session.location.directory,
-            )
+          ? resolved.id === model.id
+            ? backend.resolve(available, resolved, selected.session.location.directory)
+            : backend.resolve(available, model, selected.session.location.directory)
+              ? backend.resolve(
+                  (yield* models.all()).filter((info) => !info.package),
+                  resolved,
+                  selected.session.location.directory,
+                )
+              : undefined
           : undefined
       const accountEpoch = acp.accountEpoch(backend.providerID)
       const account = target ? yield* backends.account(backend) : undefined

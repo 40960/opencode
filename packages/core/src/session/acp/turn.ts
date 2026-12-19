@@ -4,7 +4,8 @@ import type { Client, SessionUpdate } from "@agentclientprotocol/sdk"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
 import { Money } from "@opencode/schema/money"
-import type { Model } from "@opencode/schema/model"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 import { Tool } from "../../tool.js"
 import { Cause, Clock, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
@@ -1113,7 +1114,7 @@ export const make = Effect.gen(function* () {
                 }
                 const assertSessionCurrent = async () => {
                   if (!input.verifySession) return
-                  const ok = await runEffect(input.verifySession()).catch(() => false)
+                  const ok = await runEffect(input.verifySession(), { signal }).catch(() => false)
                   if (!ok) {
                     await remove(input.sessionID, selectedOwner)
                     throw new Error("Retry cancelled because session configuration changed")
@@ -1253,6 +1254,8 @@ export const make = Effect.gen(function* () {
                 let configStale = false
                 const configMutatingTypes = new Set<string>([
                   Agent.Event.Updated.type,
+                  Model.Event.Updated.type,
+                  Provider.Event.Updated.type,
                   SessionEvent.AgentSelected.type,
                   SessionEvent.ModelSelected.type,
                   SessionEvent.Permissions.type,
@@ -1261,10 +1264,25 @@ export const make = Effect.gen(function* () {
                   SessionEvent.RevertEvent.Staged.type,
                   Credential.Event.Switched.type,
                 ])
-                const markConfigStale = (event: { readonly type: string; readonly data: unknown }) => {
+                const markConfigStale = (event: {
+                  readonly type: string
+                  readonly data: unknown
+                  readonly location?: { readonly directory: string; readonly workspaceID?: string }
+                }) => {
                   if (!configMutatingTypes.has(event.type)) return
-                  if (event.type === Agent.Event.Updated.type) {
-                    configStale = true
+                  if (
+                    event.type === Agent.Event.Updated.type ||
+                    event.type === Model.Event.Updated.type ||
+                    event.type === Provider.Event.Updated.type
+                  ) {
+                    const loc = event.location
+                    if (
+                      !loc ||
+                      (loc.directory === self.directory &&
+                        (loc.workspaceID ?? undefined) === (self.workspaceID ?? undefined))
+                    ) {
+                      configStale = true
+                    }
                     return
                   }
                   if (event.type === Credential.Event.Switched.type) {
@@ -1277,8 +1295,9 @@ export const make = Effect.gen(function* () {
                     configStale = true
                   }
                 }
-                unlistenCommitted = acceptingSteers ? bus.onCommitted(markConfigStale) : undefined
-                unlistenConfig = acceptingSteers
+                const trackConfigStale = acceptingSteers || Boolean(input.retryBoundary)
+                unlistenCommitted = trackConfigStale ? bus.onCommitted(markConfigStale) : undefined
+                unlistenConfig = trackConfigStale
                   ? await runEffect(
                       bus.listen((event) => {
                         markConfigStale(event)
@@ -2680,6 +2699,10 @@ export const make = Effect.gen(function* () {
                   if (closing || input.interruption?.() !== undefined) throw new Error("Step interrupted")
                   if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
                     throw new Error(`Active ${input.backend.name} account changed`)
+                  }
+                  if (input.retryBoundary && configStale) {
+                    await remove(input.sessionID, selectedOwner)
+                    throw new Error("Retry cancelled because session configuration changed")
                   }
                   if (trace) {
                     const current = prompt.blocks.slice(prompt.currentOffset)

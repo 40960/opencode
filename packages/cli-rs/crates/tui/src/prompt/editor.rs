@@ -365,6 +365,9 @@ impl Prompt {
         crate::plugins::host::changed(tui, changes, |changed| {
             self.inner.footer_slots.borrow().1.iter().for_each(|slot| slot.sync(tui, changed));
         });
+        if self.inner.startup.borrow().is_some() {
+            self.inner.submit_startup(tui);
+        }
         let Some(session) = &self.inner.session else { return };
         if changes.has(session, Touched::INFO) {
             self.inner.follow_directory(tui);

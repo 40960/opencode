@@ -2753,4 +2753,65 @@ describe("ACP provider retry", () => {
       expect(yield* Effect.promise(() => fs.readFile(filePath, "utf8"))).toBe("overlapped-write\n")
     }),
   )
+
+  it.live("interrupts a hanging experimental.model.resolve hook inside assertSessionCurrent on Stop", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      let promptCalls = 0
+      let resolveCalls = 0
+      const hookEntered = yield* Deferred.make<void>()
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        connect: async () => ({
+          sessionId: "hanging-hook",
+          image: false,
+          mcpServers: [],
+          closed: new Promise<void>(() => {}),
+          prompt: async (_blocks, written) => {
+            written?.()
+            promptCalls += 1
+            return { stopReason: "end_turn" as const }
+          },
+          cancel: async () => {},
+          close: async () => {},
+        }),
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Hanging model.resolve hook on Stop",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "experimental.model.resolve", () =>
+          Effect.gen(function* () {
+            resolveCalls += 1
+            if (resolveCalls >= 2) {
+              yield* Deferred.succeed(hookEntered, undefined)
+              yield* Effect.never
+            }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "hello" })
+      yield* Deferred.await(hookEntered).pipe(Effect.timeout("5 seconds"))
+      yield* sessions.interrupt(session.id)
+      yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+      expect(promptCalls).toBe(0)
+    }),
+  )
 })
