@@ -2751,24 +2751,35 @@ export const make = Effect.gen(function* () {
                   }
                   if (catalogVersion !== verifiedCatalogVersion) {
                     // A late location-wide catalog event arrived between startAssistant/Step.Started and write:
-                    // run one bounded re-verification of relevant fields (launcher profile, permissions, agent
-                    // system instructions) and refresh the starting snapshot so edits during re-verify are never
-                    // misattributed to this peer.
-                    const lateVersion = catalogVersion
-                    await assertAccountCurrent()
-                    await assertSessionCurrent()
-                    verifiedCatalogVersion = lateVersion
-                    signal.throwIfAborted()
-                    if (closing || input.interruption?.() !== undefined) throw new Error("Step interrupted")
-                    if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
-                      await remove(input.sessionID, selectedOwner)
-                      throw new Error(`Active ${input.backend.name} account changed`)
+                    // re-verify the exact account/launcher/session state and refresh the starting snapshot. A
+                    // second unrelated catalog event during capture retries the pair, but persistent churn is
+                    // bounded so dispatch cannot wait forever. Only a stable capture becomes the revert boundary.
+                    let refreshed: Snapshot.ID | undefined
+                    for (let pass = 0; pass < 3; pass++) {
+                      const lateVersion = catalogVersion
+                      await assertAccountCurrent()
+                      await assertSessionCurrent()
+                      signal.throwIfAborted()
+                      if (closing || input.interruption?.() !== undefined) throw new Error("Step interrupted")
+                      if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
+                        await remove(input.sessionID, selectedOwner)
+                        throw new Error(`Active ${input.backend.name} account changed`)
+                      }
+                      if (sessionStale) {
+                        await remove(input.sessionID, selectedOwner)
+                        throw new Error("Retry cancelled because session configuration changed")
+                      }
+                      if (catalogVersion !== lateVersion) continue
+                      const candidate = await runEffect(snapshots.capture())
+                      if (sessionStale || catalogVersion !== lateVersion) continue
+                      refreshed = candidate
+                      verifiedCatalogVersion = lateVersion
+                      break
                     }
-                    if (sessionStale || catalogVersion !== verifiedCatalogVersion) {
+                    if (catalogVersion !== verifiedCatalogVersion) {
                       await remove(input.sessionID, selectedOwner)
-                      throw new Error("Retry cancelled because session configuration changed")
+                      throw new Error("Retry cancelled because session configuration did not stabilize")
                     }
-                    const refreshed = await runEffect(snapshots.capture())
                     initialSnapshot.value = refreshed
                     initialSegment.startSnapshot = refreshed
                     lateRefreshedStart = refreshed

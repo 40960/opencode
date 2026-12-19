@@ -89,9 +89,11 @@ const makeWorld = Effect.gen(function* () {
       readonly onToolBatchSplitFlag?: () => Effect.Effect<boolean>
       readonly steerFlag?: boolean
       readonly database?: Database.Interface
+      readonly snapshotCapture?: (capture: Snapshot.Interface["capture"]) => Snapshot.Interface["capture"]
     },
-  ) =>
-    Layer.buildWithScope(
+  ) => {
+    const snapshotCapture = options?.snapshotCapture
+    return Layer.buildWithScope(
       AppNodeBuilder.build(
         LayerNode.group([
           Bus.node,
@@ -117,6 +119,21 @@ const makeWorld = Effect.gen(function* () {
           Permission.node.replace(permissionLayer()),
           Watcher.node.replace(Watcher.configured({ enabled: false })),
           AcpBackend.node.replace(AcpBackend.layer([backend])),
+          ...(snapshotCapture
+            ? [
+                Snapshot.node.replace(
+                  Snapshot.node.mapLayer((base) =>
+                    Layer.effect(
+                      Snapshot.Service,
+                      Effect.map(Snapshot.Service, (snapshot) => ({
+                        ...snapshot,
+                        capture: snapshotCapture(snapshot.capture),
+                      })),
+                    ).pipe(Layer.provide(base)),
+                  ),
+                ),
+              ]
+            : []),
           ...(options?.onToolBatchSplitFlag
             ? [
                 Flag.node.replace(
@@ -139,6 +156,7 @@ const makeWorld = Effect.gen(function* () {
       ),
       scope,
     )
+  }
   return { project, server, db: Context.get(database, Database.Service).db }
 })
 
@@ -3587,6 +3605,9 @@ describe("ACP provider retry", () => {
       let promptsB = 0
       const stepPausedB = yield* Deferred.make<void>()
       const releaseStepB = yield* Deferred.make<void>()
+      const lateCapturePausedB = yield* Deferred.make<void>()
+      const releaseLateCaptureB = yield* Deferred.make<void>()
+      let captureCountB = 0
       const backendB: AcpBackend.Descriptor = {
         id: PROVIDER_ID,
         name: "Step Unrelated ACP",
@@ -3618,7 +3639,18 @@ describe("ACP provider retry", () => {
       }
       const scopeB = yield* Scope.make()
       yield* Effect.addFinalizer(() => Scope.close(scopeB, Exit.void))
-      const oneB = yield* worldB.server(scopeB, backendB)
+      yield* Effect.addFinalizer(() => Deferred.succeed(releaseLateCaptureB, undefined))
+      const oneB = yield* worldB.server(scopeB, backendB, {
+        snapshotCapture: (capture) => () =>
+          Effect.gen(function* () {
+            captureCountB += 1
+            if (captureCountB === 2) {
+              yield* Deferred.succeed(lateCapturePausedB, undefined)
+              yield* Deferred.await(releaseLateCaptureB)
+            }
+            return yield* capture()
+          }),
+      })
       const sessionsB = Context.get(oneB, Session.Service)
       const busB = Context.get(oneB, Bus.Service)
       const sessionB = yield* sessionsB.create({
@@ -3654,7 +3686,6 @@ describe("ACP provider retry", () => {
 
       const promptB = yield* sessionsB.prompt({ sessionID: sessionB.id, text: "hello" })
       yield* Deferred.await(stepPausedB).pipe(Effect.timeout("5 seconds"))
-      yield* Effect.promise(() => fs.writeFile(manualFile, "manual-during-step\n"))
       const unrelatedID = Provider.ID.make("unrelated-during-step")
       yield* Provider.Service.use((providers) =>
         providers.transform((editor) =>
@@ -3665,12 +3696,29 @@ describe("ACP provider retry", () => {
         ),
       ).pipe(Effect.provide(servicesB), Scope.provide(scopeB))
       yield* Deferred.succeed(releaseStepB, undefined)
+      yield* Deferred.await(lateCapturePausedB).pipe(Effect.timeout("5 seconds"))
+      yield* Effect.promise(() => fs.writeFile(manualFile, "manual-during-late-capture\n"))
+      const secondUnrelatedID = Provider.ID.make("second-unrelated-during-step")
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: {
+              id: secondUnrelatedID,
+              name: "Second unrelated",
+              activation: "enabled",
+              package: "@ai-sdk/test",
+            },
+            models: [Model.Info.default(secondUnrelatedID, Model.ID.make("u-2"))],
+          }),
+        ),
+      ).pipe(Effect.provide(servicesB), Scope.provide(scopeB))
+      yield* Deferred.succeed(releaseLateCaptureB, undefined)
       yield* sessionsB.wait(sessionB.id).pipe(Effect.timeout("5 seconds"))
 
       expect(promptsB).toBe(1)
       yield* sessionsB.revert.stage({ sessionID: sessionB.id, messageID: promptB.id, files: true })
       expect(yield* Effect.promise(() => fs.readFile(peerFile, "utf8"))).toBe("before\n")
-      expect(yield* Effect.promise(() => fs.readFile(manualFile, "utf8"))).toBe("manual-during-step\n")
+      expect(yield* Effect.promise(() => fs.readFile(manualFile, "utf8"))).toBe("manual-during-late-capture\n")
     }),
   )
 
