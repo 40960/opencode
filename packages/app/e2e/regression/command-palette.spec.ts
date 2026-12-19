@@ -1,15 +1,246 @@
 import type { OpenCodeEvent } from "@opencode/client/promise"
-import { expect, test } from "@playwright/test"
+import { expect, test, type Page, type Request } from "@playwright/test"
 import {
   captureConsoleWarnings,
   openCommandPalette,
   openPaletteWorkspace,
   paletteSession,
 } from "../utils/command-palette"
-import { REMOTE_SERVER, SERVER } from "../utils/app"
-import { mockRemoteServer, mockWorkspace } from "../utils/workspace"
+import { draftHref, REMOTE_SERVER, SERVER, sessionHref } from "../utils/app"
+import { mockRemoteServer, mockWorkspace, openDraft, openSession } from "../utils/workspace"
 
 test.use({ serviceWorkers: "block", permissions: ["clipboard-read", "clipboard-write"] })
+
+const externalDialogChunk = /external-session-dialog(?:\.tsx|-[^/?]+\.js)(?:\?.*)?$/
+
+async function holdExternalDialog(page: Page) {
+  const controls = { release: () => {}, arrived: (_request: Request) => {} }
+
+  const released = new Promise<void>((resolve) => {
+    controls.release = resolve
+  })
+
+  const request = new Promise<Request>((resolve) => {
+    controls.arrived = resolve
+  })
+
+  await page.route(externalDialogChunk, async (route) => {
+    controls.arrived(route.request())
+    await released
+    await route.fallback().catch(() => undefined)
+  })
+
+  return { request, release: controls.release }
+}
+
+async function startExternalDialogLoad(page: Page) {
+  await page.keyboard.press("ControlOrMeta+Shift+P")
+  const palette = page.getByRole("dialog")
+  const search = palette.getByRole("combobox")
+  await search.fill("open external ACP session")
+  await expect(palette.getByRole("option", { name: "Open external ACP session", exact: true })).toBeVisible()
+  await search.press("Enter")
+}
+
+function unusedExternalAcp(directory: string) {
+  return {
+    backends: [{ id: "agy", name: "Antigravity", providerID: "antigravity" }],
+    sessions: () => ({ supportsList: true, sessions: [] }),
+    open: () => ({
+      session: {
+        id: "ses_unused_external",
+        projectID: "proj_unused_external",
+        location: { directory },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: 1, updated: 1 },
+      },
+      created: false,
+      backendID: "agy",
+      externalSessionId: "unused",
+    }),
+  }
+}
+
+test("a lazy external picker from one same-directory session does not open over another", async ({ page }) => {
+  const directory = "C:/OpenCode/ExternalOwnerSession"
+  const a = { id: "ses_external_owner_a", title: "External owner A" }
+  const b = { id: "ses_external_owner_b", title: "External owner B" }
+  const chunk = await holdExternalDialog(page)
+
+  await openSession(page, {
+    name: "ExternalOwnerSession",
+    directory,
+    sessions: [a, b],
+    sessionID: a.id,
+    flags: { acp_external_sessions: true },
+    externalAcp: unusedExternalAcp(directory),
+  })
+  await startExternalDialogLoad(page)
+  const request = await chunk.request
+
+  await page.locator(`a[data-titlebar-tab-link][href="${sessionHref(b.id)}"]`).click()
+  await expect(page).toHaveURL(sessionHref(b.id))
+  chunk.release()
+  await page.evaluate((url) => import(/* @vite-ignore */ url).then(() => undefined), request.url())
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+})
+
+test("a lazy external picker from one same-directory draft does not open over another", async ({ page }) => {
+  const directory = "C:/OpenCode/ExternalOwnerDraft"
+  const a = "draft_external_owner_a"
+  const b = "draft_external_owner_b"
+  const chunk = await holdExternalDialog(page)
+
+  await mockWorkspace(page, {
+    name: "ExternalOwnerDraft",
+    directory,
+    sessions: [],
+    seed: { tabs: [{ draft: a, directory }, { draft: b, directory }] },
+    flags: { acp_external_sessions: true },
+    externalAcp: unusedExternalAcp(directory),
+  })
+  await page.goto(draftHref(a))
+  await expect(page.locator('[data-component="composer-editor"]')).toBeEditable()
+  await startExternalDialogLoad(page)
+  const request = await chunk.request
+
+  await page.locator(`a[data-titlebar-tab-link][href="${draftHref(b)}"]`).click()
+  await expect(page).toHaveURL(draftHref(b))
+  chunk.release()
+  await page.evaluate((url) => import(/* @vite-ignore */ url).then(() => undefined), request.url())
+  await expect(page.getByRole("dialog")).toHaveCount(0)
+})
+
+test("a new-worktree draft hides external sessions until it has a concrete directory", async ({ page }) => {
+  const directory = "C:/OpenCode/ExternalCreate"
+  const draftID = "draft_external_create"
+  const requests: URL[] = []
+  page.on("request", (request) => {
+    const url = new URL(request.url())
+
+    if (url.pathname.startsWith("/api/experimental/acp/")) requests.push(url)
+  })
+
+  await openDraft(page, {
+    name: "ExternalCreate",
+    draftID,
+    directory,
+    sessions: [],
+    findFiles: () => [],
+    seed: {
+      storage: {
+        "opencode.window.browser.dat:tabs": [
+          { type: "draft", draftID, server: SERVER, directory, worktree: "create" },
+        ],
+      },
+    },
+    flags: { acp_external_sessions: true },
+    externalAcp: unusedExternalAcp(directory),
+  })
+
+  await page.keyboard.press("ControlOrMeta+Shift+P")
+  const palette = page.getByRole("dialog")
+  await palette.getByRole("combobox").fill("open external ACP session")
+  await expect(palette.getByText("No results found", { exact: true })).toBeVisible()
+  await expect(palette.getByRole("option", { name: "Open external ACP session", exact: true })).toHaveCount(0)
+  expect(requests).toEqual([])
+
+  await palette.getByRole("combobox").press("Escape")
+  await expect(palette).toHaveCount(0)
+  await page.keyboard.press("ControlOrMeta+Alt+L")
+  await expect(page.getByText(directory, { exact: true })).toBeVisible()
+  await startExternalDialogLoad(page)
+  await expect(page.getByRole("dialog").getByText(directory, { exact: true })).toBeVisible()
+  await expect.poll(() => requests.map((url) => url.pathname)).toContain(
+    "/api/experimental/acp/backends/agy/sessions",
+  )
+  expect(requests.every((url) => url.searchParams.get("location[directory]") === directory)).toBe(true)
+})
+
+test("opens the external ACP session picker from drafts and existing sessions", async ({ page }) => {
+  const projectDirectory = "C:/OpenCode/ExternalPicker"
+  const selectedDirectory = "C:/OpenCode/ExternalPicker-worktree"
+  const draftID = "draft_external_picker"
+
+  const localSession = {
+    id: "ses_external_picker",
+    directory: selectedDirectory,
+    projectID: "proj_externalpicker",
+    title: "Attached external session",
+  }
+
+  const listedDirectories: string[] = []
+
+  await openDraft(page, {
+    name: "ExternalPicker",
+    draftID,
+    directory: projectDirectory,
+    project: { sandboxes: [selectedDirectory] },
+    sessions: [localSession],
+    seed: {
+      storage: {
+        "opencode.window.browser.dat:tabs": [
+          { type: "session", server: SERVER, sessionId: localSession.id },
+          { type: "draft", draftID, server: SERVER, directory: projectDirectory, worktree: selectedDirectory },
+        ],
+      },
+    },
+    flags: { acp_external_sessions: true },
+    externalAcp: {
+      backends: [{ id: "agy", name: "Antigravity", providerID: "antigravity" }],
+      sessions: (input) => {
+        listedDirectories.push(input.directory)
+
+        return {
+          supportsList: true,
+          accountContext: "account",
+          sessions: [
+            { sessionId: "shared-external-1", title: "جلسة", cwd: selectedDirectory },
+            { sessionId: "shared-external-2", title: "جلسة", cwd: selectedDirectory },
+          ],
+        }
+      },
+      open: (input) => ({
+        session: {
+          id: localSession.id,
+          projectID: localSession.projectID,
+          location: { directory: input.directory },
+          title: localSession.title,
+          agent: "build",
+          cost: 0,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          time: { created: 1, updated: 1 },
+        },
+        created: false,
+        backendID: input.backend,
+        externalSessionId: "shared-external-1",
+      }),
+    },
+  })
+
+  await page.keyboard.press("ControlOrMeta+Shift+P")
+  const palette = page.getByRole("dialog")
+  const search = palette.getByRole("combobox")
+  await search.fill("open external ACP session")
+  await expect(palette.getByRole("option", { name: "Open external ACP session", exact: true })).toBeVisible()
+  await search.press("Enter")
+
+  const picker = page.getByRole("dialog")
+  await expect(picker.getByText(selectedDirectory, { exact: true })).toBeVisible()
+  await expect(picker.getByRole("option")).toHaveCount(2)
+  expect(listedDirectories).toEqual([selectedDirectory])
+  await picker.getByRole("option", { name: /1.*جلسة/ }).click()
+  await expect(page.getByRole("heading", { name: localSession.title, exact: true })).toBeVisible()
+
+  await page.keyboard.press("ControlOrMeta+Shift+P")
+  const existingPalette = page.getByRole("dialog")
+  const existingSearch = existingPalette.getByRole("combobox")
+  await existingSearch.fill("open external ACP session")
+  await expect(existingPalette.getByRole("option", { name: "Open external ACP session", exact: true })).toBeVisible()
+  await existingSearch.press("Enter")
+  await expect(page.getByRole("dialog").getByText(selectedDirectory, { exact: true })).toBeVisible()
+})
 
 test("copies the session ID while file and session searches are still pending", async ({ page }) => {
   const warnings = captureConsoleWarnings(page)

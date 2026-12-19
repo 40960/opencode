@@ -225,6 +225,8 @@ export function createNewSessionWorkspaceController(input: {
     }),
   )
 
+  const directory = createMemo(() => (value() === "create" ? undefined : checkoutDirectory(value(), projectRoot())))
+
   // A missing checkout is loading; a loaded checkout may have a detached HEAD.
   const checkout = createMemo(() => {
     const info = data.location.vcs.info({ directory: checkoutDirectory(value(), projectRoot()) })
@@ -263,6 +265,7 @@ export function createNewSessionWorkspaceController(input: {
   return {
     selection: {
       value,
+      directory,
       workspace: createMemo(() => {
         const project = currentProject()
         const current = value()

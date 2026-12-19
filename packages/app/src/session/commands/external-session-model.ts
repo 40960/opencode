@@ -25,6 +25,7 @@ type Page = {
 
 export type ExternalState = {
   directory: string
+  providerRecovery: "available" | "used"
   backends: AcpBackendInfo[]
   backend?: AcpBackendInfo
   page: Page
@@ -51,9 +52,13 @@ function empty(): Page {
   return { rows: [], cursors: new Set() }
 }
 
-export function discover(directory: string): ExternalState {
+export function discover(
+  directory: string,
+  providerRecovery: ExternalState["providerRecovery"] = "available",
+): ExternalState {
   return {
     directory,
+    providerRecovery,
     backends: [],
     page: empty(),
     manualId: "",
@@ -105,8 +110,15 @@ export function transition(state: ExternalState, event: ExternalEvent): External
       if (isInvalidRequestError(cause) && cause.field === "accountContext")
         return { ...state, page: empty(), manualId: "", phase: ready }
 
-      // Rediscover a removed backend once. If even the first page fails, wait for an explicit retry.
-      if (isProviderNotFoundError(cause) && page.supportsList !== undefined) return discover(state.directory)
+      if (isInvalidRequestError(cause) && cause.field === "sessionId") return { ...state, phase: ready }
+
+      // The selected provider can disappear between discovery and any later request. Rediscover once automatically;
+      // another miss stops with a retryable error instead of cycling between discovery and the first page.
+      if (isProviderNotFoundError(cause)) {
+        if (state.providerRecovery === "available") return discover(state.directory, "used")
+
+        return { ...discover(state.directory, "used"), phase: ready }
+      }
 
       // Forbidden, missing location and other permanent failures leave no actionable backend.
       return { ...discover(state.directory), phase: ready }
@@ -140,6 +152,7 @@ export function transition(state: ExternalState, event: ExternalEvent): External
 
       return {
         ...state,
+        providerRecovery: "available",
         page: {
           rows,
           cursors,
@@ -225,12 +238,12 @@ export function visibleRows(page: Page, filter: string) {
   return rows.map((row) => {
     const title = row.title?.trim()
 
-    if (!title) return { row, label: row.sessionId }
+    if (!title) return { row, title: undefined, displayIdTag: row.sessionId }
     const start = prefixes.get(title)
 
-    if (start === undefined) return { row, label: title }
+    if (start === undefined) return { row, title, displayIdTag: undefined }
     const tag = start ? `…${row.sessionId.slice(start)}` : row.sessionId
 
-    return { row, label: `[${tag}] ${title}` }
+    return { row, title, displayIdTag: tag }
   })
 }

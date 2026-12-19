@@ -1,5 +1,12 @@
 import type { Page } from "@playwright/test"
-import type { OpenCodeEvent, AutomationInfo, SessionMessageInfo } from "@opencode/client/promise"
+import type {
+  AcpBackendInfo,
+  AcpExternalSessionList,
+  AcpOpenExternalResponse,
+  AutomationInfo,
+  OpenCodeEvent,
+  SessionMessageInfo,
+} from "@opencode/client/promise"
 import { Permission } from "@opencode/schema/permission"
 import { artifactKind, artifactMime } from "@opencode/util/artifact"
 import { Model } from "@opencode/schema/model"
@@ -71,6 +78,12 @@ export interface MockServerConfig {
   onFileWrite?: (input: { path: string; directory: string; body: string }) => void
   configEntries?: unknown[]
   directory: string
+  flags?: Record<string, boolean>
+  externalAcp?: {
+    backends: AcpBackendInfo[]
+    sessions: (input: { backend: string; directory: string; cursor?: string }) => AcpExternalSessionList
+    open: (input: { backend: string; directory: string; body: Schema.Json }) => AcpOpenExternalResponse
+  }
   project: unknown
   // Replaces the `/api/project` inventory, which defaults to `[project]`. A location inside a listed project
   // resolves to that project; any other location resolves to `project`.
@@ -973,9 +986,43 @@ function mockHandlers(
           Effect.sync(() => ({ location: location(config), data: resolve(config.websearchProviders ?? []) })),
         // No scenario signs in to an OpenCode Console workspace, so none has usage limits.
         usageLimits: () => Effect.succeed({ location: location(config), data: null }),
-        // No scenario turns on a feature flag, so every flag is off.
         flagList: (ctx) =>
-          Effect.sync(() => ({ location: location(config, requestDirectory(config, ctx.request)), data: {} })),
+          Effect.sync(() => ({
+            location: location(config, requestDirectory(config, ctx.request)),
+            data: config.flags ?? {},
+          })),
+        acpBackends: (ctx) =>
+          Effect.sync(() => ({
+            location: location(config, requestDirectory(config, ctx.request)),
+            data: config.externalAcp?.backends ?? [],
+          })),
+        acpSessions: (ctx) => {
+          const acp = config.externalAcp
+
+          if (!acp) return Effect.fail(new MockUnsupported({ message: "External ACP sessions are not configured" }))
+
+          return Effect.sync(() => {
+            const directory = requestDirectory(config, ctx.request)
+
+            return {
+              location: location(config, directory),
+              data: acp.sessions({ backend: ctx.params.backend, directory, cursor: ctx.query.cursor }),
+            }
+          })
+        },
+        acpOpen: (ctx) => {
+          const acp = config.externalAcp
+
+          if (!acp) return Effect.fail(new MockUnsupported({ message: "External ACP sessions are not configured" }))
+
+          return Effect.sync(() =>
+            acp.open({
+              backend: ctx.params.backend,
+              directory: requestDirectory(config, ctx.request),
+              body: ctx.payload,
+            }),
+          )
+        },
         // No scenario runs background jobs (Code Mode scripts or subagent work), so none is running.
         jobList: () => Effect.succeed({ data: [] }),
         automationList: (ctx) =>

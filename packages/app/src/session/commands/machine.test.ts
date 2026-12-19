@@ -4,7 +4,6 @@ import {
   SESSION_DIALOG_LOAD_TIMEOUT_MS,
   createCloseTabGuardState,
   createSessionCommandsState,
-  externalSessionCommand,
   selectCloseTabSwallowed,
   transitionCloseTabGuard,
   transitionSessionCommands,
@@ -74,16 +73,6 @@ describe("transitionSessionCommands", () => {
     expect(disposed?.state).toEqual({ status: "disposed" })
     expect(lateCompact?.state).toBe(disposed!.state)
     expect(lateCompact?.effects).toEqual([])
-  })
-
-  test("only registers external sessions when the server explicitly enables them", () => {
-    const open = () => {}
-
-    expect(externalSessionCommand(undefined, "ACP", open)).toEqual([])
-    expect(externalSessionCommand(false, "ACP", open)).toEqual([])
-    expect(externalSessionCommand(true, "ACP", open)).toEqual([
-      { id: "session.external", title: "ACP", onSelect: open },
-    ])
   })
 
   test.each<SessionDialogKind>(["fork", "palette", "mcp", "external"])(

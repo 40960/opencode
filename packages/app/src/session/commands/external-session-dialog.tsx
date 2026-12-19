@@ -12,6 +12,7 @@ import { useServer } from "@/runtime/server/current"
 import { formatServerError } from "@/runtime/server/errors"
 import { useTabs } from "@/shell/tabs/tabs"
 import { discover, externalView, transition, visibleRows, type ExternalEvent } from "./external-session-model"
+import { ExternalSessionLabel } from "./external-session-label"
 import "@/shell/search-list.css"
 
 export function ExternalSessionDialog(props: { directory: string }) {
@@ -109,7 +110,10 @@ export function ExternalSessionDialog(props: { directory: string }) {
   return (
     <Dialog class="search-list-dialog" size="large" fit>
       <DialogHeader>
-        <DialogTitleGroup title={language.t("command.session.external")} description={props.directory} />
+        <DialogTitleGroup
+          title={language.t("command.session.external")}
+          description={<bdi dir="ltr">{props.directory}</bdi>}
+        />
       </DialogHeader>
       <DialogBody class="search-list-body">
         <div class="flex items-center justify-between gap-2 px-3 pb-2">
@@ -154,9 +158,7 @@ export function ExternalSessionDialog(props: { directory: string }) {
           {(item, row) => (
             <div {...row} class="search-list-row" aria-disabled={view().busy} title={item().row.sessionId}>
               <span class="search-list-row-text">
-                <span class="search-list-title" dir="auto">
-                  {item().label}
-                </span>
+                <ExternalSessionLabel item={item()} />
               </span>
               <span class="search-list-trailing">{updated(item().row.updatedAt)}</span>
             </div>

@@ -42,6 +42,10 @@ const Query = Schema.Struct({
   context: Schema.optional(Schema.String),
 })
 
+const LocationQuery = Schema.Struct({
+  location: Schema.optional(Schema.Struct({ directory: Schema.optional(Schema.String) })),
+})
+
 const SessionParams = { sessionID: Schema.String }
 
 const PtyParams = { ptyID: Pty.ID }
@@ -249,6 +253,29 @@ const Group = HttpApiGroup.make("mock")
   .add(HttpApiEndpoint.get("websearchProviders", "/api/websearch/provider", { success: Json }))
   .add(HttpApiEndpoint.get("usageLimits", "/api/experimental/usage/limits", { success: Json }))
   .add(HttpApiEndpoint.get("flagList", "/api/experimental/flag", { success: Json }))
+  .add(
+    HttpApiEndpoint.get("acpBackends", "/api/experimental/acp/backends", {
+      query: LocationQuery,
+      success: Json,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.get("acpSessions", "/api/experimental/acp/backends/:backend/sessions", {
+      params: Schema.Struct({ backend: Schema.String }),
+      query: Schema.Struct({ ...LocationQuery.fields, cursor: Schema.optional(Schema.String) }),
+      success: Json,
+      error: Unsupported,
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("acpOpen", "/api/experimental/acp/backends/:backend/sessions/open", {
+      params: Schema.Struct({ backend: Schema.String }),
+      query: LocationQuery,
+      payload: Json,
+      success: Json,
+      error: Unsupported,
+    }),
+  )
   .add(HttpApiEndpoint.get("jobList", "/api/experimental/job", { success: Json }))
   .add(
     HttpApiEndpoint.get("automationList", "/api/experimental/automation", {

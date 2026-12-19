@@ -80,7 +80,8 @@ test("deduplicates within and across pages, distinguishes equal titles and searc
   const state = listed(next, { ...page, sessions: [row, { ...row, sessionId: "shared-prefix-2" }] })
   const matches = visibleRows(state.page, " SAME ")
   expect(matches).toHaveLength(2)
-  expect(matches[0]?.label).not.toBe(matches[1]?.label)
+  expect(matches.map((item) => item.title)).toEqual(["Same", "Same"])
+  expect(matches[0]?.displayIdTag).not.toBe(matches[1]?.displayIdTag)
   expect(visibleRows(state.page, "PREFIX-2").map((item) => item.row.sessionId)).toEqual(["shared-prefix-2"])
   expect(externalView(state).request).toBeUndefined()
   expect(state.page.next).toBeUndefined()
@@ -154,6 +155,20 @@ test("manual open sends the exact ID and account and cannot replay it after a mi
   expect(transition(refreshed, { type: "select", row: draft.page.rows[0]! })).toBe(refreshed)
 })
 
+test("an invalid session ID preserves the listing and draft for another editable attempt", async () => {
+  const start = transition(listed(listing()), { type: "input", id: "missing" })
+  const opening = transition(start, { type: "manual" })
+  const body = errors.InvalidRequestError({ field: "sessionId", message: "Session not found" })
+  const failed = await rejected(opening, Response.json(body, { status: 400 }))
+
+  expect(failed.backend).toBe(start.backend)
+  expect(failed.page).toBe(start.page)
+  expect(failed.manualId).toBe("missing")
+  expect(externalView(failed).editable).toBe(true)
+  expect(formatServerError(externalView(failed).error?.cause)).toBe("Session not found")
+  expect(pending(transition(failed, { type: "manual" }))).toEqual(pending(opening))
+})
+
 test("manual entry survives same-account pagination but not a fresh listing", () => {
   const draft = transition(listed(listing()), { type: "input", id: "draft" })
   const next = listed(transition(draft, { type: "more" }))
@@ -185,6 +200,27 @@ test("closing or moving while attaching suppresses late navigation", () => {
     expect(transition(next, { type: "opened", request: pending(state), id: "local" })).toBe(next)
     expect(externalView(next).opened).toBeUndefined()
   }
+})
+
+test("the first sessions list rediscovers a missing provider once and stops on a second miss", async () => {
+  const missing = () =>
+    Response.json(errors.ProviderNotFoundError({ providerID: "a", message: "Removed" }), { status: 404 })
+
+  const rediscover = await rejected(listing(), missing())
+
+  expect(rediscover.providerRecovery).toBe("used")
+  expect(pending(rediscover)).toEqual({ type: "backends", location: { directory: "/work" } })
+
+  const stale = transition(rediscover, { type: "discovered", request: pending(rediscover), backends: [first] })
+  const failed = await rejected(stale, missing())
+
+  expect(failed.providerRecovery).toBe("used")
+  expect(externalView(failed).request).toBeUndefined()
+  expect(formatServerError(externalView(failed).error?.cause)).toBe("Removed")
+
+  const retry = transition(failed, { type: "refresh" })
+  expect(retry.providerRecovery).toBe("available")
+  expect(pending(retry)).toEqual({ type: "backends", location: { directory: "/work" } })
 })
 
 for (const action of ["open", "more"] as const) {

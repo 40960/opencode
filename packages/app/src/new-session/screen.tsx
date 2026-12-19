@@ -58,6 +58,8 @@ export default function NewSessionPage(props: { draftId: string }) {
   const location = useNewSessionLocationDialog({ project, workspace, onDone: model.restoreFocus })
 
   useNewSessionCommands({
+    ownerKey: () => props.draftId,
+    directory: workspace.selection.directory,
     restoreFocus: model.restoreFocus,
     project: {
       empty: project.empty,

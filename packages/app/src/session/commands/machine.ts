@@ -5,10 +5,6 @@ export const SESSION_DIALOG_LOAD_TIMEOUT_MS = 15_000
 
 export type SessionDialogKind = "fork" | "jump" | "palette" | "mcp" | "external"
 
-export function externalSessionCommand(enabled: boolean | undefined, title: string, open: () => void) {
-  return enabled === true ? [{ id: "session.external", title, onSelect: open }] : []
-}
-
 /**
  * The session commands stay mounted while tabs switch between sessions, so compactions are keyed by the session they
  * run for; a dialog loads for the session it was asked from and does not open over another. /export runs through
