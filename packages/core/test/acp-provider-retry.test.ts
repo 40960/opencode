@@ -2834,6 +2834,137 @@ describe("ACP provider retry", () => {
     }),
   )
 
+  for (const phase of ["initial", "retry"] as const)
+    it.live(`uses a successful late snapshot after an unverified ${phase} start for safe file revert`, () =>
+      Effect.gen(function* () {
+        const { project, server } = yield* makeWorld
+        yield* Effect.promise(() => initRepo(project))
+        const peerPath = path.join(project, `late-${phase}-peer.txt`)
+        const manualPath = path.join(project, `late-${phase}-manual.txt`)
+        yield* Effect.promise(() => fs.writeFile(peerPath, "before\n"))
+        yield* Effect.promise(async () => {
+          const add = Bun.spawn(["git", "add", path.basename(peerPath)], { cwd: project })
+          await add.exited
+          const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+          await commit.exited
+        })
+
+        let connects = 0
+        let targetCaptures = 0
+        let publishRefresh = () => Effect.void
+        const targetPeer = phase === "initial" ? 1 : 2
+        const backend: AcpBackend.Descriptor = {
+          id: PROVIDER_ID,
+          name: "Test ACP",
+          providerID: PROVIDER_ID,
+          command: ["test-acp"],
+          loadTools: async () => unmappedTools,
+          resolve: () => ({}),
+          noticePrefix: "⚠",
+          detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+          connect: async (_command, _cwd, client) => {
+            const which = ++connects
+            const sessionId = `late-unverified-${phase}-${which}`
+            return {
+              sessionId,
+              image: false,
+              mcpServers: [],
+              closed: new Promise<void>(() => {}),
+              prompt: async (_blocks, written) => {
+                written?.()
+                if (phase === "retry" && which === 1) {
+                  await client.sessionUpdate({
+                    sessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "⚠ quota reached" },
+                    },
+                  })
+                  return { stopReason: "end_turn" as const }
+                }
+                await fs.writeFile(peerPath, "peer-edited\n")
+                await client.sessionUpdate({
+                  sessionId,
+                  update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } },
+                })
+                return { stopReason: "end_turn" as const }
+              },
+              cancel: async () => {},
+              close: async () => {},
+            }
+          },
+        }
+
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const one = yield* server(scope, backend, {
+          snapshotCapture: (capture) => () =>
+            Effect.gen(function* () {
+              if (connects !== targetPeer) return yield* capture()
+              targetCaptures += 1
+              if (targetCaptures === 1) {
+                yield* publishRefresh()
+                return undefined
+              }
+              if (targetCaptures === 2) {
+                yield* Effect.promise(() => fs.writeFile(manualPath, "manual-before-stable-late-capture\n"))
+              }
+              return yield* capture()
+            }),
+        })
+        const sessions = Context.get(one, Session.Service)
+        const bus = Context.get(one, Bus.Service)
+        const session = yield* sessions.create({
+          location: { directory: AbsolutePath.make(project) },
+          title: `Late verified ${phase} snapshot`,
+          agent: Agent.ID.make("build"),
+          model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        })
+        const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+        yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+        yield* registerAcpModel(services, scope)
+        publishRefresh = () =>
+          bus.publish(Provider.Event.Updated, {}).pipe(Effect.provide(services), Effect.asVoid, Effect.orDie)
+        if (phase === "retry") {
+          yield* PluginHooks.Service.use((hooks) =>
+            hooks.register("session", "retry", (event) =>
+              Effect.sync(() => {
+                if (event.decision.retry) return
+                event.decision = { retry: true, delay: 0 }
+              }),
+            ),
+          ).pipe(Effect.provide(services))
+        }
+
+        const prompt = yield* sessions.prompt({ sessionID: session.id, text: "edit peer file" })
+        yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+        expect(targetCaptures).toBeGreaterThanOrEqual(3)
+        const messages = yield* sessions.context(session.id)
+        const assistant = messages.findLast((message) => message.type === "assistant")
+        expect(assistant?.type === "assistant" ? assistant.metadata?.acpStartSnapshotUnverified : undefined).toBe(
+          true,
+        )
+        expect(assistant?.type === "assistant" ? assistant.native?.acpStartSnapshot : undefined).toBeString()
+        expect(assistant?.type === "assistant" ? assistant.native?.acpStartSnapshotUnverified : undefined).toBeUndefined()
+        expect(assistant?.type === "assistant" ? assistant.snapshot?.start : undefined).toBeUndefined()
+
+        yield* sessions.revert.stage({ sessionID: session.id, messageID: prompt.id, files: true })
+        expect(yield* Effect.promise(() => fs.readFile(peerPath, "utf8"))).toBe("before\n")
+        expect(yield* Effect.promise(() => fs.readFile(manualPath, "utf8"))).toBe(
+          "manual-before-stable-late-capture\n",
+        )
+        yield* sessions.revert.clear(session.id)
+        expect(yield* Effect.promise(() => fs.readFile(peerPath, "utf8"))).toBe("peer-edited\n")
+        const transcriptOnly = yield* sessions.revert.stage({
+          sessionID: session.id,
+          messageID: prompt.id,
+          files: false,
+        })
+        expect(transcriptOnly.messageID).toBe(prompt.id)
+        expect(yield* Effect.promise(() => fs.readFile(peerPath, "utf8"))).toBe("peer-edited\n")
+      }),
+    )
+
   it.live("refuses files: true revert when retry start snapshot capture fails even if end snapshot succeeds", () =>
     Effect.gen(function* () {
       const { project, server } = yield* makeWorld

@@ -2786,12 +2786,16 @@ export const make = Effect.gen(function* () {
                     if (refreshed === undefined) {
                       initialAssistantMetadata.acpStartSnapshotUnverified = true
                       retryStartUnverified = true
+                    } else {
+                      retryStartUnverified = false
                     }
                     if (retainedRetryBoundary) {
-                      retainedRetryBoundary = {
+                      const refreshedBoundary = {
                         ...retainedRetryBoundary,
                         ...(refreshed === undefined ? { unverifiedStart: true } : { start: refreshed, snapshot: refreshed }),
                       }
+                      if (refreshed !== undefined) delete refreshedBoundary.unverifiedStart
+                      retainedRetryBoundary = refreshedBoundary
                     }
                   }
                   // Final synchronous gate right before peer.prompt(...) with zero async gap:

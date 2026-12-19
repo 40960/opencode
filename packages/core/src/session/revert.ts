@@ -138,8 +138,13 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
     const decodedRanges = [message.native?.acpFileRanges, message.metadata?.acpFileRanges]
       .map((raw) => Schema.decodeUnknownOption(AcpFileRanges)(raw))
       .find((value) => value._tag === "Some")
+    const nativeStart =
+      typeof message.native?.acpStartSnapshot === "string"
+        ? Snapshot.ID.make(message.native.acpStartSnapshot)
+        : undefined
     const startUnverified =
-      message.native?.acpStartSnapshotUnverified === true || message.metadata?.acpStartSnapshotUnverified === true
+      nativeStart === undefined &&
+      (message.native?.acpStartSnapshotUnverified === true || message.metadata?.acpStartSnapshotUnverified === true)
     if (input.restoreFiles && startUnverified) {
       return yield* new Snapshot.Error({
         operation: "restore",
@@ -147,7 +152,8 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
           "Cannot restore files because a retried ACP attempt could not capture its starting snapshot; pass files: false",
       })
     }
-    if (!message.snapshot?.start) {
+    const messageStart = nativeStart ?? message.snapshot?.start
+    if (!messageStart) {
       if (input.restoreFiles && decodedRanges?._tag === "Some" && decodedRanges.value.length > 0)
         return yield* new Snapshot.Error({
           operation: "restore",
@@ -162,17 +168,13 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       message.native?.acpFileBoundary !== undefined ||
       message.metadata?.acpFileBoundary !== undefined
     if (!isAcpAssistant) {
-      if (message.snapshot.files !== undefined)
-        for (const file of message.snapshot.files) if (!files.has(file)) files.set(file, message.snapshot.start)
+      if (message.snapshot?.files !== undefined)
+        for (const file of message.snapshot.files) if (!files.has(file)) files.set(file, messageStart)
       continue
     }
-    const effectiveStart =
-      typeof message.native?.acpStartSnapshot === "string"
-        ? Snapshot.ID.make(message.native.acpStartSnapshot)
-        : message.snapshot.start
     const ranges = [
       ...(decodedRanges?._tag === "Some" ? decodedRanges.value : []),
-      { start: effectiveStart, snapshot: message.snapshot.end, files: message.snapshot.files },
+      { start: messageStart, snapshot: message.snapshot?.end, files: message.snapshot?.files },
     ]
     for (const range of ranges) {
       if (range.files !== undefined && range.snapshot === undefined) {
