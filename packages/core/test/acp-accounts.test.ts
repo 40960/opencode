@@ -2,8 +2,11 @@ import { describe, expect, test } from "bun:test"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "../src/provider.js"
+import { SqliteClient } from "@effect/sql-sqlite-bun"
+import { EffectFlock } from "@opencode/util/effect-flock"
+import { Global } from "@opencode/util/global"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { DateTime, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
+import { Context, DateTime, Deferred, Effect, Exit, Fiber, Layer, Scope } from "effect"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -1219,6 +1222,211 @@ describe("AcpBackend account resolution and manual switching", () => {
       expect(cancels).toBeGreaterThanOrEqual(1)
       expect(prompts).toBe(0)
     }),
+  )
+
+  it.live("serializes credential switches across two Credential.Service instances sharing an in-memory Database", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const database = yield* Database.Service
+        expect(database.path).toBeUndefined()
+        const firstCredentials = yield* Credential.Service
+        const unusedFlock = Layer.succeed(
+          EffectFlock.Service,
+          EffectFlock.Service.of({
+            acquire: () => Effect.die("unexpected flock.acquire for in-memory database"),
+            withLock: (() => Effect.die("unexpected flock.withLock for in-memory database")) as never,
+          }),
+        )
+        const secondContext = yield* Layer.build(Layer.fresh(Credential.layer).pipe(Layer.provide(unusedFlock)))
+        const secondCredentials = Context.get(secondContext, Credential.Service)
+        expect(secondCredentials).not.toBe(firstCredentials)
+
+        const integrationID = Integration.ID.make(Provider.ID.antigravity)
+        const credA = yield* firstCredentials.create({
+          integrationID,
+          label: "Account A",
+          value: Credential.External.make({ type: "external", methodID: METHOD_ID, metadata: { profile: "account-a" } }),
+        })
+        const credB = yield* firstCredentials.create({
+          integrationID,
+          label: "Account B",
+          value: Credential.External.make({ type: "external", methodID: METHOD_ID, metadata: { profile: "account-b" } }),
+        })
+        // list() orders by asc(active), so the active credential is last.
+        expect((yield* firstCredentials.list(integrationID)).at(-1)?.id).toBe(credB.id)
+
+        const lockEntered = yield* Deferred.make<void>()
+        const releaseLock = yield* Deferred.make<void>()
+        const holder = yield* Effect.forkChild(
+          firstCredentials.lockSwitch!(
+            integrationID,
+            Effect.gen(function* () {
+              yield* Deferred.succeed(lockEntered, undefined)
+              yield* Deferred.await(releaseLock)
+            }),
+          ),
+          { startImmediately: true },
+        )
+        yield* Deferred.await(lockEntered)
+
+        let activated = false
+        const switcher = yield* Effect.forkChild(
+          secondCredentials.activate(credA.id).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                activated = true
+              }),
+            ),
+          ),
+          { startImmediately: true },
+        )
+
+        yield* Effect.sleep("30 millis")
+        expect(activated).toBe(false)
+        expect((yield* firstCredentials.list(integrationID)).at(-1)?.id).toBe(credB.id)
+
+        yield* Deferred.succeed(releaseLock, undefined)
+        yield* Fiber.await(holder)
+        yield* Fiber.await(switcher)
+        expect(activated).toBe(true)
+        expect((yield* firstCredentials.list(integrationID)).at(-1)?.id).toBe(credA.id)
+      }),
+    ),
+  )
+
+  it.live("does not leak an in-memory lock permit when a waiter is interrupted during permit handover", () =>
+    Effect.gen(function* () {
+      const credentials = yield* Credential.Service
+      const integrationID = Integration.ID.make(Provider.ID.antigravity)
+      const credA = yield* credentials.create({
+        integrationID,
+        label: "Account A",
+        value: Credential.External.make({ type: "external", methodID: METHOD_ID, metadata: { profile: "handover-a" } }),
+      })
+      const credB = yield* credentials.create({
+        integrationID,
+        label: "Account B",
+        value: Credential.External.make({ type: "external", methodID: METHOD_ID, metadata: { profile: "handover-b" } }),
+      })
+
+      for (let round = 0; round < 10; round++) {
+        const lockEntered = yield* Deferred.make<void>()
+        const releaseLock = yield* Deferred.make<void>()
+        const holder = yield* Effect.forkChild(
+          credentials.lockSwitch!(
+            integrationID,
+            Effect.gen(function* () {
+              yield* Deferred.succeed(lockEntered, undefined)
+              yield* Deferred.await(releaseLock)
+            }),
+          ),
+          { startImmediately: true },
+        )
+        yield* Deferred.await(lockEntered)
+
+        const waiter = yield* Effect.forkChild(
+          credentials.lockSwitch!(integrationID, Effect.sleep("5 millis")),
+          { startImmediately: true },
+        )
+        yield* Effect.yieldNow
+
+        // Race holder release against waiter interruption across immediate and yielded handover timings.
+        yield* Deferred.succeed(releaseLock, undefined)
+        if (round % 2 === 1) yield* Effect.yieldNow
+        yield* Fiber.interrupt(waiter)
+        yield* Fiber.await(holder)
+
+        const target = round % 2 === 0 ? credA : credB
+        yield* credentials.activate(target.id).pipe(Effect.timeout("1 second"))
+        expect((yield* credentials.list(integrationID)).at(-1)?.id).toBe(target.id)
+      }
+    }),
+  )
+
+  it.live("shares the in-memory lock when Database.layerFromClient wraps the same SqlClient twice", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sharedClient = yield* Layer.build(SqliteClient.layer({ filename: ":memory:", disableWAL: true }))
+        const sharedClientLayer = Layer.succeedContext(sharedClient)
+        const globalLayer = Layer.succeed(Global.Service, Global.make())
+        const dbLayer1 = Layer.fresh(Database.layerFromClient).pipe(Layer.provide([sharedClientLayer, globalLayer]))
+        const dbLayer2 = Layer.fresh(Database.layerFromClient).pipe(Layer.provide([sharedClientLayer, globalLayer]))
+
+        const dbContext1 = yield* Layer.build(dbLayer1)
+        const dbContext2 = yield* Layer.build(dbLayer2)
+        const db1 = Context.get(dbContext1, Database.Service)
+        const db2 = Context.get(dbContext2, Database.Service)
+        expect(db1).not.toBe(db2)
+        expect(db1.db).not.toBe(db2.db)
+        expect(db1.db.$client).toBe(db2.db.$client)
+
+        const unusedFlock = Layer.succeed(
+          EffectFlock.Service,
+          EffectFlock.Service.of({
+            acquire: () => Effect.die("unexpected flock.acquire for in-memory database"),
+            withLock: (() => Effect.die("unexpected flock.withLock for in-memory database")) as never,
+          }),
+        )
+        const credContext1 = yield* Layer.build(
+          Layer.fresh(Credential.layer).pipe(Layer.provide([Layer.succeed(Database.Service, db1), unusedFlock])),
+        )
+        const credContext2 = yield* Layer.build(
+          Layer.fresh(Credential.layer).pipe(Layer.provide([Layer.succeed(Database.Service, db2), unusedFlock])),
+        )
+        const credService1 = Context.get(credContext1, Credential.Service)
+        const credService2 = Context.get(credContext2, Credential.Service)
+        expect(credService1).not.toBe(credService2)
+
+        const integrationID = Integration.ID.make(Provider.ID.antigravity)
+        const credA = yield* credService1.create({
+          integrationID,
+          label: "Wrapped Account A",
+          value: Credential.External.make({ type: "external", methodID: METHOD_ID, metadata: { profile: "wrapped-a" } }),
+        })
+        const credB = yield* credService1.create({
+          integrationID,
+          label: "Wrapped Account B",
+          value: Credential.External.make({ type: "external", methodID: METHOD_ID, metadata: { profile: "wrapped-b" } }),
+        })
+        expect((yield* credService1.list(integrationID)).at(-1)?.id).toBe(credB.id)
+
+        const lockEntered = yield* Deferred.make<void>()
+        const releaseLock = yield* Deferred.make<void>()
+        const holder = yield* Effect.forkChild(
+          credService1.lockSwitch!(
+            integrationID,
+            Effect.gen(function* () {
+              yield* Deferred.succeed(lockEntered, undefined)
+              yield* Deferred.await(releaseLock)
+            }),
+          ),
+          { startImmediately: true },
+        )
+        yield* Deferred.await(lockEntered)
+
+        let activated = false
+        const switcher = yield* Effect.forkChild(
+          credService2.activate(credA.id).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                activated = true
+              }),
+            ),
+          ),
+          { startImmediately: true },
+        )
+
+        yield* Effect.sleep("30 millis")
+        expect(activated).toBe(false)
+        expect((yield* credService1.list(integrationID)).at(-1)?.id).toBe(credB.id)
+
+        yield* Deferred.succeed(releaseLock, undefined)
+        yield* Fiber.await(holder)
+        yield* Fiber.await(switcher)
+        expect(activated).toBe(true)
+        expect((yield* credService1.list(integrationID)).at(-1)?.id).toBe(credA.id)
+      }),
+    ),
   )
 })
 

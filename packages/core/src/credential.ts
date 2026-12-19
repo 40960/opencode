@@ -10,6 +10,8 @@ import {
   Fiber,
   Layer,
   Schema,
+  Scope,
+  Semaphore,
 } from "effect";
 import path from "node:path";
 import { Credential } from "@opencode/schema/credential";
@@ -105,6 +107,12 @@ export class Service extends Context.Service<Service, Interface>()(
   "@opencode/Credential",
 ) {}
 
+const MEMORY_LOCK_TIMEOUT = Duration.minutes(5);
+const memorySwitchLocks = new WeakMap<
+  object,
+  Map<Integration.ID, Semaphore.Semaphore>
+>();
+
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -112,19 +120,68 @@ export const layer = Layer.effect(
     const db = database.db;
     const bus = yield* Bus.Service;
     const flock = yield* EffectFlock.Service;
+    const memoryLockOwner: object = db?.$client ?? database;
+    const memoryLock = (integrationID: Integration.ID) => {
+      let byIntegration = memorySwitchLocks.get(memoryLockOwner);
+      if (!byIntegration) {
+        byIntegration = new Map();
+        memorySwitchLocks.set(memoryLockOwner, byIntegration);
+      }
+      const existing = byIntegration.get(integrationID);
+      if (existing) return existing;
+      const created = Semaphore.makeUnsafe(1);
+      byIntegration.set(integrationID, created);
+      return created;
+    };
+    const acquireMemoryLock = (integrationID: Integration.ID) => {
+      const semaphore = memoryLock(integrationID);
+      const key = `credential-switch:memory:${integrationID}`;
+      return Effect.gen(function* () {
+        const immediate = yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            const acquired = yield* semaphore.takeIfAvailable(1);
+            if (!acquired) return false;
+            yield* Effect.addFinalizer(() => Effect.asVoid(semaphore.release(1)));
+            return true;
+          }),
+        );
+        if (immediate) return;
+        const lockScope = yield* Effect.scope;
+        // Take the permit directly on lockScope via takeScoped so acquisition and finalizer registration
+        // are atomic even when timeout or interruption races with permit handover; closing lockScope
+        // in lockSwitch guarantees release on every exit path.
+        yield* semaphore.takeScoped(1).pipe(
+          Effect.provideService(Scope.Scope, lockScope),
+          Effect.timeoutOrElse({
+            duration: MEMORY_LOCK_TIMEOUT,
+            orElse: () => Effect.die(new EffectFlock.LockTimeoutError({ key })),
+          }),
+        );
+      });
+    };
     const lockSwitch = <A, E, R>(
       integrationID: Integration.ID,
       effect: Effect.Effect<A, E, R>,
-    ) =>
-      flock
+    ) => {
+      // In-memory databases are strictly instance-local and cannot be shared across processes;
+      // a database-keyed Semaphore preserves serialization, scope release order, and timeout semantics
+      // without filesystem I/O or cross-test lock contention.
+      if (!database.path) {
+        return Effect.scoped(
+          Effect.gen(function* () {
+            yield* acquireMemoryLock(integrationID);
+            return yield* effect;
+          }),
+        ).pipe(Effect.orDie);
+      }
+      return flock
         .withLock(
           effect,
-          `credential-switch:${database.path ? path.basename(database.path) : "memory"}:${integrationID}`,
-          database.path
-            ? path.join(path.dirname(database.path), ".opencode-locks")
-            : undefined,
+          `credential-switch:${path.basename(database.path)}:${integrationID}`,
+          path.join(path.dirname(database.path), ".opencode-locks"),
         )
         .pipe(Effect.orDie);
+    };
     const scope = yield* Effect.scope;
     const pending = new Map<ID, Fiber.Fiber<OAuth | undefined, unknown>>();
     // Rows written before v2.1 may carry the old key credential shape.

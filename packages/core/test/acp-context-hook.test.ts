@@ -929,16 +929,32 @@ describe("ACP session.hook('context') parity", () => {
             model: acpModel,
           })
 
+          const nativeProviderID = Provider.ID.make("native-test")
+          const nativeModelID = Model.ID.make("native-model")
+          const nativeModel = Model.Ref.make({ providerID: nativeProviderID, id: nativeModelID })
           let nativeSawMoveGuidance = false
           const nativeSession = yield* sessions.create({
             location: { directory: AbsolutePath.make(dir) },
             title: "Native move check",
             agent: Agent.ID.make("build"),
+            model: nativeModel,
           })
 
           yield* inLocation(
             acpSession,
             Effect.gen(function* () {
+              const providers = yield* Provider.Service
+              yield* providers.transform((editor) => {
+                editor.add({
+                  info: {
+                    id: nativeProviderID,
+                    name: "Native Test",
+                    activation: "enabled",
+                    package: "@opencode/ai/providers/openai",
+                  },
+                  models: [Model.Info.default(nativeProviderID, nativeModelID)],
+                })
+              })
               const hooks = yield* PluginHooks.Service
               yield* hooks.register("session", "context", (event) =>
                 Effect.sync(() => {
