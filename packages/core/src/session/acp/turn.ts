@@ -1176,10 +1176,76 @@ export const make = Effect.gen(function* () {
                 })
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
-                await assertAccountCurrent()
+                let configStale = false
+                const configMutatingTypes = new Set<string>([
+                  Config.Event.Updated.type,
+                  Agent.Event.Updated.type,
+                  Model.Event.Updated.type,
+                  Provider.Event.Updated.type,
+                  SessionEvent.AgentSelected.type,
+                  SessionEvent.ModelSelected.type,
+                  SessionEvent.Permissions.type,
+                  SessionEvent.Moved.type,
+                  SessionEvent.Deleted.type,
+                  SessionEvent.RevertEvent.Staged.type,
+                  Credential.Event.Switched.type,
+                ])
+                const markConfigStale = (event: {
+                  readonly type: string
+                  readonly data: unknown
+                  readonly location?: { readonly directory: string; readonly workspaceID?: string }
+                }) => {
+                  if (!configMutatingTypes.has(event.type)) return
+                  if (
+                    event.type === Config.Event.Updated.type ||
+                    event.type === Agent.Event.Updated.type ||
+                    event.type === Model.Event.Updated.type ||
+                    event.type === Provider.Event.Updated.type
+                  ) {
+                    const loc = event.location
+                    if (
+                      !loc ||
+                      (loc.directory === self.directory &&
+                        (loc.workspaceID ?? undefined) === (self.workspaceID ?? undefined))
+                    ) {
+                      configStale = true
+                    }
+                    return
+                  }
+                  if (event.type === Credential.Event.Switched.type) {
+                    if ((event.data as { readonly integrationID?: string }).integrationID === input.backend.providerID) {
+                      configStale = true
+                    }
+                    return
+                  }
+                  if ((event.data as { readonly sessionID?: string }).sessionID === input.sessionID) {
+                    configStale = true
+                  }
+                }
+                const trackConfigStale =
+                  (peer.steer !== undefined && input.steer !== undefined) ||
+                  Boolean(input.verifySession) ||
+                  Boolean(input.verifyAccount)
+                unlistenCommitted = trackConfigStale ? bus.onCommitted(markConfigStale) : undefined
+                unlistenConfig = trackConfigStale
+                  ? await runEffect(
+                      bus.listen((event) => {
+                        markConfigStale(event)
+                        return Effect.void
+                      }),
+                    )
+                  : undefined
+                // Run all async validation (including experimental.model.resolve hooks and fresh launcher
+                // profile checks) BEFORE capturing this attempt's starting file snapshot so edits made
+                // while a hook waits can never be misattributed to this attempt.
                 await assertSessionCurrent()
+                await assertAccountCurrent()
                 signal.throwIfAborted()
                 if (closing || input.interruption?.() === "shutdown") throw new Error("Step interrupted")
+                if (configStale) {
+                  await remove(input.sessionID, selectedOwner)
+                  throw new Error("Retry cancelled because session configuration changed")
+                }
                 // Write the durable assistant marker, retire the previous checkpoint, and clear the
                 // pending-input marker right before dispatch: a shutdown or crash before this cutoff
                 // leaves the prior checkpoint and pending marker intact for safe boot recovery, while
@@ -1258,60 +1324,7 @@ export const make = Effect.gen(function* () {
                 let rpcSeq = 1
                 let acceptingSteers = peer.steer !== undefined && input.steer !== undefined
                 let activeSteer: Promise<void> | undefined
-                let configStale = false
-                const configMutatingTypes = new Set<string>([
-                  Agent.Event.Updated.type,
-                  Model.Event.Updated.type,
-                  Provider.Event.Updated.type,
-                  SessionEvent.AgentSelected.type,
-                  SessionEvent.ModelSelected.type,
-                  SessionEvent.Permissions.type,
-                  SessionEvent.Moved.type,
-                  SessionEvent.Deleted.type,
-                  SessionEvent.RevertEvent.Staged.type,
-                  Credential.Event.Switched.type,
-                ])
-                const markConfigStale = (event: {
-                  readonly type: string
-                  readonly data: unknown
-                  readonly location?: { readonly directory: string; readonly workspaceID?: string }
-                }) => {
-                  if (!configMutatingTypes.has(event.type)) return
-                  if (
-                    event.type === Agent.Event.Updated.type ||
-                    event.type === Model.Event.Updated.type ||
-                    event.type === Provider.Event.Updated.type
-                  ) {
-                    const loc = event.location
-                    if (
-                      !loc ||
-                      (loc.directory === self.directory &&
-                        (loc.workspaceID ?? undefined) === (self.workspaceID ?? undefined))
-                    ) {
-                      configStale = true
-                    }
-                    return
-                  }
-                  if (event.type === Credential.Event.Switched.type) {
-                    if ((event.data as { readonly integrationID?: string }).integrationID === input.backend.providerID) {
-                      configStale = true
-                    }
-                    return
-                  }
-                  if ((event.data as { readonly sessionID?: string }).sessionID === input.sessionID) {
-                    configStale = true
-                  }
-                }
-                const trackConfigStale = acceptingSteers || Boolean(input.retryBoundary)
-                unlistenCommitted = trackConfigStale ? bus.onCommitted(markConfigStale) : undefined
-                unlistenConfig = trackConfigStale
-                  ? await runEffect(
-                      bus.listen((event) => {
-                        markConfigStale(event)
-                        return Effect.void
-                      }),
-                    )
-                  : undefined
+
                 let steering = false
                 let steerQueued = false
                 let committingToolBatch = false
@@ -2702,14 +2715,12 @@ export const make = Effect.gen(function* () {
 
                 try {
                   signal.throwIfAborted()
-                  await assertAccountCurrent()
-                  await assertSessionCurrent()
-                  signal.throwIfAborted()
                   if (closing || input.interruption?.() !== undefined) throw new Error("Step interrupted")
                   if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
+                    await remove(input.sessionID, selectedOwner)
                     throw new Error(`Active ${input.backend.name} account changed`)
                   }
-                  if (input.retryBoundary && configStale) {
+                  if (configStale) {
                     await remove(input.sessionID, selectedOwner)
                     throw new Error("Retry cancelled because session configuration changed")
                   }
@@ -2782,17 +2793,13 @@ export const make = Effect.gen(function* () {
                   const quota = currentSegment.output?.end(
                     response.stopReason === "end_turn" ? input.backend.detectQuotaBanner : undefined,
                   )
-                  if (
-                    !quota &&
-                    response.stopReason === "end_turn" &&
-                    !signal.aborted &&
-                    !currentSegment.refused &&
-                    currentSegment.output &&
-                    !currentSegment.output.wroteText()
-                  ) {
-                    const denials = currentSegment.output.permissionDenials()
-                    if (denials.length > 0) {
-                      currentSegment.output.appendText(formatPermissionDenialSummary(denials))
+                  if (!quota && response.stopReason === "end_turn" && !signal.aborted && !currentSegment.refused) {
+                    currentSegment.output?.settleDeniedTools()
+                    if (currentSegment.output && !currentSegment.output.wroteText()) {
+                      const denials = currentSegment.output.permissionDenials()
+                      if (denials.length > 0) {
+                        currentSegment.output.appendText(formatPermissionDenialSummary(denials))
+                      }
                     }
                   }
                   await drainWrites()

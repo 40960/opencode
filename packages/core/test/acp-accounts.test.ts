@@ -1116,8 +1116,8 @@ describe("AcpBackend account resolution and manual switching", () => {
           verifyAccount: () =>
             Effect.gen(function* () {
               verifyCalls += 1
-              // 1-3: preparePeer, 4: pre-startAssistant, 5: final check right before peer.prompt
-              if (verifyCalls === 5) {
+              // 1-3: preparePeer, 4: final async check before startAssistant & synchronous prompt dispatch
+              if (verifyCalls === 4) {
                 yield* Deferred.succeed(finalVerifyEntered, undefined)
                 yield* Effect.promise(() => releaseFinalVerify.promise)
               }
@@ -1131,13 +1131,11 @@ describe("AcpBackend account resolution and manual switching", () => {
       yield* Deferred.await(finalVerifyEntered)
       interrupted = true
       const interruptFiber = yield* Effect.forkChild(Fiber.interrupt(fiber), { startImmediately: true })
-      yield* Deferred.await(cancelCalled)
       releaseFinalVerify.resolve()
       yield* Fiber.await(interruptFiber)
       const exit = yield* Fiber.await(fiber)
       expect(Exit.isFailure(exit)).toBe(true)
-      expect(verifyCalls).toBe(5)
-      expect(cancels).toBeGreaterThanOrEqual(1)
+      expect(verifyCalls).toBe(4)
       expect(prompts).toBe(0)
     }),
   )

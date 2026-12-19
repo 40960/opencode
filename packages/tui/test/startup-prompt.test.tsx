@@ -488,3 +488,128 @@ test("restoring a historical session with a legacy Antigravity effort ID preserv
   await wrongSetup.waitForFrame((frame) => frame.includes("Model unavailable"), { maxPasses: 120 })
   expect(wrongPrompts).toHaveLength(0)
 })
+
+test("new-session --model, configured default, agent model, and recent resolve legacy Antigravity effort IDs", async () => {
+  const runNewSession = async (options: {
+    readonly args: TuiInput["args"]
+    readonly configModel?: string
+    readonly agentModel?: { providerID: string; id: string }
+    readonly recent?: Array<{ providerID: string; modelID: string }>
+  }) => {
+    takeDraft(undefined)
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "tui-legacy-new-"))
+    try {
+      if (options.recent) {
+        await fs.writeFile(
+          path.join(stateDir, "model.json"),
+          JSON.stringify({ recent: options.recent, favorite: [], variant: {} }),
+        )
+      }
+      const sessions: SessionInput[] = []
+      const modelsBySession = new Map<string, { providerID: string; id: string; variant?: string }>()
+      const prompts: Array<{ sessionID: string; text: string; model?: { providerID: string; id: string; variant?: string } }> = []
+      await using setup = await createAppFixture({
+        args: options.args,
+        state: stateDir,
+        config: { animations: false },
+        fetch: async (url, request) => {
+          if (url.pathname === "/api/config")
+            return json([
+              {
+                type: "document",
+                info: { animations: false, ...(options.configModel ? { model: options.configModel } : {}) },
+              },
+            ])
+          if (url.pathname === "/api/agent")
+            return json({
+              location,
+              data: [
+                {
+                  id: "build",
+                  mode: "primary",
+                  hidden: false,
+                  permissions: [],
+                  ...(options.agentModel ? { model: options.agentModel } : {}),
+                },
+              ],
+            })
+          if (url.pathname === "/api/provider")
+            return json({
+              location,
+              data: [
+                { id: "antigravity", name: "Antigravity", package: "" },
+                { id: "demo", name: "Demo", package: "@ai-sdk/test" },
+              ],
+            })
+          if (url.pathname === "/api/model")
+            return json({
+              location,
+              data: [
+                {
+                  id: "gemini-3.5-pro",
+                  modelID: "gemini-3.5-pro-high",
+                  providerID: "antigravity",
+                  name: "Gemini 3.5 Pro",
+                  variants: [
+                    { id: "high", settings: { acpModelID: "gemini-3.5-pro-high" } },
+                    { id: "low", settings: { acpModelID: "gemini-3.5-pro-low" } },
+                  ],
+                },
+                { id: "demo-1", providerID: "demo", name: "Demo 1", variants: [] },
+              ],
+            })
+          if (url.pathname === "/api/session" && request.method === "POST") {
+            const record: SessionInput & { model?: { providerID: string; id: string; variant?: string } } =
+              await request.json()
+            sessions.push(record)
+            if (record.id && record.model) modelsBySession.set(record.id, record.model)
+            return json({ data: sessionInfo(record) })
+          }
+          if (/^\/api\/session\/[^/]+\/model$/.test(url.pathname)) {
+            const body: { model?: { providerID: string; id: string; variant?: string } } = await request.json()
+            const id = url.pathname.split("/")[3] ?? ""
+            if (body.model) modelsBySession.set(id, body.model)
+            return new Response(null, { status: 204 })
+          }
+          if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
+            const body: { text: string } = await request.json()
+            const sessionID = url.pathname.split("/")[3] ?? ""
+            prompts.push({ sessionID, text: body.text, model: modelsBySession.get(sessionID) })
+            return json({ data: {} })
+          }
+          if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
+            return json({ data: [], cursor: {} })
+          if (/^\/api\/session\/[^/]+\/agent$/.test(url.pathname)) return new Response(null, { status: 204 })
+          if (/^\/api\/session\/[^/]+$/.test(url.pathname)) {
+            const record = sessions.find((item) => item.id === url.pathname.split("/")[3])
+            if (!record) return json({ message: "not found" }, { status: 404 })
+            return json({ data: sessionInfo(record) })
+          }
+          return undefined
+        },
+      })
+      await setup.waitForFrame(() => prompts.length === 1, { maxPasses: 120 })
+      return prompts[0]?.model
+    } finally {
+      await fs.rm(stateDir, { recursive: true, force: true })
+    }
+  }
+
+  const expected = { providerID: "antigravity", id: "gemini-3.5-pro", variant: "low" }
+  expect(await runNewSession({ args: { prompt: "BY_FLAG", model: "antigravity/gemini-3.5-pro-low" } })).toEqual(expected)
+  expect(await runNewSession({ args: { prompt: "BY_CFG" }, configModel: "antigravity/gemini-3.5-pro-low" })).toEqual(
+    expected,
+  )
+  expect(
+    await runNewSession({
+      args: { prompt: "BY_AGENT" },
+      agentModel: { providerID: "antigravity", id: "gemini-3.5-pro-low" },
+    }),
+  ).toEqual(expected)
+  expect(
+    await runNewSession({
+      args: { prompt: "BY_RECENT" },
+      recent: [{ providerID: "antigravity", modelID: "gemini-3.5-pro-low" }],
+    }),
+  ).toEqual(expected)
+})

@@ -322,6 +322,27 @@ export function output(
     wrote: () => wrote,
     wroteText: () => wroteText,
     permissionDenials: () => [...denials.values()],
+    settleDeniedTools() {
+      for (const entry of tools.values()) {
+        if (entry.settled || !entry.published) continue
+        const denial = denials.get(entry.id)
+        if (!denial) continue
+        entry.settled = true
+        const text = formatPermissionDenial(denial)
+        if (options?.fail) {
+          options.fail(entry.id, entry.name, { text, metadata: { status: "failed" } })
+        } else {
+          emit(
+            StreamEvent.toolResult({
+              id: entry.id,
+              name: entry.name,
+              providerExecuted: true,
+              result: ToolResultValue.make(text, "error"),
+            }),
+          )
+        }
+      }
+    },
     appendText(text: string) {
       if (!text.trim()) return
       write("text", text)

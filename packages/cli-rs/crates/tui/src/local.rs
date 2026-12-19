@@ -575,16 +575,40 @@ impl Local {
         Some(Selection { model: Model::new(&choice.provider_id, &choice.model_id), variant: choice.variant })
     }
 
-    fn fallback(&self) -> Option<Model> {
-        if let Some(startup) = self.startup_model.borrow().clone().filter(|model| self.is_valid(model)) {
-            return Some(startup);
+    fn resolve_selectable(&self, model: &Model, variant: Option<String>) -> Option<Selection> {
+        if self.is_valid(model) {
+            return Some(Selection { model: model.clone(), variant });
         }
-        if let Some(configured) = self.configured().filter(|c| self.is_valid(&c.model)) {
-            return Some(configured.model);
+        self.catalog(|data| {
+            let data = data?;
+            let models = data.model.as_deref()?;
+            let providers = data.provider.as_deref().unwrap_or_default();
+            let (info, effort) = crate::prompt::metadata::resolve_legacy_antigravity(
+                models,
+                providers,
+                &model.provider_id,
+                &model.model_id,
+            )?;
+            Some(Selection { model: Model::new(&info.provider_id.0, &info.id), variant: Some(effort.to_owned()) })
+        })
+    }
+
+    fn fallback(&self) -> Option<Selection> {
+        if let Some(startup) = self.startup_model.borrow().clone()
+            && let Some(resolved) = self.resolve_selectable(&startup, None)
+        {
+            return Some(resolved);
+        }
+        if let Some(configured) = self.configured()
+            && let Some(resolved) = self.resolve_selectable(&configured.model, configured.variant)
+        {
+            return Some(resolved);
         }
         let recent = self.state.borrow().preference.recent.clone();
-        if let Some(model) = recent.into_iter().find(|item| self.is_valid(item)) {
-            return Some(model);
+        for item in recent {
+            if let Some(resolved) = self.resolve_selectable(&item, None) {
+                return Some(resolved);
+            }
         }
         self.catalog(|data| {
             let data = data?;
@@ -616,11 +640,11 @@ impl Local {
                         || native_providers.contains(item.provider_id.0.as_str())
                         || item.package.as_deref().is_some_and(|pkg| !pkg.is_empty())
                 })
-                .map(|first| Model::new(&first.provider_id.0, &first.id))
+                .map(|first| Selection { model: Model::new(&first.provider_id.0, &first.id), variant: None })
         })
     }
 
-    fn new_session_model(&self) -> Option<Model> {
+    fn new_session_selection(&self) -> Option<Selection> {
         let agent = self.agent();
         let chosen = agent
             .as_ref()
@@ -629,11 +653,19 @@ impl Local {
             .as_ref()
             .and_then(|agent| agent.model.as_ref())
             .map(|model| Model::new(&model.provider_id.0, &model.id));
-        [chosen, configured]
-            .into_iter()
-            .flatten()
-            .find(|model| self.is_valid(model))
-            .or_else(|| self.fallback().filter(|model| self.is_valid(model)))
+        for candidate in [chosen, configured].into_iter().flatten() {
+            if let Some(resolved) = self.resolve_selectable(&candidate, None) {
+                return Some(resolved);
+            }
+        }
+        self.fallback()
+    }
+
+    fn finish_new_session(&self, selected: Selection) -> Selection {
+        if selected.variant.is_some() {
+            return selected;
+        }
+        self.preferred(&selected.model)
     }
 
     fn preferred(&self, model: &Model) -> Selection {
@@ -700,13 +732,13 @@ impl Local {
                 info.is_none_or(|info| info.variants.iter().any(|item| Some(&item.id) == selected.variant.as_ref()));
             return Some(Selection { variant: selected.variant.filter(|_| keep), ..selected });
         }
-        self.new_session_model().map(|model| self.preferred(&model))
+        self.new_session_selection().map(|selected| self.finish_new_session(selected))
     }
 
     pub fn selection(&self) -> Option<Selection> {
         match self.route() {
             Some(routed) => self.session_selection(&routed),
-            None => self.new_session_model().map(|model| self.preferred(&model)),
+            None => self.new_session_selection().map(|selected| self.finish_new_session(selected)),
         }
     }
 

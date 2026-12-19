@@ -3085,4 +3085,219 @@ describe("ACP provider retry", () => {
       expect(promptCalls).toBe(0)
     }),
   )
+
+  it.live("preserves manual edits made while the final experimental.model.resolve hook hangs on a quota retry", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      yield* Effect.promise(() => initRepo(project))
+      const manualPath = path.join(project, "manual-hook.txt")
+      const retryPath = path.join(project, "retry-hook.txt")
+      yield* Effect.promise(() => fs.writeFile(retryPath, "before\n"))
+      yield* Effect.promise(async () => {
+        const proc = Bun.spawn(["git", "add", "retry-hook.txt"], { cwd: project })
+        await proc.exited
+        const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+        await commit.exited
+      })
+
+      let connects = 0
+      let resolveCalls = 0
+      const hookEntered = yield* Deferred.make<void>()
+      const releaseHook = yield* Deferred.make<void>()
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        noticePrefix: "⚠",
+        detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+        connect: async (_command, _cwd, client) => {
+          const which = ++connects
+          const sessionId = `hook-snap-${which}`
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              if (which === 1) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "⚠ quota reached" },
+                  },
+                })
+                return { stopReason: "end_turn" as const }
+              }
+              await fs.writeFile(retryPath, "after\n")
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "retry done" },
+                },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Manual edit during final retry resolve hook",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            if (event.decision.retry) return
+            event.decision = { retry: true, delay: 0 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "experimental.model.resolve", () =>
+          Effect.gen(function* () {
+            resolveCalls += 1
+            // Hang the final resolve call of attempt 2 (right after attempt 2's connect).
+            if (connects === 2) {
+              yield* Deferred.succeed(hookEntered, undefined)
+              yield* Deferred.await(releaseHook)
+            }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      const prompt = yield* sessions.prompt({ sessionID: session.id, text: "run retry" })
+      yield* Deferred.await(hookEntered).pipe(Effect.timeout("5 seconds"))
+      yield* Effect.promise(() => fs.writeFile(manualPath, "user-manual-during-hook\n"))
+      yield* Deferred.succeed(releaseHook, undefined)
+      yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+
+      expect(resolveCalls).toBeGreaterThanOrEqual(2)
+      const reverted = yield* sessions.revert.stage({
+        sessionID: session.id,
+        messageID: prompt.id,
+        files: true,
+      })
+      expect(reverted.messageID).toBe(prompt.id)
+      expect(yield* Effect.promise(() => fs.readFile(retryPath, "utf8"))).toBe("before\n")
+      expect(yield* Effect.promise(() => fs.readFile(manualPath, "utf8"))).toBe("user-manual-during-hook\n")
+    }),
+  )
+
+  for (const phase of ["initial", "retry"] as const)
+    it.live(`closes stale peer and sends 0 prompts when configured ACP profile changes while final model.resolve hook waits (${phase})`, () =>
+      Effect.gen(function* () {
+        const { project, server } = yield* makeWorld
+        let currentKey = "config:immutable-v1"
+        const peers: Array<{ readonly id: number; prompts: number; closed: boolean }> = []
+        const hookEntered = yield* Deferred.make<void>()
+        const releaseHook = yield* Deferred.make<void>()
+        const backend: AcpBackend.Descriptor = {
+          id: PROVIDER_ID,
+          name: "Configured ACP",
+          providerID: PROVIDER_ID,
+          command: ["configured-acp"],
+          loadTools: async () => unmappedTools,
+          resolve: () => ({}),
+          resolveAccount: () => ({ key: currentKey }),
+          noticePrefix: "⚠",
+          detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+          connect: async (_command, _cwd, client) => {
+            const peerInfo = { id: peers.length + 1, prompts: 0, closed: false }
+            peers.push(peerInfo)
+            const sessionId = `hook-reload-${peerInfo.id}`
+            return {
+              sessionId,
+              image: false,
+              mcpServers: [],
+              closed: new Promise<void>(() => {}),
+              prompt: async (_blocks, written) => {
+                written?.()
+                peerInfo.prompts += 1
+                if (phase === "retry" && peerInfo.id === 1) {
+                  await client.sessionUpdate({
+                    sessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "⚠ quota reached" },
+                    },
+                  })
+                }
+                return { stopReason: "end_turn" as const }
+              },
+              cancel: async () => {},
+              close: async () => {
+                peerInfo.closed = true
+              },
+            }
+          },
+        }
+
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const one = yield* server(scope, backend)
+        const sessions = Context.get(one, Session.Service)
+        const session = yield* sessions.create({
+          location: { directory: AbsolutePath.make(project) },
+          title: `Launcher hot-reload during final hook (${phase})`,
+          agent: Agent.ID.make("build"),
+          model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        })
+        const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+        yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+        yield* registerAcpModel(services, scope)
+        if (phase === "retry") {
+          yield* PluginHooks.Service.use((hooks) =>
+            hooks.register("session", "retry", (event) =>
+              Effect.sync(() => {
+                if (event.decision.retry) return
+                event.decision = { retry: true, delay: 0 }
+              }),
+            ),
+          ).pipe(Effect.provide(services))
+        }
+        const targetPeerID = phase === "initial" ? 1 : 2
+        let targetResolveCalls = 0
+        yield* PluginHooks.Service.use((hooks) =>
+          hooks.register("session", "experimental.model.resolve", () =>
+            Effect.gen(function* () {
+              if (peers.length === targetPeerID) {
+                targetResolveCalls += 1
+                if (targetResolveCalls === 1) {
+                  yield* Deferred.succeed(hookEntered, undefined)
+                  yield* Deferred.await(releaseHook)
+                }
+              }
+            }),
+          ),
+        ).pipe(Effect.provide(services))
+
+        yield* sessions.prompt({ sessionID: session.id, text: "hello" })
+        yield* Deferred.await(hookEntered).pipe(Effect.timeout("5 seconds"))
+        currentKey = "config:immutable-v2"
+        yield* Deferred.succeed(releaseHook, undefined)
+        yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+
+        const targetPeer = peers.find((peer) => peer.id === targetPeerID)
+        expect(targetPeer?.closed).toBe(true)
+        expect(targetPeer?.prompts).toBe(0)
+      }),
+    )
 })

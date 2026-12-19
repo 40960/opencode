@@ -1376,6 +1376,55 @@ fn fallback_restores_legacy_antigravity_effort_id_and_submits_with_preserved_var
         .read(|state| opencode_tui::prompt::metadata::Catalog::read(state, &opencode_store::Location::new(dir)))
         .unwrap();
     assert!(!catalog.available(&wrong_choice));
+
+    // New-session startup (--model, config default, agent model, recent) also resolves legacy Antigravity effort IDs.
+    let new_dir = "/tmp/opencode/acp-legacy-new";
+    let new_agy = support::merge(
+        support::model("antigravity", "gemini-3.5-pro", "Gemini 3.5 Pro"),
+        json!({
+            "modelID": "gemini-3.5-pro-high",
+            "variants": [
+                { "id": "high", "settings": { "acpModelID": "gemini-3.5-pro-high" } },
+                { "id": "low", "settings": { "acpModelID": "gemini-3.5-pro-low" } }
+            ]
+        }),
+    );
+    let new_demo = support::model("demo", "demo-1", "Demo 1");
+    let flag_fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/api/location") => (200, support::location(new_dir)),
+        ("GET", "/api/config") => (200, json!([])),
+        ("GET", "/api/provider") => (
+            200,
+            support::list(
+                new_dir,
+                json!([
+                    { "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" },
+                    { "id": "demo", "name": "Demo", "activation": "enabled", "package": "@ai-sdk/test" }
+                ]),
+            ),
+        ),
+        ("GET", "/api/model") => (200, support::list(new_dir, json!([new_agy.clone(), new_demo.clone()]))),
+        _ => support::base(seen, new_dir),
+    });
+    let flag_home = opencode_util::temp::tempdir().unwrap();
+    let flag_deps = Deps {
+        directory: new_dir.into(),
+        roots: support::roots(support::home_paths(flag_home.path()), "test"),
+        route: Route::Home,
+        ..support::deps(Arc::new(flag_fake))
+    };
+    let flag_h = support::mount_on(
+        TestApp::new(100, 34),
+        flag_deps,
+        opencode_tui::Args { model: Some("antigravity/gemini-3.5-pro-low".into()), ..Default::default() },
+    );
+    let flag_local = flag_h.tui.local.clone();
+    assert!(flag_h.app.wait_until(WAIT, || {
+        flag_local.ready() && flag_local.catalog_ready() && flag_local.selection().is_some()
+    }));
+    let flag_sel = flag_local.selection().unwrap();
+    assert_eq!(flag_sel.model, Model::new("antigravity", "gemini-3.5-pro"));
+    assert_eq!(flag_sel.variant.as_deref(), Some("low"));
 }
 
 fn assert_no_writes(fixture: &Server) {

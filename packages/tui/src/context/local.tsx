@@ -60,13 +60,6 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       return !!findModel(model)
     }
 
-    function getFirstValidModel(...modelFns: (() => ModelPreferenceModel | undefined)[]) {
-      for (const modelFn of modelFns) {
-        const model = modelFn()
-        if (model && isModelValid(model)) return model
-      }
-    }
-
     function createAgent() {
       const primaryAgents = createMemo(() =>
         (data.location.agent.list(location.ref) ?? []).filter((agent) => agent.mode !== "subagent"),
@@ -195,24 +188,36 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           : { providerID: configured.providerID, modelID: configured.model, variant: configured.variant }
       })
 
-      const fallbackModel = createMemo(() => {
+      function resolveLegacyAntigravity(selection: ModelSelection): ModelSelection | undefined {
+        if (selection.providerID !== "antigravity") return
+        if (providers()?.some((provider) => provider.id === "antigravity" && !!provider.package)) return
+        const list = models()
+        if (!list || list.some((item) => item.providerID === "antigravity" && item.id === selection.modelID)) return
+        for (const item of list) {
+          if (item.providerID !== "antigravity" || item.package) continue
+          const match = item.variants.find((variant) => variant.settings?.acpModelID === selection.modelID)
+          if (match) return { providerID: item.providerID, modelID: item.id, variant: match.id }
+        }
+      }
+
+      function resolveSelectable(selection: ModelSelection | undefined): ModelSelection | undefined {
+        if (!selection) return
+        if (isModelValid(selection)) return selection
+        return resolveLegacyAntigravity(selection)
+      }
+
+      const fallbackModel = createMemo<ModelSelection | undefined>(() => {
         if (args.model) {
-          const { providerID, modelID } = parse(args.model)
-          if (isModelValid({ providerID, modelID })) {
-            return {
-              providerID,
-              modelID,
-            }
-          }
+          const parsed = resolveSelectable(parse(args.model))
+          if (parsed) return parsed
         }
 
-        const configured = configuredModel()
-        if (configured && isModelValid(configured)) return configured
+        const configured = resolveSelectable(configuredModel())
+        if (configured) return configured
 
         for (const item of preferences.recent) {
-          if (isModelValid(item)) {
-            return item
-          }
+          const resolved = resolveSelectable(item)
+          if (resolved) return resolved
         }
 
         const configEntries = data.location.config.list(location.ref)
@@ -240,19 +245,23 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         }
       })
 
-      const newSessionModel = createMemo(() => {
+      const newSessionModel = createMemo<ModelSelection | undefined>(() => {
         const a = agent.current()
-        return getFirstValidModel(
-          () => a && selectionState.newSessionModelByLocationAgent[locationAgentKey(a.id)],
-          () => a?.model && { providerID: a.model.providerID, modelID: a.model.id },
-          fallbackModel,
-        )
+        for (const candidate of [
+          a ? selectionState.newSessionModelByLocationAgent[locationAgentKey(a.id)] : undefined,
+          a?.model ? { providerID: a.model.providerID, modelID: a.model.id } : undefined,
+          fallbackModel(),
+        ]) {
+          const resolved = resolveSelectable(candidate)
+          if (resolved) return resolved
+        }
       })
 
       const currentSelection = createMemo<ModelSelection | undefined>(() => {
         if (route.data.type === "session") return sessionSelection(route.data.sessionID)
         const model = newSessionModel()
         if (!model) return
+        if (model.variant) return model
         return preferredSelection(model)
       })
 
@@ -282,18 +291,6 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         )
         const info = findModel(model)
         return { ...model, variant: info?.variants.some((item) => item.id === variant) ? variant : undefined }
-      }
-
-      function resolveLegacyAntigravity(selection: ModelSelection): ModelSelection | undefined {
-        if (selection.providerID !== "antigravity") return
-        if (providers()?.some((provider) => provider.id === "antigravity" && !!provider.package)) return
-        const list = models()
-        if (!list || list.some((item) => item.providerID === "antigravity" && item.id === selection.modelID)) return
-        for (const item of list) {
-          if (item.providerID !== "antigravity" || item.package) continue
-          const match = item.variants.find((variant) => variant.settings?.acpModelID === selection.modelID)
-          if (match) return { providerID: item.providerID, modelID: item.id, variant: match.id }
-        }
       }
 
       function durableSelection(sessionID: string): ModelSelection | undefined {

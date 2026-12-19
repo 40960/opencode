@@ -632,4 +632,103 @@ describe("ACP permission denial surfacing", () => {
       expect(assistant.content.filter((part) => part.type === "text")).toHaveLength(0)
     }),
   )
+
+  liveIt.live("attaches permission denial reason to an unsettled tool even after intro text and silent end_turn", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Perm ACP",
+        providerID: PROVIDER_ID,
+        command: ["perm-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "perm-unsettled"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              // Emit intro text first so wroteText() is true, then request permission and end_turn WITHOUT terminal tool_call_update.
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Let me check..." } },
+              })
+              const call = {
+                toolCallId: "unsettled-shell-1",
+                name: "run_command",
+                kind: "execute" as const,
+                title: "Run command",
+                status: "pending" as const,
+                rawInput: { CommandLine: "echo secret" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+              await client.requestPermission({
+                sessionId,
+                toolCall: call,
+                options: [
+                  { kind: "allow_once", name: "Allow", optionId: "allow" },
+                  { kind: "reject_once", name: "Reject", optionId: "reject" },
+                ],
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const bus = Context.get(runtime, Bus.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Unsettled denied tool",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "shell", resource: "*", effect: "ask" }],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Perm ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* bus.subscribe(Permission.Event.Asked).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.take(1),
+        Stream.runForEach((event) =>
+          Permission.Service.use((permissions) =>
+            permissions.reply({ requestID: event.data.id, reply: "reject", message: "Use read-only check" }),
+          ).pipe(Effect.provide(services), Effect.ignore),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+
+      yield* sessions.prompt({ sessionID: session.id, text: "check" })
+      yield* sessions.wait(session.id)
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      const tool = assistant.content.find((part) => part.type === "tool")
+      expect(tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "").toContain(
+        "[Permission rejected by user: Use read-only check]",
+      )
+      expect(
+        assistant.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join(""),
+      ).toBe("Let me check...")
+    }),
+  )
 })

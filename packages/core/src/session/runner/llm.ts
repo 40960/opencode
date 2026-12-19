@@ -1059,13 +1059,20 @@ const layer = Layer.effect(
                           rechecked.cwd !== target.cwd
                         )
                           return false
-                        // For configured ACP launchers, command/env hot-reloads change the config:<hash> key.
-                        if (
-                          attemptAccount.account?.key.startsWith("config:") &&
-                          rechecked.account?.key !== attemptAccount.account.key
+                        // Recheck latest launcher profile identity and persisted session after async resolveAcp completes
+                        // so hot-reloaded immutable descriptors (command/env changes) are never bypassed.
+                        const latestModelInfo = yield* models.get(candidateModel.providerID, candidateModel.id)
+                        const latestBackend = yield* backends.get(
+                          candidateModel.providerID,
+                          Option.some(flags),
+                          latestModelInfo?.package,
                         )
-                          return false
-                        // Recheck persisted session & live agent policy after async resolveAcp completes.
+                        if (!latestBackend || latestBackend.id !== backend.id) return false
+                        if (attemptAccount.account?.key.startsWith("config:")) {
+                          const latestAccount = yield* backends.account(latestBackend)
+                          if (latestAccount?.unavailable || latestAccount?.key !== attemptAccount.account.key)
+                            return false
+                        }
                         return (yield* checkSession) !== undefined
                       })
                     return {
