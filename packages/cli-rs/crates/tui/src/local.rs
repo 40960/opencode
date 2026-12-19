@@ -677,6 +677,25 @@ impl Local {
         });
         if let Some(selected) = selected {
             let info = self.model_info(&selected.model);
+            if info.is_none()
+                && let Some(resolved) = self.catalog(|data| {
+                    let data = data?;
+                    let models = data.model.as_deref()?;
+                    let providers = data.provider.as_deref().unwrap_or_default();
+                    let (info, variant) = crate::prompt::metadata::resolve_legacy_antigravity(
+                        models,
+                        providers,
+                        &selected.model.provider_id,
+                        &selected.model.model_id,
+                    )?;
+                    Some(Selection {
+                        model: Model::new(&info.provider_id.0, &info.id),
+                        variant: Some(variant.to_owned()),
+                    })
+                })
+            {
+                return Some(resolved);
+            }
             let keep =
                 info.is_none_or(|info| info.variants.iter().any(|item| Some(&item.id) == selected.variant.as_ref()));
             return Some(Selection { variant: selected.variant.filter(|_| keep), ..selected });

@@ -1270,6 +1270,114 @@ fn fallback_waits_for_config_before_picking_configured_acp_while_recent_does_not
     assert_eq!(fail_h.tui.local.current(), None);
 }
 
+#[test]
+fn fallback_restores_legacy_antigravity_effort_id_and_submits_with_preserved_variant() {
+    let dir = "/tmp/opencode/acp-legacy-effort";
+    let agy = support::merge(
+        support::model("antigravity", "gemini-3.5-pro", "Gemini 3.5 Pro"),
+        json!({
+            "modelID": "gemini-3.5-pro-high",
+            "variants": [
+                { "id": "high", "settings": { "acpModelID": "gemini-3.5-pro-high" } },
+                { "id": "low", "settings": { "acpModelID": "gemini-3.5-pro-low" } }
+            ]
+        }),
+    );
+    let demo = support::model("demo", "demo-1", "Demo 1");
+    let committed: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let submitted: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let committed_clone = committed.clone();
+    let submitted_clone = submitted.clone();
+    let fake = support::Fake::new(move |seen| match (seen.method.as_str(), seen.path.as_str()) {
+        ("GET", "/api/location") => (200, support::location(dir)),
+        ("GET", "/api/config") => (200, json!([])),
+        ("GET", "/api/provider") => (
+            200,
+            support::list(
+                dir,
+                json!([
+                    { "id": "antigravity", "name": "Antigravity", "activation": "enabled", "package": "" },
+                    { "id": "demo", "name": "Demo", "activation": "enabled", "package": "@ai-sdk/test" }
+                ]),
+            ),
+        ),
+        ("GET", "/api/model") => (200, support::list(dir, json!([agy.clone(), demo.clone()]))),
+        ("GET", "/api/session/ses_legacy") => (
+            200,
+            json!({ "data": {
+                "id": "ses_legacy",
+                "projectID": "project",
+                "cost": 0,
+                "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                "time": { "created": 1, "updated": 1 },
+                "location": { "directory": dir },
+                "agent": "build",
+                "model": { "providerID": "antigravity", "id": "gemini-3.5-pro-low" }
+            } }),
+        ),
+        ("GET", "/api/session/ses_wrong") => (
+            200,
+            json!({ "data": {
+                "id": "ses_wrong",
+                "projectID": "project",
+                "cost": 0,
+                "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
+                "time": { "created": 1, "updated": 1 },
+                "location": { "directory": dir },
+                "agent": "build",
+                "model": { "providerID": "demo", "id": "gemini-3.5-pro-low" }
+            } }),
+        ),
+        ("POST", "/api/session/ses_legacy/model") => {
+            committed_clone.lock().unwrap().push(seen.body.clone());
+            (204, Value::Null)
+        }
+        ("POST", "/api/session/ses_legacy/prompt") => {
+            submitted_clone.lock().unwrap().push(seen.body.clone());
+            (200, json!({ "data": {} }))
+        }
+        _ => support::base(seen, dir),
+    });
+
+    let home = opencode_util::temp::tempdir().unwrap();
+    let deps = Deps {
+        directory: dir.into(),
+        roots: support::roots(support::home_paths(home.path()), "test"),
+        route: support::session_route("ses_legacy"),
+        ..support::deps(Arc::new(fake))
+    };
+    let h = support::mount_on(
+        TestApp::new(100, 34),
+        deps,
+        opencode_tui::Args { prompt: Some("LEGACY_RS_SUBMIT".into()), ..Default::default() },
+    );
+    let local = h.tui.local.clone();
+    assert!(h.app.wait_until(WAIT, || !submitted.lock().unwrap().is_empty()));
+    let sel = local.selection().unwrap();
+    assert_eq!(sel.model, Model::new("antigravity", "gemini-3.5-pro"));
+    assert_eq!(sel.variant.as_deref(), Some("low"));
+    assert!(committed.lock().unwrap().iter().any(|body| {
+        body["model"]["providerID"] == "antigravity"
+            && body["model"]["id"] == "gemini-3.5-pro"
+            && body["model"]["variant"] == "low"
+    }));
+
+    // Unrelated provider with the same legacy ID must NOT be resolved or accepted.
+    h.tui.navigate(support::session_route("ses_wrong"));
+    assert!(h.app.wait_until(WAIT, || local.current() == Some(Model::new("demo", "gemini-3.5-pro-low"))));
+    let wrong_choice = opencode_tui::prompt::metadata::Choice {
+        provider_id: "demo".into(),
+        model_id: "gemini-3.5-pro-low".into(),
+        variant: None,
+    };
+    let catalog = h
+        .tui
+        .data
+        .read(|state| opencode_tui::prompt::metadata::Catalog::read(state, &opencode_store::Location::new(dir)))
+        .unwrap();
+    assert!(!catalog.available(&wrong_choice));
+}
+
 fn assert_no_writes(fixture: &Server) {
     let seen = fixture.seen();
     assert!(seen.iter().all(|(method, _)| method == "GET"), "a dialog sent a mutating request: {seen:?}");

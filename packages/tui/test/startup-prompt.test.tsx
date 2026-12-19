@@ -367,3 +367,124 @@ test("cold-start --prompt surfaces a config error instead of hanging, while rece
   expect(siblingPrompts[0]?.text).toBe("SIBLING_FAIL_OK")
   expect(siblingPrompts[0]?.model).toEqual({ providerID: "demo", id: "model" })
 })
+
+test("restoring a historical session with a legacy Antigravity effort ID preserves effort on submit and rejects invalid IDs", async () => {
+  takeDraft(undefined)
+  const committedModels: Array<{ providerID: string; id: string; variant?: string }> = []
+  const submittedPrompts: Array<{ sessionID: string; text: string }> = []
+  const sessions: Array<SessionInput & { model?: { providerID: string; id: string; variant?: string } }> = [
+    { id: "ses_legacy_agy", model: { providerID: "antigravity", id: "gemini-3.5-pro-high" } },
+    { id: "ses_wrong_provider", model: { providerID: "demo", id: "gemini-3.5-pro-high" } },
+  ]
+  await using setup = await createAppFixture({
+    args: { sessionID: "ses_legacy_agy", prompt: "LEGACY_EFFORT_SUBMIT" },
+    config: { animations: false },
+    fetch: async (url, request) => {
+      if (url.pathname === "/api/config") return json([])
+      if (url.pathname === "/api/agent")
+        return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+      if (url.pathname === "/api/provider")
+        return json({
+          location,
+          data: [
+            { id: "antigravity", name: "Antigravity", package: "" },
+            { id: "demo", name: "Demo", package: "@ai-sdk/test" },
+          ],
+        })
+      if (url.pathname === "/api/model")
+        return json({
+          location,
+          data: [
+            {
+              id: "gemini-3.5-pro",
+              modelID: "gemini-3.5-pro-high",
+              providerID: "antigravity",
+              name: "Gemini 3.5 Pro",
+              variants: [
+                { id: "high", settings: { acpModelID: "gemini-3.5-pro-high" } },
+                { id: "low", settings: { acpModelID: "gemini-3.5-pro-low" } },
+              ],
+            },
+            { id: "demo-1", providerID: "demo", name: "Demo 1", variants: [] },
+          ],
+        })
+      if (/^\/api\/session\/[^/]+\/model$/.test(url.pathname)) {
+        const body: { model?: { providerID: string; id: string; variant?: string } } = await request.json()
+        if (body.model) committedModels.push(body.model)
+        return new Response(null, { status: 204 })
+      }
+      if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
+        const body: { text: string } = await request.json()
+        submittedPrompts.push({ sessionID: url.pathname.split("/")[3] ?? "", text: body.text })
+        return json({ data: {} })
+      }
+      if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
+        return json({ data: [], cursor: {} })
+      if (/^\/api\/session\/[^/]+\/agent$/.test(url.pathname)) return new Response(null, { status: 204 })
+      if (/^\/api\/session\/[^/]+$/.test(url.pathname)) {
+        const record = sessions.find((item) => item.id === url.pathname.split("/")[3])
+        if (!record) return json({ message: "not found" }, { status: 404 })
+        return json({ data: sessionInfo(record) })
+      }
+      return undefined
+    },
+  })
+  await setup.ready
+  await setup.waitForFrame(() => submittedPrompts.length === 1, { maxPasses: 120 })
+  expect(submittedPrompts[0]).toEqual({ sessionID: "ses_legacy_agy", text: "LEGACY_EFFORT_SUBMIT" })
+  expect(committedModels.at(-1)).toEqual({
+    providerID: "antigravity",
+    id: "gemini-3.5-pro",
+    variant: "high",
+  })
+
+  // Unrelated provider with the same legacy ID must NOT be accepted.
+  const wrongPrompts: string[] = []
+  takeDraft(undefined)
+  await using wrongSetup = await createAppFixture({
+    args: { sessionID: "ses_wrong_provider", prompt: "SHOULD_BLOCK" },
+    config: { animations: false },
+    fetch: async (url) => {
+      if (url.pathname === "/api/config") return json([])
+      if (url.pathname === "/api/agent")
+        return json({ location, data: [{ id: "build", mode: "primary", hidden: false, permissions: [] }] })
+      if (url.pathname === "/api/provider")
+        return json({
+          location,
+          data: [
+            { id: "antigravity", name: "Antigravity", package: "" },
+            { id: "demo", name: "Demo", package: "@ai-sdk/test" },
+          ],
+        })
+      if (url.pathname === "/api/model")
+        return json({
+          location,
+          data: [
+            {
+              id: "gemini-3.5-pro",
+              modelID: "gemini-3.5-pro-high",
+              providerID: "antigravity",
+              name: "Gemini 3.5 Pro",
+              variants: [{ id: "high", settings: { acpModelID: "gemini-3.5-pro-high" } }],
+            },
+            { id: "demo-1", providerID: "demo", name: "Demo 1", variants: [] },
+          ],
+        })
+      if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname)) {
+        wrongPrompts.push(url.pathname)
+        return json({ data: {} })
+      }
+      if (/^\/api\/session\/[^/]+\/(message|inbox|permission)$/.test(url.pathname))
+        return json({ data: [], cursor: {} })
+      if (/^\/api\/session\/[^/]+$/.test(url.pathname)) {
+        const record = sessions.find((item) => item.id === url.pathname.split("/")[3])
+        if (!record) return json({ message: "not found" }, { status: 404 })
+        return json({ data: sessionInfo(record) })
+      }
+      return undefined
+    },
+  })
+  await wrongSetup.ready
+  await wrongSetup.waitForFrame((frame) => frame.includes("Model unavailable"), { maxPasses: 120 })
+  expect(wrongPrompts).toHaveLength(0)
+})

@@ -235,9 +235,11 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
               draft.time.firstToken = undefined
               draft.time.streamed = undefined
               draft.time.completed = undefined
-              if (event.data.snapshot) draft.snapshot = { start: event.data.snapshot }
+              draft.snapshot = event.data.snapshot ? { start: event.data.snapshot } : undefined
               const ranges = Schema.decodeUnknownOption(AcpFileRanges)(event.metadata?.acpFileRanges)
               if (ranges._tag === "Some") draft.metadata = { ...draft.metadata, acpFileRanges: ranges.value }
+              if (event.metadata?.acpStartSnapshotUnverified === true)
+                draft.metadata = { ...draft.metadata, acpStartSnapshotUnverified: true }
             }),
           )
           return

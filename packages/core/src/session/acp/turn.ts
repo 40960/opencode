@@ -1016,6 +1016,7 @@ export const make = Effect.gen(function* () {
         }>
       | undefined
     let assistantStarted = false
+    let retryStartUnverified = Boolean(input.retryBoundary?.unverifiedStart)
     let retainedRetryBoundary = input.retryBoundary
     const priorRanges = priorRetryRanges()
     const publishedRetryRanges = (segment: Segment) =>
@@ -1036,6 +1037,7 @@ export const make = Effect.gen(function* () {
                 native: {
                   acpBackend: input.backend.id,
                   ...((retry.ranges ?? []).length > 0 ? { acpFileRanges: retry.ranges } : {}),
+                  ...(retry.unverifiedStart || retryStartUnverified ? { acpStartSnapshotUnverified: true } : {}),
                   ...(settledSnapshot && settledSnapshot !== retry.snapshot
                     ? { acpSettledSnapshot: settledSnapshot }
                     : {}),
@@ -1190,12 +1192,17 @@ export const make = Effect.gen(function* () {
                         const fresh = yield* snapshots.capture()
                         initialSnapshot.value = fresh
                         initialSegment.startSnapshot = fresh
+                        if (fresh === undefined) {
+                          retryStartUnverified = true
+                          initialAssistantMetadata.acpStartSnapshotUnverified = true
+                        }
                         if (priorRanges.length > 0) initialAssistantMetadata.acpFileRanges = priorRanges
                         freshBoundary = {
                           assistantMessageID: initialAssistantMessageID,
                           ...(fresh === undefined ? {} : { start: fresh, snapshot: fresh }),
                           files: [],
                           ...(priorRanges.length === 0 ? {} : { ranges: priorRanges }),
+                          ...(fresh === undefined ? { unverifiedStart: true } : {}),
                         }
                         retainedRetryBoundary = freshBoundary
                       }
@@ -1503,10 +1510,12 @@ export const make = Effect.gen(function* () {
                           ? contextTokens(undefined, seg.usageUpdate)
                           : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
                       const segRanges = publishedRetryRanges(seg)
+                      const segUnverifiedStart = seg === initialSegment && retryStartUnverified
                       const segNative = {
                         acpBackend: input.backend.id,
                         usageReported: segUsage != null || useOccupancyFallback,
                         ...(segRanges.length > 0 ? { acpFileRanges: segRanges } : {}),
+                        ...(segUnverifiedStart ? { acpStartSnapshotUnverified: true } : {}),
                         ...(seg.ambiguousRunStartMessageID
                           ? {
                               acpFileBoundary: {
@@ -3073,6 +3082,7 @@ export const make = Effect.gen(function* () {
                 ...(end === undefined ? {} : { snapshot: end }),
                 ...(files === undefined ? {} : { files }),
                 ...(priorRanges.length === 0 ? {} : { ranges: priorRanges }),
+                ...(retryStartUnverified ? { unverifiedStart: true } : {}),
               }
               yield* bus.publish(
                 SessionEvent.RetryScheduled,
@@ -3121,6 +3131,9 @@ export const make = Effect.gen(function* () {
                     ...(failureFileBoundary ? { acpFileBoundary: failureFileBoundary } : {}),
                     ...(publishedRetryRanges(currentSegment).length > 0
                       ? { acpFileRanges: publishedRetryRanges(currentSegment) }
+                      : {}),
+                    ...(currentSegment === initialSegment && retryStartUnverified
+                      ? { acpStartSnapshotUnverified: true }
                       : {}),
                     ...(settledSnapshot && settledSnapshot !== end ? { acpSettledSnapshot: settledSnapshot } : {}),
                     ...(settledSnapshotUnverified ? { acpSettledSnapshotUnverified: true } : {}),
@@ -3225,6 +3238,9 @@ export const make = Effect.gen(function* () {
                   ...(publishedRetryRanges(currentSegment).length > 0
                     ? { acpFileRanges: publishedRetryRanges(currentSegment) }
                     : {}),
+                  ...(currentSegment === initialSegment && retryStartUnverified
+                    ? { acpStartSnapshotUnverified: true }
+                    : {}),
                 },
                 cost: Money.USD.zero,
                 tokens,
@@ -3306,6 +3322,9 @@ export const make = Effect.gen(function* () {
                 ...(fileBoundary ? { acpFileBoundary: fileBoundary } : {}),
                 ...(publishedRetryRanges(currentSegment).length > 0
                   ? { acpFileRanges: publishedRetryRanges(currentSegment) }
+                  : {}),
+                ...(currentSegment === initialSegment && retryStartUnverified
+                  ? { acpStartSnapshotUnverified: true }
                   : {}),
                 acp:
                   canCheckpoint && recorded?.type === "assistant" && checkpointPrefix !== undefined

@@ -284,6 +284,18 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         return { ...model, variant: info?.variants.some((item) => item.id === variant) ? variant : undefined }
       }
 
+      function resolveLegacyAntigravity(selection: ModelSelection): ModelSelection | undefined {
+        if (selection.providerID !== "antigravity") return
+        if (providers()?.some((provider) => provider.id === "antigravity" && !!provider.package)) return
+        const list = models()
+        if (!list || list.some((item) => item.providerID === "antigravity" && item.id === selection.modelID)) return
+        for (const item of list) {
+          if (item.providerID !== "antigravity" || item.package) continue
+          const match = item.variants.find((variant) => variant.settings?.acpModelID === selection.modelID)
+          if (match) return { providerID: item.providerID, modelID: item.id, variant: match.id }
+        }
+      }
+
       function durableSelection(sessionID: string): ModelSelection | undefined {
         const model = data.session.get(sessionID)?.model
         if (!model) return
@@ -303,6 +315,10 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
           (!session?.agent || session.agent === current.id ? durableSelection(sessionID) : undefined)
         if (selected) {
           const info = models()?.find((item) => item.providerID === selected.providerID && item.id === selected.modelID)
+          if (!info) {
+            const legacy = resolveLegacyAntigravity(selected)
+            if (legacy) return legacy
+          }
           return {
             ...selected,
             variant:

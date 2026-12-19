@@ -2814,4 +2814,275 @@ describe("ACP provider retry", () => {
       expect(promptCalls).toBe(0)
     }),
   )
+
+  it.live("refuses files: true revert when retry start snapshot capture fails even if end snapshot succeeds", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      yield* Effect.promise(() => initRepo(project))
+      const manualPath = path.join(project, "manual.txt")
+      const retryPath = path.join(project, "retry.txt")
+      yield* Effect.promise(() => fs.writeFile(retryPath, "before\n"))
+      yield* Effect.promise(async () => {
+        const proc = Bun.spawn(["git", "add", "retry.txt"], { cwd: project })
+        await proc.exited
+        const commit = Bun.spawn(["git", "commit", "-m", "initial"], { cwd: project })
+        await commit.exited
+      })
+
+      const gitDir = path.join(project, ".git")
+      const hiddenGit = path.join(project, ".git-hidden")
+      let connects = 0
+      const retryScheduled = yield* Deferred.make<void>()
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        noticePrefix: "⚠",
+        detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+        connect: async (_command, _cwd, client) => {
+          const which = ++connects
+          const sessionId = `unverified-start-${which}`
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              if (which === 1) {
+                // Zero edits on attempt 1.
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "⚠ quota reached" },
+                  },
+                })
+                return { stopReason: "end_turn" as const }
+              }
+              // Restore .git before attempt 2 finishes so end snapshot capture succeeds.
+              await fs.rename(hiddenGit, gitDir)
+              await fs.writeFile(retryPath, "after-retry\n")
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "retry succeeded" },
+                },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Retry start snapshot failure",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      yield* Context.get(one, Bus.Service).subscribe(SessionEvent.RetryScheduled).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.take(1),
+        Stream.runForEach(() => Deferred.succeed(retryScheduled, undefined)),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            if (event.decision.retry) return
+            event.decision = { retry: true, delay: 120 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      const prompt = yield* sessions.prompt({ sessionID: session.id, text: "run retry" })
+      yield* Deferred.await(retryScheduled)
+      // Manual edit during backoff, then temporarily hide .git so retry start snapshot capture returns undefined.
+      yield* Effect.promise(() => fs.writeFile(manualPath, "manual-backoff-keep\n"))
+      yield* Effect.promise(() => fs.rename(gitDir, hiddenGit))
+      yield* sessions.wait(session.id)
+
+      const failure = yield* Effect.flip(
+        sessions.revert.stage({ sessionID: session.id, messageID: prompt.id, files: true }),
+      )
+      expect(failure).toBeInstanceOf(Snapshot.Error)
+      expect(yield* Effect.promise(() => fs.readFile(manualPath, "utf8"))).toBe("manual-backoff-keep\n")
+
+      const ok = yield* sessions.revert.stage({ sessionID: session.id, messageID: prompt.id, files: false })
+      expect(ok.messageID).toBe(prompt.id)
+      expect(yield* Effect.promise(() => fs.readFile(manualPath, "utf8"))).toBe("manual-backoff-keep\n")
+    }),
+  )
+
+  for (const phase of ["initial", "retry"] as const)
+    it.live(`closes stale peer and aborts dispatch when configured ACP launcher profile changes during ${phase} connect`, () =>
+      Effect.gen(function* () {
+        const { project, server } = yield* makeWorld
+        let currentKey = "config:launcher-v1"
+        let connects = 0
+        let stalePromptCalls = 0
+        let closedPeers = 0
+        const gatedConnect = yield* Deferred.make<void>()
+        const releaseConnect = yield* Deferred.make<void>()
+        const backend: AcpBackend.Descriptor = {
+          id: PROVIDER_ID,
+          name: "Configured ACP",
+          providerID: PROVIDER_ID,
+          command: ["configured-acp"],
+          loadTools: async () => unmappedTools,
+          resolve: () => ({}),
+          resolveAccount: () => ({ key: currentKey }),
+          noticePrefix: "⚠",
+          detectQuotaBanner: (text) => (text === "⚠ quota reached" ? text : undefined),
+          connect: async (_command, _cwd, client, signal) => {
+            const which = ++connects
+            const targetConnect = phase === "initial" ? 1 : 2
+            if (which === targetConnect) {
+              Effect.runSync(Deferred.succeed(gatedConnect, undefined))
+              await Effect.runPromise(Deferred.await(releaseConnect), { signal })
+            }
+            const sessionId = `cfg-reload-${which}`
+            return {
+              sessionId,
+              image: false,
+              mcpServers: [],
+              closed: new Promise<void>(() => {}),
+              prompt: async (_blocks, written) => {
+                written?.()
+                if (which === targetConnect) {
+                  stalePromptCalls += 1
+                  return { stopReason: "end_turn" as const }
+                }
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "⚠ quota reached" },
+                  },
+                })
+                return { stopReason: "end_turn" as const }
+              },
+              cancel: async () => {},
+              close: async () => {
+                closedPeers += 1
+              },
+            }
+          },
+        }
+
+        const scope = yield* Scope.make()
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+        const one = yield* server(scope, backend)
+        const sessions = Context.get(one, Session.Service)
+        const session = yield* sessions.create({
+          location: { directory: AbsolutePath.make(project) },
+          title: `Configured ACP hot reload (${phase})`,
+          agent: Agent.ID.make("build"),
+          model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        })
+        const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+        yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+        yield* registerAcpModel(services, scope)
+        if (phase === "retry") {
+          yield* PluginHooks.Service.use((hooks) =>
+            hooks.register("session", "retry", (event) =>
+              Effect.sync(() => {
+                if (event.decision.retry) return
+                event.decision = { retry: true, delay: 0 }
+              }),
+            ),
+          ).pipe(Effect.provide(services))
+        }
+
+        yield* sessions.prompt({ sessionID: session.id, text: "hello" })
+        yield* Deferred.await(gatedConnect).pipe(Effect.timeout("5 seconds"))
+        // Simulate hot-reloading providers.<id>.acp command/env (changing its config:<hash> key).
+        currentKey = "config:launcher-v2"
+        yield* Deferred.succeed(releaseConnect, undefined)
+        yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+
+        expect(stalePromptCalls).toBe(0)
+        expect(closedPeers).toBeGreaterThanOrEqual(1)
+      }),
+    )
+
+  it.live("aborts dispatch when session model changes while final experimental.model.resolve hook is waiting", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      let promptCalls = 0
+      let resolveCalls = 0
+      const hookEntered = yield* Deferred.make<void>()
+      const releaseHook = yield* Deferred.make<void>()
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["test-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        connect: async () => ({
+          sessionId: "hook-switch",
+          image: false,
+          mcpServers: [],
+          closed: new Promise<void>(() => {}),
+          prompt: async (_blocks, written) => {
+            written?.()
+            promptCalls += 1
+            return { stopReason: "end_turn" as const }
+          },
+          cancel: async () => {},
+          close: async () => {},
+        }),
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Config switch while resolve hook waits",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "experimental.model.resolve", () =>
+          Effect.gen(function* () {
+            resolveCalls += 1
+            if (resolveCalls >= 2) {
+              yield* Deferred.succeed(hookEntered, undefined)
+              yield* Deferred.await(releaseHook)
+            }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "hello" })
+      yield* Deferred.await(hookEntered).pipe(Effect.timeout("5 seconds"))
+      yield* sessions.switchModel({
+        sessionID: session.id,
+        model: Model.Ref.make({ id: Model.ID.make("other-model"), providerID: PROVIDER_ID }),
+      })
+      yield* Deferred.succeed(releaseHook, undefined)
+      yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
+      expect(promptCalls).toBe(0)
+    }),
+  )
 })

@@ -138,6 +138,15 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
     const decodedRanges = [message.native?.acpFileRanges, message.metadata?.acpFileRanges]
       .map((raw) => Schema.decodeUnknownOption(AcpFileRanges)(raw))
       .find((value) => value._tag === "Some")
+    const startUnverified =
+      message.native?.acpStartSnapshotUnverified === true || message.metadata?.acpStartSnapshotUnverified === true
+    if (input.restoreFiles && startUnverified) {
+      return yield* new Snapshot.Error({
+        operation: "restore",
+        message:
+          "Cannot restore files because a retried ACP attempt could not capture its starting snapshot; pass files: false",
+      })
+    }
     if (!message.snapshot?.start) {
       if (input.restoreFiles && decodedRanges?._tag === "Some" && decodedRanges.value.length > 0)
         return yield* new Snapshot.Error({

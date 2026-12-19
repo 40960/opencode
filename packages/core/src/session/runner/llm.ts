@@ -204,6 +204,7 @@ const layer = Layer.effect(
             error,
             ...(backend === undefined &&
             !(boundary?.ranges?.length) &&
+            !boundary?.unverifiedStart &&
             !hasSettledSnapshot &&
             !settledSnapshotUnverified
               ? {}
@@ -211,6 +212,7 @@ const layer = Layer.effect(
                   native: {
                     ...(backend === undefined ? {} : { acpBackend: backend }),
                     ...(boundary?.ranges?.length ? { acpFileRanges: boundary.ranges } : {}),
+                    ...(boundary?.unverifiedStart ? { acpStartSnapshotUnverified: true } : {}),
                     ...(hasSettledSnapshot ? { acpSettledSnapshot: settledSnapshot } : {}),
                     ...(settledSnapshotUnverified ? { acpSettledSnapshotUnverified: true } : {}),
                   },
@@ -1057,6 +1059,12 @@ const layer = Layer.effect(
                           rechecked.cwd !== target.cwd
                         )
                           return false
+                        // For configured ACP launchers, command/env hot-reloads change the config:<hash> key.
+                        if (
+                          attemptAccount.account?.key.startsWith("config:") &&
+                          rechecked.account?.key !== attemptAccount.account.key
+                        )
+                          return false
                         // Recheck persisted session & live agent policy after async resolveAcp completes.
                         return (yield* checkSession) !== undefined
                       })
@@ -1318,12 +1326,21 @@ const layer = Layer.effect(
     const makeVerifyAccount =
       (activeBackend: AcpBackend.Descriptor, expectedAccount: AcpBackend.Account | undefined) => () =>
         Effect.gen(function* () {
-          const current = yield* backends.account(activeBackend)
+          // Re-resolve the live backend descriptor so configured providers.<id>.acp command/env
+          // hot-reloads produce a new config:<hash> profile key and reject stale peers.
+          const latestBackend = yield* backends.get(activeBackend.providerID, Option.some(flags))
+          if (!latestBackend || latestBackend.id !== activeBackend.id) {
+            return yield* Effect.fail(new Error(`ACP backend ${activeBackend.name} configuration changed`))
+          }
+          const current = yield* backends.account(latestBackend)
           if (current?.unavailable) {
-            return yield* Effect.fail(new Error(`Selected ${activeBackend.name} account is unavailable`))
+            return yield* Effect.fail(new Error(`Selected ${latestBackend.name} account is unavailable`))
           }
           if (current?.key !== expectedAccount?.key) {
-            return yield* Effect.fail(new Error(`Active ${activeBackend.name} account changed`))
+            const detail = expectedAccount?.key.startsWith("config:")
+              ? `Configured ${latestBackend.name} launcher changed`
+              : `Active ${latestBackend.name} account changed`
+            return yield* Effect.fail(new Error(detail))
           }
         })
 
