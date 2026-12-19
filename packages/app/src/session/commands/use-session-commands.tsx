@@ -25,6 +25,7 @@ import { useQueryClient } from "@tanstack/solid-query"
 import {
   createCloseTabGuardState,
   createSessionCommandsState,
+  externalSessionCommand,
   selectCloseTabSwallowed,
   transitionCloseTabGuard,
   transitionSessionCommands,
@@ -42,6 +43,7 @@ const FOCUS_IN: CloseTabGuardEvent = { type: "focus.in" }
 const WINDOW_BLUR: CloseTabGuardEvent = { type: "window.blur" }
 
 type SessionCommandSource = {
+  workspace: Pick<SessionModel["workspace"], "directory">
   identity: SessionModel["identity"]
   data: Pick<SessionModel["data"], "info">
   history: Pick<SessionModel["history"], "visibleUserMessages">
@@ -72,6 +74,12 @@ const withCategory = (category: string) => {
 
 // Loads a dialog's chunk and returns its renderer.
 async function loadDialog(kind: SessionDialogKind, context: SessionCommandContext): Promise<() => JSX.Element> {
+  if (kind === "external") {
+    const { ExternalSessionDialog } = await import("./external-session-dialog")
+
+    return () => <ExternalSessionDialog directory={context.session.workspace.directory()} />
+  }
+
   if (kind === "jump") {
     const { DialogJumpToMessage } = await import("./dialog-jump-to-message")
 
@@ -104,6 +112,9 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
   const serverSDK = useServerSDK()
   const server = useServer()
   const data = useData()
+  const location = createMemo(() => ({ directory: actions.session.workspace.directory() }))
+  createEffect(() => void data.location.flags.sync(location()).catch(() => undefined))
+  const external = () => data.location.flag("acp_external_sessions", location())
   const settings = useSettings()
   const platform = usePlatform()
   const exporter = useSessionExporter()
@@ -237,8 +248,14 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
   const permissionsCommand = withCategory(language.t("command.category.permissions"))
 
   const [commandsState, setCommandsState] = createSignal(createSessionCommandsState())
-  const jumpDialog = createUniqueId()
-  onCleanup(() => dialog.close(jumpDialog))
+  const dialogIDs: Partial<Record<SessionDialogKind, string>> = { jump: createUniqueId(), external: createUniqueId() }
+  createEffect(() => {
+    if (!external()) dialog.close(dialogIDs.external)
+  })
+  onCleanup(() => {
+    dialog.close(dialogIDs.jump)
+    dialog.close(dialogIDs.external)
+  })
   // Renders each dialog once its chunk has loaded.
   const dialogs: Partial<Record<SessionDialogKind, () => JSX.Element>> = {}
   let dialogTimer: ReturnType<typeof setTimeout> | undefined
@@ -289,7 +306,9 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
     if (effect.type === "dialog.show") {
       const render = dialogs[effect.kind]
 
-      if (render) dialog.show(render, undefined, effect.kind === "jump" ? jumpDialog : undefined)
+      if (effect.kind === "external" && !external()) return
+
+      if (render) dialog.show(render, undefined, dialogIDs[effect.kind])
 
       return
     }
@@ -544,6 +563,9 @@ export const useSessionCommands = (actions: SessionCommandContext) => {
   const blocking = createMemo(actions.background.blocking)
 
   const sessionCmds = () => [
+    ...externalSessionCommand(external(), language.t("command.session.external"), () => openDialog("external")).map(
+      sessionCommand,
+    ),
     sessionCommand({
       id: "session.new",
       title: language.t("command.session.new"),
