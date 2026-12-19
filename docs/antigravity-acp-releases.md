@@ -1,0 +1,34 @@
+# OpenCode ACP Releases & `agy` Compatibility
+
+This file tracks releases of the **OpenCode ACP** fork (`40960/opencode`, `acp-full-support` branch) separately from upstream `CHANGELOG.md` to avoid merge conflicts when rebasing or syncing with upstream OpenCode releases.
+
+For setup, multi-account profile management, local ACP provider configuration, and OpenChamber integration, see the [Antigravity ACP Guide](../services/site/src/docs/content/antigravity-acp.mdx).
+
+## Versioning Policy
+
+- **Git tag & GitHub Release**: `v<upstream>-acp.<N>` (for example, `v2.5.1-acp.1`). When updating to a new upstream OpenCode release, `<N>` resets to `.1`.
+- **Binary version (`opencode --version`)**: `<upstream>+acp.<N>` (for example, `2.5.1+acp.1`, or `2.5.1+acp.staging.<sha>` for staging test builds). Keeping the upstream semver prefix preserves compatibility with OpenChamber version checks.
+- **Channel (`OPENCODE_CHANNEL`)**: Release binaries are built with `OPENCODE_CHANNEL=dev` so existing `opencode.db` session history is preserved instead of switching to a separate channel database.
+
+## Release & Compatibility Matrix
+
+| Tag | Upstream Base | Commit | Verified `agy --version` | Verified Environment | Highlights |
+| --- | --- | --- | --- | --- | --- |
+| `v2.5.1-acp.1` *(planned)* | `v2.5.1` | `b13c1ac48f` *(staging)* | *Pending real-device verification* | *Pending real-device verification (Linux x64 / macOS arm64 / Windows x64)* | Initial `v2.5.1`-based ACP fork release: Antigravity ACP provider with HTTP MCP tool bridge & Code Mode, isolated multi-account profiles, mid-turn steering, Plan mode sync, background work & subagent delegation, config-driven local ACP providers; Web/App external ACP session picker with strict account invalidation (`#13`), plus follow-up new-session external ACP entry, provider recovery, and RTL polish (`4d2e986ac8`); v2 session context hooks on ACP primary turns (`#18`); location-scoped refusal invalidation, retry recovery hardening, and duplicate post-delete KV cleanup (ported from `#12`); equal treatment of ACP models in cold-start and default model selection (`b13c1ac48f`). |
+
+## Release Artifacts & macOS Gatekeeper Note
+
+Prebuilt single-file CLI binaries are published to [GitHub Releases](https://github.com/40960/opencode/releases) for:
+
+- **Linux x64**: `opencode-acp-<tag>-linux-x64.tar.gz`
+- **macOS arm64 (Apple Silicon)**: `opencode-acp-<tag>-darwin-arm64.tar.gz`
+- **Windows x64**: `opencode-acp-<tag>-windows-x64.zip`
+- **Checksums**: `SHA256SUMS.txt`
+
+macOS binaries are currently unsigned. On first run after extracting, clear the quarantine attribute if Gatekeeper blocks execution:
+
+```bash
+xattr -dr com.apple.quarantine ./opencode
+chmod +x ./opencode
+./opencode --version
+```
