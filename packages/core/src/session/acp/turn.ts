@@ -30,7 +30,17 @@ import { SubagentDepth } from "../subagent-depth.js"
 import type { AcpBackend, Peer } from "./backend.js"
 import { orderedWrites } from "./writes.js"
 import { canonicalPath } from "#acp-connection"
-import { checkpoint, content, fingerprint, runtimeInstructions, transcript } from "./history.js"
+import {
+  checkpoint,
+  content,
+  CONTEXT_INSTRUCTIONS_REMOVED,
+  fingerprint,
+  runtimeInstructions,
+  transcript,
+} from "./history.js"
+import { PluginHooks } from "../../plugin/hooks.js"
+import { SessionHookMessage } from "../hook-message.js"
+import { toLLMMessages } from "../runner/to-llm-message.js"
 import {
   clearDispatchingSteer,
   clearPendingSteer,
@@ -292,6 +302,7 @@ export const make = Effect.gen(function* () {
   const configService = yield* Effect.serviceOption(Config.Service)
   const flagService = yield* Effect.serviceOption(Flag.Service)
   const mcpInstructionsService = yield* Effect.serviceOption(McpInstructions.Service)
+  const pluginHooks = yield* Effect.serviceOption(PluginHooks.Service)
   const toolOutput = yield* Effect.serviceOption(ToolOutput.Service)
   const location = yield* Location.Service
   const self = LocationServiceMap.canonical(
@@ -863,14 +874,48 @@ export const make = Effect.gen(function* () {
       selected && Option.isSome(agentRegistry) && !subagentLimitReached
         ? SubagentTool.availableSubagents(yield* agentRegistry.value.list(), selected)
         : undefined
-    const bridgeSelection = Option.isSome(toolRegistry)
-      ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy, subagents)
+    const runContextHooks =
+      Option.isSome(pluginHooks) && (yield* pluginHooks.value.has("session", "context", input.model.providerID))
+    const baseBridgeSelection = Option.isSome(toolRegistry)
+      ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy, subagents, {
+          includeSubagentList: !runContextHooks,
+        })
       : undefined
+    let bridgeSelection = baseBridgeSelection
+    let contextInstructions: string | undefined
+    if (runContextHooks && Option.isSome(pluginHooks)) {
+      const { given, tools: hookTools } = AcpToolBridge.prepareContextTools(baseBridgeSelection)
+      const hookMessages = [...input.prior, ...input.current].flatMap((message) =>
+        toLLMMessages([message], input.model, input.model.providerID, input.backend.id).map((item) =>
+          SessionHookMessage.toHook(
+            message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
+          ),
+        ),
+      )
+      const shaped = yield* pluginHooks.value.trigger("session", "context", {
+        sessionID: input.sessionID,
+        agent: input.agent,
+        model: input.model,
+        system: [],
+        messages: hookMessages,
+        options: {},
+        tools: hookTools,
+      })
+      bridgeSelection = AcpToolBridge.applyContextTools(baseBridgeSelection, given, shaped.tools, subagents)
+      const systemText = shaped.system
+        .map((part) => (typeof part?.text === "string" ? part.text.trim() : ""))
+        .filter(Boolean)
+        .join("\n\n")
+      contextInstructions = systemText || undefined
+    }
+    const offersExecute =
+      bridgeSelection !== undefined &&
+      Array.from(bridgeSelection.byName.values()).some((item) => item.name === "execute")
     const mcpInstructions =
       bridgeSelection && Option.isSome(mcpInstructionsService)
         ? yield* mcpInstructionsService.value.render({
             definitions: bridgeSelection.definitions,
-            codeModeCatalog: bridgeSelection.snapshot.codeModeCatalog,
+            codeModeCatalog: offersExecute ? bridgeSelection.snapshot.codeModeCatalog : undefined,
           })
         : undefined
     const context = yield* Effect.context<never>()
@@ -1009,6 +1054,7 @@ export const make = Effect.gen(function* () {
           segmentUsageUpdate?: UsageSnapshot
           mcpInstructions?: string
           runtimeInstructions?: string
+          contextInstructions?: string
           steeredThisRun: boolean
           steeredSinceSegmentStart: boolean
           orderReconcilable: boolean
@@ -1137,6 +1183,14 @@ export const make = Effect.gen(function* () {
                     : current === undefined && offset > 0 && saved?.value.mcpInstructions !== undefined
                       ? McpInstructions.REMOVED
                       : undefined
+                const recordedContext =
+                  contextInstructions === undefined ? undefined : fingerprint([contextInstructions])
+                const sendContext =
+                  contextInstructions !== undefined && (offset === 0 || saved?.value.contextInstructions !== recordedContext)
+                    ? contextInstructions
+                    : contextInstructions === undefined && offset > 0 && saved?.value.contextInstructions !== undefined
+                      ? CONTEXT_INSTRUCTIONS_REMOVED
+                      : undefined
                 const runtime = runtimeInstructions({
                   bridgeName: offered ? selectedOwner.bridge?.name : undefined,
                   bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
@@ -1173,6 +1227,7 @@ export const make = Effect.gen(function* () {
                   runtimeInstructions: runtimeHash !== priorRuntimeHash ? runtime : undefined,
                   instructions: offset === 0 ? input.instructions : undefined,
                   mcpInstructions: sendMcp,
+                  contextInstructions: sendContext,
                   agent: { id: input.agent, instructions: input.agentInstructions, system: input.agentSystem },
                   commands: selectedOwner.commands(),
                 })
@@ -2916,6 +2971,7 @@ export const make = Effect.gen(function* () {
                     segmentUsageUpdate: currentSegment.usageUpdate,
                     mcpInstructions: recordedMcp,
                     runtimeInstructions: prompt.runtimeInstructionsSent ? runtimeHash : priorRuntimeHash,
+                    contextInstructions: recordedContext,
                     steeredThisRun,
                     steeredSinceSegmentStart,
                     orderReconcilable,
@@ -3308,6 +3364,7 @@ export const make = Effect.gen(function* () {
           segmentUsageUpdate,
           mcpInstructions: recordedMcp,
           runtimeInstructions: recordedRuntime,
+          contextInstructions: recordedContext,
           steeredThisRun: didSteer,
           steeredSinceSegmentStart: finalSteeredWithoutRollover,
           orderReconcilable: finalOrderReconcilable,
@@ -3465,6 +3522,7 @@ export const make = Effect.gen(function* () {
                         reply: fingerprint(recorded.content),
                         ...(recordedMcp === undefined ? {} : { mcpInstructions: recordedMcp }),
                         ...(recordedRuntime === undefined ? {} : { runtimeInstructions: recordedRuntime }),
+                        ...(recordedContext === undefined ? {} : { contextInstructions: recordedContext }),
                         ...(input.account?.key ? { accountKey: input.account.key } : {}),
                         agentMode: peer.selectAgent !== undefined,
                         ...(usageUpdate ? { contextSize: usageUpdate.size, contextUsed: usageUpdate.used } : {}),

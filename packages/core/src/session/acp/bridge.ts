@@ -6,7 +6,7 @@ import { isRecord } from "@opencode/util/record"
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
-import { Effect, Option, Schema } from "effect"
+import { Effect, JsonSchema, Option, Schema } from "effect"
 import { PermissionPolicy } from "../../permission/policy.js"
 import { Tool } from "../../tool.js"
 import { CodeModeCatalog } from "../../codemode/catalog.js"
@@ -140,6 +140,7 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
   tools: Tool.Interface,
   policy: PermissionPolicy.Policy = PermissionPolicy.empty,
   subagents?: string,
+  options?: { readonly includeSubagentList?: boolean },
 ): Effect.fn.Return<Selection | undefined> {
   const registered = yield* tools.list()
   const hidden = new Set(registered.map((tool) => tool.id).filter(isExcludedTool))
@@ -157,7 +158,12 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
       if (item.name === "subagent")
         return new ToolDefinition({
           ...item,
-          description: [item.description, subagents, SUBAGENT_HANDOFF, SUBAGENT_NOTE]
+          description: [
+            item.description,
+            options?.includeSubagentList === false ? undefined : subagents,
+            SUBAGENT_HANDOFF,
+            SUBAGENT_NOTE,
+          ]
             .filter((part) => part !== undefined)
             .join("\n\n"),
         })
@@ -184,6 +190,80 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
     fingerprint: computeFingerprint(definitions, directNames),
   }
 })
+
+export interface HookTool {
+  description: string
+  input: JsonSchema.JsonSchema
+}
+
+/**
+ * Builds deep-copied mutable tool descriptors for `session.hook("context")`, keyed by object
+ * identity so renames and edits can be reconciled without mutating shared registry schemas.
+ */
+export function prepareContextTools(selection: Selection | undefined) {
+  const given = new Map<HookTool, ToolDefinition>(
+    (selection?.definitions ?? []).map(
+      (tool) =>
+        [
+          {
+            description: tool.description,
+            input: JSON.parse(JSON.stringify(tool.inputSchema)) as JsonSchema.JsonSchema,
+          },
+          tool,
+        ] as const,
+    ),
+  )
+  const tools: Record<string, HookTool> = Object.fromEntries(Array.from(given, ([descriptor, tool]) => [tool.name, descriptor]))
+  return { given, tools }
+}
+
+/**
+ * Applies hook-mutated `event.tools` back onto an ACP bridge selection using the same identity-first
+ * reconciliation contract as native `SessionModelRequest.prepare`. Drops invented entries, keeps
+ * original tool names in `byName` values so execution maps renames back, and returns `undefined` if
+ * no tools remain.
+ */
+export function applyContextTools(
+  selection: Selection | undefined,
+  given: ReadonlyMap<HookTool, ToolDefinition>,
+  hooked: Record<string, HookTool> | undefined,
+  fallbackSubagents?: string,
+): Selection | undefined {
+  if (!selection) return undefined
+  const byName = new Map<string, ToolDefinition>()
+  const definitions: ToolDefinition[] = []
+  const directNames = new Set<string>()
+  for (const [advertisedName, descriptor] of Object.entries(hooked ?? {})) {
+    if (!descriptor || typeof descriptor.description !== "string" || !isRecord(descriptor.input)) continue
+    const original = given.get(descriptor) ?? selection.byName.get(advertisedName)
+    if (!original) continue
+    const description =
+      original.name === "subagent" && fallbackSubagents !== undefined && descriptor.description === original.description
+        ? `${descriptor.description}\n\n${fallbackSubagents}`
+        : descriptor.description
+    byName.set(
+      advertisedName,
+      new ToolDefinition({ ...original, description, inputSchema: descriptor.input }),
+    )
+    definitions.push(
+      new ToolDefinition({
+        ...original,
+        name: advertisedName,
+        description,
+        inputSchema: descriptor.input,
+      }),
+    )
+    if (selection.directNames.has(original.name)) directNames.add(advertisedName)
+  }
+  if (definitions.length === 0) return undefined
+  return {
+    snapshot: selection.snapshot,
+    definitions,
+    byName,
+    directNames,
+    fingerprint: computeFingerprint(definitions, directNames),
+  }
+}
 
 /**
  * Starts a loopback Streamable HTTP MCP server bound to 127.0.0.1 with an ephemeral bearer token.

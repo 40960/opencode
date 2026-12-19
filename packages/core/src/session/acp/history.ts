@@ -327,6 +327,9 @@ function agentContext(agent: { id: string; instructions?: string; system?: strin
   return `The active OpenCode agent for this request is ${JSON.stringify(agent.id)}. This replaces any OpenCode agent instructions from previous turns. Keep following the user's requests within the active agent's instructions.\n\n${active}`
 }
 
+export const CONTEXT_INSTRUCTIONS_REMOVED =
+  "Earlier OpenCode plugin context instructions no longer apply to this session."
+
 export function content(
   history: readonly SessionMessage.Info[],
   current: readonly SessionMessage.Info[],
@@ -338,6 +341,7 @@ export function content(
     runtimeInstructions?: string
     instructions?: string
     mcpInstructions?: string
+    contextInstructions?: string
     agent?: { id: string; instructions?: string; system?: string }
     commands?: ReadonlySet<string>
   },
@@ -358,6 +362,10 @@ export function content(
   if (options?.mcpInstructions?.trim())
     text(
       `These MCP server instructions apply to the tools OpenCode provides in this session. They replace any MCP server instructions OpenCode sent earlier.\n\n${options.mcpInstructions}`,
+    )
+  if (options?.contextInstructions?.trim())
+    text(
+      `These OpenCode plugin context instructions apply to this session. They replace any plugin context instructions OpenCode sent earlier.\n\n${options.contextInstructions}`,
     )
   const entries = history.map((message) => ({
     checkpoint:
