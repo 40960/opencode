@@ -48,6 +48,28 @@ describe("ACP output translation", () => {
     long.update(banner)
     expect(long.end(antigravityOutputError)).toBeUndefined()
     expect(events.at(-2)).toMatchObject({ text: banner.content.text })
+    const thoughtEvents: StreamEvent[] = []
+    const interleaved = output(
+      antigravityTools,
+      (event) => thoughtEvents.push(event),
+      async () => false,
+      () => {},
+      new AbortController().signal,
+      { noticePrefix: "⚠" },
+    )
+    interleaved.update(chunk("⚠ Note: "))
+    interleaved.update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "checking details" } })
+    interleaved.update(chunk("still normal output."))
+    expect(interleaved.end(antigravityOutputError)).toBeUndefined()
+    expect(
+      thoughtEvents
+        .filter((event) => event.type === "text-delta" || event.type === "reasoning-delta")
+        .map((event) => `${event.type}:${event.text}`),
+    ).toEqual([
+      "text-delta:⚠ Note: ",
+      "reasoning-delta:checking details",
+      "text-delta:still normal output.",
+    ])
   })
 
   test("pairs a bridged shell with its transcript ID and metadata", async () => {

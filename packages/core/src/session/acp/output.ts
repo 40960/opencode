@@ -472,7 +472,7 @@ export function output(
     ownsTool(toolCallId: string) {
       return tools.has(toolCallId)
     },
-    end(detect?: (text: string) => string | undefined) {
+    end<T = string>(detect?: (text: string) => T | undefined): T | undefined {
       const quota = notice ? detect?.(notice) : undefined
       if (quota) notice = undefined
       flushNotice()
