@@ -41,9 +41,35 @@ test("routes and prompts a config-driven local ACP provider through real Instanc
       },
       () =>
         Effect.gen(function* () {
-          yield* Effect.promise(() =>
-            Bun.write(
+          yield* Effect.promise(async () => {
+            await Bun.write(
               path.join(tmp.path, "opencode.json"),
+              JSON.stringify(
+                {
+                  providers: {
+                    "project-only-acp": {
+                      name: "Project Only ACP",
+                      acp: {
+                        command: ["synthetic-project-bin"],
+                        env: { CUSTOM_ACP_SENTINEL: "from-project-config" },
+                      },
+                    },
+                    "my-local-acp": {
+                      name: "Project Override ACP",
+                      package: "@opencode/ai/providers/openai/chat",
+                      acp: {
+                        command: ["synthetic-override-bin"],
+                        env: { CUSTOM_ACP_SENTINEL: "from-project-override" },
+                      },
+                    },
+                  },
+                },
+                null,
+                2,
+              ),
+            )
+            await Bun.write(
+              path.join(isoHome, ".config", "opencode", "opencode.json"),
               JSON.stringify(
                 {
                   providers: {
@@ -69,12 +95,12 @@ test("routes and prompts a config-driven local ACP provider through real Instanc
                 null,
                 2,
               ),
-            ),
-          )
+            )
+          })
 
           const server = yield* serveRoutes({
             database: { path: dbPath },
-            config: { directory: tmp.path, claude: false },
+            config: { directory: path.join(isoHome, ".config", "opencode"), claude: false },
             fs: { filewatcher: false },
             models: { fetch: false },
           })
@@ -102,6 +128,7 @@ test("routes and prompts a config-driven local ACP provider through real Instanc
           const providers = yield* call<Record<string, unknown>[]>("/api/provider")
           const localProvider = providers.find((p) => p.id === "my-local-acp")
           const multiProvider = providers.find((p) => p.id === "my-multi-acp")
+          expect(providers.find((p) => p.id === "project-only-acp")).toBeUndefined()
           expect(localProvider).toBeDefined()
           expect(multiProvider).toBeDefined()
           expect(localProvider?.package).toBe("")
@@ -177,7 +204,7 @@ test("blocks stale stdio ACP peer from receiving prompt when opencode.json comma
     const isoHome = path.join(tmp.path, "home")
     const dbPath = path.join(tmp.path, "isolated-hotreload.db")
     const fixtureScript = path.join(import.meta.dir, "fixture", "acp-config-agent.ts")
-    const configPath = path.join(tmp.path, "opencode.json")
+    const configPath = path.join(isoHome, ".config", "opencode", "opencode.json")
     const writeConfig = (sentinel: string, commandMarker?: string) =>
       Bun.write(
         configPath,
@@ -216,7 +243,7 @@ test("blocks stale stdio ACP peer from receiving prompt when opencode.json comma
 
           const server = yield* serveRoutes({
             database: { path: dbPath },
-            config: { directory: tmp.path, claude: false },
+            config: { directory: path.join(isoHome, ".config", "opencode"), claude: false },
             fs: { filewatcher: true },
             models: { fetch: false },
           })
@@ -336,7 +363,7 @@ test("blocks stale stdio ACP peer when opencode.json command/env hot-reloads dur
     const isoHome = path.join(tmp.path, "home")
     const dbPath = path.join(tmp.path, "isolated-late-capture.db")
     const fixtureScript = path.join(import.meta.dir, "fixture", "acp-config-agent.ts")
-    const configPath = path.join(tmp.path, "opencode.json")
+    const configPath = path.join(isoHome, ".config", "opencode", "opencode.json")
     const writeConfig = (sentinel: string, commandMarker?: string) =>
       Bun.write(
         configPath,
@@ -380,7 +407,7 @@ test("blocks stale stdio ACP peer when opencode.json command/env hot-reloads dur
           const server = yield* serveRoutes(
             {
               database: { path: dbPath },
-              config: { directory: tmp.path, claude: false },
+              config: { directory: path.join(isoHome, ".config", "opencode"), claude: false },
               fs: { filewatcher: true },
               models: { fetch: false },
             },
@@ -537,7 +564,7 @@ test("allows stdio ACP prompt after two unrelated watcher refreshes around late 
     const isoHome = path.join(tmp.path, "home")
     const dbPath = path.join(tmp.path, "isolated-late-unrelated.db")
     const fixtureScript = path.join(import.meta.dir, "fixture", "acp-config-agent.ts")
-    const configPath = path.join(tmp.path, "opencode.json")
+    const configPath = path.join(isoHome, ".config", "opencode", "opencode.json")
     const writeConfig = (unrelated: string) =>
       Bun.write(
         configPath,
@@ -588,7 +615,7 @@ test("allows stdio ACP prompt after two unrelated watcher refreshes around late 
           const server = yield* serveRoutes(
             {
               database: { path: dbPath },
-              config: { directory: tmp.path, claude: false },
+              config: { directory: path.join(isoHome, ".config", "opencode"), claude: false },
               fs: { filewatcher: true },
               models: { fetch: false },
             },

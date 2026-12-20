@@ -27,8 +27,9 @@ instead of calling it as if it were a model that answers one request at a time.
    select a model if needed, and how to interpret the agent's tool information.
    The new adapter uses the same turn and recovery code.
 
-Antigravity is the only built-in production adapter. Trusted local configuration
-documents can also register custom local ACP providers via `providers.<id>.acp.command`;
+Antigravity is the only built-in production adapter. Trusted user-level and
+system-managed configuration documents (never project or remote configs) can also
+register custom local ACP providers via `providers.<id>.acp.command`;
 clients keep using the same model picker and session API.
 
 ## Enabling
@@ -117,18 +118,23 @@ The plugin skips registration where opencode cannot start local processes
   internal, Location-scoped backend registry and dispatches through `session/acp/turn.ts`.
   Antigravity is the only built-in descriptor. Its adapter supplies the command,
   model lookup and selection, context-limit recording, and tool normalization.
-- Trusted local user and project config documents (excluding remote integration and
-  well-known documents) may also register local ACP providers via `providers.<id>.acp.command`
-  (with optional `acp.env`). Reserved checkpoint keys (`$pending`, `$unsent-steer`) are ignored,
+- Trusted user-level and system-managed local config documents (excluding project, remote
+  integration, and well-known documents) may also register local ACP providers via
+  `providers.<id>.acp.command`
+  (with optional `acp.env`). Reserved checkpoint keys (`$pending`, `$unsent-steer`, `$retry-boundary`) are ignored,
   collisions with built-in ACP backend IDs are refused with a warning, providers must have an
   empty `package` and not be `disabled`, and a `default` model is synthesized when no `models`
   are configured. Configured ACP providers use fail-closed `unmappedTools` (harness-native actions
   are not mapped to OpenCode permission targets), support config-option model selection and
   `listSessions` when advertised, and omit `command` and `env` from public `/api/provider` listings.
-- Setting a non-empty `package` on `providers.antigravity` routes it as an ordinary API provider
-  and drops discovered ACP models (`dropAcpModelsOnApiRoute`). Explicit `opencode.json` model
-  overrides (such as `providers.antigravity.models.<id>.limit.context`) still apply and win over
-  discovered or capped limits.
+- Setting a non-empty `package` on `providers.antigravity` in a trusted user-level or
+  system-managed config routes it as an ordinary API provider and drops discovered ACP models
+  (`dropAcpModelsOnApiRoute`). Project-level `opencode.json` cannot shadow an active ACP route or
+  re-route an API-overridden ACP provider back to ACP, though it may still disable models (hiding
+  the backend from external discovery/listing/opening when no ACP-routable model remains) or add
+  explicit API-packaged models. Explicit `opencode.json` model overrides (such as
+  `providers.antigravity.models.<id>.limit.context`) still apply and win over discovered or capped
+  limits.
 - The shared ACP connection supports agents with a fixed model and no model selector.
   Antigravity's legacy model list and model-selection requirements live in its adapter.
 - Antigravity turns never enter opencode's LLM tool loop and are never wrapped as an
@@ -669,10 +675,13 @@ Real-agent checks are separate from the synthetic backend test.
 
 ## Launcher and account trust boundaries
 
-Local user and project configuration documents can supply ACP commands and environment
-overrides. Treat project configuration as executable code: review it before using a project
-with the server account. Integration and well-known remote documents cannot supply launchers.
-Provider listings omit command and environment values; access to raw config is privileged.
+Only trusted user-level and system-managed configuration documents (global config, personal
+project overlays under global config, explicit `OPENCODE_CONFIG` / `OPENCODE_CONFIG_CONTENT`,
+and system/MDM/registry managed config) can supply ACP commands and environment overrides.
+Project configuration (`opencode.json(c)`, `.opencode/opencode.json(c)`), integration, and
+well-known remote documents cannot authorize, override, or shadow user-level or built-in ACP
+launchers. Provider listings omit command and environment values; access to raw config is
+privileged.
 
 A managed Antigravity profile redirects HOME (and USERPROFILE on Windows) for agy, not
 for host tools. The child inherits the server account's OS permissions and other environment

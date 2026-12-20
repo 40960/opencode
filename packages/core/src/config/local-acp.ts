@@ -1,13 +1,17 @@
-import type { Document, Entry } from "@opencode/schema/config"
+import { Document, type Entry } from "@opencode/schema/config"
 import type { ConfigProvider } from "@opencode/schema/config/provider"
 import { ConfigIntegration } from "./integration.js"
 
-/** True only for trusted local config documents, excluding remote integration and well-known sources. */
+/** A project-scoped config document (e.g. `opencode.json` or `.opencode/opencode.json`), untrusted for ACP launchers. */
+export class ProjectDocument extends Document.extend<ProjectDocument>("Config.ProjectDocument")({}) {}
+
+/** True only for trusted user/system local config documents, excluding project, remote integration, and well-known sources. */
 export function isTrustedLocalConfig(entry: Entry): entry is Document {
   return (
     entry.type === "document" &&
     !(entry instanceof ConfigIntegration.Document) &&
-    !(entry instanceof ConfigIntegration.WellKnownDocument)
+    !(entry instanceof ConfigIntegration.WellKnownDocument) &&
+    !(entry instanceof ProjectDocument)
   )
 }
 
