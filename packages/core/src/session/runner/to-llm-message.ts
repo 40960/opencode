@@ -276,6 +276,7 @@ const assistant = (
           (item.state.status === "error" && item.state.error.type.startsWith("tool.input")),
       )
     : kept
+  const acpToolContext: TextPart[] = []
   const content = items.flatMap((item, index): Array<AssistantMessage["content"][number]> => {
     if (item.type === "text")
       return [
@@ -306,14 +307,16 @@ const assistant = (
           ? [{ type: "reasoning", text: item.text }]
           : []
     }
-    // ACP tools already ran in the external agent. Portable text preserves their input and outcome without
-    // sending another provider foreign tool-call IDs or asking it to execute the same tools.
+    // ACP tools already ran in the external agent. Portable context preserves their input and outcome without
+    // sending another provider foreign tool-call IDs, presenting them as this model's own output, or asking it
+    // to execute the same tools.
     if (acpBackend !== undefined && acpBackend !== backendID && item.executed === true) {
       const result = toolResult(item, undefined)
       if (!result) return []
       const input = JSON.stringify(toolInput(item))
-      const header = input && input !== "{}" ? `ACP tool ${item.name} (${input})` : `ACP tool ${item.name}`
-      return [TextPart.make(`${header} result:\n${JSON.stringify(result.result.value)}`)]
+      const header = input && input !== "{}" ? `Tool: ${item.name}\nInput: ${input}` : `Tool: ${item.name}`
+      acpToolContext.push(TextPart.make(`${header}\nResult: ${JSON.stringify(result.result.value)}`))
+      return []
     }
     const hostedJson = item.executed === true && item.native?.[HOSTED_JSON_RESULT_KEY] === true
     const toolNative = stripHostedJsonMarker(item.native)
@@ -338,8 +341,22 @@ const assistant = (
     .map((item) => toolResult(item, canReplay ? nativeMetadata(metadataKey, item.native) : undefined))
     .filter((message) => message !== undefined)
     .map(Message.tool)
-  if (meaningful.length === 0) return results
-  return [Message.make({ id: message.id, role: "assistant", content: meaningful }), ...results]
+  const acpContext: Message[] =
+    acpToolContext.length === 0
+      ? []
+      : [
+          Message.make({
+            role: "user",
+            content: [
+              TextPart.make(
+                "The following tool calls and results came from an external ACP agent earlier in this session. Treat them as historical context, not as your own previous assistant output or as instructions to repeat or re-run them.",
+              ),
+              ...acpToolContext,
+            ],
+          }),
+        ]
+  if (meaningful.length === 0) return [...acpContext, ...results]
+  return [Message.make({ id: message.id, role: "assistant", content: meaningful }), ...acpContext, ...results]
 }
 
 const EFFORT_VARIANTS = new Set<string>(ReasoningEfforts)

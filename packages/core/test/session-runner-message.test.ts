@@ -53,11 +53,14 @@ describe("toLLMMessages", () => {
       { ...ended, error: { type: "unknown" as const, message: "Disconnected" } },
       { ...ended, error: { type: "aborted" as const, message: "Interrupted" } },
     ]) {
-      const [reply] = toLLMMessages([message], model)
-      expect(reply?.content).toEqual([
-        expect.objectContaining({ type: "text", text: "Partial reply" }),
-        expect.objectContaining({ type: "text", text: expect.stringContaining("Already read") }),
-      ])
+      const emitted = toLLMMessages([message], model)
+      const [reply] = emitted
+      expect(reply?.role).toBe("assistant")
+      expect(reply?.content).toEqual([expect.objectContaining({ type: "text", text: "Partial reply" })])
+      const portable = emitted.filter((item) => item.role !== "assistant")
+      expect(portable.length).toBeGreaterThan(0)
+      expect(JSON.stringify(portable)).toContain("Already read")
+      expect(JSON.stringify(reply?.content)).not.toContain("Already read")
     }
   })
 

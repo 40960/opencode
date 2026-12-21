@@ -595,6 +595,62 @@ describe("ACP history handoff", () => {
     expect(serialized).toContain("On branch dev")
   })
 
+  test("hands ACP tool history to a native model as context instead of assistant output", async () => {
+    const { toLLMMessages } = await import("../src/session/runner/to-llm-message.js")
+    const acpAssistant: SessionMessage.Info = {
+      type: "assistant",
+      id: SessionMessage.ID.create(),
+      time: { created: DateTime.makeUnsafe(1) },
+      model,
+      agent: "build" as never,
+      finish: "tool-calls",
+      native: { acpBackend: "antigravity" },
+      content: [
+        {
+          type: "tool",
+          id: "call_1" as never,
+          name: "shell",
+          executed: true,
+          time: { created: DateTime.makeUnsafe(1), completed: DateTime.makeUnsafe(2) },
+          state: {
+            status: "completed",
+            input: { command: "git status" },
+            content: [{ type: "text", text: "On branch dev" }],
+          },
+        },
+        {
+          type: "tool",
+          id: "call_2" as never,
+          name: "read",
+          executed: true,
+          time: { created: DateTime.makeUnsafe(2), completed: DateTime.makeUnsafe(3) },
+          state: {
+            status: "completed",
+            input: { path: "README.md" },
+            content: [{ type: "text", text: "# Project" }],
+          },
+        },
+      ],
+    }
+    const native = Model.Ref.make({ providerID: "opencode-go" as never, id: "deepseek-v4.1-flash" as never })
+    const handedOff = toLLMMessages([acpAssistant, userMessage("continue")], native, "opencode-go")
+    const assistantMessages = handedOff.filter((message) => message.role === "assistant")
+    const assistantText = JSON.stringify(assistantMessages)
+    expect(assistantText).not.toContain("ACP tool")
+    expect(assistantText).not.toContain("git status")
+    expect(assistantText).not.toContain("On branch dev")
+    expect(assistantMessages).toEqual([])
+    const serialized = JSON.stringify(handedOff)
+    expect(serialized).toContain("git status")
+    expect(serialized).toContain("On branch dev")
+    expect(serialized).toContain("README.md")
+    expect(serialized).toContain("# Project")
+    expect(handedOff.at(-1)).toMatchObject({
+      role: "user",
+      content: [{ type: "text", text: "continue" }],
+    })
+  })
+
   test("recovers pending batches by durable firstID while keeping restart notices out of prompt blocks", () => {
     const firstUser = userMessage("first turn")
     const answered: SessionMessage.Info = {
