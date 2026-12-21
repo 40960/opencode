@@ -117,6 +117,7 @@ describe("AcpBackend provider ownership", () => {
       "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h21m49s.\n",
       "⚠️ Quota exceeded. Resets in 5m.",
       "⚠ Allocation quota reached. Please upgrade your subscription. Resets in 2h.",
+      "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 96h43m31s.",
       "\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.\n",
       "⚠ 5-hour usage limit reached.",
       "⚠ Usage limit reached.",
@@ -188,6 +189,13 @@ describe("AcpBackend provider ownership", () => {
       message:
         "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.",
       retryAfterMs: 17_062_000,
+    })
+
+    const thirdPartyBanner =
+      "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 96h43m31s."
+    expect(antigravityQuotaBanner(thirdPartyBanner)).toEqual({
+      message: thirdPartyBanner,
+      retryAfterMs: (96 * 3600 + 43 * 60 + 31) * 1000,
     })
 
     for (const bannerText of [

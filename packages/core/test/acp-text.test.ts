@@ -721,17 +721,17 @@ withGlobal.live(
       const project = (yield* tmpdirScoped()).path
       const spawns: ChildProcess.Command[] = []
       const chunks = [
-        "\n⚠ 5-hour ",
-        "third-party usage limit reached. ",
-        "Switch to Gemini models or wait for your limit to reset. ",
-        "Resets in 4h44m22s.\n",
+        "\n⚠ Third-party quota ",
+        "reached. Please switch to Gemini models ",
+        "or upgrade your subscription to increase your limits. ",
+        "Resets in 96h43m31s.\n",
       ]
       const expectedMessage =
-        "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s."
+        "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 96h43m31s."
       const expectedError = {
         type: "provider.quota",
         message: expectedMessage,
-        retryAfterMs: 17_062_000,
+        retryAfterMs: (96 * 3600 + 43 * 60 + 31) * 1000,
       }
       const modelID = Model.ID.make("third-party-model")
       const existingSummary = "Existing valid compaction summary"
@@ -887,7 +887,7 @@ withGlobal.live(
         expect(failedAssistant.error).toEqual(expectedError)
       }
       expect(JSON.stringify(failedAssistant?.type === "assistant" ? failedAssistant.content : [])).not.toContain(
-        "5-hour third-party usage limit reached",
+        "Third-party quota reached",
       )
       expect(retryErrors).toEqual([expectedError])
 
@@ -921,6 +921,6 @@ withGlobal.live(
         expect(JSON.stringify(recovered.content)).toContain("Recovered reply")
       }
       expect(promptTexts.at(-1)).toContain(existingSummary)
-      expect(promptTexts.at(-1)).not.toContain("5-hour third-party usage limit reached")
+      expect(promptTexts.at(-1)).not.toContain("Third-party quota reached")
     }),
 )

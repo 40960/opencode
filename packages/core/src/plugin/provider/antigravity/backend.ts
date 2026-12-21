@@ -10,7 +10,7 @@ const MAX_QUOTA_BANNER_LENGTH = 1024
 const lineBreak = /[\r\n\u2028\u2029]/
 const bannerPrefix = /^⚠\uFE0F?\s+/
 const quotaLead = [
-  /^(?:(?:Allocation|Individual|Team|Enterprise|Workspace|Daily|Weekly|Monthly|Model)\s+)?quota\s+(?:reached|exceeded)$/i,
+  /^(?:(?:Third-party|Allocation|Individual|Team|Enterprise|Workspace|Daily|Weekly|Monthly|Model)\s+)?quota\s+(?:reached|exceeded)$/i,
   /^(?:(?:\d+-hour|Rolling|Daily|Weekly|Monthly|Third-party|Individual|Team|Enterprise|Workspace|Model)\s+){0,3}usage\s+limit\s+(?:reached|exceeded)$/i,
   /^(?:(?:\d+-hour|Rolling|Daily|Weekly|Monthly|Third-party|Individual|Team|Enterprise|Workspace|Model)\s+){1,3}limit\s+(?:reached|exceeded)$/i,
   /^You\s+have\s+exhausted\s+your\s+quota(?:\s+(?:on|for)\s+this\s+(?:model|account|workspace))?$/i,
@@ -21,6 +21,7 @@ const quotaLead = [
 const quotaGuidance = [
   /^Please\s+upgrade\s+your\s+subscription(?:\s+to\s+continue|\s+to\s+increase\s+your\s+(?:quota|limits?)|\s+for\s+higher\s+limits)?$/i,
   /^Switch\s+to\s+Gemini\s+models(?:\s+or\s+wait\s+for\s+your\s+limit\s+to\s+reset)?$/i,
+  /^(?:Please\s+)?Switch\s+to\s+Gemini\s+models\s+or\s+upgrade\s+your\s+subscription(?:\s+to\s+(?:increase\s+your\s+(?:quota|limits?)|continue)|\s+for\s+higher\s+limits)?$/i,
   /^Select\s+another\s+model(?:\s+or\s+wait\s+for\s+your\s+limit\s+to\s+reset)?$/i,
   /^Wait\s+for\s+your\s+limit\s+to\s+reset$/i,
   /^Contact\s+your\s+administrator(?:\s+to\s+add\s+(?:more\s+credits|funds))?$/i,
