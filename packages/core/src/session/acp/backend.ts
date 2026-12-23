@@ -71,8 +71,10 @@ export interface Descriptor {
   readonly unavailable?: (model: Model.Ref) => string
   /** Recognizes a backend failure banner emitted as plain output with stopReason "end_turn". */
   readonly noticePrefix?: string
-  readonly detectQuotaBanner?: (text: string) => string | undefined
+  readonly detectQuotaBanner?: (text: string) => QuotaBanner | undefined
 }
+
+export type QuotaBanner = string | { readonly message: string; readonly retryAfterMs?: number }
 
 export interface Interface {
   readonly get: (

@@ -223,6 +223,9 @@ export const layer = Layer.effect(
                             ? "authentication"
                             : "provider",
                       message: error.message,
+                      ...(error instanceof QuotaError && error.retryAfterMs !== undefined
+                        ? { retryAfterMs: error.retryAfterMs }
+                        : {}),
                     }),
               ),
             )

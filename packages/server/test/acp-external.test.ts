@@ -366,9 +366,9 @@ test(
             const logPath = path.join(tmp.path, "acp-config-rpc.jsonl")
             const script = yield* Effect.promise(() => writeRecordingAcpAgent(tmp.path, logPath, other.path))
 
-            yield* Effect.promise(() =>
-              Bun.write(
-                path.join(tmp.path, "opencode.json"),
+            yield* Effect.promise(async () => {
+              await Bun.write(
+                path.join(isolatedHome.path, ".config", "opencode", "opencode.json"),
                 JSON.stringify({
                   experimental: { acp_external_sessions: true },
                   providers: {
@@ -381,15 +381,45 @@ test(
                         },
                       },
                     },
+                    "disabled-acp": {
+                      name: "Disabled ACP",
+                      acp: {
+                        command: [process.execPath, script],
+                      },
+                    },
                   },
                 }),
-              ),
-            )
+              )
+              await Bun.write(
+                path.join(tmp.path, "opencode.json"),
+                JSON.stringify({
+                  providers: {
+                    "project-only-acp": {
+                      name: "Project Only ACP",
+                      acp: {
+                        command: ["synthetic-project-bin"],
+                      },
+                    },
+                    "custom-acp": {
+                      name: "Project Override ACP",
+                      acp: {
+                        command: ["synthetic-override-bin"],
+                      },
+                    },
+                    "disabled-acp": {
+                      models: {
+                        default: { disabled: true },
+                      },
+                    },
+                  },
+                }),
+              )
+            })
 
-            // Zero AcpBackend overrides: discovered purely from opencode.json!
+            // Zero AcpBackend overrides: discovered purely from user opencode.json!
             const server = yield* serveRoutes({
               database: { path: ":memory:" },
-              config: { directory: tmp.path, claude: false },
+              config: { directory: path.join(isolatedHome.path, ".config", "opencode"), claude: false },
               fs: { filewatcher: false },
               models: { fetch: false },
             })
@@ -422,11 +452,21 @@ test(
               )
             }
             expect(backends.status).toBe(200)
+            expect(backends.body.data.some((b) => b.id === "project-only-acp")).toBe(false)
+            expect(backends.body.data.some((b) => b.id === "disabled-acp")).toBe(false)
             expect(backends.body.data).toContainEqual({
               id: "custom-acp",
               name: "Custom ACP",
               providerID: "custom-acp",
             })
+            const projectListed = yield* request("/api/experimental/acp/backends/project-only-acp/sessions")
+            expect(projectListed.status).toBe(404)
+            const disabledListed = yield* request("/api/experimental/acp/backends/disabled-acp/sessions")
+            expect(disabledListed.status).toBe(503)
+            const disabledOpened = yield* request("/api/experimental/acp/backends/disabled-acp/sessions/open", {
+              sessionId: "ext-target-1",
+            })
+            expect(disabledOpened.status).toBe(503)
 
             // Public /api/provider must NEVER expose server-side ACP command or env values.
             const providersRes = yield* request<{ data: Array<Record<string, unknown>> }>("/api/provider")

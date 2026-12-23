@@ -154,12 +154,37 @@ function shortSessionId(sessionId: string) {
   return sessionId.length <= 12 ? sessionId : sessionId.slice(0, 8)
 }
 
+function findEligibleModel(
+  backend: AcpBackend.Descriptor,
+  availableModels: readonly Model.Info[],
+  directory: string,
+) {
+  const eligible = availableModels.filter((item) => item.providerID === backend.providerID && !item.package)
+  const found = eligible.find(
+    (item) =>
+      backend.resolve(
+        eligible,
+        ModelSchema.Ref.make({ providerID: item.providerID, id: item.id }),
+        directory,
+      ) !== undefined,
+  )
+  return found ? ModelSchema.Ref.make({ providerID: found.providerID, id: found.id }) : undefined
+}
+
 export const listBackends = Effect.fn("SessionAcpExternal.listBackends")(function* () {
   const backends = yield* AcpBackend.Service
   const flags = yield* Effect.serviceOption(Flag.Service)
   yield* requireEnabled(flags)
+  const models = yield* Effect.serviceOption(Model.Service)
+  const location = yield* Effect.serviceOption(Location.Service)
   const enabled = yield* backends.list(flags)
-  return enabled.map(
+  const availableModels = Option.isSome(models) ? yield* models.value.available() : undefined
+  const directory = Option.isSome(location) ? location.value.directory : ""
+  const visible =
+    availableModels === undefined
+      ? enabled
+      : enabled.filter((backend) => findEligibleModel(backend, availableModels, directory) !== undefined)
+  return visible.map(
     (backend): BackendInfo => ({
       id: backend.id,
       name: backend.name,
@@ -176,8 +201,18 @@ export const listExternalSessions = Effect.fn("SessionAcpExternal.listExternalSe
   const flags = yield* Effect.serviceOption(Flag.Service)
   yield* requireEnabled(flags)
   const location = yield* Location.Service
+  const models = yield* Effect.serviceOption(Model.Service)
   const backend = yield* backends.getById(input.backendID, flags)
   if (!backend) return yield* new BackendNotFoundError({ backendID: input.backendID })
+  if (Option.isSome(models)) {
+    const availableModels = yield* models.value.available()
+    if (!findEligibleModel(backend, availableModels, location.directory)) {
+      return yield* new BackendUnavailableError({
+        backendID: backend.id,
+        message: `ACP backend ${backend.name} has no available ACP-routable model`,
+      })
+    }
+  }
   const account = yield* backends.account(backend)
   if (account?.unavailable) {
     return yield* new ListFailedError({
@@ -268,22 +303,14 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
   const resolveEligibleModel = Effect.fnUntraced(function* () {
     if (Option.isNone(models)) return undefined
     const availableModels = yield* models.value.available()
-    const eligible = availableModels.filter((item) => item.providerID === backend.providerID && !item.package)
-    const found = eligible.find(
-      (item) =>
-        backend.resolve(
-          eligible,
-          ModelSchema.Ref.make({ providerID: item.providerID, id: item.id }),
-          location.directory,
-        ) !== undefined,
-    )
+    const found = findEligibleModel(backend, availableModels, location.directory)
     if (!found) {
       return yield* new BackendUnavailableError({
         backendID: backend.id,
         message: `ACP backend ${backend.name} has no available ACP-routable model`,
       })
     }
-    return ModelSchema.Ref.make({ providerID: found.providerID, id: found.id })
+    return found
   })
 
   const lookupExisting = Effect.fnUntraced(function* () {
@@ -319,6 +346,7 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
   return yield* withTargetLock(
     targetKey,
     Effect.gen(function* () {
+      const model = yield* resolveEligibleModel()
       const initial = yield* lookupExisting()
       if (initial.found) return initial.found
       if (initial.stale !== undefined) {
@@ -333,7 +361,6 @@ export const openExternalSession = Effect.fn("SessionAcpExternal.openExternalSes
           yield* kv.remove(targetKey)
         }
       }
-      const model = yield* resolveEligibleModel()
       const title = input.title?.trim() || `${backend.name} (${shortSessionId(sessionId)})`
       const ref = LocationServiceMap.canonical(
         Location.Ref.make({ directory: location.directory, workspaceID }),

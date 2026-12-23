@@ -228,7 +228,13 @@ const TITLE_MAX_LENGTH = 100
 const SETUP_MS = 60_000
 const IDLE_MS = 10 * 60_000
 const COMPACT_MS = 15 * 60_000
-class QuotaError extends Error {}
+class QuotaError extends Error {
+  readonly retryAfterMs?: number
+  constructor(message: string, retryAfterMs?: number) {
+    super(message)
+    this.retryAfterMs = retryAfterMs
+  }
+}
 
 const causeMessage = (cause: Cause.Cause<string>) =>
   Option.getOrElse(Cause.findErrorOption(cause), () => Cause.pretty(cause))
@@ -3086,7 +3092,12 @@ export const make = Effect.gen(function* () {
                     }
                   }
                   await drainWrites()
-                  if (quota) throw new QuotaError(quota)
+                  if (quota) {
+                    throw new QuotaError(
+                      typeof quota === "string" ? quota : quota.message,
+                      typeof quota === "string" ? undefined : quota.retryAfterMs,
+                    )
+                  }
                   const finalUsage = addUsage(currentSegment.rpcUsage, response.usage)
                   currentSegment.rpcUsage = undefined
                   currentSegment.usageFinalized = true
@@ -3165,7 +3176,11 @@ export const make = Effect.gen(function* () {
             },
             catch: (cause) =>
               cause instanceof QuotaError
-                ? ({ type: "provider.quota", message: cause.message } as const)
+                ? ({
+                    type: "provider.quota",
+                    message: cause.message,
+                    ...(cause.retryAfterMs === undefined ? {} : { retryAfterMs: cause.retryAfterMs }),
+                  } as const)
                 : ({
                     type: "unknown",
                     message: `${input.backend.name}: ${cause instanceof Error ? cause.message : String(cause)}`,
@@ -3862,8 +3877,8 @@ export const make = Effect.gen(function* () {
                   await writes.drain()
                   signal.throwIfAborted()
                   if (!summary.trim()) throw new Error("ACP compaction returned an empty summary")
-                  const error = input.backend.detectQuotaBanner?.(summary)
-                  if (error) throw new Error(error)
+                  const quota = input.backend.detectQuotaBanner?.(summary)
+                  if (quota) throw new Error(typeof quota === "string" ? quota : quota.message)
                   return { text: summary.trim(), response }
                 } finally {
                   stopListening?.()

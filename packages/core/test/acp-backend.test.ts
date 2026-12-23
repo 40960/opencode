@@ -18,7 +18,12 @@ import { LocationServiceMap } from "../src/location-service-map.js"
 import { Permission } from "../src/permission.js"
 import { PermissionPolicy } from "../src/permission/policy.js"
 import { Plugin } from "../src/plugin.js"
-import { antigravityBackend, antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
+import {
+  antigravityBackend,
+  antigravityOutputError,
+  antigravityQuotaBanner,
+  parseAntigravityQuotaResetMs,
+} from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityNativeMode } from "../src/plugin/provider/antigravity/connection.js"
 import { antigravityRoute } from "../src/plugin/provider/antigravity/models.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
@@ -108,15 +113,109 @@ describe("AcpBackend provider ownership", () => {
   })
 
   test("identifies Antigravity quota banners without rejecting normal text", () => {
-    const quota =
-      "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h21m49s.\n"
-    expect(antigravityOutputError(quota)).toBe(quota.trim())
-    expect(antigravityOutputError("⚠️ Quota exceeded. Resets in 5m.")).toBe("⚠️ Quota exceeded. Resets in 5m.")
-    expect(antigravityOutputError("⚠ Rate limit handling in ACP")).toBeUndefined()
-    expect(antigravityOutputError("⚠ Fix quota reached handling in ACP")).toBeUndefined()
-    expect(antigravityOutputError("⚠ Login required for the new onboarding flow")).toBeUndefined()
-    expect(antigravityOutputError("Fix quota reached handling in ACP")).toBeUndefined()
-    expect(antigravityOutputError("⚠ Individual quota reached.\nAdditional summary details.")).toBeUndefined()
+    const positive = [
+      "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h21m49s.\n",
+      "⚠️ Quota exceeded. Resets in 5m.",
+      "⚠ Allocation quota reached. Please upgrade your subscription. Resets in 2h.",
+      "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 96h43m31s.",
+      "\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.\n",
+      "⚠ 5-hour usage limit reached.",
+      "⚠ Usage limit reached.",
+      "⚠️ Usage limit reached",
+      "⚠ Weekly limit reached.",
+      "⚠ Model limit exceeded.",
+      "⚠ Rolling daily third-party usage limit exceeded. Wait for your limit to reset. Resets in 12h.",
+      "⚠ You have exhausted your quota on this model.",
+      "⚠ You have exhausted your quota on this model. Select another model or wait for your limit to reset. Resets in 45m.",
+      "⚠ Your AI credits balance is too low to continue. Please upgrade your subscription.",
+      "⚠ Your organization is out of prepaid AI credits. Contact your administrator.",
+      "⚠ Your organization's prepaid balance is insufficient for this request. Contact your administrator.",
+      "⚠ Usage limit reached. Resets in 1.5h.",
+      "⚠ Usage limit reached. Resets in",
+      "⚠ Usage limit reached. Resets in.",
+      "⚠ Usage limit reached. Switch to Gemini models",
+      " ".repeat(1024 - "⚠ Usage limit reached.".length) + "⚠ Usage limit reached.",
+    ]
+    for (const banner of positive) {
+      expect(antigravityOutputError(banner)).toBe(banner.trim())
+    }
+    const negative = [
+      "⚠ Rate limit handling in ACP",
+      "⚠ Fix quota reached handling in ACP",
+      "⚠ Fix usage limit reached handling in ACP",
+      "⚠ Login required for the new onboarding flow",
+      "Fix quota reached handling in ACP",
+      "⚠ You have exhausted your quota of draft exports for this project.",
+      "⚠ Your AI credits balance is too low in the sample screenshot.",
+      "⚠ Usage limit reached. Contact your administrator is the label of the support link.",
+      "⚠ Individual quota reached. Resets in 2h. You can still export existing drafts.",
+      "⚠ Individual quota reached.\nAdditional summary details.",
+      "⚠ Individual quota reached.\rAdditional summary details.",
+      "⚠ Individual quota reached.\u2028Additional summary details.",
+      "⚠ 5-hour third-party usage limit reached.\nAdditional summary details.",
+      " ".repeat(1025 - "⚠ Usage limit reached.".length) + "⚠ Usage limit reached.",
+      "⚠ Usage limit reached. Resets in " + "a".repeat(1025),
+    ]
+    for (const text of negative) {
+      expect(antigravityOutputError(text)).toBeUndefined()
+    }
+  })
+
+  test("parses Antigravity quota reset durations into retryAfterMs", () => {
+    expect(
+      parseAntigravityQuotaResetMs(
+        "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.",
+      ),
+    ).toBe(17_062_000)
+    expect(parseAntigravityQuotaResetMs("⚠ Quota exceeded. Resets in 1d2h3m4s.")).toBe(93_784_000)
+    expect(parseAntigravityQuotaResetMs("⚠ Quota exceeded. Resets in 1d 2h 3m 4s.")).toBe(93_784_000)
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in 2h 15m.")).toBe(8_100_000)
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in 45m")).toBe(2_700_000)
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in 30s.")).toBe(30_000)
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in 30s 2m.")).toBe(150_000)
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached.")).toBeUndefined()
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in a few minutes.")).toBeUndefined()
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in 1.5h.")).toBeUndefined()
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in 1h2h.")).toBeUndefined()
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in 0s.")).toBeUndefined()
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in 9007199254741s.")).toBeUndefined()
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in 104249991375d.")).toBeUndefined()
+    expect(parseAntigravityQuotaResetMs("⚠ Usage limit reached. Resets in 5m. Resets in 10m.")).toBeUndefined()
+
+    const withReset = antigravityQuotaBanner(
+      "\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.\n",
+    )
+    expect(withReset).toEqual({
+      message:
+        "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.",
+      retryAfterMs: 17_062_000,
+    })
+
+    const thirdPartyBanner =
+      "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 96h43m31s."
+    expect(antigravityQuotaBanner(thirdPartyBanner)).toEqual({
+      message: thirdPartyBanner,
+      retryAfterMs: (96 * 3600 + 43 * 60 + 31) * 1000,
+    })
+
+    for (const bannerText of [
+      "⚠ Usage limit reached.",
+      "⚠ Usage limit reached. Resets in",
+      "⚠ Usage limit reached. Resets in.",
+      "⚠ Usage limit reached. Switch to Gemini models",
+      "⚠ Usage limit reached. Resets in a few minutes.",
+      "⚠ Usage limit reached. Resets in 1.5h.",
+      "⚠ Usage limit reached. Resets in 1h2h.",
+      "⚠ Usage limit reached. Resets in 9007199254741s.",
+      "⚠ Usage limit reached. Resets in 5m. Resets in 10m.",
+      "⚠ Usage limit reached. Resets in 1h. Resets in 2h. Resets in 3h.",
+    ]) {
+      const parsed = antigravityQuotaBanner(bannerText)
+      expect(parsed).toEqual({ message: bannerText })
+      expect(Object.hasOwn(parsed!, "retryAfterMs")).toBe(false)
+    }
+
+    expect(antigravityQuotaBanner("⚠ Usage limit reached. Resets in " + "a".repeat(1025))).toBeUndefined()
   })
 
   test("maps plan and edit-denied agents to native plan mode and writable policies to default", () => {
@@ -176,6 +275,11 @@ describe("AcpBackend provider ownership", () => {
         {
           reply:
             "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6h.\n",
+          expected: undefined,
+        },
+        {
+          reply:
+            "\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.\n",
           expected: undefined,
         },
         { reply: "⚠ Rate limit handling in ACP\n", expected: "⚠ Rate limit handling in ACP" },

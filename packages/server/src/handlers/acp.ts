@@ -46,6 +46,14 @@ export const AcpHandler = HttpApiBuilder.group(Api, "server.acp", (handlers) =>
                   }),
               ),
               Effect.catchTag(
+                "SessionAcpExternal.BackendUnavailableError",
+                (error) =>
+                  new ServiceUnavailableError({
+                    service: error.backendID,
+                    message: error.message,
+                  }),
+              ),
+              Effect.catchTag(
                 "SessionAcpExternal.ListFailedError",
                 (error) =>
                   new ServiceUnavailableError({

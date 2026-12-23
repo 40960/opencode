@@ -1,7 +1,41 @@
 import { expect, test } from "bun:test"
-import { Effect, Logger } from "effect"
+import { Context, Effect, Exit, Layer, Logger, Scope } from "effect"
+import type { ChildProcess } from "effect/process"
+import { AI } from "@opencode/ai/effect"
+import { TestLLM } from "@opencode/ai/testing"
+import { Agent } from "@opencode/core/agent"
+import { Bus } from "@opencode/core/bus"
+import { Credential } from "@opencode/core/credential"
+import { Database } from "@opencode/core/database/database"
+import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
+import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
+import { Environment } from "@opencode/core/environment/index"
+import { Watcher } from "@opencode/core/filesystem/watcher"
+import { KV } from "@opencode/core/kv"
+import { LocationServiceMap } from "@opencode/core/location-service-map"
+import { Model } from "@opencode/core/model"
+import { Permission } from "@opencode/core/permission"
+import { PersistentPty } from "@opencode/core/persistent-pty"
+import { Plugin } from "@opencode/core/plugin"
+import { PluginHooks } from "@opencode/core/plugin/hooks"
+import { Provider } from "@opencode/core/provider"
+import { AbsolutePath } from "@opencode/core/schema"
+import { Session } from "@opencode/core/session"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
+import { unmappedTools } from "@opencode/core/session/acp/tool"
+import { SessionExecution } from "@opencode/core/session/execution"
+import { SessionInbox } from "@opencode/core/session/inbox"
+import { SessionRestart } from "@opencode/core/session/execution/restart"
+import { Shell } from "@opencode/core/shell"
+import { Global } from "@opencode/util/global"
+import { LayerNode } from "@opencode/util/effect/layer-node"
 import { withEnv } from "./fixture/env.js"
-import { it } from "./lib/effect.js"
+import { recordingEnvironmentLayer } from "./fixture/environment.js"
+import { tempGlobalLayer } from "./fixture/global.js"
+import { offlineModels } from "./fixture/models.js"
+import { fakeDaemon } from "./fixture/persistent-pty-daemon.js"
+import { it, testEffect } from "./lib/effect.js"
+import { permissionLayer } from "./lib/permission.js"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import fs from "node:fs/promises"
@@ -196,7 +230,17 @@ it.effect(
           prompt: "private prompt",
         }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })))
       expect(yield* run("already generated")).toBe("already generated")
-      expect(yield* Effect.flip(run("⚠ Individual quota reached."))).toBeInstanceOf(QuotaError)
+      const quotaError = yield* Effect.flip(
+        run(
+          "\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.\n",
+        ),
+      )
+      expect(quotaError).toBeInstanceOf(QuotaError)
+      expect(quotaError).toMatchObject({
+        message:
+          "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.",
+        retryAfterMs: 17_062_000,
+      })
       const logs = JSON.stringify(messages)
       expect(logs.match(/could not close peer/g)).toHaveLength(2)
       expect(logs.match(/opencode-acp-text-test/g)).toHaveLength(2)
@@ -650,5 +694,233 @@ rl.on("line", (line) => {
         prompt: "rename this session",
       })
       expect(text).toBe("Generated Title")
+    }),
+)
+
+const withGlobal = testEffect(tempGlobalLayer)
+
+withGlobal.live(
+  "handles chunked Antigravity third-party usage limit banners across turn errors, retry hooks, and compaction",
+  () =>
+    Effect.gen(function* () {
+      const daemon = yield* fakeDaemon()
+      const root = (yield* tmpdirScoped()).path
+      const data = path.join(root, "data")
+      const global = Global.layerWith({
+        data,
+        cache: path.join(root, "cache"),
+        config: path.join(root, "config"),
+        state: path.join(root, "state"),
+        tmp: path.join(root, "tmp"),
+        bin: path.join(root, "cache", "bin"),
+        log: path.join(data, "log"),
+        repos: path.join(data, "repos"),
+      })
+      const database = yield* Layer.build(Database.layer())
+      const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
+      const project = (yield* tmpdirScoped()).path
+      const spawns: ChildProcess.Command[] = []
+      const chunks = [
+        "\n⚠ Third-party quota ",
+        "reached. Please switch to Gemini models ",
+        "or upgrade your subscription to increase your limits. ",
+        "Resets in 96h43m31s.\n",
+      ]
+      const expectedMessage =
+        "⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 96h43m31s."
+      const expectedError = {
+        type: "provider.quota",
+        message: expectedMessage,
+        retryAfterMs: (96 * 3600 + 43 * 60 + 31) * 1000,
+      }
+      const modelID = Model.ID.make("third-party-model")
+      const existingSummary = "Existing valid compaction summary"
+      const promptTexts: string[] = []
+      let turnCount = 0
+
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        command: ["mock-agy", "acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({ modelID: "third-party-model" }),
+        resolveAccount: () => ({ key: "default" }),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "peer-third-party"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            select: async () => {},
+            prompt: async (blocks, written) => {
+              written?.()
+              promptTexts.push(blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n"))
+              turnCount += 1
+              if (turnCount === 1) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "Initial reply" },
+                  },
+                })
+                return { stopReason: "end_turn" as const }
+              }
+              if (turnCount === 2) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: existingSummary },
+                  },
+                })
+                return { stopReason: "end_turn" as const }
+              }
+              if (turnCount === 5) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "Recovered reply" },
+                  },
+                })
+                return { stopReason: "end_turn" as const }
+              }
+              for (const chunk of chunks) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: chunk },
+                  },
+                })
+              }
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const app = yield* Layer.buildWithScope(
+        AppNodeBuilder.build(
+          LayerNode.group([
+            Bus.node,
+            Credential.node,
+            KV.node,
+            PersistentPty.node,
+            Shell.daemonNode,
+            Session.node,
+            SessionExecution.node,
+            SessionInbox.node,
+            LocationServiceMap.node,
+            PluginHooks.node,
+            SessionRestart.node,
+          ]),
+          [
+            Global.node.replace(global),
+            Database.node.replace(Layer.succeedContext(database)),
+            LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+            PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+            Environment.node.replace(recordingEnvironmentLayer(spawns)),
+            Permission.node.replace(permissionLayer()),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            AcpBackend.node.replace(AcpBackend.layer([backend])),
+            offlineModels,
+          ],
+        ),
+        scope,
+      )
+
+      const sessions = Context.get(app, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Third-party usage limit",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: modelID, providerID: Provider.ID.antigravity }),
+      })
+      const services = Context.get(app, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: Provider.ID.antigravity, name: "Antigravity", activation: "enabled", package: "" },
+            models: [Model.Info.default(Provider.ID.antigravity, modelID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      const retryErrors: unknown[] = []
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            retryErrors.push(event.error)
+          }),
+        )
+      }).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "seed context" })
+      yield* sessions.wait(session.id)
+
+      yield* sessions.compact({ sessionID: session.id })
+      yield* sessions.wait(session.id)
+      const seededCompaction = (yield* sessions.context(session.id)).findLast(
+        (message) => message.type === "compaction",
+      )
+      expect(seededCompaction).toMatchObject({
+        type: "compaction",
+        summary: existingSummary,
+      })
+
+      yield* sessions.prompt({ sessionID: session.id, text: "trigger third-party limit" })
+      yield* sessions.wait(session.id)
+
+      const afterTurn = yield* sessions.context(session.id)
+      const failedAssistant = afterTurn.findLast((message) => message.type === "assistant")
+      expect(failedAssistant?.type).toBe("assistant")
+      if (failedAssistant?.type === "assistant") {
+        expect(failedAssistant.content).toEqual([])
+        expect(failedAssistant.error).toEqual(expectedError)
+      }
+      expect(JSON.stringify(failedAssistant?.type === "assistant" ? failedAssistant.content : [])).not.toContain(
+        "Third-party quota reached",
+      )
+      expect(retryErrors).toEqual([expectedError])
+
+      yield* sessions.compact({ sessionID: session.id })
+      yield* sessions.wait(session.id)
+
+      const afterCompact = yield* sessions.context(session.id)
+      const compaction = afterCompact.findLast((message) => message.type === "compaction")
+      expect(compaction).toMatchObject({
+        type: "compaction",
+        error: {
+          type: "compaction.failed",
+          message: `Antigravity: ${expectedMessage}`,
+        },
+      })
+      if (compaction?.type === "compaction") {
+        expect("summary" in compaction).toBe(false)
+      }
+      expect(
+        afterCompact.some(
+          (message) => message.type === "compaction" && "summary" in message && message.summary === existingSummary,
+        ),
+      ).toBe(true)
+
+      yield* sessions.prompt({ sessionID: session.id, text: "follow-up after failed compaction" })
+      yield* sessions.wait(session.id)
+      const recovered = (yield* sessions.context(session.id)).findLast((message) => message.type === "assistant")
+      expect(recovered?.type).toBe("assistant")
+      if (recovered?.type === "assistant") {
+        expect(recovered.error).toBeUndefined()
+        expect(JSON.stringify(recovered.content)).toContain("Recovered reply")
+      }
+      expect(promptTexts.at(-1)).toContain(existingSummary)
+      expect(promptTexts.at(-1)).not.toContain("Third-party quota reached")
     }),
 )

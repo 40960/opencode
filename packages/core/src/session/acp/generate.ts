@@ -11,7 +11,13 @@ export interface Target {
 
 export class ProfileError extends Error {}
 export class AuthenticationError extends Error {}
-export class QuotaError extends Error {}
+export class QuotaError extends Error {
+  readonly retryAfterMs?: number
+  constructor(message: string, retryAfterMs?: number) {
+    super(message)
+    this.retryAfterMs = retryAfterMs
+  }
+}
 
 export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (input: Target & { prompt: string }) {
   const warnings: string[] = []
@@ -115,7 +121,12 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
       stage = "response"
       if (response.stopReason !== "end_turn") throw new Error(`ACP generation stopped: ${response.stopReason}`)
       const quota = input.backend.detectQuotaBanner?.(outputText)
-      if (quota) throw new QuotaError(quota)
+      if (quota) {
+        throw new QuotaError(
+          typeof quota === "string" ? quota : quota.message,
+          typeof quota === "string" ? undefined : quota.retryAfterMs,
+        )
+      }
       if (!outputText.trim()) throw new Error("ACP returned no text")
       return outputText
     } catch (cause) {

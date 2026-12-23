@@ -252,7 +252,10 @@ test("switches providers through the session API and preserves ACP context", () 
         if (prompt === "session/new auth") yield* Effect.promise(() => fs.unlink(marker))
         expect(failed.status).toBe(502)
         const body = yield* Effect.promise(() => failed.json())
-        expect(body).toMatchObject({ reason })
+        expect(body).toMatchObject({
+          reason,
+          ...(prompt === "simulate quota banner" ? { retryAfterMs: 255_631_000 } : {}),
+        })
         expect(JSON.stringify(body)).not.toContain("private fixture")
       }
       for (const mode of ["--legacy-mode", "--only-auto"]) {
@@ -774,6 +777,7 @@ test("switches providers through the session API and preserves ACP context", () 
         type: "provider.quota",
         message:
           "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 71h0m31s.",
+        retryAfterMs: 255_631_000,
       })
       expect((yield* assistant())?.content).toHaveLength(0)
       const acpSession = () =>

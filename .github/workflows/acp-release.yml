@@ -31,14 +31,17 @@ jobs:
             target: linux-x64
             archive_ext: tar.gz
             binary_name: opencode
-          - runner: macos-latest
+            cross_compile: false
+          - runner: ubuntu-latest
             target: darwin-arm64
             archive_ext: tar.gz
             binary_name: opencode
+            cross_compile: true
           - runner: windows-latest
             target: windows-x64
             archive_ext: zip
             binary_name: opencode.exe
+            cross_compile: false
 
     steps:
       - name: Checkout repository
@@ -48,6 +51,11 @@ jobs:
 
       - name: Setup Bun
         uses: ./.github/actions/setup-bun
+        with:
+          # The shared cache key does not include install flags; keep the all-platform
+          # cross-compile install uncached (matching release.yml build-cli).
+          cache: ${{ matrix.cross_compile && 'false' || 'true' }}
+          install-flags: ${{ matrix.cross_compile && '--os=* --cpu=* --libc=*' || '' }}
 
       - name: Resolve build metadata
         id: meta
@@ -64,9 +72,11 @@ jobs:
             LABEL="${VERSION}"
           fi
           ARCHIVE="opencode-acp-${LABEL}-${{ matrix.target }}.${{ matrix.archive_ext }}"
+          BUN_VERSION=$(bun -e 'console.log(require("./package.json").packageManager.split("@")[1])')
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "bun_compile_release=bun-v${BUN_VERSION}" >> "$GITHUB_OUTPUT"
           echo "archive=${ARCHIVE}" >> "$GITHUB_OUTPUT"
-          echo "Resolved OPENCODE_VERSION=${VERSION}, archive=${ARCHIVE}"
+          echo "Resolved OPENCODE_VERSION=${VERSION}, BUN_COMPILE_RELEASE=bun-v${BUN_VERSION}, archive=${ARCHIVE}"
 
       - name: Build single-platform CLI binary
         working-directory: packages/cli
@@ -74,6 +84,8 @@ jobs:
           OPENCODE_CHANNEL: dev
           OPENCODE_VERSION: ${{ steps.meta.outputs.version }}
           OPENCODE_TARGET: ${{ matrix.target }}
+          # Cross-compiling downloads the target Bun runtime release with SHA256 verification.
+          BUN_COMPILE_RELEASE: ${{ matrix.cross_compile && steps.meta.outputs.bun_compile_release || '' }}
           NODE_OPTIONS: ${{ runner.os == 'Windows' && '--max-old-space-size=4096' || '' }}
           GH_TOKEN: ${{ github.token }}
         run: bun run script/build.ts --single --skip-install --skip-web-ui
@@ -86,11 +98,38 @@ jobs:
             echo "Expected binary not found: $BIN"
             exit 1
           fi
-          OUT=$("$BIN" --version)
-          echo "Binary version output: $OUT"
-          if [[ "$OUT" != *"${{ steps.meta.outputs.version }}"* ]]; then
-            echo "Version mismatch: expected output containing '${{ steps.meta.outputs.version }}', got '$OUT'"
-            exit 1
+          if [ "${{ matrix.cross_compile }}" = "true" ]; then
+            # build.ts already ran NativeArch.verify on the binary and every embedded native library
+            # (all must be arm64) and verifyArtifact on the output tree. Linux cannot execute a Mach-O
+            # binary, so verify the file format and embedded version statically.
+            if [ ! -s "$BIN" ]; then
+              echo "Expected binary is empty: $BIN"
+              exit 1
+            fi
+            chmod +x "$BIN"
+            FILE_OUT=$(file "$BIN")
+            echo "Binary file output: $FILE_OUT"
+            if [[ "$FILE_OUT" != *"Mach-O"* || "$FILE_OUT" != *"arm64"* ]]; then
+              echo "Expected Mach-O arm64 binary, got: $FILE_OUT"
+              exit 1
+            fi
+            PKG_VERSION=$(bun -e 'console.log(require("./dist/cli-${{ matrix.target }}/package.json").version)')
+            echo "Artifact package version: $PKG_VERSION"
+            if [ "$PKG_VERSION" != "${{ steps.meta.outputs.version }}" ]; then
+              echo "Version mismatch: expected '${{ steps.meta.outputs.version }}', got '$PKG_VERSION'"
+              exit 1
+            fi
+            if ! grep -aFq "${{ steps.meta.outputs.version }}" "$BIN"; then
+              echo "Expected embedded version '${{ steps.meta.outputs.version }}' not found in $BIN"
+              exit 1
+            fi
+          else
+            OUT=$("$BIN" --version)
+            echo "Binary version output: $OUT"
+            if [[ "$OUT" != *"${{ steps.meta.outputs.version }}"* ]]; then
+              echo "Version mismatch: expected output containing '${{ steps.meta.outputs.version }}', got '$OUT'"
+              exit 1
+            fi
           fi
 
       - name: Package archive and SHA256
