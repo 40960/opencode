@@ -1,0 +1,283 @@
+import { describe, expect, test } from "bun:test"
+import path from "node:path"
+import { Context, Effect, Exit, Layer, Scope } from "effect"
+import type { ChildProcess } from "effect/process"
+import { AI } from "@opencode/ai/effect"
+import { TestLLM } from "@opencode/ai/testing"
+import { Model } from "@opencode/schema/model"
+import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Global } from "@opencode/util/global"
+import { Agent } from "../src/agent.js"
+import { Bus } from "../src/bus.js"
+import { Database } from "../src/database/database.js"
+import { AppNodeBuilder } from "../src/effect/app-node-builder.js"
+import { LayerNodePlatform } from "../src/effect/app-node-platform.js"
+import { Environment } from "../src/environment/index.js"
+import { Watcher } from "../src/filesystem/watcher.js"
+import { LocationServiceMap } from "../src/location-service-map.js"
+import { Plugin } from "../src/plugin.js"
+import { Provider } from "../src/provider.js"
+import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
+import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
+import { PersistentPty } from "@opencode/core/persistent-pty"
+import { AbsolutePath } from "../src/schema.js"
+import { Session } from "../src/session.js"
+import { AcpBackend } from "../src/session/acp/backend.js"
+import { AcpToolBridge } from "../src/session/acp/bridge.js"
+import { SessionAcpPermission } from "../src/session/acp/permission.js"
+import { SessionExecution } from "../src/session/execution.js"
+import { SessionInbox } from "../src/session/inbox.js"
+import { SessionStore } from "../src/session/store.js"
+import { Shell } from "../src/shell.js"
+import { Skill } from "../src/skill.js"
+import { Tool } from "../src/tool.js"
+import { recordingEnvironmentLayer } from "./fixture/environment.js"
+import { tempGlobalLayer } from "./fixture/global.js"
+import { offlineModels } from "./fixture/models.js"
+import { fakeDaemon } from "./fixture/persistent-pty-daemon.js"
+import { tmpdirScoped } from "./fixture/tmpdir.js"
+import { testEffect } from "./lib/effect.js"
+
+const liveIt = testEffect(tempGlobalLayer)
+
+async function bridgeRpc(
+  server: { url: string; headers: ReadonlyArray<{ name: string; value: string }> },
+  body: unknown,
+) {
+  const response = await fetch(server.url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...Object.fromEntries(server.headers.map((header) => [header.name, header.value])),
+    },
+    body: JSON.stringify(body),
+  })
+  return (await response.json()) as {
+    result?: {
+      tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown>; _meta?: Record<string, unknown> }>
+      content?: Array<{ type: string; text?: string }>
+      isError?: boolean
+    }
+    error?: { code: number; message: string }
+  }
+}
+
+describe("ACP skill tool bridge", () => {
+  test("exposes skill tool while keeping native file read/write/edit tools excluded", () => {
+    expect(AcpToolBridge.isExcludedTool("skill")).toBe(false)
+    for (const nativeTool of ["read", "write", "edit", "patch", "apply_patch", "grep", "glob", "list"]) {
+      expect(AcpToolBridge.isExcludedTool(nativeTool)).toBe(true)
+    }
+  })
+
+  liveIt.live("bridges local and virtual skill:// skills with permission enforcement and rejects direct bridge authorize", () =>
+    Effect.gen(function* () {
+      const daemon = yield* fakeDaemon()
+      const root = (yield* tmpdirScoped()).path
+      const data = path.join(root, "data")
+      const global = Global.layerWith({
+        data,
+        cache: path.join(root, "cache"),
+        config: path.join(root, "config"),
+        state: path.join(root, "state"),
+        tmp: path.join(root, "tmp"),
+        bin: path.join(root, "cache", "bin"),
+        log: path.join(data, "log"),
+        repos: path.join(data, "repos"),
+      })
+      const database = yield* Layer.build(Database.layer())
+      const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
+      const project = (yield* tmpdirScoped()).path
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(project, ".opencode", "skills", "disk-demo", "SKILL.md"),
+          ["---", "name: disk-demo", "description: Local disk skill for ACP parity", "---", "", "LOCAL_DISK_SKILL_BODY"].join("\n"),
+        ),
+      )
+      const spawns: ChildProcess.Command[] = []
+      const PROVIDER_ID = Provider.ID.make("acp-skill-test")
+      const MODEL_ID = Model.ID.make("acp-skill-model")
+      const prompts: string[] = []
+      let skillToolMeta: Record<string, unknown> | undefined
+      let listedToolNames: string[] = []
+      let diskResult: unknown
+      let virtualResult: unknown
+      let deniedResult: unknown
+      let unknownResult: unknown
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Skill Test ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        bridgeToolMeta: antigravityBackend.bridgeToolMeta,
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, _client, _signal, _resume, mcpServers) => {
+          const server = mcpServers?.[0]
+          if (!server || !("type" in server) || server.type !== "http")
+            throw new Error("Expected HTTP bridge MCP server")
+          const listed = await bridgeRpc(server, { jsonrpc: "2.0", id: 1, method: "tools/list" })
+          const tools = listed.result?.tools ?? []
+          listedToolNames = tools.map((tool) => tool.name)
+          skillToolMeta = tools.find((tool) => tool.name === "skill")?._meta
+          return {
+            sessionId: "acp_skill_session",
+            mcpServers: [server.name],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              prompts.push(blocks.map((block) => (block.type === "text" ? block.text : `[${block.type}]`)).join("\n"))
+              if (prompts.length === 1) {
+                diskResult = await bridgeRpc(server, {
+                  jsonrpc: "2.0",
+                  id: 2,
+                  method: "tools/call",
+                  params: { name: "skill", arguments: { id: "disk-demo" } },
+                })
+                virtualResult = await bridgeRpc(server, {
+                  jsonrpc: "2.0",
+                  id: 3,
+                  method: "tools/call",
+                  params: { name: "skill", arguments: { id: "virtual-guide" } },
+                })
+                deniedResult = await bridgeRpc(server, {
+                  jsonrpc: "2.0",
+                  id: 4,
+                  method: "tools/call",
+                  params: { name: "skill", arguments: { id: "blocked-skill" } },
+                })
+                unknownResult = await bridgeRpc(server, {
+                  jsonrpc: "2.0",
+                  id: 5,
+                  method: "tools/call",
+                  params: { name: "skill", arguments: { id: "nonexistent-skill" } },
+                })
+              }
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* Layer.buildWithScope(
+        AppNodeBuilder.build(
+          LayerNode.group([
+            Bus.node,
+            PersistentPty.node,
+            Shell.daemonNode,
+            Session.node,
+            SessionStore.node,
+            SessionExecution.node,
+            SessionInbox.node,
+            LocationServiceMap.node,
+          ]),
+          [
+            Global.node.replace(global),
+            Database.node.replace(Layer.succeedContext(database)),
+            LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+            PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+            Environment.node.replace(recordingEnvironmentLayer(spawns)),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            AcpBackend.node.replace(AcpBackend.layer([backend])),
+            offlineModels,
+          ],
+        ),
+        scope,
+      )
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "ACP skill bridge test",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "skill", resource: "blocked-skill", effect: "deny" }],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Skill Test ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      // Register a virtual skill:// skill and a denied skill in Skill.Service.
+      yield* Skill.Service.use((skills) =>
+        skills.transform((editor) => {
+          editor.add(
+            {
+              id: Skill.ID.make("virtual-guide"),
+              name: Skill.Name.make("virtual-guide"),
+              description: "Virtual URI skill for ACP parity",
+              path: AbsolutePath.make("skill://virtual-guide/SKILL.md"),
+              content: "VIRTUAL_SKILL_BODY",
+            },
+            {
+              "references/note.md": new TextEncoder().encode("VIRTUAL_NOTE"),
+            },
+          )
+          editor.add({
+            id: Skill.ID.make("blocked-skill"),
+            name: Skill.Name.make("blocked-skill"),
+            description: "Denied skill that must not leak",
+            path: AbsolutePath.make("skill://blocked-skill/SKILL.md"),
+            content: "SECRET_BLOCKED_SKILL_BODY",
+          })
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      // Verify SessionAcpPermission.authorize directly rejects action: "bridge".
+      const authorize = yield* SessionAcpPermission.make.pipe(Effect.provide(services), Effect.provide(runtime))
+      const bridgeAuthorized = yield* authorize(
+        { action: "bridge", server: "opencode-12345678", tool: "skill" },
+        { toolCallId: "tc1", name: "mcp_opencode-12345678_skill", rawInput: { id: "disk-demo" } },
+        PROVIDER_ID,
+        { sessionID: session.id, agent: Agent.ID.make("build"), messageID: session.id as never, id: Tool.CallID.make("c1") },
+        project,
+      )
+      expect(bridgeAuthorized).toBe(false)
+
+      yield* sessions.prompt({ sessionID: session.id, text: "load skills" })
+      yield* sessions.wait(session.id)
+
+      // Bridge lists `skill` with alwaysLoad metadata and keeps native file tools excluded.
+      expect(listedToolNames).toContain("skill")
+      expect(skillToolMeta).toEqual({ "antigravity/alwaysLoad": true })
+      expect(listedToolNames).not.toContain("read")
+      expect(listedToolNames).not.toContain("write")
+      expect(listedToolNames).not.toContain("edit")
+
+      // Initial ACP catalog includes both local and virtual skills by <id>, omits blocked skill, and never leaks skill:// URIs.
+      expect(prompts[0]).toContain("<id>disk-demo</id>")
+      expect(prompts[0]).toContain("<id>virtual-guide</id>")
+      expect(prompts[0]).not.toContain("blocked-skill")
+      expect(prompts[0]).not.toContain("skill://")
+
+      // Local disk skill loads via bridged skill tool.
+      const disk = diskResult as { result?: { content?: Array<{ text?: string }>; isError?: boolean } }
+      expect(disk.result?.isError).not.toBe(true)
+      expect(disk.result?.content?.[0]?.text).toContain("LOCAL_DISK_SKILL_BODY")
+
+      // Virtual skill:// skill loads via bridged skill tool and returns skill:// references.
+      const virtual = virtualResult as { result?: { content?: Array<{ text?: string }>; isError?: boolean } }
+      expect(virtual.result?.isError).not.toBe(true)
+      expect(virtual.result?.content?.[0]?.text).toContain("VIRTUAL_SKILL_BODY")
+      expect(virtual.result?.content?.[0]?.text).toContain("skill://virtual-guide")
+
+      // Policy-denied skill is rejected by SkillTool permission.assert and never returns its body.
+      const denied = deniedResult as { result?: { content?: Array<{ text?: string }>; isError?: boolean } }
+      expect(denied.result?.isError).toBe(true)
+      expect(denied.result?.content?.[0]?.text ?? "").not.toContain("SECRET_BLOCKED_SKILL_BODY")
+
+      // Unknown skill returns an error.
+      const unknown = unknownResult as { result?: { isError?: boolean } }
+      expect(unknown.result?.isError).toBe(true)
+    }),
+  )
+})

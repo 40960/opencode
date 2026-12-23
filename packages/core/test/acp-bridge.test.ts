@@ -98,6 +98,29 @@ describe("AcpToolBridge", () => {
     expect(subagent).toContain("Don't use `invoke_subagent`.")
     expect(subagent).not.toContain("`run_command`")
     expect(AcpToolBridge.routingInstructions(new Set(["other"]))).toBeUndefined()
+    const named = AcpToolBridge.routingInstructions(new Set(["shell", "subagent"]), {
+      bridgeName: "opencode-a1b2c3d4",
+    })
+    expect(named).toContain("`opencode-a1b2c3d4`")
+    expect(named).toContain("do not retry `run_command`")
+    expect(named).toContain("Do not retry rejected native or workspace MCP tool calls")
+    expect(named).toContain("do not assume another same-named MCP server is OpenCode's bridge")
+  })
+  test("avoids colliding with workspace MCP server names when allocating bridge names", async () => {
+    const selection = await Effect.runPromise(
+      AcpToolBridge.select(makeToolRegistry([{ id: "shell" }, { id: "skill", options: { codemode: false } }])),
+    )
+    if (!selection) throw new Error("Expected selection")
+    expect(selection.byName.has("skill")).toBe(true)
+    expect(selection.directNames.has("skill")).toBe(true)
+    const avoid = new Set(["opencode-deadbeef", "opencode-00000000"])
+    const bridge = await AcpToolBridge.start(selection, antigravityBackend.bridgeToolMeta, { avoidNames: avoid })
+    try {
+      expect(AcpToolBridge.isServerName(bridge.name)).toBe(true)
+      expect(avoid.has(bridge.name)).toBe(false)
+    } finally {
+      await bridge.close()
+    }
   })
   test("advertises optional tool metadata", async () => {
     const selection = await Effect.runPromise(

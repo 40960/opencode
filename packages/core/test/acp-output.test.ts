@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { StreamEvent } from "@opencode/ai/effect"
-import { output } from "../src/session/acp/output.js"
+import { formatPermissionDenialSummary, output } from "../src/session/acp/output.js"
 import { unmappedTools } from "../src/session/acp/tool.js"
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
@@ -2456,5 +2456,64 @@ describe("ACP output translation", () => {
     lateReply.resolve({ allowed: false, denial: { kind: "declined" } })
     expect(await pendingPermission).toEqual({ outcome: { outcome: "cancelled" } })
     expect(lateTurn.permissionDenials()).toEqual([])
+  })
+
+  test("records unsupported permissions in permissionDenials and deduplicates summary lines without duplicating notices", async () => {
+    const failed: { id: string; name: string; text: string }[] = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        fail: (id, name, result) => failed.push({ id, name, text: result.text }),
+      },
+    )
+    const options = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+      { optionId: "reject", name: "Reject", kind: "reject_once" as const },
+    ]
+    for (const callId of ["unsupported-1", "unsupported-2"]) {
+      const response = await turn.permission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: callId,
+          name: "mcp_playwright-extension_browser_tabs",
+          title: "browser_tabs",
+          kind: "other",
+          status: "pending",
+          rawInput: { action: "list" },
+        },
+        options,
+      })
+      expect(response).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+    }
+    expect(turn.permissionDenials()).toEqual([{ kind: "unsupported" }, { kind: "unsupported" }])
+    expect(formatPermissionDenialSummary(turn.permissionDenials())).toBe(
+      "An ACP tool call had no matching OpenCode permission and was rejected by default.",
+    )
+    expect(
+      formatPermissionDenialSummary([
+        { kind: "unsupported" },
+        { kind: "blocked", message: "policy" },
+        { kind: "unsupported" },
+        { kind: "blocked", message: "policy" },
+        { kind: "declined" },
+        { kind: "declined" },
+      ]),
+    ).toBe(
+      [
+        "An ACP tool call had no matching OpenCode permission and was rejected by default.",
+        "OpenCode permission policy blocked a requested tool call (policy).",
+        "Permission for a requested tool call was declined by user.",
+      ].join("\n"),
+    )
+    turn.settleDeniedTools()
+    expect(failed).toHaveLength(2)
+    for (const item of failed) {
+      const occurrences = item.text.split("[Rejected by OpenCode: this ACP action has no matching OpenCode permission").length - 1
+      expect(occurrences).toBe(1)
+    }
   })
 })

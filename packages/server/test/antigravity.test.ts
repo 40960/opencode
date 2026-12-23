@@ -1178,6 +1178,7 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(listedTools.find((tool) => tool.name === "shell")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(listedTools.find((tool) => tool.name === "subagent")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(listedTools.find((tool) => tool.name === "question")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      expect(listedTools.find((tool) => tool.name === "skill")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(listedTools.find((tool) => tool.name === "execute")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(
         listedTools
@@ -1186,6 +1187,7 @@ test("switches providers through the session API and preserves ACP context", () 
               item.name !== "shell" &&
               item.name !== "subagent" &&
               item.name !== "question" &&
+              item.name !== "skill" &&
               item.name !== "execute" &&
               item._meta !== undefined,
           )
@@ -1213,7 +1215,11 @@ test("switches providers through the session API and preserves ACP context", () 
         noChildListing
           .filter(
             (item) =>
-              item.name !== "shell" && item.name !== "question" && item.name !== "execute" && item._meta !== undefined,
+              item.name !== "shell" &&
+              item.name !== "question" &&
+              item.name !== "skill" &&
+              item.name !== "execute" &&
+              item._meta !== undefined,
           )
           .map((item) => item.name),
       ).toEqual([])

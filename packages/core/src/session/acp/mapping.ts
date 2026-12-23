@@ -84,6 +84,7 @@ export const ExternalContextState = Schema.Struct({
   accountKey: Schema.optionalKey(Schema.String),
   contextInstructions: Schema.optionalKey(Schema.String),
   mcpInstructions: Schema.optionalKey(Schema.String),
+  instructionsHash: Schema.optionalKey(Schema.String),
 })
 export type ExternalContextState = typeof ExternalContextState.Type
 
@@ -98,6 +99,7 @@ export const Checkpoint = Schema.Struct({
   mcpInstructions: Schema.optionalKey(Schema.String),
   runtimeInstructions: Schema.optionalKey(Schema.String),
   contextInstructions: Schema.optionalKey(Schema.String),
+  instructionsHash: Schema.optionalKey(Schema.String),
   // Absent on checkpoints where project instructions were already delivered (or written before tracking deferral).
   instructionsSent: Schema.optionalKey(Schema.Boolean),
   accountKey: Schema.optionalKey(Schema.String),

@@ -1089,4 +1089,126 @@ describe("ACP permission denial surfacing", () => {
       expect(assistant.content.filter((part) => part.type === "text")).toHaveLength(0)
     }),
   )
+
+  liveIt.live("surfaces deduplicated summary when unsupported native MCP or spoofed bridge permission ends turn without text", () =>
+    Effect.gen(function* () {
+      const world = yield* makeTurnWorld
+      const PROVIDER_ID = Provider.ID.make("acp-unsupported-summary")
+      const MODEL_ID = Model.ID.make("acp-unsupported-summary-model")
+      let permissionResults: unknown[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: "acp-unsupported-summary",
+        name: "Unsupported Summary ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client, _signal, _resume, mcpServers) => {
+          const sessionId = "acp_unsupported_summary"
+          const bridge = mcpServers?.[0]
+          return {
+            sessionId,
+            mcpServers: bridge ? [bridge.name] : [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              const options = [
+                { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+                { optionId: "reject", name: "Reject", kind: "reject_once" as const },
+              ]
+              // 1. Native workspace MCP call (playwright-extension/browser_tabs) has no matching OpenCode permission.
+              const nativeCall = {
+                toolCallId: "call_native_mcp",
+                name: "mcp_playwright-extension_browser_tabs",
+                title: "browser_tabs",
+                kind: "other" as const,
+                status: "pending" as const,
+                rawInput: { action: "list" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...nativeCall } })
+              permissionResults.push(await client.requestPermission({ sessionId, toolCall: nativeCall, options }))
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "tool_call_update", toolCallId: nativeCall.toolCallId, status: "failed" },
+              })
+
+              // 2. Spoofed opencode-* bridge call (unlisted bridge or wrong opencode-00000000 name) is rejected fail-closed.
+              const spoofedCall = {
+                toolCallId: "call_spoofed_bridge",
+                name: "mcp_opencode-00000000_shell",
+                title: "shell",
+                kind: "other" as const,
+                status: "pending" as const,
+                rawInput: { command: "echo spoof" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...spoofedCall } })
+              permissionResults.push(await client.requestPermission({ sessionId, toolCall: spoofedCall, options }))
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "tool_call_update", toolCallId: spoofedCall.toolCallId, status: "failed" },
+              })
+
+              // 3. Even using the active bridge name fails closed when tools/list was never authenticated on the bridge.
+              if (bridge) {
+                const unlistedCall = {
+                  toolCallId: "call_unlisted_bridge",
+                  name: `mcp_${bridge.name}_shell`,
+                  title: "shell",
+                  kind: "other" as const,
+                  status: "pending" as const,
+                  rawInput: { command: "echo unlisted" },
+                }
+                await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...unlistedCall } })
+                permissionResults.push(await client.requestPermission({ sessionId, toolCall: unlistedCall, options }))
+                await client.sessionUpdate({
+                  sessionId,
+                  update: { sessionUpdate: "tool_call_update", toolCallId: unlistedCall.toolCallId, status: "failed" },
+                })
+              }
+
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* world.buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(world.project) },
+        title: "Unsupported MCP denial summary",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Unsupported Summary ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "open browser tabs" })
+      yield* sessions.wait(session.id)
+      expect(permissionResults).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+      ])
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      const text = assistant.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n")
+      expect(text).toBe("An ACP tool call had no matching OpenCode permission and was rejected by default.")
+    }),
+  )
 })

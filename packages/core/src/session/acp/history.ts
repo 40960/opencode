@@ -306,11 +306,27 @@ export function runtimeInstructions(options: {
       : "- Do not call your built-in `ask_question` tool: ACP v1 has no reply channel for it and it will fail. Ask clarifying questions directly in plain text instead (unless host instructions specify another interactive tool).",
   ]
   if (bridgeName) {
-    const examples = ["question", options.executeTool ?? "execute"].filter((name) => options.bridgeTools?.has(name))
-    const exampleText = examples.length ? ` (such as ${examples.map((name) => `\`${name}\``).join(" or ")})` : ""
+    const examples = ["question", "skill", options.executeTool ?? "execute"]
+      .filter((name) => options.bridgeTools?.has(name))
+      .map((name) => `\`${name}\``)
+    const joined =
+      examples.length <= 2
+        ? examples.join(" or ")
+        : `${examples.slice(0, -1).join(", ")}, or ${examples[examples.length - 1]}`
+    const exampleText = examples.length ? ` (such as ${joined})` : ""
     lines.push(
-      `- OpenCode host, plugin, and bridged MCP tools are exposed through the \`${bridgeName}\` MCP server. When OpenCode or client instructions refer to those tools${exampleText}, invoke them via \`${bridgeName}\`.`,
+      `- OpenCode host, plugin, and bridged MCP tools are exposed only through the active trusted \`${bridgeName}\` MCP server. When OpenCode or client instructions refer to those tools${exampleText}, invoke them via \`${bridgeName}\`; do not retry rejected native or workspace MCP tools or assume another same-named MCP server is OpenCode's bridge.`,
     )
+    if (!options.routingOffered) {
+      const bridgedCompat = ["shell", "subagent"].filter(
+        (name) => options.bridgeTools?.has(name) && (name !== "subagent" || !options.subagentLimitReached),
+      )
+      if (bridgedCompat.length > 0) {
+        lines.push(
+          `- OpenCode also exposes ${bridgedCompat.map((name) => `\`${name}\``).join(" and ")} via \`${bridgeName}\` when OpenCode-managed execution or delegation is needed.`,
+        )
+      }
+    }
   }
   lines.push(
     "- Do not recommend standalone agent CLI slash commands (such as `/goal`, `/plan`, `/compact`, `/swarm`, `/artifact`) or assume local agent artifact panels or live subagent streams are visible in the OpenCode UI.",
@@ -330,6 +346,9 @@ function agentContext(agent: { id: string; instructions?: string; system?: strin
 
 export const CONTEXT_INSTRUCTIONS_REMOVED =
   "Earlier OpenCode plugin context instructions no longer apply to this session."
+
+export const PROJECT_INSTRUCTIONS_REMOVED =
+  "Earlier OpenCode project instructions and available skills no longer apply to this session."
 
 export function content(
   history: readonly SessionMessage.Info[],
@@ -380,7 +399,9 @@ export function content(
   if (runtime) text(runtime)
   if (instructions) {
     text(
-      `The following OpenCode project instructions and available skills apply to this session. Follow them alongside your own capabilities.\n\n${instructions}`,
+      instructions === PROJECT_INSTRUCTIONS_REMOVED
+        ? instructions
+        : `The following OpenCode project instructions and available skills apply to this session. They replace any OpenCode project instructions and available skills OpenCode sent earlier. Follow them alongside your own capabilities.\n\n${instructions}`,
     )
   }
   if (mcp)

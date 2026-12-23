@@ -454,17 +454,25 @@ results, remote ACP session IDs, raw peer errors, or credentials.
 
 ## Not Implemented
 
-- OpenCode's built-in file tools are not forwarded to the agent; the agent uses its
-  own harness for those operations, and reaches OpenCode's `shell` and `subagent`
-  only through the bridge. Its own `invoke_subagent` asks no permission, so only
-  the system prompt rule steers delegation. Portable user/project instructions (`AGENTS.md`,
-  `CLAUDE.md`, configured references, API instruction entries, and selected agent prompt)
-  and an ACP skills catalog (with `SKILL.md` file paths for on-demand reading) are
-  injected when starting or rebuilding an ACP session (including after compaction).
-  Mid-session changes to instruction files, skills, or the selected agent prompt are
-  not pushed into an already-live or resumed ACP session until it starts fresh or
-  rebuilds. Explicitly invoked skills (`/skill`) are passed in the current prompt and
-  summarized by name in bounded prior history.
+- OpenCode's built-in file tools (`read`, `write`, `edit`, `patch`, `grep`, `glob`, `list`) are
+  not forwarded to the agent; the agent uses its own harness for those operations, and reaches
+  OpenCode's `shell`, `subagent`, `question`, and `skill` tools through the authenticated
+  `opencode-<8hex>` HTTP MCP bridge. Its own `invoke_subagent` asks no permission, and prompt
+  routing rules are model guidance only—they cannot block `agy` from launching workspace
+  `.agents/mcp_config.json` MCP servers or running unprompted native tools or plugin hooks.
+  Bridge permission auto-approval requires exact server-name match, authenticated `tools/list`
+  verification on the active bridge, advertised server membership, and advertised tool membership;
+  mismatched or unmapped MCP permission requests are rejected fail-closed (`unsupported`) and
+  included in the deduplicated end-of-turn denial summary. Portable user/project instructions
+  (`AGENTS.md`, `CLAUDE.md`, dynamic `core/cwd-instructions`, configured references, API
+  instruction entries, and selected agent prompt) and an ACP skills catalog (listing `<id>`,
+  `<name>`, `<description>`, and `<path>` for file-backed skills while supporting virtual
+  `skill://` and MCP skills through the bridged `skill` tool) are injected on fresh sessions and
+  updated or removed on live/resumed sessions via content-hash tracking (deduplicated when
+  unchanged and refreshed after compaction or `cwd` changes). Security-sensitive non-portable
+  instruction sources (`core/secrets`, `core/machines/v2`, etc.) remain excluded. Explicitly
+  invoked skills (`/skill`) are passed in the current prompt and summarized by name in bounded
+  prior history.
 - Filesystem and terminal client capabilities are not advertised to ACP.
 - No automatic cross-agent scheduling: the user selects the model for each turn.
 - History attachments are passed by name; images are inlined when the agent
@@ -517,7 +525,7 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   permission requests fail closed (`cancelled`).
 - There are two distinct subagent paths:
   - **OpenCode bridged `subagent`** (preferred): exposed via the HTTP MCP bridge while below
-    `experimental.subagent_depth` (default `1`). Runs real OpenCode child sessions (which can
+    `experimental.subagent_depth` (default `2`). Runs real OpenCode child sessions (which can
     inherit the parent's ACP model/variant or select another model), is visible, stoppable,
     and recoverable in OpenCode, and wakes the parent session when finished.
   - **Antigravity built-in subagents (`invoke_subagent` / `manage_subagents`)**: internal to
@@ -525,10 +533,10 @@ results, remote ACP session IDs, raw peer errors, or credentials.
     do not stream child activity or tool result bodies over ACP v1. OpenCode renders those
     parent tool calls with readable summaries and displays the parent agent's final response,
     without mirroring Antigravity's private local brain directory.
-- Default model selection (`Model.default()` and implicit agent/previous-model
-  fallback in `SessionRunnerModel`) excludes registered ACP providers so subagents and
-  non-interactive callers cannot accidentally select an ACP model; users select
-  Antigravity explicitly on interactive sessions.
+- Default model selection (`Model.default()` and `ModelResolver.fallback()`) treats enabled ACP
+  providers like ordinary providers for interactive sessions and subagent inheritance, while
+  `ModelResolver.nativeFallback()` and `SessionRunnerModel.select(..., { nativeOnly: true })`
+  exclude ACP providers for stateless native AI SDK callers and non-local sessions.
 
 ## Stateless text generation
 

@@ -20,6 +20,7 @@ export type PermissionDenial =
   | { readonly kind: "blocked"; readonly message: string }
   | { readonly kind: "declined" }
   | { readonly kind: "corrected"; readonly feedback: string }
+  | { readonly kind: "unsupported" }
 
 export type AskDecision =
   | boolean
@@ -102,6 +103,8 @@ function formatPermissionDenial(denial: PermissionDenial): string {
       return "[Permission declined by user.]"
     case "corrected":
       return `[Permission rejected by user: ${denial.feedback}]`
+    case "unsupported":
+      return UNSUPPORTED_PERMISSION
   }
 }
 
@@ -113,7 +116,9 @@ export function formatPermissionDenialSummary(denials: readonly PermissionDenial
         ? `OpenCode permission policy blocked a requested tool call (${denial.message}).`
         : denial.kind === "corrected"
           ? `Permission for a requested tool call was rejected by user (${denial.feedback}).`
-          : "Permission for a requested tool call was declined by user."
+          : denial.kind === "unsupported"
+            ? "An ACP tool call had no matching OpenCode permission and was rejected by default."
+            : "Permission for a requested tool call was declined by user."
     if (!unique.includes(line)) unique.push(line)
   }
   return unique.join("\n")
@@ -250,7 +255,7 @@ export function output(
       : rawResult
     const denial = denials.get(entry.id)
     const notices = [
-      ...(unsupported.has(entry.id) ? [UNSUPPORTED_PERMISSION] : []),
+      ...(unsupported.has(entry.id) && denial?.kind !== "unsupported" ? [UNSUPPORTED_PERMISSION] : []),
       ...(denial ? [formatPermissionDenial(denial)] : []),
     ].filter((note) => !result.text.includes(note))
     const withNotice =
@@ -327,7 +332,7 @@ export function output(
         if (entry.settled || !entry.published) continue
         const denial = denials.get(entry.id)
         const notices = [
-          ...(unsupported.has(entry.id) ? [UNSUPPORTED_PERMISSION] : []),
+          ...(unsupported.has(entry.id) && denial?.kind !== "unsupported" ? [UNSUPPORTED_PERMISSION] : []),
           ...(denial ? [formatPermissionDenial(denial)] : []),
         ]
         if (notices.length === 0) continue
@@ -427,7 +432,10 @@ export function output(
       }
       if (!matches() || !translated.permission) {
         const entry = existing?.published ? existing : tool(existing ? existing.update : request.toolCall, true)
-        if (!entry.review) unsupported.add(entry.id)
+        if (!entry.review) {
+          unsupported.add(entry.id)
+          if (!denials.has(entry.id)) denials.set(entry.id, { kind: "unsupported" })
+        }
         return denied()
       }
       const entry = tool(request.toolCall, true)
@@ -455,6 +463,7 @@ export function output(
       const current = adapter.normalize(entry.update, options?.cwd)
       if (!isDeepStrictEqual(current, approved) || !isDeepStrictEqual(entry.update.rawInput, rawInput)) {
         unsupported.add(entry.id)
+        if (!denials.has(entry.id)) denials.set(entry.id, { kind: "unsupported" })
         return cancelled()
       }
       if (approved.permission.action === "bridge") entry.bridgeApproved = true

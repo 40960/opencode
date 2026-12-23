@@ -228,8 +228,9 @@ OpenCode groups legacy `agy` effort variants (`-low`, `-medium`, `-high`, `-xhig
 When `agy` advertises HTTP MCP support, OpenCode attaches a per-session loopback HTTP MCP bridge with a per-instance bearer token.
 
 - `shell` is exposed directly when allowed by the session permission filter, with `background` and `timeout` so background commands report back and wake the session.
-- `subagent` is exposed directly while below `experimental.subagent_depth` (default `1`) and spawns full OpenCode child sessions.
+- `subagent` is exposed directly while below `experimental.subagent_depth` (default `2`) and spawns full OpenCode child sessions.
 - `question` is exposed directly when available so interactive clients can render structured forms.
+- `skill` is exposed directly when available so ACP sessions can load local, virtual (`skill://`), and MCP skills through OpenCode's `skill` permission checks while keeping native file `read`/`write`/`edit` tools in `agy`.
 - Eligible MCP and plugin tools are exposed through `execute` when Code Mode is active, or directly when `execute` is denied.
 
 ### Plan mode and compaction
@@ -238,7 +239,7 @@ When `agy` advertises both `plan` and `default` modes, OpenCode selects `plan` f
 
 ### Custom local ACP providers
 
-Trusted local user and project config documents (excluding remote integration and well-known documents) can register additional local ACP agents via `providers.<id>.acp`.
+Trusted local user and system config documents (excluding project, remote integration, and well-known documents) can register additional local ACP agents via `providers.<id>.acp`.
 
 ```jsonc title="opencode.jsonc"
 {
@@ -276,7 +277,7 @@ Start the server with `OPENCODE_ACP_TRACE=1` and inspect `ACP prompt trace` info
 ## Limitations and tested boundaries
 
 - **Release builds disable flags by default.** Build with `OPENCODE_CHANNEL=dev`, or enable `antigravity`, `acp_external_sessions`, `acp_mid_turn_steer`, and `acp_tool_batch_split` explicitly in release builds.
-- **Built-in file tools stay in the external harness.** `agy` executes its own file read, write, edit, search, and web tools. OpenCode evaluates ACP permission requests it receives, but actions `agy` executes without requesting client permission remain governed by `agy`'s own settings.
+- **Built-in file tools and workspace MCP isolation boundaries.** `agy` executes its own file read, write, edit, search, and web tools. OpenCode evaluates ACP permission requests it receives (and rejects unmapped or untrusted MCP permission requests fail-closed, surfacing a deduplicated summary if the turn ends without text), but prompt/routing instructions are guidance only: they cannot stop `agy` from launching workspace `.agents/mcp_config.json` MCP servers, invoking plugin hooks, or running actions `agy` executes without requesting client permission. True process/workspace isolation requires separate OS users, containers, or future `agy` CLI isolation flags.
 - **`ask_question` is unsupported in ACP v1.** OpenCode does not advertise ACP elicitation and instructs the agent to call the bridged `question` tool when available, or ask in plain text otherwise.
 - **Two subagent paths exist.** OpenCode's bridged `subagent` creates visible, stoppable, recoverable OpenCode child sessions and wakes the parent when done. Antigravity's built-in `invoke_subagent` asks no permission, does not stream child activity over ACP v1, and cannot be stopped or recovered by OpenCode.
 - **Context window caps and config overrides.** `agy acp` reports the underlying model's physical window in `usage_update.size`. OpenCode persists raw observed sizes in plugin storage and caps published `limit.context` to known compaction ceilings (512K for Gemini 4 and Orchestrator models, 840K for Claude 5.5). Explicit `providers.antigravity.models.<id>.limit.context` overrides in `opencode.json` win over both discovered and capped values. Setting a non-empty `package` on `providers.antigravity` routes it as an API provider and drops discovered ACP models.

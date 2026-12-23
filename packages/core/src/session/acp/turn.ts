@@ -9,6 +9,8 @@ import { Provider } from "@opencode/schema/provider"
 import { Tool } from "../../tool.js"
 import { Cause, Clock, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
+import path from "node:path"
+import { isRecord } from "@opencode/util/record"
 import { TextBoundary } from "@opencode/util/text-boundary"
 import { Bus } from "../../bus.js"
 import { Credential } from "../../credential.js"
@@ -35,6 +37,7 @@ import {
   content,
   CONTEXT_INSTRUCTIONS_REMOVED,
   fingerprint,
+  PROJECT_INSTRUCTIONS_REMOVED,
   runtimeInstructions,
   transcript,
 } from "./history.js"
@@ -559,8 +562,11 @@ export const make = Effect.gen(function* () {
       setupSignal.throwIfAborted()
       if (accountChanged()) throw accountChangedError()
       const openedAtInvalidationSeq = invalidationSeq
-      const bridge = bridgeSelection ? await AcpToolBridge.start(bridgeSelection, backend.bridgeToolMeta) : undefined
-      const instructions = bridge && AcpToolBridge.routingInstructions(bridge.toolNames)
+      const avoidNames = await workspaceMcpServerNames(cwd)
+      const bridge = bridgeSelection
+        ? await AcpToolBridge.start(bridgeSelection, backend.bridgeToolMeta, { avoidNames })
+        : undefined
+      const instructions = bridge && AcpToolBridge.routingInstructions(bridge.toolNames, { bridgeName: bridge.name })
       const systemPromptMeta = backend.systemPromptMeta
       let metadataSent = false
       let advertisedCommands: { sessionId: string; names: ReadonlySet<string> } | undefined
@@ -1066,6 +1072,7 @@ export const make = Effect.gen(function* () {
           mcpInstructions?: string
           runtimeInstructions?: string
           contextInstructions?: string
+          instructionsHash?: string
           instructionsSent: boolean
           steeredThisRun: boolean
           steeredSinceSegmentStart: boolean
@@ -1221,8 +1228,27 @@ export const make = Effect.gen(function* () {
                     : contextInstructions === undefined && resumed && priorContextHash !== undefined
                       ? CONTEXT_INSTRUCTIONS_REMOVED
                       : undefined
+                const currentInstructions = input.instructions?.trim() ? input.instructions : undefined
+                const recordedInstructions =
+                  currentInstructions === undefined ? "" : fingerprint([currentInstructions])
                 const priorInstructionsSent = offset === 0 ? false : saved?.value.instructionsSent !== false
-                const sendInstructions = !priorInstructionsSent ? input.instructions : undefined
+                const priorInstructionsHash = !resumed
+                  ? undefined
+                  : offset > 0
+                    ? (saved?.value.instructionsHash ?? matchedExternalContext?.instructionsHash)
+                    : matchedExternalContext?.instructionsHash
+                const sendInstructions =
+                  priorInstructionsHash !== undefined
+                    ? currentInstructions !== undefined
+                      ? priorInstructionsHash !== recordedInstructions
+                        ? currentInstructions
+                        : undefined
+                      : priorInstructionsHash !== ""
+                        ? PROJECT_INSTRUCTIONS_REMOVED
+                        : undefined
+                    : !priorInstructionsSent
+                      ? currentInstructions
+                      : undefined
                 const runtime = runtimeInstructions({
                   bridgeName: offered ? selectedOwner.bridge?.name : undefined,
                   bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
@@ -1266,6 +1292,10 @@ export const make = Effect.gen(function* () {
                 })
                 const nextInstructionsSent =
                   priorInstructionsSent || !sendInstructions?.trim() || prompt.instructionsSent
+                const nextInstructionsHash =
+                  sendInstructions === undefined || prompt.instructionsSent
+                    ? recordedInstructions
+                    : priorInstructionsHash
                 const nextMcpHash = sendMcp === undefined || prompt.mcpInstructionsSent ? recordedMcp : priorMcpHash
                 const initialContextHash =
                   sendContext === undefined || prompt.contextInstructionsSent ? recordedContext : priorContextHash
@@ -1274,13 +1304,14 @@ export const make = Effect.gen(function* () {
                   if (!external) return
                   enqueue(
                     Effect.uninterruptible(
-                      contextHash === undefined && mcpHash === undefined
+                      contextHash === undefined && mcpHash === undefined && nextInstructionsHash === undefined
                         ? kv.remove(extContextKey)
                         : kv.set(extContextKey, {
                             sessionId: peer.sessionId,
                             ...(input.account?.key ? { accountKey: input.account.key } : {}),
                             ...(contextHash === undefined ? {} : { contextInstructions: contextHash }),
                             ...(mcpHash === undefined ? {} : { mcpInstructions: mcpHash }),
+                            ...(nextInstructionsHash === undefined ? {} : { instructionsHash: nextInstructionsHash }),
                           }),
                     ),
                   )
@@ -1473,12 +1504,14 @@ export const make = Effect.gen(function* () {
                     (event) => enqueue(segment.publisher.publish(event)),
                     async (request, tool, id, askSignal) => {
                       await drainWrites()
-                      if (request.action === "bridge")
-                        return (
+                      if (request.action === "bridge") {
+                        const trusted =
                           selectedOwner.bridge?.name === request.server &&
+                          selectedOwner.bridge.listed() &&
                           selectedOwner.peer.mcpServers.includes(request.server) &&
                           selectedOwner.bridge.toolNames.has(request.tool)
-                        )
+                        return trusted ? true : { allowed: false, denial: { kind: "unsupported" } }
+                      }
                       if (
                         request.action === "shell" &&
                         selectedOwner.routingOffered &&
@@ -3112,6 +3145,7 @@ export const make = Effect.gen(function* () {
                     mcpInstructions: nextMcpHash,
                     runtimeInstructions: prompt.runtimeInstructionsSent ? runtimeHash : priorRuntimeHash,
                     contextInstructions: activeContextHash,
+                    instructionsHash: nextInstructionsHash,
                     instructionsSent: nextInstructionsSent,
                     steeredThisRun,
                     steeredSinceSegmentStart,
@@ -3510,6 +3544,7 @@ export const make = Effect.gen(function* () {
           mcpInstructions: recordedMcp,
           runtimeInstructions: recordedRuntime,
           contextInstructions: recordedContext,
+          instructionsHash: recordedInstructionsHash,
           instructionsSent: recordedInstructionsSent,
           steeredThisRun: didSteer,
           steeredSinceSegmentStart: finalSteeredWithoutRollover,
@@ -3669,6 +3704,9 @@ export const make = Effect.gen(function* () {
                         ...(recordedMcp === undefined ? {} : { mcpInstructions: recordedMcp }),
                         ...(recordedRuntime === undefined ? {} : { runtimeInstructions: recordedRuntime }),
                         ...(recordedContext === undefined ? {} : { contextInstructions: recordedContext }),
+                        ...(recordedInstructionsHash === undefined
+                          ? {}
+                          : { instructionsHash: recordedInstructionsHash }),
                         ...(recordedInstructionsSent ? {} : { instructionsSent: false }),
                         ...(input.account?.key ? { accountKey: input.account.key } : {}),
                         agentMode: peer.selectAgent !== undefined,
@@ -4001,3 +4039,16 @@ export const make = Effect.gen(function* () {
 
   return { run, compact, title, hasPeer, idlePeers, retire, accountEpoch }
 })
+
+const decodeWorkspaceMcpJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
+
+async function workspaceMcpServerNames(cwd: string): Promise<ReadonlySet<string> | undefined> {
+  const file = Bun.file(path.join(cwd, ".agents", "mcp_config.json"))
+  if (!(await file.exists())) return undefined
+  const raw = await file.text().catch(() => undefined)
+  if (!raw) return undefined
+  const parsed = Option.getOrUndefined(decodeWorkspaceMcpJson(raw))
+  if (!isRecord(parsed) || !isRecord(parsed.mcpServers)) return undefined
+  const names = Object.keys(parsed.mcpServers)
+  return names.length > 0 ? new Set(names) : undefined
+}
