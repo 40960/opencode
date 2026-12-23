@@ -1,5 +1,6 @@
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk"
 import type { FileDiff } from "@opencode/schema/file-diff"
+import type { Tool } from "@opencode/schema/tool"
 import type { TodoTool } from "../../tool/plugin/todo.js"
 
 export type ToolPermission =
@@ -15,7 +16,11 @@ export type NormalizedTool = {
   permission?: ToolPermission
 }
 
-export type ToolResult = { text: string; metadata?: Record<string, unknown> }
+export type ToolResult = {
+  text: string
+  files?: readonly Tool.FileContent[]
+  metadata?: Record<string, unknown>
+}
 
 export type ToolAdapter = {
   normalize: (update: ToolCallUpdate, cwd?: string) => NormalizedTool
@@ -134,6 +139,77 @@ export function extractText(content: ToolCallUpdate["content"]) {
   return parts.length ? parts.join("\n") : undefined
 }
 
+function resourceName(uri: unknown): string | undefined {
+  if (typeof uri !== "string" || uri.length === 0) return undefined
+  const parsed = URL.parse(uri)
+  const raw = parsed ? parsed.pathname : uri
+  const segment = raw.split("/").filter(Boolean).at(-1)
+  if (!segment) return undefined
+  try {
+    return decodeURIComponent(segment)
+  } catch {
+    return segment
+  }
+}
+
+// Bare type/subtype only (excluding '#', ',', ';', and whitespace) so data: URIs cannot be corrupted.
+const MIME_TYPE_PATTERN = /^[a-z0-9][a-z0-9!$&^_.+-]*\/[a-z0-9][a-z0-9!$&^_.+-]*$/i
+// Linear validation pattern (matching schema/src/prompt.ts) to avoid regex backtracking on multi-MB blobs.
+const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/u
+
+function validMimeType(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value || !MIME_TYPE_PATTERN.test(value)) return undefined
+  return value
+}
+
+function validBase64(value: unknown): string | undefined {
+  if (typeof value !== "string" || value.length === 0) return undefined
+  const compact = value.replace(/[\r\n\t ]+/g, "")
+  if (compact.length === 0 || compact.length % 4 !== 0 || !BASE64_PATTERN.test(compact)) return undefined
+  return compact
+}
+
+export function extractFiles(content: ToolCallUpdate["content"]): Tool.FileContent[] {
+  if (!Array.isArray(content)) return []
+  const files: Tool.FileContent[] = []
+  for (const item of content) {
+    if (!isRecord(item) || item.type !== "content" || !isRecord(item.content)) continue
+    const block = item.content
+    if (block.type === "image" || block.type === "audio") {
+      const data = validBase64(block.data)
+      const mime = validMimeType(block.mimeType)
+      if (!data || !mime) continue
+      const name = block.type === "image" ? resourceName(block.uri) : undefined
+      files.push({
+        type: "file",
+        uri: `data:${mime};base64,${data}`,
+        mime,
+        ...(name ? { name } : {}),
+      })
+      continue
+    }
+    if (block.type === "resource" && isRecord(block.resource)) {
+      const resource = block.resource
+      if ("blob" in resource) {
+        const data = validBase64(resource.blob)
+        const mime =
+          resource.mimeType == null || resource.mimeType === ""
+            ? "application/octet-stream"
+            : validMimeType(resource.mimeType)
+        if (!data || !mime) continue
+        const name = resourceName(resource.uri)
+        files.push({
+          type: "file",
+          uri: `data:${mime};base64,${data}`,
+          mime,
+          ...(name ? { name } : {}),
+        })
+      }
+    }
+  }
+  return files
+}
+
 export function hasNonEmptyOutput(update: ToolCallUpdate) {
   if (Array.isArray(update.content)) {
     const hasContent = update.content.some((item) => {
@@ -157,7 +233,23 @@ export const unmappedTools: ToolAdapter = {
   normalize: unmappedTool,
   format: (_name, update) => {
     const text = extractText(update.content)
-    if (text?.trim()) return { text }
+    const files = extractFiles(update.content)
+    const fileFields = files.length > 0 ? { files } : {}
+    if (text?.trim()) return { text, ...fileFields }
+    if (files.length > 0) {
+      const rawText =
+        update.rawOutput === undefined || update.rawOutput === null
+          ? undefined
+          : typeof update.rawOutput === "string"
+            ? update.rawOutput
+            : JSON.stringify(update.rawOutput)
+      if (rawText?.trim()) return { text: rawText, ...fileFields }
+      if (update.status === "failed") {
+        const summary = files.map((file) => file.name ?? file.mime).join(", ")
+        return { text: `Tool execution failed (returned media: ${summary}).`, ...fileFields }
+      }
+      return { text: text ?? "", ...fileFields }
+    }
     if (!hasNonEmptyOutput(update)) {
       if (update.status === "failed") return { text: "" }
       if (text !== undefined) return { text }

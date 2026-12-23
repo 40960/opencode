@@ -1541,9 +1541,15 @@ export const make = Effect.gen(function* () {
                           segment.publisher.failTool(id, { type: "tool.execution", message: result.text }, result.metadata),
                         ),
                       complete: (id, name, result) => {
+                        const content: [Tool.Content, ...Tool.Content[]] =
+                          result.files && result.files.length > 0
+                            ? result.text
+                              ? [{ type: "text", text: result.text }, ...result.files]
+                              : [result.files[0], ...result.files.slice(1)]
+                            : [{ type: "text", text: result.text }]
                         enqueue(
                           segment.publisher.toolExecution(id, name, {
-                            content: [{ type: "text", text: result.text }],
+                            content,
                             ...(result.metadata ? { metadata: result.metadata } : {}),
                           }),
                         )

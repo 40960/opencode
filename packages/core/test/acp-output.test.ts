@@ -108,6 +108,167 @@ describe("ACP output translation", () => {
     ])
   })
 
+  test("extracts image, audio, and embedded blob resources from ACP tool_call_update content", () => {
+    const completed: Array<{ text: string; files?: ReadonlyArray<unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (_id, _name, result) => completed.push({ text: result.text, files: result.files }),
+      },
+    )
+    const pngBase64 = Buffer.from("png-bytes").toString("base64")
+    const pdfBase64 = Buffer.from("%PDF-1.4").toString("base64")
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "img-only",
+      name: "call_mcp_tool",
+      title: "Screenshot",
+      kind: "other",
+      status: "completed",
+      rawInput: { ServerName: "desktop", ToolName: "screenshot", Arguments: {} },
+      content: [
+        {
+          type: "content",
+          content: { type: "image", mimeType: "image/png", data: pngBase64 },
+        },
+      ],
+    })
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "text-and-pdf",
+      name: "call_mcp_tool",
+      title: "Export",
+      kind: "other",
+      status: "completed",
+      rawInput: { ServerName: "docs", ToolName: "export", Arguments: {} },
+      content: [
+        { type: "content", content: { type: "text", text: "Exported report" } },
+        {
+          type: "content",
+          content: {
+            type: "resource",
+            resource: { uri: "file:///tmp/report.pdf", mimeType: "application/pdf", blob: pdfBase64 },
+          },
+        },
+      ],
+    })
+
+    expect(completed).toEqual([
+      {
+        text: "",
+        files: [{ type: "file", uri: `data:image/png;base64,${pngBase64}`, mime: "image/png" }],
+      },
+      {
+        text: "Exported report",
+        files: [
+          {
+            type: "file",
+            uri: `data:application/pdf;base64,${pdfBase64}`,
+            mime: "application/pdf",
+            name: "report.pdf",
+          },
+        ],
+      },
+    ])
+
+    // Mixed shell + image, default octet-stream MIME, invalid MIME/base64 rejection, and failed media-only summary.
+    const mixedCompleted: Array<{ text: string; files?: ReadonlyArray<unknown> }> = []
+    const failedCalls: Array<{ text: string; files?: ReadonlyArray<unknown> }> = []
+    const turn2 = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (_id, _name, result) => mixedCompleted.push({ text: result.text, files: result.files }),
+        fail: (_id, _name, result) => failedCalls.push({ text: result.text, files: result.files }),
+      },
+    )
+    turn2.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "shell-with-img",
+      name: "run_command",
+      title: "Shell",
+      kind: "execute",
+      status: "completed",
+      rawInput: { CommandLine: "capture.sh" },
+      content: [
+        { type: "content", content: { type: "text", text: "captured" } },
+        { type: "content", content: { type: "image", mimeType: "image/png", data: pngBase64 } },
+        { type: "content", content: { type: "image", mimeType: "image/png,evil", data: pngBase64 } },
+        { type: "content", content: { type: "image", mimeType: "image/png", data: "not!valid!base64" } },
+        {
+          type: "content",
+          content: { type: "resource", resource: { uri: "file:///tmp/raw.bin", blob: pdfBase64 } },
+        },
+      ],
+    })
+    turn2.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "failed-media",
+      name: "call_mcp_tool",
+      title: "Failed Screenshot",
+      kind: "other",
+      status: "failed",
+      rawInput: { ServerName: "desktop", ToolName: "screenshot", Arguments: {} },
+      content: [{ type: "content", content: { type: "image", mimeType: "image/png", data: pngBase64 } }],
+    })
+    expect(mixedCompleted).toEqual([
+      {
+        text: "captured",
+        files: [
+          { type: "file", uri: `data:image/png;base64,${pngBase64}`, mime: "image/png" },
+          {
+            type: "file",
+            uri: `data:application/octet-stream;base64,${pdfBase64}`,
+            mime: "application/octet-stream",
+            name: "raw.bin",
+          },
+        ],
+      },
+    ])
+    expect(failedCalls).toEqual([
+      {
+        text: "Tool execution failed (returned media: image/png).",
+        files: [{ type: "file", uri: `data:image/png;base64,${pngBase64}`, mime: "image/png" }],
+      },
+    ])
+
+    // Linear base64 validation handles multi-MB blobs without stack overflow, and rejects '#' / newline MIME values.
+    const largeBase64 = "A".repeat(8 * 1024 * 1024)
+    const largeCompleted: Array<{ files?: ReadonlyArray<{ uri: string; mime: string }> }> = []
+    const turn3 = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      { complete: (_id, _name, result) => largeCompleted.push({ files: result.files }) },
+    )
+    turn3.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "large-and-unsafe",
+      name: "call_mcp_tool",
+      title: "Large",
+      kind: "other",
+      status: "completed",
+      rawInput: { ServerName: "desktop", ToolName: "screenshot", Arguments: {} },
+      content: [
+        { type: "content", content: { type: "image", mimeType: "image/png", data: largeBase64 } },
+        { type: "content", content: { type: "image", mimeType: "image/png#frag", data: pngBase64 } },
+        { type: "content", content: { type: "image", mimeType: "image/png\n", data: pngBase64 } },
+      ],
+    })
+    expect(largeCompleted[0]?.files).toHaveLength(1)
+    expect(largeCompleted[0]?.files?.[0]?.mime).toBe("image/png")
+    expect(largeCompleted[0]?.files?.[0]?.uri.length).toBe("data:image/png;base64,".length + largeBase64.length)
+  })
+
   test("keeps metadata for a bridged render page", async () => {
     const completed: Array<{ metadata?: Record<string, unknown> }> = []
     const turn = output(
