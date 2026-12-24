@@ -455,7 +455,12 @@ appear as `sha256:` followed by the SHA-256 of the ID text.
 Managed Antigravity launches also emit an info log record named
 `Antigravity ACP managed agent active` when a new peer starts, carrying the managed
 agent name, `inheritMcp: false`, trimmed native tools, and profile kind (`account`,
-`isolated`, or `text`); it includes no profile path or credentials.
+`isolated`, or `text`); it includes no profile path or credentials. When an
+existing external ACP session is resumed, the record instead uses
+`Antigravity ACP external session resumed with managed launch profile` with
+`requestedAgent`, `originalSessionAgentRetained: true`, and
+`isolationRetroactiveGuarantee: false`, deliberately omitting `inheritMcp` and
+`tools` because the original session agent and its tool set remain in effect.
 
 These records do not include message bodies, filenames, images, tool arguments or
 results, remote ACP session IDs, raw peer errors, or credentials.
@@ -642,15 +647,18 @@ selected, OpenCode derives a stable isolated profile under
 OpenCode data-root resolution as `Global.Path.data`, including
 `XDG_DATA_HOME` and `<home>/.local/share`), with fresh `.gemini/config`,
 `tmp`, and managed agents. The source `HOME` is never modified: if the source
-`\.gemini/antigravity-cli` exists it is linked into the derived profile to
+`.gemini/antigravity-cli` exists it is linked into the derived profile to
 share login/session application state; if the source application directory is
 missing (for example an unauthenticated default `HOME` or an explicit external
 profile with an empty path), the derived profile is still created with its
 fresh config but no source directory is created, and `agy` may initialize
 private application state inside the derived profile while remaining
 unauthenticated until a login exists.
-Derived and account profiles apply the forced file-storage environment and
-legacy marker migration below.
+Derived default-HOME profiles inherit the source environment, do not proactively
+set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, and do not run the forced-marker
+migration below. Only explicit account profiles (managed in-app accounts, or
+external profiles whose forced-storage flag is present) apply the forced
+file-storage environment and legacy marker migration described below.
 
 **Login selection on agy 1.5.30:** normal storage uses
 `.gemini/antigravity-unified-session`; forced storage

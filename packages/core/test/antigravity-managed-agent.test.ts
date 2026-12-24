@@ -106,8 +106,6 @@ describe("Antigravity managed ACP agent", () => {
     expect(text.tools).toEqual([])
     expect(text.name).toBe(readDenied.name)
     expect(managedAgentSpec({ purpose: "restricted" }).tools).toEqual([])
-    expect(managedAgentSpec({ purpose: "discovery" }).tools).toEqual([])
-    expect(managedAgentSpec({ purpose: "list" }).tools).toEqual([])
     expect(ANTIGRAVITY_NATIVE_TOOLS).not.toContain("ask_question")
     expect(ANTIGRAVITY_NATIVE_TOOLS).not.toContain("swarm")
   })

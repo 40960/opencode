@@ -43,7 +43,7 @@ const MANAGED_BODY =
   "OpenCode managed Antigravity ACP agent. Follow the active session instructions and use OpenCode host tools only through the session MCP bridge when provided."
 
 export interface ManagedAgentOptions {
-  readonly purpose?: "session" | "text" | "restricted" | "discovery" | "list"
+  readonly purpose?: "session" | "text" | "restricted"
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly bridgeTools?: ReadonlySet<string>
   readonly subagentLimitReached?: boolean
@@ -88,7 +88,7 @@ function selectTools(options: ManagedAgentOptions): string[] {
   })
 }
 
-export function managedAgentSpec(options: ManagedAgentOptions = {}): ManagedAgentSpec {
+export function managedAgentSpec(options: ManagedAgentOptions): ManagedAgentSpec {
   const tools = selectTools(options)
   const canonical = [...tools].sort()
   const hash = createHash("sha256")
