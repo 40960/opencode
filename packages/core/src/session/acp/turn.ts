@@ -153,6 +153,9 @@ type CompactInput = {
   readonly reason: "manual" | "auto"
   readonly inputID?: SessionMessage.ID
   readonly unavailable?: string
+  readonly agent?: Agent.ID
+  readonly toolPolicy?: PermissionPolicy.Policy
+  readonly launchContext?: AcpBackend.LaunchContext
 }
 
 type UsageSnapshot = { readonly used: number; readonly size: number }
@@ -266,6 +269,34 @@ function cancelOnAbort(peer: Peer, signal: AbortSignal) {
 // without letting an unconstrained ID become a payload in the trace.
 const traceID = (id: string) =>
   /^(?:ses|msg)_[a-f0-9]{12}[A-Za-z0-9]{14}$/.test(id) ? id : `sha256:${createHash("sha256").update(id).digest("hex")}`
+
+export function managedAgentLaunchLog(input: {
+  readonly sessionID: string
+  readonly resumedExternal: boolean
+  readonly launch: Record<string, unknown>
+}) {
+  if (input.resumedExternal) {
+    return {
+      message: "Antigravity ACP external session resumed with managed launch profile",
+      fields: {
+        sessionID: input.sessionID,
+        requestedAgent: input.launch.agent,
+        sessionAction: "resume",
+        resumedExternal: true,
+        originalSessionAgentRetained: true,
+        isolationRetroactiveGuarantee: false,
+        profileKind: input.launch.profileKind,
+        systemPromptAppend: input.launch.systemPromptAppend,
+        routingOffered: input.launch.routingOffered,
+        toolNamesRequested: input.launch.toolNames,
+      } satisfies Record<string, unknown>,
+    }
+  }
+  return {
+    message: "Antigravity ACP managed agent active",
+    fields: { sessionID: input.sessionID, ...input.launch } satisfies Record<string, unknown>,
+  }
+}
 
 const invalidSession = (error: unknown) =>
   error instanceof Error &&
@@ -810,6 +841,107 @@ export const make = Effect.gen(function* () {
       pendingConnects.delete(pendingConnect)
     }
   }
+  const resolveBridgeLaunch = Effect.fnUntraced(function* (options: {
+    readonly sessionID: SessionSchema.ID
+    readonly agent: Agent.ID
+    readonly toolPolicy?: PermissionPolicy.Policy
+    readonly model: Model.Ref
+    readonly backendID: string
+    readonly messages: readonly SessionMessage.Info[]
+  }) {
+    const selectedAgent = Option.isSome(agentRegistry) ? yield* agentRegistry.value.resolve(options.agent) : undefined
+    const currentSession = yield* store.get(options.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+    const subagentLimitReached =
+      currentSession !== undefined && Option.isSome(configService)
+        ? (yield* SubagentDepth.reached(currentSession, store, configService.value).pipe(
+            Effect.orElseSucceed(() => undefined),
+          )) !== undefined
+        : currentSession?.parentID !== undefined
+    const subagents =
+      selectedAgent && Option.isSome(agentRegistry) && !subagentLimitReached
+        ? SubagentTool.availableSubagents(yield* agentRegistry.value.list(), selectedAgent)
+        : undefined
+    const runContextHooks =
+      Option.isSome(pluginHooks) && (yield* pluginHooks.value.has("session", "context", options.model.providerID))
+    const baseBridgeSelection = Option.isSome(toolRegistry)
+      ? yield* AcpToolBridge.select(toolRegistry.value, options.toolPolicy, subagents, {
+          includeSubagentList: !runContextHooks,
+        })
+      : undefined
+    const evaluateContext = (messages: readonly SessionMessage.Info[]) =>
+      Effect.gen(function* () {
+        if (!Option.isSome(pluginHooks)) {
+          return { selection: baseBridgeSelection, contextInstructions: undefined as string | undefined }
+        }
+        const active = yield* pluginHooks.value.has("session", "context", options.model.providerID)
+        if (!active) {
+          return { selection: baseBridgeSelection, contextInstructions: undefined as string | undefined }
+        }
+        const { given, tools: hookTools } = AcpToolBridge.prepareContextTools(baseBridgeSelection)
+        const hookMessages = messages.flatMap((message) =>
+          toLLMMessages([message], options.model, options.model.providerID, undefined, undefined, options.backendID).map(
+            (item) =>
+              SessionHookMessage.toHook(
+                message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
+              ),
+          ),
+        )
+        const shaped = yield* pluginHooks.value.trigger("session", "context", {
+          sessionID: options.sessionID,
+          agent: options.agent,
+          model: options.model,
+          system: [],
+          messages: hookMessages,
+          options: {},
+          tools: hookTools,
+        })
+        const selection = AcpToolBridge.applyContextTools(baseBridgeSelection, given, shaped.tools, subagents)
+        const systemText = shaped.system
+          .map((part) => (typeof part?.text === "string" ? part.text.trim() : ""))
+          .filter(Boolean)
+          .join("\n\n")
+        return { selection, contextInstructions: systemText || undefined }
+      })
+    const initialContext = runContextHooks
+      ? yield* evaluateContext(options.messages)
+      : { selection: baseBridgeSelection, contextInstructions: undefined }
+    const bridgeSelection = initialContext.selection
+    const contextInstructions = initialContext.contextInstructions
+    const launchContext: AcpBackend.LaunchContext = {
+      purpose: "session",
+      agent: options.agent,
+      toolPolicy: options.toolPolicy,
+      ...(bridgeSelection
+        ? {
+            bridgeTools: new Set(Array.from(bridgeSelection.byName.values(), (item) => item.name)),
+          }
+        : {}),
+      subagentLimitReached,
+    }
+    const executeTool = bridgeSelection
+      ? Array.from(bridgeSelection.byName.entries()).find(([, item]) => item.name === "execute")?.[0]
+      : undefined
+    const mcpInstructions =
+      bridgeSelection && Option.isSome(mcpInstructionsService)
+        ? yield* mcpInstructionsService.value.render(
+            {
+              definitions: Array.from(bridgeSelection.byName.values()),
+              codeModeCatalog: executeTool !== undefined ? bridgeSelection.snapshot.codeModeCatalog : undefined,
+            },
+            executeTool ? { executeTool } : undefined,
+          )
+        : undefined
+    return {
+      launchContext,
+      bridgeSelection,
+      contextInstructions,
+      executeTool,
+      mcpInstructions,
+      evaluateContext,
+      subagentLimitReached,
+    }
+  })
+
   yield* Effect.addFinalizer(() => {
     closing = true
     for (const pending of [...pendingConnects]) {
@@ -884,91 +1016,19 @@ export const make = Effect.gen(function* () {
       Option.getOrUndefined(mapping),
       input.account?.key,
     )
-    const selected = Option.isSome(agentRegistry) ? yield* agentRegistry.value.resolve(input.agent) : undefined
     const toolBatchSplitEnabled = Option.isSome(flagService)
       ? yield* flagService.value.enabled("acp_tool_batch_split")
       : true
     const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
-    const subagentLimitReached =
-      currentSession !== undefined && Option.isSome(configService)
-        ? (yield* SubagentDepth.reached(currentSession, store, configService.value).pipe(
-            Effect.orElseSucceed(() => undefined),
-          )) !== undefined
-        : currentSession?.parentID !== undefined
-    const subagents =
-      selected && Option.isSome(agentRegistry) && !subagentLimitReached
-        ? SubagentTool.availableSubagents(yield* agentRegistry.value.list(), selected)
-        : undefined
-    const runContextHooks =
-      Option.isSome(pluginHooks) && (yield* pluginHooks.value.has("session", "context", input.model.providerID))
-    const baseBridgeSelection = Option.isSome(toolRegistry)
-      ? yield* AcpToolBridge.select(toolRegistry.value, input.toolPolicy, subagents, {
-          includeSubagentList: !runContextHooks,
-        })
-      : undefined
-    const evaluateContext = (messages: readonly SessionMessage.Info[]) =>
-      Effect.gen(function* () {
-        if (!Option.isSome(pluginHooks)) {
-          return { selection: baseBridgeSelection, contextInstructions: undefined as string | undefined }
-        }
-        const active = yield* pluginHooks.value.has("session", "context", input.model.providerID)
-        if (!active) {
-          return { selection: baseBridgeSelection, contextInstructions: undefined as string | undefined }
-        }
-        const { given, tools: hookTools } = AcpToolBridge.prepareContextTools(baseBridgeSelection)
-        const hookMessages = messages.flatMap((message) =>
-          toLLMMessages([message], input.model, input.model.providerID, undefined, undefined, input.backend.id).map((item) =>
-            SessionHookMessage.toHook(
-              message.metadata === undefined || item.id !== message.id ? item : { ...item, metadata: message.metadata },
-            ),
-          ),
-        )
-        const shaped = yield* pluginHooks.value.trigger("session", "context", {
-          sessionID: input.sessionID,
-          agent: input.agent,
-          model: input.model,
-          system: [],
-          messages: hookMessages,
-          options: {},
-          tools: hookTools,
-        })
-        const selection = AcpToolBridge.applyContextTools(baseBridgeSelection, given, shaped.tools, subagents)
-        const systemText = shaped.system
-          .map((part) => (typeof part?.text === "string" ? part.text.trim() : ""))
-          .filter(Boolean)
-          .join("\n\n")
-        return { selection, contextInstructions: systemText || undefined }
+    const { launchContext, bridgeSelection, contextInstructions, executeTool, mcpInstructions, evaluateContext, subagentLimitReached } =
+      yield* resolveBridgeLaunch({
+        sessionID: input.sessionID,
+        agent: input.agent,
+        toolPolicy: input.toolPolicy,
+        model: input.model,
+        backendID: input.backend.id,
+        messages: [...input.prior, ...input.current],
       })
-    const initialContext = runContextHooks
-      ? yield* evaluateContext([...input.prior, ...input.current])
-      : { selection: baseBridgeSelection, contextInstructions: undefined }
-    const bridgeSelection = initialContext.selection
-    const contextInstructions = initialContext.contextInstructions
-    const launchContext: AcpBackend.LaunchContext = {
-      purpose: "session",
-      agent: input.agent,
-      toolPolicy: input.toolPolicy,
-      ...(bridgeSelection
-        ? {
-            bridgeTools: new Set(Array.from(bridgeSelection.byName.values(), (item) => item.name)),
-            bridgeActive: true,
-          }
-        : {}),
-      subagentLimitReached,
-    }
-    const executeTool = bridgeSelection
-      ? Array.from(bridgeSelection.byName.entries()).find(([, item]) => item.name === "execute")?.[0]
-      : undefined
-    const mcpInstructions =
-      bridgeSelection && Option.isSome(mcpInstructionsService)
-        ? yield* mcpInstructionsService.value.render(
-            {
-              definitions: Array.from(bridgeSelection.byName.values()),
-              codeModeCatalog: executeTool !== undefined ? bridgeSelection.snapshot.codeModeCatalog : undefined,
-            },
-            executeTool ? { executeTool } : undefined,
-          )
-        : undefined
     const context = yield* Effect.context<never>()
     const runEffect = Effect.runPromiseWith(context)
     const makePublisher = (
@@ -1206,12 +1266,12 @@ export const make = Effect.gen(function* () {
                   launchContext,
                 })
                 if (launched && selectedOwner.launch) {
-                  await runEffect(
-                    Effect.logInfo("Antigravity ACP managed agent active", {
-                      sessionID: traceID(input.sessionID),
-                      ...selectedOwner.launch,
-                    }),
-                  )
+                  const log = managedAgentLaunchLog({
+                    sessionID: traceID(input.sessionID),
+                    resumedExternal: external !== undefined,
+                    launch: selectedOwner.launch,
+                  })
+                  await runEffect(Effect.logInfo(log.message, log.fields))
                 }
                 const assertAccountCurrent = async () => {
                   if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
@@ -3842,6 +3902,9 @@ export const make = Effect.gen(function* () {
   }, (effect, input) => withActive(input.sessionID, Effect.scoped(effect)))
 
   const compact = Effect.fn("SessionAcpTurn.compact")(function* (input: CompactInput) {
+    if (input.backend.launchKey && input.launchContext === undefined) {
+      throw new Error("ACP compaction requires the session launch context for managed backends")
+    }
     const key = mappingKey(input.sessionID, input.backend.id)
     const history = input.history.filter((message) => message.type !== "compaction" || message.status !== "running")
     const hasHistory = history.some(
@@ -3940,14 +4003,17 @@ export const make = Effect.gen(function* () {
                   saved,
                   external,
                   signal,
+                  agent: input.agent,
+                  toolPolicy: input.toolPolicy,
+                  launchContext: input.launchContext,
                 })
                 if (launched && owner.launch) {
-                  await runEffect(
-                    Effect.logInfo("Antigravity ACP managed agent active", {
-                      sessionID: traceID(input.sessionID),
-                      ...owner.launch,
-                    }),
-                  )
+                  const log = managedAgentLaunchLog({
+                    sessionID: traceID(input.sessionID),
+                    resumedExternal: external !== undefined,
+                    launch: owner.launch,
+                  })
+                  await runEffect(Effect.logInfo(log.message, log.fields))
                 }
                 let stopListening: (() => void) | undefined
                 try {
@@ -4121,5 +4187,21 @@ export const make = Effect.gen(function* () {
       )
   })
 
-  return { run, compact, title, hasPeer, idlePeers, retire, accountEpoch }
+  return {
+    run,
+    compact,
+    title,
+    hasPeer,
+    idlePeers,
+    retire,
+    accountEpoch,
+    resolveLaunchContext: (options: {
+      readonly sessionID: SessionSchema.ID
+      readonly agent: Agent.ID
+      readonly toolPolicy?: PermissionPolicy.Policy
+      readonly model: Model.Ref
+      readonly backendID: string
+      readonly messages: readonly SessionMessage.Info[]
+    }) => resolveBridgeLaunch(options).pipe(Effect.map((resolved) => resolved.launchContext)),
+  }
 })

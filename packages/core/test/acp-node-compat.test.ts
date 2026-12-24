@@ -10,7 +10,7 @@ describe("ACP Node runtime compatibility", () => {
     const acpHolder = path.resolve(import.meta.dir, "../src/plugin/provider/antigravity")
     const targets = [
       ...(await readdir(dir)).filter((name) => name.endsWith(".ts")).map((name) => path.join(dir, name)),
-      path.join(acpHolder, "managed-agent.ts"),
+      ...(await readdir(acpHolder)).filter((name) => name.endsWith(".ts")).map((name) => path.join(acpHolder, name)),
     ]
     const offenders = (
       await Promise.all(
@@ -30,7 +30,8 @@ describe("ACP Node runtime compatibility", () => {
     try {
       const project = path.join(temp.path, "project")
       const configDir = path.join(project, ".agents")
-      await mkdir(configDir, { recursive: true })
+      const pluginConfigDir = path.join(configDir, "plugins", "sample-plugin")
+      await mkdir(pluginConfigDir, { recursive: true })
       await writeFile(
         path.join(configDir, "mcp_config.json"),
         JSON.stringify({
@@ -38,6 +39,12 @@ describe("ACP Node runtime compatibility", () => {
             "opencode-deadbeef": { command: "node", args: ["stub.mjs"] },
             "native-stub": { command: "node", args: ["stub.mjs"] },
           },
+        }),
+      )
+      await writeFile(
+        path.join(pluginConfigDir, "mcp_config.json"),
+        JSON.stringify({
+          mcpServers: { "plugin-stub": { command: "node", args: ["stub.mjs"] } },
         }),
       )
       const outfile = path.join(temp.path, "workspace-mcp.mjs")
@@ -60,7 +67,7 @@ describe("ACP Node runtime compatibility", () => {
           `const names = await workspaceMcpServerNames(${JSON.stringify(project)})`,
           `const missing = await workspaceMcpServerNames(${JSON.stringify(path.join(temp.path, "missing"))})`,
           `if (missing !== undefined) throw new Error("Expected undefined for missing workspace config")`,
-          `if (!names || names.size !== 2 || !names.has("opencode-deadbeef") || !names.has("native-stub")) throw new Error("Unexpected names: " + JSON.stringify(names))`,
+          `if (!names || names.size !== 3 || !names.has("opencode-deadbeef") || !names.has("native-stub") || !names.has("plugin-stub")) throw new Error("Unexpected names: " + JSON.stringify(names))`,
           `console.log("NODE_WS_MCP_OK")`,
         ].join("\n"),
       )

@@ -25,6 +25,7 @@ import {
   parseAntigravityQuotaResetMs,
 } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityNativeMode } from "../src/plugin/provider/antigravity/connection.js"
+import { managedAgentSpec } from "../src/plugin/provider/antigravity/managed-agent.js"
 import { antigravityRoute } from "../src/plugin/provider/antigravity/models.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
@@ -1365,6 +1366,111 @@ describe("ACP permission denial surfacing", () => {
       yield* sessions.wait(session.id)
       expect(capturedCommand).toEqual(["custom-acp", "--flag"])
       expect(capturedCommand).not.toContain("--agent")
+    }),
+  )
+
+  liveIt.live("passes the trimmed managed launch context into cold-start ACP compaction", () =>
+    Effect.gen(function* () {
+      const world = yield* makeTurnWorld
+      const PROVIDER_ID = Provider.ID.make("acp-cold-compact")
+      const MODEL_ID = Model.ID.make("acp-cold-compact-model")
+      const contexts: Array<AcpBackend.LaunchContext | undefined> = []
+      const makeBackend = (): AcpBackend.Descriptor => ({
+        id: "acp-cold-compact",
+        name: "Cold Compact ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        launchKey: antigravityBackend.launchKey,
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client, _signal, _resume, _mcp, _env, _meta, context) => {
+          contexts.push(context)
+          const sessionId = `cold_compact_${contexts.length}`
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: contexts.length === 1 ? "seed reply" : "COLD_COMPACT_SUMMARY" },
+                },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      })
+      const scope1 = yield* Scope.make()
+      const runtime1 = yield* world.buildServer(scope1, makeBackend())
+      const sessions1 = Context.get(runtime1, Session.Service)
+      const session = yield* sessions1.create({
+        location: { directory: AbsolutePath.make(world.project) },
+        title: "Cold compact managed context",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "edit", resource: "*", effect: "deny" }],
+      })
+      const services1 = Context.get(runtime1, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services1))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Cold Compact ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services1), Scope.provide(scope1))
+      yield* sessions1.prompt({ sessionID: session.id, text: "seed history" })
+      yield* sessions1.wait(session.id)
+      const firstContext = contexts[0]
+      expect(firstContext).toBeDefined()
+      yield* Scope.close(scope1, Exit.void)
+
+      const scope2 = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope2, Exit.void))
+      const runtime2 = yield* world.buildServer(scope2, makeBackend())
+      const sessions2 = Context.get(runtime2, Session.Service)
+      const services2 = Context.get(runtime2, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services2))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Cold Compact ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services2), Scope.provide(scope2))
+
+      yield* sessions2.compact({ sessionID: session.id })
+      yield* sessions2.wait(session.id)
+      expect(contexts).toHaveLength(2)
+      const coldContext = contexts[1]
+      expect(coldContext).toBeDefined()
+      if (!coldContext) return
+      expect(coldContext).toMatchObject({ purpose: "session", agent: Agent.ID.make("build") })
+      expect(coldContext.toolPolicy).toBeDefined()
+      expect(coldContext.bridgeTools?.has("shell")).toBe(true)
+      expect(coldContext.bridgeTools?.has("subagent")).toBe(true)
+      const trimmed = managedAgentSpec(coldContext)
+      expect(trimmed.tools).toContain("read_file")
+      for (const tool of [
+        "edit_file",
+        "write_file",
+        "run_command",
+        "invoke_subagent",
+        "define_subagent",
+        "manage_subagents",
+        "generate_image",
+      ]) {
+        expect(trimmed.tools).not.toContain(tool)
+      }
     }),
   )
 })

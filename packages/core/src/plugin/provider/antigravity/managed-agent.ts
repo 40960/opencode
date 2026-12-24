@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from "node:crypto"
-import { lstat, mkdir, readFile, readlink, realpath, rename, stat, symlink, unlink, writeFile } from "node:fs/promises"
+import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rmdir, stat, symlink, unlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { PermissionPolicy } from "../../../permission/policy.js"
@@ -22,12 +22,10 @@ export const ANTIGRAVITY_NATIVE_TOOLS = [
   "generate_image",
 ] as const
 
-const FORBIDDEN_TOOLS = new Set(["ask_question", "swarm"])
-
 const TOOL_POLICY_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   read_file: ["read"],
   edit_file: ["edit"],
-  write_file: ["edit", "write"],
+  write_file: ["edit"],
   run_command: ["shell", "execute"],
   manage_task: ["manage_task"],
   update_steps: ["update_steps"],
@@ -45,10 +43,9 @@ const MANAGED_BODY =
   "OpenCode managed Antigravity ACP agent. Follow the active session instructions and use OpenCode host tools only through the session MCP bridge when provided."
 
 export interface ManagedAgentOptions {
-  readonly purpose?: "session" | "text"
+  readonly purpose?: "session" | "text" | "restricted" | "discovery" | "list"
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly bridgeTools?: ReadonlySet<string>
-  readonly bridgeActive?: boolean
   readonly subagentLimitReached?: boolean
 }
 
@@ -75,18 +72,15 @@ export interface PreparedManagedLaunch {
 }
 
 function selectTools(options: ManagedAgentOptions): string[] {
-  if (options.purpose === "text") return []
+  if ((options.purpose ?? "session") !== "session") return []
   const denied = (action: string) =>
     options.toolPolicy !== undefined && PermissionPolicy.isActionDenied(options.toolPolicy, action)
-  const bridgeActive = options.bridgeActive === true
   const hasBridgeTool = (name: string) => options.bridgeTools?.has(name) === true
-  const subagentBridged = bridgeActive || hasBridgeTool("subagent")
   return ANTIGRAVITY_NATIVE_TOOLS.filter((tool) => {
-    if (FORBIDDEN_TOOLS.has(tool)) return false
-    if (tool === "run_command" && (bridgeActive || hasBridgeTool("shell") || hasBridgeTool("execute"))) return false
+    if (tool === "run_command" && (hasBridgeTool("shell") || hasBridgeTool("execute"))) return false
     if (
       (tool === "invoke_subagent" || tool === "define_subagent" || tool === "manage_subagents") &&
-      (subagentBridged || options.subagentLimitReached === true)
+      (hasBridgeTool("subagent") || options.subagentLimitReached === true)
     )
       return false
     const actions = TOOL_POLICY_ACTIONS[tool]
@@ -125,16 +119,13 @@ function homeFromEnv(env: NodeJS.ProcessEnv): string | undefined {
   return trimmed && path.isAbsolute(trimmed) ? path.resolve(trimmed) : undefined
 }
 
+// Mirrors packages/util/src/global-roots.ts (XDG_DATA_HOME, else <home>/.local/share) so Windows
+// and every platform resolve the same OpenCode data root as Global.Path.data.
 function dynamicDataRoot(env: NodeJS.ProcessEnv): string {
-  const xdg = env.XDG_DATA_HOME?.trim()
-  if (xdg && path.isAbsolute(xdg)) return path.join(xdg, "opencode")
-  if (process.platform === "win32") {
-    const local = env.LOCALAPPDATA?.trim()
-    if (local && path.isAbsolute(local)) return path.join(local, "opencode")
-  }
   const home = homeFromEnv(env) ?? path.resolve(os.homedir())
-  if (process.platform === "darwin") return path.join(home, ".local", "share", "opencode")
-  return path.join(home, ".local", "share", "opencode")
+  const data = env.XDG_DATA_HOME || (home ? path.join(home, ".local", "share") : undefined)
+  if (!data) throw new Error("Cannot resolve the OpenCode data directory for Antigravity managed profiles")
+  return path.join(data, "opencode")
 }
 
 async function ensureDirectory(directory: string, mode = 0o700): Promise<void> {
@@ -171,16 +162,13 @@ async function ensureEmptyMarker(file: string): Promise<void> {
   await ensureConfigFile(file, "")
 }
 
-async function sourceProfileAppHome(sourceHome: string): Promise<string> {
+async function sourceProfileAppHome(sourceHome: string): Promise<string | undefined> {
   const app = path.join(sourceHome, ".gemini", "antigravity-cli")
   const info = await lstat(app).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined
     throw error
   })
-  if (info === undefined) {
-    await mkdir(app, { recursive: true, mode: 0o700 })
-    return app
-  }
+  if (info === undefined) return undefined
   if (info.isSymbolicLink()) {
     const target = path.resolve(path.dirname(app), await readlink(app))
     const resolved = await realpath(target).catch(() => target)
@@ -198,6 +186,15 @@ async function ensureProfileLink(link: string, target: string): Promise<void> {
     throw error
   })
   if (existing !== undefined) {
+    if (existing.isDirectory()) {
+      // A private app directory may exist from an earlier launch where the source app dir was absent.
+      // Promote it to the shared link only while it is still empty; otherwise keep its private state.
+      const entries = await readdir(link)
+      if (entries.length > 0) return
+      await rmdir(link)
+      await symlink(target, link, process.platform === "win32" ? "junction" : "dir")
+      return
+    }
     if (!existing.isSymbolicLink()) {
       throw new Error("Antigravity managed profile application link is not a symlink")
     }
@@ -246,7 +243,7 @@ async function deriveIsolatedProfile(sourceEnv: NodeJS.ProcessEnv): Promise<{
     },
   )
   if (sourceMarker?.isFile()) await ensureEmptyMarker(path.join(gemini, "antigravity-unified-session"))
-  await ensureProfileLink(path.join(gemini, "antigravity-cli"), sourceApp)
+  if (sourceApp !== undefined) await ensureProfileLink(path.join(gemini, "antigravity-cli"), sourceApp)
   const env: NodeJS.ProcessEnv = {
     ...sourceEnv,
     HOME: home,
@@ -275,10 +272,14 @@ async function writeManagedAgentFile(home: string, spec: ManagedAgentSpec): Prom
   const directory = path.join(agents, spec.name)
   await ensureDirectory(directory)
   const target = path.join(directory, "agent.md")
-  const existing = await readFile(target, "utf8").catch((error: NodeJS.ErrnoException) => {
+  const targetInfo = await lstat(target).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return undefined
     throw error
   })
+  if (targetInfo !== undefined && (targetInfo.isSymbolicLink() || !targetInfo.isFile())) {
+    throw new Error("Antigravity managed agent definition target is not a regular file")
+  }
+  const existing = targetInfo === undefined ? undefined : await readFile(target, "utf8")
   if (existing === spec.content) return
   const temporary = path.join(
     directory,
@@ -298,7 +299,9 @@ export async function prepareManagedAcpLaunch(input: {
   readonly env?: NodeJS.ProcessEnv
   readonly options?: ManagedAgentOptions
 }): Promise<PreparedManagedLaunch> {
-  const options = input.options ?? {}
+  // Never fall back to an unrestricted session tool set when launch context is missing:
+  // non-session/diagnostic launches get an explicit empty-tools managed agent instead.
+  const options = input.options ?? { purpose: "restricted" as const }
   const spec = managedAgentSpec(options)
   let env: NodeJS.ProcessEnv
   let home: string

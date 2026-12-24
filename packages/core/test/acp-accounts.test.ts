@@ -1198,6 +1198,8 @@ describe("AcpBackend account resolution and manual switching", () => {
           account,
           reason: "auto",
           history: [userMessage("prior conversation")],
+          agent: Agent.ID.make("build"),
+          launchContext: { purpose: "session", agent: Agent.ID.make("build") },
           verifyAccount: () =>
             Effect.gen(function* () {
               verifyCalls += 1

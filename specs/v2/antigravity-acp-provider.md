@@ -330,7 +330,7 @@ the assistant's native metadata:
 - the fingerprint of the history before that turn,
 - the fingerprint of the reply content,
 - the working directory and whether the agent used the legacy model list,
-- the active account key (`accountKey`, omitted only when no Antigravity credential is selected and ambient default `HOME` is used; an explicit external profile credential with an empty path still runs against default `HOME` but records its credential ID as `accountKey`).
+- the active account key (`accountKey`, omitted only when no Antigravity credential is selected and ambient default `HOME` is used as the source profile for a derived isolated ACP profile; an explicit external profile credential with an empty path uses the same derived isolated profile source but records its credential ID as `accountKey`).
 
 A separate KV entry per backend and OpenCode session remembers the latest mapping (including `accountKey`).
 Antigravity retains the existing `antigravity:<session>` key and can read checkpoints
@@ -635,9 +635,22 @@ unlinks the application link before recursive cleanup of the disposable tree. A
 failed unlink leaves the tree in place and emits a warning. External profile
 directories are assumed to be trusted, user-owned directories. This is not OS
 isolation: the linked application state is accessible, system policy still
-applies, and native actions may precede notifications. Default-HOME chat and
-catalog launches are unchanged; isolated profiles apply the forced file-storage
-environment and legacy marker migration below.
+applies, and native actions may precede notifications. Default-HOME ACP launches
+are not left on ambient `HOME`: when no explicit profile environment is
+selected, OpenCode derives a stable isolated profile under
+`<OpenCode data root>/antigravity-profiles/acp-home-<hash>` (using the same
+OpenCode data-root resolution as `Global.Path.data`, including
+`XDG_DATA_HOME` and `<home>/.local/share`), with fresh `.gemini/config`,
+`tmp`, and managed agents. The source `HOME` is never modified: if the source
+`\.gemini/antigravity-cli` exists it is linked into the derived profile to
+share login/session application state; if the source application directory is
+missing (for example an unauthenticated default `HOME` or an explicit external
+profile with an empty path), the derived profile is still created with its
+fresh config but no source directory is created, and `agy` may initialize
+private application state inside the derived profile while remaining
+unauthenticated until a login exists.
+Derived and account profiles apply the forced file-storage environment and
+legacy marker migration below.
 
 **Login selection on agy 1.5.30:** normal storage uses
 `.gemini/antigravity-unified-session`; forced storage

@@ -62,6 +62,15 @@ function choices(option: SessionConfigOption | undefined) {
   return option.options.flatMap((item) => ("options" in item ? item.options : [item]))
 }
 
+function managedSupportRequired(detail: string) {
+  return (
+    /unknown(?:\s+\w+)*\s+flag[^\n]*--?agent|--?agent[^\n]*(?:unknown|unsupported|not (?:defined|recognized))|flag provided but not defined[^\n]*agent/i.test(
+      detail,
+    ) ||
+    /inherit_?mcp|unknown component|not found in registry|failed to construct executor/i.test(detail)
+  )
+}
+
 export async function listAntigravitySessions(...args: Parameters<typeof listSessions>) {
   const [command, cwd, signal, options] = args
   await ensureForcedFileStorageMarkerForEnv(options?.env)
@@ -97,10 +106,10 @@ export async function connectAntigravity(
   } catch (cause) {
     const detail = cause instanceof Error ? cause.message : String(cause)
     const rootCause = cause instanceof Error && cause.cause !== undefined ? cause.cause : cause
-    throw new Error(
-      `Antigravity managed agent "${prepared.metadata.agent}" failed to start (requires agy with --agent and inheritMcp: false support): ${detail}`,
-      { cause: rootCause },
-    )
+    const reason = managedSupportRequired(detail)
+      ? `Antigravity managed agent "${prepared.metadata.agent}" failed to start (requires agy with --agent and inheritMcp: false support)`
+      : `Antigravity ACP failed to start with managed agent "${prepared.metadata.agent}"`
+    throw new Error(`${reason}: ${detail}`, { cause: rootCause })
   }
   try {
     const option = peer.session.configOptions?.find((entry) => entry.category === "model")
@@ -132,7 +141,10 @@ export async function connectAntigravity(
         : false
     return {
       ...peer,
-      launch: { key: prepared.key, metadata: prepared.metadata },
+      launch: {
+        key: prepared.key,
+        metadata: { ...prepared.metadata, sessionAction: resume ? "resume" : "new" },
+      },
       models,
       legacy,
       selectTextMode: async () => {
@@ -185,9 +197,9 @@ export async function connectAntigravity(
     await peer.close()
     const detail = cause instanceof Error ? cause.message : String(cause)
     const rootCause = cause instanceof Error && cause.cause !== undefined ? cause.cause : cause
-    throw new Error(
-      `Antigravity managed agent "${prepared.metadata.agent}" setup failed (requires agy with --agent and inheritMcp: false support): ${detail}`,
-      { cause: rootCause },
-    )
+    const reason = managedSupportRequired(detail)
+      ? `Antigravity managed agent "${prepared.metadata.agent}" setup failed (requires agy with --agent and inheritMcp: false support)`
+      : `Antigravity ACP setup failed with managed agent "${prepared.metadata.agent}"`
+    throw new Error(`${reason}: ${detail}`, { cause: rootCause })
   }
 }

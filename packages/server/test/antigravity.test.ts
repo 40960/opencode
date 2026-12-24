@@ -2276,6 +2276,8 @@ test("switches providers through the session API and preserves ACP context", () 
             history: compactHistory,
             modelID: "gemini-one",
             reason: "auto",
+            agent: Agent.ID.make("build"),
+            launchContext: { purpose: "session", agent: Agent.ID.make("build") },
           })
           .pipe(Effect.forkScoped)
         const pid = yield* Effect.tryPromise(() =>

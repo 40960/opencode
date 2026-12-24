@@ -467,6 +467,18 @@ const layer = Layer.effect(
                       const history = transcript(yield* store.context(sessionID, "local")).filter(
                         (message) => !carriedSet.has(message.id),
                       )
+                      const toolPolicy = Permission.Policy.fromRules(
+                        selected.agent.info.permissions,
+                        selected.session.permissions ?? [],
+                      )
+                      const launchContext = yield* acp.resolveLaunchContext({
+                        sessionID,
+                        agent: selected.agent.id,
+                        toolPolicy,
+                        model: target.model,
+                        backendID: backend.id,
+                        messages: history,
+                      })
                       return yield* acp.compact({
                         sessionID,
                         model: target.model,
@@ -480,6 +492,9 @@ const layer = Layer.effect(
                         reason: "manual",
                         inputID,
                         unavailable: target.unavailable,
+                        agent: selected.agent.id,
+                        toolPolicy,
+                        launchContext,
                       })
                     }
                     const resolved = yield* context.resolveModel(selected.session, {
@@ -737,6 +752,22 @@ const layer = Layer.effect(
                   }
                   if (deferred.compact && autoCompact && backend) {
                     const carriedSet = new Set(carriedInputIDs ?? [])
+                    const history = (promoted
+                      ? transcript(yield* store.context(sessionID, "local"))
+                      : autoCompact.priorMessages
+                    ).filter((message) => !carriedSet.has(message.id))
+                    const toolPolicy = Permission.Policy.fromRules(
+                      selected.agent.info.permissions,
+                      selected.session.permissions ?? [],
+                    )
+                    const launchContext = yield* acp.resolveLaunchContext({
+                      sessionID,
+                      agent: selected.agent.id,
+                      toolPolicy,
+                      model: autoCompact.target.model,
+                      backendID: backend.id,
+                      messages: history,
+                    })
                     const compacted = yield* acp.compact({
                       sessionID,
                       model: autoCompact.target.model,
@@ -746,12 +777,12 @@ const layer = Layer.effect(
                       accountEpoch: autoCompact.target.accountEpoch,
                       verifyAccount: autoCompact.target.verifyAccount,
                       cwd: autoCompact.target.cwd,
-                      history: (promoted
-                        ? transcript(yield* store.context(sessionID, "local"))
-                        : autoCompact.priorMessages
-                      ).filter((message) => !carriedSet.has(message.id)),
+                      history,
                       reason: "auto",
                       unavailable: autoCompact.target.unavailable,
+                      agent: selected.agent.id,
+                      toolPolicy,
+                      launchContext,
                     })
                     // Recoverable compaction failures (e.g. peer disconnect, timeout, truncated/empty summary)
                     // fall back to promoting the user prompt onto a fresh peer with bounded history.

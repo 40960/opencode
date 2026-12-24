@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test"
-import { chmod, readdir, readFile, writeFile } from "node:fs/promises"
+import { chmod, lstat, mkdir, readdir, readFile, symlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { PermissionPolicy } from "../src/permission/policy.js"
 import { connectAntigravity } from "../src/plugin/provider/antigravity/connection.js"
+import { managedAgentLaunchLog } from "../src/session/acp/turn.js"
 import {
   ANTIGRAVITY_NATIVE_TOOLS,
   managedAgentSpec,
@@ -17,10 +18,9 @@ const denyAllAllow = (...actions: string[]) =>
   ])
 
 describe("Antigravity managed ACP agent", () => {
-  test("trims native tools from bridge availability and permission policy while excluding ask_question and swarm", () => {
+  test("trims native tools from actual bridge tools and permission policy while excluding ask_question and swarm", () => {
     const build = managedAgentSpec({
       toolPolicy: PermissionPolicy.fromRules([]),
-      bridgeActive: true,
       bridgeTools: new Set(["shell", "subagent", "skill"]),
     })
     expect(build.name).toMatch(/^opencode-acp-[0-9a-f]{16}$/)
@@ -40,9 +40,26 @@ describe("Antigravity managed ACP agent", () => {
     expect(build.content).not.toContain("ask_question")
     expect(build.content).not.toContain("swarm")
 
+    const shellBridgeOnly = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([]),
+      bridgeTools: new Set(["shell", "skill"]),
+    })
+    expect(shellBridgeOnly.tools).not.toContain("run_command")
+    expect(shellBridgeOnly.tools).toContain("invoke_subagent")
+    expect(shellBridgeOnly.tools).toContain("define_subagent")
+    expect(shellBridgeOnly.tools).toContain("manage_subagents")
+
+    const subagentBridgeOnly = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([]),
+      bridgeTools: new Set(["subagent"]),
+    })
+    expect(subagentBridgeOnly.tools).toContain("run_command")
+    expect(subagentBridgeOnly.tools).not.toContain("invoke_subagent")
+    expect(subagentBridgeOnly.tools).not.toContain("define_subagent")
+    expect(subagentBridgeOnly.tools).not.toContain("manage_subagents")
+
     const explore = managedAgentSpec({
       toolPolicy: denyAllAllow("read", "shell", "webfetch", "websearch"),
-      bridgeActive: true,
       bridgeTools: new Set(["shell", "read", "webfetch", "websearch"]),
     })
     expect(explore.tools).toEqual(["read_file", "search_web"])
@@ -67,6 +84,20 @@ describe("Antigravity managed ACP agent", () => {
     expect(limited.tools).not.toContain("manage_subagents")
     expect(limited.tools).toContain("run_command")
 
+    // OpenCode's write tool uses the "edit" permission action; a deny on "write" alone does not trim it.
+    const writeDeniedOnly = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([{ action: "write", resource: "*", effect: "deny" }]),
+    })
+    expect(writeDeniedOnly.tools).toContain("edit_file")
+    expect(writeDeniedOnly.tools).toContain("write_file")
+    const editDenied = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([{ action: "edit", resource: "*", effect: "deny" }]),
+    })
+    expect(editDenied.tools).toContain("read_file")
+    expect(editDenied.tools).not.toContain("edit_file")
+    expect(editDenied.tools).not.toContain("write_file")
+    expect(editDenied.tools).not.toContain("generate_image")
+
     const readDenied = managedAgentSpec({ toolPolicy: denyAllAllow() })
     expect(readDenied.tools).toEqual([])
     expect(readDenied.content).toContain("tools: []")
@@ -74,6 +105,9 @@ describe("Antigravity managed ACP agent", () => {
     const text = managedAgentSpec({ purpose: "text" })
     expect(text.tools).toEqual([])
     expect(text.name).toBe(readDenied.name)
+    expect(managedAgentSpec({ purpose: "restricted" }).tools).toEqual([])
+    expect(managedAgentSpec({ purpose: "discovery" }).tools).toEqual([])
+    expect(managedAgentSpec({ purpose: "list" }).tools).toEqual([])
     expect(ANTIGRAVITY_NATIVE_TOOLS).not.toContain("ask_question")
     expect(ANTIGRAVITY_NATIVE_TOOLS).not.toContain("swarm")
   })
@@ -83,10 +117,9 @@ describe("Antigravity managed ACP agent", () => {
     try {
       const profile = path.join(temp.path, "profile")
       const env = { HOME: profile, USERPROFILE: profile, PATH: process.env.PATH }
-      const build = { toolPolicy: PermissionPolicy.fromRules([]), bridgeActive: true, bridgeTools: new Set(["shell", "subagent"]) }
+      const build = { toolPolicy: PermissionPolicy.fromRules([]), bridgeTools: new Set(["shell", "subagent"]) }
       const explore = {
         toolPolicy: denyAllAllow("read", "shell", "websearch"),
-        bridgeActive: true,
         bridgeTools: new Set(["shell", "read", "websearch"]),
       }
       const [preparedBuild, preparedExplore] = await Promise.all([
@@ -137,30 +170,180 @@ describe("Antigravity managed ACP agent", () => {
     }
   })
 
-  test("fails closed with a clear error and no fallback when agy does not support --agent", async () => {
+  test("rejects a symlinked managed agent target and never uses an unrestricted context-free fallback", async () => {
     const temp = await tmpdir()
     try {
       const profile = path.join(temp.path, "profile")
-      const log = path.join(temp.path, "invocations.log")
-      const script = path.join(temp.path, "fake-agy.sh")
-      await writeFile(
-        script,
-        `#!/bin/sh\nprintf '%s\n' "$*" >> "${log}"\necho "unknown flag: --agent" >&2\nexit 2\n`,
+      const victim = path.join(temp.path, "victim.txt")
+      await writeFile(victim, "VICTIM_DATA")
+      const spec = managedAgentSpec({ purpose: "text" })
+      const directory = path.join(profile, ".gemini", "config", "agents", spec.name)
+      await mkdir(directory, { recursive: true })
+      const target = path.join(directory, "agent.md")
+      await symlink(victim, target)
+      await expect(
+        prepareManagedAcpLaunch({
+          command: ["agy", "acp"],
+          env: { HOME: profile, USERPROFILE: profile, PATH: process.env.PATH },
+          options: { purpose: "text" },
+        }),
+      ).rejects.toThrow("not a regular file")
+      expect(await readFile(victim, "utf8")).toBe("VICTIM_DATA")
+      expect((await lstat(target)).isSymbolicLink()).toBe(true)
+
+      const fallback = await prepareManagedAcpLaunch({
+        command: ["agy", "acp"],
+        env: { HOME: path.join(temp.path, "fallback"), USERPROFILE: path.join(temp.path, "fallback"), PATH: process.env.PATH },
+      })
+      expect(fallback.metadata.tools).toEqual([])
+      expect(fallback.metadata.toolNames).toBe("")
+      const fallbackFile = await readFile(
+        path.join(temp.path, "fallback", ".gemini", "config", "agents", fallback.key, "agent.md"),
+        "utf8",
       )
-      await chmod(script, 0o700)
+      expect(fallbackFile).toContain("tools: []")
+      expect(fallbackFile).not.toContain("run_command")
+      expect(fallbackFile).not.toContain("invoke_subagent")
+    } finally {
+      await temp[Symbol.asyncDispose]()
+    }
+  })
+
+  test("derives an isolated profile without modifying a default source HOME that lacks an app directory", async () => {
+    const temp = await tmpdir()
+    const original = {
+      HOME: process.env.HOME,
+      USERPROFILE: process.env.USERPROFILE,
+      XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+      LOCALAPPDATA: process.env.LOCALAPPDATA,
+    }
+    try {
+      const sourceHome = path.join(temp.path, "source-home")
+      await mkdir(sourceHome, { recursive: true })
+      process.env.HOME = sourceHome
+      process.env.USERPROFILE = sourceHome
+      process.env.XDG_DATA_HOME = ""
+      process.env.LOCALAPPDATA = path.join(temp.path, "local-app-data")
+      const prepared = await prepareManagedAcpLaunch({ command: ["agy", "acp"], options: { purpose: "text" } })
+      const derivedHome = prepared.env.HOME
+      expect(derivedHome).toBeString()
+      if (!derivedHome) return
+      expect(path.relative(sourceHome, derivedHome)).toBe(
+        path.join(".local", "share", "opencode", "antigravity-profiles", path.basename(derivedHome)),
+      )
+      expect(path.basename(derivedHome)).toMatch(/^acp-home-[0-9a-f]{16}$/)
+      expect(await readdir(sourceHome)).not.toContain(".gemini")
+      const derivedApp = path.join(derivedHome, ".gemini", "antigravity-cli")
+      await expect(lstat(derivedApp)).rejects.toThrow()
+      expect(await readdir(path.join(derivedHome, ".gemini", "config", "agents", prepared.key))).toEqual([
+        "agent.md",
+      ])
+    } finally {
+      for (const [key, value] of Object.entries(original)) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+      await temp[Symbol.asyncDispose]()
+    }
+  })
+
+  test("labels resumed external sessions as retaining their original agent instead of claiming active isolation", () => {
+    const launch = {
+      agent: "opencode-acp-0123456789abcdef",
+      inheritMcp: false,
+      tools: ["read_file"],
+      toolNames: "read_file",
+      profileKind: "isolated",
+      systemPromptAppend: true,
+      routingOffered: true,
+    }
+    const active = managedAgentLaunchLog({ sessionID: "ses_test", resumedExternal: false, launch })
+    expect(active.message).toBe("Antigravity ACP managed agent active")
+    expect(active.fields).toMatchObject({ agent: launch.agent, inheritMcp: false, toolNames: "read_file" })
+    const resumed = managedAgentLaunchLog({ sessionID: "ses_test", resumedExternal: true, launch })
+    expect(resumed.message).toBe("Antigravity ACP external session resumed with managed launch profile")
+    expect(resumed.fields).toMatchObject({
+      requestedAgent: launch.agent,
+      sessionAction: "resume",
+      resumedExternal: true,
+      originalSessionAgentRetained: true,
+      isolationRetroactiveGuarantee: false,
+    })
+    expect(resumed.fields).not.toHaveProperty("inheritMcp")
+    expect(resumed.fields).not.toHaveProperty("tools")
+  })
+
+  test("keeps managed errors fail-closed while distinguishing missing --agent support from auth and timeout failures", async () => {
+    const temp = await tmpdir()
+    try {
+      const profile = path.join(temp.path, "profile")
       const env = { HOME: profile, USERPROFILE: profile, PATH: process.env.PATH }
       const client = {
         requestPermission: async () => ({ outcome: { outcome: "cancelled" as const } }),
         sessionUpdate: async () => {},
       }
+      const makeScript = async (name: string, stderr: string, code = 2) => {
+        const script = path.join(temp.path, name)
+        await writeFile(
+          script,
+          `#!/bin/sh
+echo "${stderr}" >&2
+exit ${code}
+`,
+        )
+        await chmod(script, 0o700)
+        return script
+      }
+      const unknownFlag = await makeScript("unknown-flag.sh", "unknown flag: --agent")
       await expect(
-        connectAntigravity(["/bin/sh", script], temp.path, client, AbortSignal.timeout(10_000), undefined, undefined, env),
-      ).rejects.toThrow(
-        /managed agent .* failed to start.*--agent and inheritMcp: false support.*unknown flag: --agent/,
+        connectAntigravity([unknownFlag], temp.path, client, AbortSignal.timeout(10_000), undefined, undefined, env),
+      ).rejects.toThrow(/requires agy with --agent and inheritMcp: false support.*unknown flag: --agent/)
+
+      const unknownComponent = await makeScript(
+        "unknown-component.sh",
+        "unknown component: tool swarm not found in registry",
       )
-      const lines = (await readFile(log, "utf8")).trim().split("\n").filter(Boolean)
-      expect(lines).toHaveLength(1)
-      expect(lines[0]).toContain("--agent")
+      await expect(
+        connectAntigravity(
+          [unknownComponent],
+          temp.path,
+          client,
+          AbortSignal.timeout(10_000),
+          undefined,
+          undefined,
+          env,
+        ),
+      ).rejects.toThrow(/requires agy with --agent and inheritMcp: false support.*unknown component/)
+
+      const authFailure = await makeScript("auth.sh", "authentication required: invalid session token", 1)
+      const authRejected = connectAntigravity(
+        [authFailure],
+        temp.path,
+        client,
+        AbortSignal.timeout(10_000),
+        undefined,
+        undefined,
+        env,
+      )
+      await expect(authRejected).rejects.toThrow(/Antigravity ACP failed to start with managed agent "/)
+      await expect(authRejected).rejects.not.toThrow(/requires agy with --agent/)
+      await expect(authRejected).rejects.toThrow(/authentication required/)
+
+      const slow = path.join(temp.path, "slow.sh")
+      await writeFile(slow, `#!/bin/sh\nsleep 5\n`)
+      await chmod(slow, 0o700)
+      const timeoutRejected = connectAntigravity(
+        [slow],
+        temp.path,
+        client,
+        AbortSignal.timeout(100),
+        undefined,
+        undefined,
+        env,
+      )
+      await expect(timeoutRejected).rejects.toThrow(/Antigravity ACP failed to start with managed agent "/)
+      await expect(timeoutRejected).rejects.not.toThrow(/requires agy with --agent/)
+      await expect(timeoutRejected).rejects.toThrow(/ACP setup timed out/)
     } finally {
       await temp[Symbol.asyncDispose]()
     }
