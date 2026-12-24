@@ -6,6 +6,7 @@ import { fileDiff } from "../../../tool/plugin/file-diff.js"
 import { TodoTool } from "../../../tool/plugin/todo.js"
 import { AcpToolBridge } from "../../../session/acp/bridge.js"
 import {
+  extractFiles,
   extractText,
   firstDefinedString,
   firstString,
@@ -17,6 +18,7 @@ import {
   type NormalizedTool,
   type ToolAdapter,
   type ToolPermission,
+  type ToolResult,
 } from "../../../session/acp/tool.js"
 
 function firstNumber(record: Record<string, unknown> | undefined, ...keys: string[]) {
@@ -399,8 +401,10 @@ function formatResult(
   update: ToolCallUpdate,
   input: Record<string, unknown>,
   cwd?: string,
-): { text: string; metadata?: Record<string, unknown> } {
-  const result = formatResultBody(name, update, input, cwd)
+): ToolResult {
+  const body = formatResultBody(name, update, input, cwd)
+  const attachments = body.files ?? extractFiles(update.content)
+  const result = attachments.length > 0 ? { ...body, files: attachments } : body
   const title = passthroughTools.has(name) ? passthroughTitle(name, input) : undefined
   if (!title) return result
   return { ...result, metadata: { ...result.metadata, title } }
@@ -411,7 +415,7 @@ function formatResultBody(
   update: ToolCallUpdate,
   input: Record<string, unknown>,
   cwd?: string,
-): { text: string; metadata?: Record<string, unknown> } {
+): ToolResult {
   if (name === TodoTool.name && update.status !== "failed") {
     const todos = parseTodos(input.todos)
     if (todos) return { text: TodoTool.summarize(todos), metadata: { todos } }
