@@ -1,8 +1,10 @@
-import type { SessionConfigOption } from "@agentclientprotocol/sdk"
+import type { Client, InitializeResponse, McpServer, SessionConfigOption } from "@agentclientprotocol/sdk"
 import { Option, Schema } from "effect"
 import type { Agent } from "../../../agent.js"
 import { PermissionPolicy } from "../../../permission/policy.js"
+import type { LaunchContext } from "../../../session/acp/backend.js"
 import { connect, listSessions } from "#acp-connection"
+import { prepareManagedAcpLaunch } from "./managed-agent.js"
 import { ensureForcedFileStorageMarkerForEnv } from "./profile.js"
 
 const LegacyModels = Schema.Struct({
@@ -61,15 +63,46 @@ function choices(option: SessionConfigOption | undefined) {
 }
 
 export async function listAntigravitySessions(...args: Parameters<typeof listSessions>) {
-  await ensureForcedFileStorageMarkerForEnv(args[3]?.env)
-  return listSessions(...args)
+  const [command, cwd, signal, options] = args
+  await ensureForcedFileStorageMarkerForEnv(options?.env)
+  const prepared = await prepareManagedAcpLaunch({ command, env: options?.env }).catch((cause) => {
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    throw new Error(`Antigravity managed agent profile setup failed: ${detail}`, { cause })
+  })
+  return listSessions(prepared.command, cwd, signal, {
+    ...(options?.cursor ? { cursor: options.cursor } : {}),
+    env: prepared.env,
+  })
 }
 
-export async function connectAntigravity(...args: Parameters<typeof connect>) {
-  await ensureForcedFileStorageMarkerForEnv(args[6])
-  const peer = await connect(...args)
+export async function connectAntigravity(
+  command: readonly [string, ...string[]],
+  cwd: string,
+  client: Client,
+  signal: AbortSignal,
+  resume?: { sessionId: string; legacy?: boolean },
+  mcpServers?: readonly McpServer[],
+  env?: NodeJS.ProcessEnv,
+  sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
+  context?: LaunchContext,
+) {
+  await ensureForcedFileStorageMarkerForEnv(env)
+  const prepared = await prepareManagedAcpLaunch({ command, env, options: context }).catch((cause) => {
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    throw new Error(`Antigravity managed agent profile setup failed: ${detail}`, { cause })
+  })
+  let peer: Awaited<ReturnType<typeof connect>>
   try {
-    const resume = args[4]
+    peer = await connect(prepared.command, cwd, client, signal, resume, mcpServers, prepared.env, sessionMeta)
+  } catch (cause) {
+    const detail = cause instanceof Error ? cause.message : String(cause)
+    const rootCause = cause instanceof Error && cause.cause !== undefined ? cause.cause : cause
+    throw new Error(
+      `Antigravity managed agent "${prepared.metadata.agent}" failed to start (requires agy with --agent and inheritMcp: false support): ${detail}`,
+      { cause: rootCause },
+    )
+  }
+  try {
     const option = peer.session.configOptions?.find((entry) => entry.category === "model")
     // agy publishes exact model/thinking-level combinations via the legacy model list.
     const published =
@@ -99,6 +132,7 @@ export async function connectAntigravity(...args: Parameters<typeof connect>) {
         : false
     return {
       ...peer,
+      launch: { key: prepared.key, metadata: prepared.metadata },
       models,
       legacy,
       selectTextMode: async () => {
@@ -150,6 +184,10 @@ export async function connectAntigravity(...args: Parameters<typeof connect>) {
   } catch (cause) {
     await peer.close()
     const detail = cause instanceof Error ? cause.message : String(cause)
-    throw new Error(`ACP setup failed: ${detail}`, { cause })
+    const rootCause = cause instanceof Error && cause.cause !== undefined ? cause.cause : cause
+    throw new Error(
+      `Antigravity managed agent "${prepared.metadata.agent}" setup failed (requires agy with --agent and inheritMcp: false support): ${detail}`,
+      { cause: rootCause },
+    )
   }
 }

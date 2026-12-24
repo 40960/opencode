@@ -98,6 +98,8 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
         undefined,
         undefined,
         profile.env,
+        undefined,
+        { purpose: "text" },
       )
       active.addEventListener("abort", abort, { once: true })
       active.throwIfAborted()

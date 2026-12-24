@@ -100,6 +100,8 @@ export const Checkpoint = Schema.Struct({
   runtimeInstructions: Schema.optionalKey(Schema.String),
   contextInstructions: Schema.optionalKey(Schema.String),
   instructionsHash: Schema.optionalKey(Schema.String),
+  /** Managed backend launch identity (for example the Antigravity managed agent name) that produced this checkpoint. */
+  launchKey: Schema.optionalKey(Schema.String),
   // Absent on checkpoints where project instructions were already delivered (or written before tracking deferral).
   instructionsSent: Schema.optionalKey(Schema.Boolean),
   accountKey: Schema.optionalKey(Schema.String),

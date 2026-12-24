@@ -327,6 +327,8 @@ export const make = Effect.gen(function* () {
     client: Client
     bridge?: AcpToolBridge.Instance
     routingOffered: boolean
+    launchKey?: string
+    launch?: Record<string, unknown>
     commands: () => ReadonlySet<string> | undefined
     closed: boolean
     closing?: Promise<void>
@@ -505,6 +507,7 @@ export const make = Effect.gen(function* () {
     matchBridge?: boolean
     agent?: Agent.ID
     toolPolicy?: PermissionPolicy.Policy
+    launchContext?: AcpBackend.LaunchContext
   }) => {
     const {
       sessionID,
@@ -521,7 +524,10 @@ export const make = Effect.gen(function* () {
       matchBridge,
       agent,
       toolPolicy,
+      launchContext,
     } = options
+    const launchKey = launchContext && backend.launchKey ? backend.launchKey(launchContext) : undefined
+    let launched = false
     const strict = external !== undefined
     const accountChanged = () => accountEpoch(backend.providerID) !== expectedEpoch
     const accountChangedError = () => new Error(`Active ${backend.name} account changed`)
@@ -537,6 +543,7 @@ export const make = Effect.gen(function* () {
     const isCheckpointValid = () =>
       savedKey !== undefined &&
       (saved?.targetKey === undefined || saved.targetKey === savedKey) &&
+      (launchKey === undefined || saved?.value.launchKey === launchKey) &&
       !invalidatedSessions.has(savedKey)
     const resumeTarget = isCheckpointValid() ? saved!.value : external ? { sessionId: external.sessionId } : undefined
     const targetSessionId = resumeTarget?.sessionId
@@ -551,6 +558,10 @@ export const make = Effect.gen(function* () {
       owner = undefined
     }
     if (owner && (!targetSessionId || owner.cwd !== cwd || owner.peer.sessionId !== targetSessionId)) {
+      await remove(sessionID, owner)
+      owner = undefined
+    }
+    if (owner && launchKey !== undefined && owner.launchKey !== launchKey) {
       await remove(sessionID, owner)
       owner = undefined
     }
@@ -599,6 +610,7 @@ export const make = Effect.gen(function* () {
                 return meta
               }
             : undefined,
+          launchContext,
         )
       } catch (error) {
         await bridge?.close()
@@ -617,6 +629,10 @@ export const make = Effect.gen(function* () {
         }
       }
       const routingOffered = metadataSent && !!bridge && peer.mcpServers.includes(bridge.name)
+      const launch =
+        peer.launch?.metadata === undefined
+          ? undefined
+          : { ...peer.launch.metadata, systemPromptAppend: metadataSent, routingOffered }
       const entry: SessionOwner = {
         targetKey: targetKey(peer.sessionId),
         cwd,
@@ -625,12 +641,17 @@ export const make = Effect.gen(function* () {
         client,
         bridge,
         routingOffered,
+        ...(launchKey === undefined && peer.launch?.key === undefined
+          ? {}
+          : { launchKey: launchKey ?? peer.launch?.key }),
+        ...(launch === undefined ? {} : { launch }),
         commands: () => advertisedCommands?.sessionId === peer.sessionId ? advertisedCommands.names : undefined,
         closed: false,
         activeTurns: 0,
         openedAtInvalidationSeq,
       }
       sessions.set(sessionID, entry)
+      launched = true
       void peer.closed
         .then(() => {
           entry.closed = true
@@ -784,7 +805,7 @@ export const make = Effect.gen(function* () {
     }
     clearTimeout(owner.idle)
     owner.activeTurns += 1
-    return { owner, offset, resumed }
+    return { owner, offset, resumed, launched }
     } finally {
       pendingConnects.delete(pendingConnect)
     }
@@ -923,6 +944,18 @@ export const make = Effect.gen(function* () {
       : { selection: baseBridgeSelection, contextInstructions: undefined }
     const bridgeSelection = initialContext.selection
     const contextInstructions = initialContext.contextInstructions
+    const launchContext: AcpBackend.LaunchContext = {
+      purpose: "session",
+      agent: input.agent,
+      toolPolicy: input.toolPolicy,
+      ...(bridgeSelection
+        ? {
+            bridgeTools: new Set(Array.from(bridgeSelection.byName.values(), (item) => item.name)),
+            bridgeActive: true,
+          }
+        : {}),
+      subagentLimitReached,
+    }
     const executeTool = bridgeSelection
       ? Array.from(bridgeSelection.byName.entries()).find(([, item]) => item.name === "execute")?.[0]
       : undefined
@@ -1149,7 +1182,12 @@ export const make = Effect.gen(function* () {
                   : undefined
                 const tools = await input.backend.loadTools()
                 signal.throwIfAborted()
-                const { owner: selectedOwner, offset, resumed } = await preparePeer({
+                const {
+                  owner: selectedOwner,
+                  offset,
+                  resumed,
+                  launched,
+                } = await preparePeer({
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   sessionID: input.sessionID,
                   backend: input.backend,
@@ -1165,7 +1203,16 @@ export const make = Effect.gen(function* () {
                   matchBridge: true,
                   agent: input.agent,
                   toolPolicy: input.toolPolicy,
+                  launchContext,
                 })
+                if (launched && selectedOwner.launch) {
+                  await runEffect(
+                    Effect.logInfo("Antigravity ACP managed agent active", {
+                      sessionID: traceID(input.sessionID),
+                      ...selectedOwner.launch,
+                    }),
+                  )
+                }
                 const assertAccountCurrent = async () => {
                   if (selectedOwner.closed || accountEpoch(input.backend.providerID) !== startEpoch) {
                     await remove(input.sessionID, selectedOwner)
@@ -3733,6 +3780,9 @@ export const make = Effect.gen(function* () {
                         ...(recordedInstructionsHash === undefined
                           ? {}
                           : { instructionsHash: recordedInstructionsHash }),
+                        ...(completedOwner.launchKey === undefined
+                          ? {}
+                          : { launchKey: completedOwner.launchKey }),
                         ...(recordedInstructionsSent ? {} : { instructionsSent: false }),
                         ...(input.account?.key ? { accountKey: input.account.key } : {}),
                         agentMode: peer.selectAgent !== undefined,
@@ -3878,7 +3928,7 @@ export const make = Effect.gen(function* () {
                 releaseExternalTarget = external
                   ? acquireExternalTarget(external, input.backend.name, input.sessionID)
                   : undefined
-                const { owner, offset } = await preparePeer({
+                const { owner, offset, launched } = await preparePeer({
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   sessionID: input.sessionID,
                   backend: input.backend,
@@ -3891,6 +3941,14 @@ export const make = Effect.gen(function* () {
                   external,
                   signal,
                 })
+                if (launched && owner.launch) {
+                  await runEffect(
+                    Effect.logInfo("Antigravity ACP managed agent active", {
+                      sessionID: traceID(input.sessionID),
+                      ...owner.launch,
+                    }),
+                  )
+                }
                 let stopListening: (() => void) | undefined
                 try {
                   const peer = owner.peer

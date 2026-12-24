@@ -179,6 +179,10 @@ export function markPreparedTextProfileEnv(env: NodeJS.ProcessEnv): NodeJS.Proce
   return env
 }
 
+export function isPreparedTextProfileEnv(env: NodeJS.ProcessEnv | undefined): boolean {
+  return env !== undefined && preparedTextProfileEnvs.has(env)
+}
+
 export async function ensureForcedFileStorageMarkerForEnv(env: NodeJS.ProcessEnv | undefined): Promise<void> {
   if (!env || preparedTextProfileEnvs.has(env) || !isForcedFileStorage(env)) return
   await ensureForcedFileStorageMarker(resolveEnvHome(env))

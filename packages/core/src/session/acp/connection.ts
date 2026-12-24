@@ -46,14 +46,26 @@ async function openProcess(
   const child = spawn(command[0], command.slice(1), {
     cwd,
     ...(env ? { env } : {}),
-    stdio: ["pipe", "pipe", "ignore"],
+    stdio: ["pipe", "pipe", "pipe"],
     detached: process.platform !== "win32",
     windowsHide: true,
   })
   const exited = Promise.withResolvers<never>()
   const reaped = new Promise<void>((resolve) => child.once("close", () => resolve()))
+  let stderr = ""
+  child.stderr.on("data", (chunk: Buffer) => {
+    stderr += chunk.toString("utf8")
+    if (stderr.length > 4_096) stderr = stderr.slice(-4_096)
+  })
+  child.stderr.on("error", () => {})
+  const exitDetail = () => {
+    const detail = stderr.trim()
+    return detail ? `: ${detail}` : ""
+  }
   child.once("error", (cause) => exited.reject(new Error(`Cannot start ACP agent: ${cause.message}`)))
-  child.once("exit", (code, signal) => exited.reject(new Error(`ACP agent exited (${code ?? signal})`)))
+  child.once("exit", (code, signal) =>
+    exited.reject(new Error(`ACP agent exited (${code ?? signal})${exitDetail()}`)),
+  )
   // The child can exit while no request is outstanding.
   void exited.promise.catch(() => {})
   const stop = () => {
@@ -169,7 +181,17 @@ async function openProcess(
   })
   void exited.promise.catch(() => clearTrackers())
   const rpc = <T>(request: Promise<T>) => Promise.race([exited.promise, request])
-  return { connection, rpc, stop, close, reaped, promptWritten, pendingPermissions, permissionDrained }
+  return {
+    connection,
+    rpc,
+    stop,
+    close,
+    reaped,
+    promptWritten,
+    pendingPermissions,
+    permissionDrained,
+    stderr: () => stderr,
+  }
 }
 
 export async function listSessions(
@@ -256,7 +278,7 @@ export async function connect(
   env?: NodeJS.ProcessEnv,
   sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
 ) {
-  const { connection, rpc, stop, close, reaped, promptWritten, pendingPermissions, permissionDrained } =
+  const { connection, rpc, stop, close, reaped, promptWritten, pendingPermissions, permissionDrained, stderr } =
     await openProcess(command, cwd, client, signal, env)
   const interrupt = () => stop()
   signal.addEventListener("abort", interrupt, { once: true })
@@ -332,7 +354,9 @@ export async function connect(
         throw new Error("ACP setup timed out", { cause: signal.reason })
       throw signal.reason
     }
-    const detail = cause instanceof Error ? cause.message : String(cause)
+    const raw = cause instanceof Error ? cause.message : String(cause)
+    const err = stderr().trim()
+    const detail = err && !raw.includes(err) ? `${raw}: ${err}` : raw
     throw new Error(`ACP setup failed: ${detail}`, { cause })
   } finally {
     signal.removeEventListener("abort", interrupt)

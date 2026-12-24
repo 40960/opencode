@@ -452,6 +452,11 @@ appear as `sha256:` followed by the SHA-256 of the ID text.
 - `peer.response`: a response was received, with a recognized stop reason and
   whether usage was supplied. `interrupted` and `failed` describe local termination.
 
+Managed Antigravity launches also emit an info log record named
+`Antigravity ACP managed agent active` when a new peer starts, carrying the managed
+agent name, `inheritMcp: false`, trimmed native tools, and profile kind (`account`,
+`isolated`, or `text`); it includes no profile path or credentials.
+
 These records do not include message bodies, filenames, images, tool arguments or
 results, remote ACP session IDs, raw peer errors, or credentials.
 
@@ -460,9 +465,23 @@ results, remote ACP session IDs, raw peer errors, or credentials.
 - OpenCode's built-in file tools (`read`, `write`, `edit`, `patch`, `grep`, `glob`, `list`) are
   not forwarded to the agent; the agent uses its own harness for those operations, and reaches
   OpenCode's `shell`, `subagent`, `question`, and `skill` tools through the authenticated
-  `opencode-<8hex>` HTTP MCP bridge. Its own `invoke_subagent` asks no permission, and prompt
-  routing rules are model guidance only—they cannot block `agy` from launching workspace
-  `.agents/mcp_config.json` MCP servers or running unprompted native tools or plugin hooks.
+  `opencode-<8hex>` HTTP MCP bridge. Managed `agy acp` launches use an isolated profile and write a
+  deterministic content-hash agent definition at
+  `<profile>/.gemini/config/agents/opencode-acp-<hash>/agent.md` with `mainAgent: true`,
+  `inheritMcp: false`, and a dynamically trimmed `tools` list, then pass `--agent opencode-acp-<hash>`.
+  This prevents `agy` from launching workspace `.agents/mcp_config.json` MCP servers (including
+  `.agents/plugins/*/mcp_config.json`) for managed sessions and trims native tools replaced by OpenCode
+  bridges or denied by the active policy (for example `run_command` when the bridge exposes `shell`,
+  native subagent tools when `subagent` is bridged, write/edit tools for read-only agents, and always
+  `ask_question`/`swarm`). Agent definitions are written atomically (temp file + rename) using
+  Node-compatible filesystem APIs, and hash-derived names keep concurrent sessions with different tool
+  sets from overwriting each other. If the installed `agy` does not support `--agent` or `inheritMcp: false`
+  (verified with `agy 1.6.3`), startup fails closed with an explicit diagnostic error and never silently
+  retries without the flag. Existing external ACP sessions resumed via `session/resume` retain their
+  original session agent (so pre-existing default-agent external sessions cannot be retroactively isolated
+  until recreated); custom non-Antigravity ACP providers never receive `--agent`. Its own `invoke_subagent`
+  asks no permission when present, and prompt routing rules remain model guidance only—they cannot block
+  plugin hooks or unprompted native tool actions that remain exposed by the agent definition.
   Bridge permission auto-approval requires exact server-name match, authenticated `tools/list`
   verification on the active bridge, advertised server membership, and advertised tool membership;
   mismatched or unmapped MCP permission requests are rejected fail-closed (`unsupported`) and
@@ -566,9 +585,12 @@ providers without a restricted text profile do not launch ACP titles or gain
 `agents.title.model` selects a supported title model).
 
 Each call uses a private temporary HOME, Gemini root with empty migrated config,
-CLI settings, cwd, runtime and log. Only executable lookup, platform, locale,
-HTTP proxy and CA settings pass through, plus the Linux session bus for default
-keyring access. The launcher disables default
+CLI settings, cwd, runtime and log. Antigravity also writes a restricted managed agent
+(`mainAgent: true`, `inheritMcp: false`, empty tools) in that disposable profile and passes
+`--agent` using the same fail-closed managed-agent launch behavior as interactive ACP sessions,
+preventing workspace MCP config loading during title and shared text generation. Only executable
+lookup, platform, locale, HTTP proxy and CA settings pass through, plus the Linux session bus
+for default keyring access. The launcher disables default
 customizations, telemetry and automatic approval, enables terminal sandboxing,
 writes [strict settings](https://antigravity.google/docs/agent-settings/)
 (`agentMode: ""`, `toolPermission: "strict"`), and selects `default` when a

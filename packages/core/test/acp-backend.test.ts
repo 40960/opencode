@@ -1302,4 +1302,69 @@ describe("ACP permission denial surfacing", () => {
       expect(text).toBe("An ACP tool call had no matching OpenCode permission and was rejected by default.")
     }),
   )
+
+  liveIt.live("leaves custom non-Antigravity ACP backend commands unchanged without --agent", () =>
+    Effect.gen(function* () {
+      const world = yield* makeTurnWorld
+      const PROVIDER_ID = Provider.ID.make("custom-plain-acp")
+      const MODEL_ID = Model.ID.make("custom-plain-acp-model")
+      let capturedCommand: readonly string[] | undefined
+      const backend: AcpBackend.Descriptor = {
+        id: "custom-plain-acp",
+        name: "Custom Plain ACP",
+        providerID: PROVIDER_ID,
+        command: ["custom-acp", "--flag"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (command, _cwd, client) => {
+          capturedCommand = command
+          const sessionId = "custom_plain_acp_session"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "CUSTOM_ACP_OK" },
+                },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* world.buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(world.project) },
+        title: "Custom plain ACP",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Custom Plain ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "hello custom acp" })
+      yield* sessions.wait(session.id)
+      expect(capturedCommand).toEqual(["custom-acp", "--flag"])
+      expect(capturedCommand).not.toContain("--agent")
+    }),
+  )
 })
