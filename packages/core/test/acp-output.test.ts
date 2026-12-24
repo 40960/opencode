@@ -108,6 +108,152 @@ describe("ACP output translation", () => {
     ])
   })
 
+  test("forwards live bridged progress and preserves it across non-terminal ACP updates", async () => {
+    const events: StreamEvent[] = []
+    const progressEvents: Array<{ id: string; status?: string | null; bridgeMetadata?: Record<string, unknown> }> = []
+    const completed: Array<{ id: string; metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      (event) => events.push(event),
+      async () => true,
+      (id, update, _input, bridgeMetadata) =>
+        progressEvents.push({ id, status: update.status, bridgeMetadata }),
+      new AbortController().signal,
+      {
+        complete: (id, _name, result) => completed.push({ id, metadata: result.metadata }),
+      },
+    )
+    const args = { code: "return await tools.demo.ping({})" }
+    const call = {
+      sessionUpdate: "tool_call",
+      toolCallId: "exec-1",
+      name: "mcp_opencode-12345678_execute",
+      title: "Execute",
+      kind: "other",
+      status: "pending",
+      rawInput: { ...args, toolSummary: "Run script" },
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    const event = events.find((item) => item.type === "tool-call")
+    if (!event || event.type !== "tool-call") throw new Error("No tool call")
+    const id = turn.claimBridge(bridgeServer, "execute", args)
+    expect(id).toBe(event.id)
+    if (!id) throw new Error("No claimed ID")
+
+    const liveCalls = [{ name: "demo.ping", status: "running" }]
+    turn.bridgeProgress(id, { toolCalls: liveCalls })
+    expect(progressEvents.at(-1)).toEqual({
+      id,
+      status: "pending",
+      bridgeMetadata: { toolCalls: liveCalls },
+    })
+
+    // A later non-terminal ACP update must not clobber live bridged toolCalls metadata.
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "exec-1",
+      status: "in_progress",
+    })
+    expect(progressEvents.at(-1)).toEqual({
+      id,
+      status: "in_progress",
+      bridgeMetadata: { toolCalls: liveCalls },
+    })
+
+    turn.bridgeResult(id, { toolCalls: [{ name: "demo.ping", status: "completed" }] })
+    turn.update({ sessionUpdate: "tool_call_update", toolCallId: "exec-1", status: "completed" })
+    const countAfterComplete = progressEvents.length
+
+    // Late bridgeProgress after terminal settlement is ignored.
+    turn.bridgeProgress(id, { toolCalls: [{ name: "late", status: "running" }] })
+    expect(progressEvents).toHaveLength(countAfterComplete)
+    expect(completed).toEqual([
+      { id, metadata: expect.objectContaining({ toolCalls: [{ name: "demo.ping", status: "completed" }] }) },
+    ])
+  })
+
+  test("ignores bridged progress after turn output ends", async () => {
+    const events: StreamEvent[] = []
+    const progressEvents: Array<Record<string, unknown> | undefined> = []
+    const turn = output(
+      antigravityTools,
+      (event) => events.push(event),
+      async () => true,
+      (_id, _update, _input, bridgeMetadata) => progressEvents.push(bridgeMetadata),
+      new AbortController().signal,
+    )
+    const args = { code: "return 1" }
+    const call = {
+      sessionUpdate: "tool_call",
+      toolCallId: "exec-end",
+      name: "mcp_opencode-12345678_execute",
+      title: "Execute",
+      kind: "other",
+      status: "pending",
+      rawInput: args,
+    } as const
+    turn.update(call)
+    await approveBridge(turn, call)
+    const id = turn.claimBridge(bridgeServer, "execute", args)
+    if (!id) throw new Error("No claimed ID")
+
+    turn.end()
+    const countAfterEnd = progressEvents.length
+    turn.bridgeProgress(id, { toolCalls: [{ name: "late", status: "running" }] })
+    expect(progressEvents).toHaveLength(countAfterEnd)
+  })
+
+  test("emits progress output only when content changes and caps oversized progress payloads", () => {
+    const outputs: Array<string | undefined> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      (_id, _update, _input, _bridgeMetadata, outputText) => outputs.push(outputText),
+      new AbortController().signal,
+    )
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "ext-1",
+      name: "call_mcp_tool",
+      title: "External",
+      kind: "other",
+      status: "pending",
+      rawInput: { ServerName: "external", ToolName: "run", Arguments: {} },
+    })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "ext-1",
+      status: "in_progress",
+      content: [{ type: "content", content: { type: "text", text: "step 1/2" } }],
+    })
+    // Status-only update without content must not re-emit "step 1/2".
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "ext-1",
+      status: "in_progress",
+    })
+    // Identical repeated content must not re-emit "step 1/2".
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "ext-1",
+      status: "in_progress",
+      content: [{ type: "content", content: { type: "text", text: "step 1/2" } }],
+    })
+    // Oversized payload is capped with ellipsis.
+    const huge = "x".repeat(12_000)
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "ext-1",
+      status: "in_progress",
+      content: [{ type: "content", content: { type: "text", text: huge } }],
+    })
+    expect(outputs.slice(0, 4)).toEqual([undefined, "step 1/2", undefined, undefined])
+    expect(outputs[4]?.length).toBe(8_192)
+    expect(outputs[4]?.endsWith("…")).toBe(true)
+  })
+
   test("keeps metadata for a bridged render page", async () => {
     const completed: Array<{ metadata?: Record<string, unknown> }> = []
     const turn = output(

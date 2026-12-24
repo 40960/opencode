@@ -1684,11 +1684,13 @@ export const make = Effect.gen(function* () {
                         { signal: askSignal },
                       ).catch(() => false)
                     },
-                    (id, update, toolInput) =>
+                    (id, update, toolInput, bridgeMetadata, outputText) =>
                       enqueue(
                         segment.publisher.progress(id, {
+                          ...(bridgeMetadata ?? {}),
                           title: update.title ?? null,
                           acpStatus: update.status ?? null,
+                          ...(outputText !== undefined ? { output: outputText } : {}),
                           ...(toolInput && Object.keys(toolInput).length > 0 ? { acpInput: toolInput } : {}),
                         }),
                       ),
@@ -2432,6 +2434,12 @@ export const make = Effect.gen(function* () {
                                 input: args,
                               },
                               definitions: bridgeSelection.byName,
+                              progress: claimed
+                                ? (metadata) =>
+                                    Effect.sync(() => {
+                                      if (!callSignal.aborted && !owner.ended) owner.output?.bridgeProgress(claimed, metadata)
+                                    })
+                                : undefined,
                             })
                             .pipe(
                               Effect.flatMap((outcome) =>
