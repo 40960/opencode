@@ -6,6 +6,7 @@ import { PermissionPolicy } from "../src/permission/policy.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 import { AcpToolBridge } from "../src/session/acp/bridge.js"
+import { runtimeInstructions } from "../src/session/acp/history.js"
 import { SubagentTool } from "../src/tool/plugin/subagent.js"
 import type { Tool } from "../src/tool.js"
 import { tmpdir } from "./fixture/tmpdir"
@@ -105,6 +106,14 @@ describe("AcpToolBridge", () => {
     expect(named).toContain("do not retry `run_command`")
     expect(named).toContain("Do not retry rejected native or workspace MCP tool calls")
     expect(named).toContain("do not assume another same-named MCP server is OpenCode's bridge")
+    const compat = runtimeInstructions({
+      bridgeName: "opencode-a1b2c3d4",
+      bridgeTools: new Set(["shell", "subagent", "skill"]),
+      routingOffered: false,
+    })
+    expect(compat).toContain("`opencode-a1b2c3d4`")
+    expect(compat).toContain("Prefer `shell` and `subagent` over `run_command` / `invoke_subagent`")
+    expect(compat).toContain("do not retry rejected `run_command` or `invoke_subagent` calls")
   })
   test("avoids colliding with workspace MCP server names when allocating bridge names", async () => {
     const selection = await Effect.runPromise(

@@ -165,8 +165,9 @@ The plugin skips registration where opencode cannot start local processes
   recorded through the normal Message, Part, Tool, Permission, and Event mechanisms.
 - Each interactive prompt identifies the active OpenCode agent and includes its
   current instructions. That block replaces earlier agent instructions, including
-  when switching back to Build after Plan. Project instructions and skills still
-  go out when the ACP conversation starts or is rebuilt. A bare leading slash
+  when switching back to Build after Plan. Project instructions and skills are
+  injected when the ACP conversation starts or is rebuilt, and updated or removed
+  on live and resumed sessions whenever their content hash changes. A bare leading slash
   command that agy advertised keeps its original prompt blocks.
 - When agy offers both `plan` and `default`, OpenCode selects `plan` for its Plan
   agent and agents whose effective permission policy denies all edits, and
@@ -244,7 +245,7 @@ tool calls while an interactive ACP prompt is active.
   ordinary prompt.
 - The bridge also offers OpenCode's `shell`, always as a direct tool with
   `background` and `timeout`, and `subagent` whenever the session has not
-  reached `experimental.subagent_depth` (default `1`). Subagents can inherit the
+  reached `experimental.subagent_depth` (default `2`). Subagents can inherit the
   parent's ACP model and variant or explicitly select an ACP or non-ACP model. A
   background command's completion and a subagent's report start the parent
   agent's next turn. Both descriptions say that only OpenCode's tools report

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import path from "node:path"
-import { Context, Effect, Exit, Layer, Scope } from "effect"
+import { Context, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
@@ -15,6 +15,7 @@ import { LayerNodePlatform } from "../src/effect/app-node-platform.js"
 import { Environment } from "../src/environment/index.js"
 import { Watcher } from "../src/filesystem/watcher.js"
 import { LocationServiceMap } from "../src/location-service-map.js"
+import { Permission } from "../src/permission.js"
 import { Plugin } from "../src/plugin.js"
 import { Provider } from "../src/provider.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
@@ -278,6 +279,281 @@ describe("ACP skill tool bridge", () => {
       // Unknown skill returns an error.
       const unknown = unknownResult as { result?: { isError?: boolean } }
       expect(unknown.result?.isError).toBe(true)
+    }),
+  )
+
+  liveIt.live("omits virtual/MCP skills from catalog and uses file-read wording when peer lacks HTTP MCP skill bridge", () =>
+    Effect.gen(function* () {
+      const daemon = yield* fakeDaemon()
+      const root = (yield* tmpdirScoped()).path
+      const data = path.join(root, "data")
+      const global = Global.layerWith({
+        data,
+        cache: path.join(root, "cache"),
+        config: path.join(root, "config"),
+        state: path.join(root, "state"),
+        tmp: path.join(root, "tmp"),
+        bin: path.join(root, "cache", "bin"),
+        log: path.join(data, "log"),
+        repos: path.join(data, "repos"),
+      })
+      const database = yield* Layer.build(Database.layer())
+      const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
+      const project = (yield* tmpdirScoped()).path
+      yield* Effect.promise(() =>
+        Bun.write(
+          path.join(project, ".opencode", "skills", "disk-only", "SKILL.md"),
+          ["---", "name: disk-only", "description: File-backed skill for non-HTTP ACP peer", "---", "", "DISK_ONLY_BODY"].join("\n"),
+        ),
+      )
+      const spawns: ChildProcess.Command[] = []
+      const PROVIDER_ID = Provider.ID.make("acp-no-http-skill")
+      const MODEL_ID = Model.ID.make("acp-no-http-skill-model")
+      const prompts: string[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "No HTTP MCP ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async () => ({
+          sessionId: "acp_no_http_skill_session",
+          mcpServers: [],
+          image: false,
+          closed: new Promise<void>(() => {}),
+          prompt: async (blocks, written) => {
+            written?.()
+            prompts.push(blocks.map((block) => (block.type === "text" ? block.text : `[${block.type}]`)).join("\n"))
+            return { stopReason: "end_turn" }
+          },
+          cancel: async () => {},
+          close: async () => {},
+        }),
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* Layer.buildWithScope(
+        AppNodeBuilder.build(
+          LayerNode.group([
+            Bus.node,
+            PersistentPty.node,
+            Shell.daemonNode,
+            Session.node,
+            SessionExecution.node,
+            SessionInbox.node,
+            LocationServiceMap.node,
+          ]),
+          [
+            Global.node.replace(global),
+            Database.node.replace(Layer.succeedContext(database)),
+            LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+            PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+            Environment.node.replace(recordingEnvironmentLayer(spawns)),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            AcpBackend.node.replace(AcpBackend.layer([backend])),
+            offlineModels,
+          ],
+        ),
+        scope,
+      )
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "ACP no HTTP MCP skill catalog",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "No HTTP MCP ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* Skill.Service.use((skills) =>
+        skills.transform((editor) => {
+          editor.add({
+            id: Skill.ID.make("virtual-only"),
+            name: Skill.Name.make("virtual-only"),
+            description: "Virtual skill unreachable without HTTP MCP bridge",
+            path: AbsolutePath.make("skill://virtual-only/SKILL.md"),
+            content: "VIRTUAL_ONLY_BODY",
+          })
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "check skills" })
+      yield* sessions.wait(session.id)
+
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]).toContain("<name>disk-only</name>")
+      expect(prompts[0]).toContain("read its SKILL.md file at the listed path before proceeding.")
+      expect(prompts[0]).not.toContain("virtual-only")
+      expect(prompts[0]).not.toContain("load it with OpenCode's `skill` tool")
+    }),
+  )
+
+  liveIt.live("rejects bridged skill call when skill permission is ask and user declines, and resolves MCP-style resolver skills", () =>
+    Effect.gen(function* () {
+      const daemon = yield* fakeDaemon()
+      const root = (yield* tmpdirScoped()).path
+      const data = path.join(root, "data")
+      const global = Global.layerWith({
+        data,
+        cache: path.join(root, "cache"),
+        config: path.join(root, "config"),
+        state: path.join(root, "state"),
+        tmp: path.join(root, "tmp"),
+        bin: path.join(root, "cache", "bin"),
+        log: path.join(data, "log"),
+        repos: path.join(data, "repos"),
+      })
+      const database = yield* Layer.build(Database.layer())
+      const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
+      const project = (yield* tmpdirScoped()).path
+      const spawns: ChildProcess.Command[] = []
+      const PROVIDER_ID = Provider.ID.make("acp-skill-ask")
+      const MODEL_ID = Model.ID.make("acp-skill-ask-model")
+      let askRejectedResult: unknown
+      let resolverResult: unknown
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Skill Ask ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        bridgeToolMeta: antigravityBackend.bridgeToolMeta,
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, _client, _signal, _resume, mcpServers) => {
+          const server = mcpServers?.[0]
+          if (!server || !("type" in server) || server.type !== "http")
+            throw new Error("Expected HTTP bridge MCP server")
+          await bridgeRpc(server, { jsonrpc: "2.0", id: 1, method: "tools/list" })
+          return {
+            sessionId: "acp_skill_ask_session",
+            mcpServers: [server.name],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              resolverResult = await bridgeRpc(server, {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "tools/call",
+                params: { name: "skill", arguments: { id: "plugin-resolver:demo" } },
+              })
+              askRejectedResult = await bridgeRpc(server, {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "tools/call",
+                params: { name: "skill", arguments: { id: "ask-skill" } },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* Layer.buildWithScope(
+        AppNodeBuilder.build(
+          LayerNode.group([
+            Bus.node,
+            PersistentPty.node,
+            Shell.daemonNode,
+            Session.node,
+            SessionExecution.node,
+            SessionInbox.node,
+            LocationServiceMap.node,
+          ]),
+          [
+            Global.node.replace(global),
+            Database.node.replace(Layer.succeedContext(database)),
+            LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+            PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+            Environment.node.replace(recordingEnvironmentLayer(spawns)),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            AcpBackend.node.replace(AcpBackend.layer([backend])),
+            offlineModels,
+          ],
+        ),
+        scope,
+      )
+      const sessions = Context.get(runtime, Session.Service)
+      const bus = Context.get(runtime, Bus.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "ACP skill ask and resolver",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "skill", resource: "ask-skill", effect: "ask" }],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Skill Ask ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* Skill.Service.use((skills) =>
+        skills.transform((editor) => {
+          editor.add({
+            id: Skill.ID.make("ask-skill"),
+            name: Skill.Name.make("ask-skill"),
+            description: "Skill gated by ask permission",
+            path: AbsolutePath.make("skill://ask-skill/SKILL.md"),
+            content: "SECRET_ASK_SKILL_BODY",
+          })
+          editor.add(
+            {
+              id: Skill.ID.make("mcp-demo"),
+              name: Skill.Name.make("mcp-demo"),
+              description: "Resolved MCP skill",
+              autoinvoke: false,
+              path: AbsolutePath.make("skill://mcp-demo/SKILL.md"),
+              content: "MCP_RESOLVED_SKILL_BODY",
+            },
+            undefined,
+            { type: "mcp", server: "mcp-srv", version: "v1" },
+          )
+          editor.resolve((id) =>
+            Effect.succeed(id === "plugin-resolver:demo" ? Skill.ID.make("mcp-demo") : undefined),
+          )
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      const rejectFiber = yield* bus.subscribe(Permission.Event.Asked).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id && event.data.action === "skill"),
+        Stream.take(1),
+        Stream.runForEach((event) =>
+          Permission.Service.use((permission) =>
+            permission.reply({ requestID: event.data.id, reply: "reject" }),
+          ).pipe(Effect.provide(services)),
+        ),
+        Effect.forkChild({ startImmediately: true }),
+      )
+
+      yield* sessions.prompt({ sessionID: session.id, text: "test ask and resolver" })
+      yield* sessions.wait(session.id)
+      yield* Fiber.join(rejectFiber)
+
+      const askRes = askRejectedResult as { result?: { content?: Array<{ text?: string }>; isError?: boolean } }
+      expect(askRes.result?.isError).toBe(true)
+      expect(askRes.result?.content?.[0]?.text ?? "").not.toContain("SECRET_ASK_SKILL_BODY")
+
+      const resolved = resolverResult as { result?: { content?: Array<{ text?: string }>; isError?: boolean } }
+      expect(resolved.result?.content?.[0]?.text).toContain("MCP_RESOLVED_SKILL_BODY")
+      expect(resolved.result?.content?.[0]?.text).toContain('This skill comes from MCP server "mcp-srv"')
+      expect(resolved.result?.isError).not.toBe(true)
     }),
   )
 })

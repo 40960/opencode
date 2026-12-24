@@ -97,6 +97,7 @@ type Input = {
   readonly prior: readonly SessionMessage.Info[]
   readonly current: readonly SessionMessage.Info[]
   readonly instructions?: string
+  readonly instructionsWithoutSkillBridge?: string
   readonly agentInstructions?: string
   readonly agentSystem?: string
   readonly toolPolicy?: PermissionPolicy.Policy
@@ -1228,7 +1229,12 @@ export const make = Effect.gen(function* () {
                     : contextInstructions === undefined && resumed && priorContextHash !== undefined
                       ? CONTEXT_INSTRUCTIONS_REMOVED
                       : undefined
-                const currentInstructions = input.instructions?.trim() ? input.instructions : undefined
+                const hasSkillBridge = Boolean(offered && selectedOwner.bridge?.toolNames.has("skill"))
+                const effectiveInstructions =
+                  hasSkillBridge || input.instructionsWithoutSkillBridge === undefined
+                    ? input.instructions
+                    : input.instructionsWithoutSkillBridge
+                const currentInstructions = effectiveInstructions?.trim() ? effectiveInstructions : undefined
                 const recordedInstructions =
                   currentInstructions === undefined ? "" : fingerprint([currentInstructions])
                 const priorInstructionsSent = offset === 0 ? false : saved?.value.instructionsSent !== false
@@ -1237,6 +1243,7 @@ export const make = Effect.gen(function* () {
                   : offset > 0
                     ? (saved?.value.instructionsHash ?? matchedExternalContext?.instructionsHash)
                     : matchedExternalContext?.instructionsHash
+                const legacyUnknownBaseline = resumed && priorInstructionsHash === undefined && priorInstructionsSent
                 const sendInstructions =
                   priorInstructionsHash !== undefined
                     ? currentInstructions !== undefined
@@ -1246,9 +1253,11 @@ export const make = Effect.gen(function* () {
                       : priorInstructionsHash !== ""
                         ? PROJECT_INSTRUCTIONS_REMOVED
                         : undefined
-                    : !priorInstructionsSent
-                      ? currentInstructions
-                      : undefined
+                    : legacyUnknownBaseline
+                      ? (currentInstructions ?? PROJECT_INSTRUCTIONS_REMOVED)
+                      : !priorInstructionsSent
+                        ? currentInstructions
+                        : undefined
                 const runtime = runtimeInstructions({
                   bridgeName: offered ? selectedOwner.bridge?.name : undefined,
                   bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
@@ -1293,9 +1302,13 @@ export const make = Effect.gen(function* () {
                 const nextInstructionsSent =
                   priorInstructionsSent || !sendInstructions?.trim() || prompt.instructionsSent
                 const nextInstructionsHash =
-                  sendInstructions === undefined || prompt.instructionsSent
-                    ? recordedInstructions
-                    : priorInstructionsHash
+                  sendInstructions === undefined
+                    ? currentInstructions === undefined
+                      ? ""
+                      : priorInstructionsHash
+                    : prompt.instructionsSent
+                      ? recordedInstructions
+                      : priorInstructionsHash
                 const nextMcpHash = sendMcp === undefined || prompt.mcpInstructionsSent ? recordedMcp : priorMcpHash
                 const initialContextHash =
                   sendContext === undefined || prompt.contextInstructionsSent ? recordedContext : priorContextHash

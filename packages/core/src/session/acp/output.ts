@@ -432,10 +432,8 @@ export function output(
       }
       if (!matches() || !translated.permission) {
         const entry = existing?.published ? existing : tool(existing ? existing.update : request.toolCall, true)
-        if (!entry.review) {
-          unsupported.add(entry.id)
-          if (!denials.has(entry.id)) denials.set(entry.id, { kind: "unsupported" })
-        }
+        unsupported.add(entry.id)
+        if (!denials.has(entry.id)) denials.set(entry.id, { kind: "unsupported" })
         return denied()
       }
       const entry = tool(request.toolCall, true)

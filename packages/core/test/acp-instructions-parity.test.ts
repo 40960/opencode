@@ -10,6 +10,7 @@ import { Global } from "@opencode/util/global"
 import { Agent } from "../src/agent.js"
 import { Bus } from "../src/bus.js"
 import { Database } from "../src/database/database.js"
+import { EnvSecret } from "../src/env-secret.js"
 import { AppNodeBuilder } from "../src/effect/app-node-builder.js"
 import { LayerNodePlatform } from "../src/effect/app-node-platform.js"
 import { Environment } from "../src/environment/index.js"
@@ -27,6 +28,8 @@ import { SessionCwd } from "../src/session/cwd.js"
 import { SessionExecution } from "../src/session/execution.js"
 import { SessionInbox } from "../src/session/inbox.js"
 import { InstructionEntry } from "../src/session/instruction-entry.js"
+import { SessionMessageTable } from "../src/session/sql.js"
+import { eq } from "drizzle-orm"
 import { Shell } from "../src/shell.js"
 import { recordingEnvironmentLayer } from "./fixture/environment.js"
 import { tempGlobalLayer } from "./fixture/global.js"
@@ -116,6 +119,7 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
         AppNodeBuilder.build(
           LayerNode.group([
             Bus.node,
+            EnvSecret.node,
             PersistentPty.node,
             Shell.daemonNode,
             Session.node,
@@ -170,6 +174,15 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
         }),
       ).pipe(Effect.provide(services), Scope.provide(scope))
 
+      // Register a synthetic secret to verify core/secrets never leaks into ACP instructions.
+      yield* EnvSecret.Service.use((secrets) =>
+        secrets.set({
+          name: EnvSecret.Name.make("SYNTHETIC_ACP_SECRET_NAME"),
+          value: "synthetic-secret-value-never-leak",
+          scope: "global",
+        }),
+      ).pipe(Effect.provide(runtime))
+
       // Turn 1: fresh session injects global, project, configured rules, and agent-a prompt once.
       yield* sessions.switchAgent({ sessionID: session.id, agent: Agent.ID.make("agent-a") })
       yield* sessions.prompt({ sessionID: session.id, text: "turn 1" })
@@ -180,6 +193,8 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
       expect(prompts[0].text).toContain("CUSTOM_RULE_MARKER_1")
       expect(prompts[0].text).toContain("AGENT_A_PROMPT_MARKER")
       // Non-portable security/environment sources must not leak into ACP project instructions.
+      expect(prompts[0].text).not.toContain("SYNTHETIC_ACP_SECRET_NAME")
+      expect(prompts[0].text).not.toContain("synthetic-secret-value-never-leak")
       expect(prompts[0].text).not.toContain("core/secrets")
       expect(prompts[0].text).not.toContain("core/machines")
 
@@ -310,6 +325,7 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
         AppNodeBuilder.build(
           LayerNode.group([
             Bus.node,
+            EnvSecret.node,
             PersistentPty.node,
             Shell.daemonNode,
             Session.node,
@@ -381,6 +397,215 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
       yield* sessions.wait(session.id)
       expect(prompts[3].sessionId).toBe(prompts[0].sessionId)
       expect(prompts[3].text).toContain("ONLY_RULE_V2")
+    }),
+  )
+
+  liveIt.live("handles cold resume from legacy checkpoint without instructionsHash across update, removal, re-add, and bare slash commands", () =>
+    Effect.gen(function* () {
+      const daemon = yield* fakeDaemon()
+      const root = (yield* tmpdirScoped()).path
+      const data = path.join(root, "data")
+      const global = Global.layerWith({
+        data,
+        cache: path.join(root, "cache"),
+        config: path.join(root, "config"),
+        state: path.join(root, "state"),
+        tmp: path.join(root, "tmp"),
+        bin: path.join(root, "cache", "bin"),
+        log: path.join(data, "log"),
+        repos: path.join(data, "repos"),
+      })
+      const project = (yield* tmpdirScoped()).path
+      const database = yield* Layer.build(Database.layer())
+      const db = Context.get(database, Database.Service).db
+      const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
+      const spawns: ChildProcess.Command[] = []
+      const PROVIDER_ID = Provider.ID.make("acp-legacy-ckpt")
+      const MODEL_ID = Model.ID.make("acp-legacy-ckpt-model")
+      const prompts: Array<{ sessionId: string; text: string }> = []
+
+      const makeBackend = (): AcpBackend.Descriptor => ({
+        id: PROVIDER_ID,
+        name: "Legacy Checkpoint ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client, _signal, resume) => {
+          const sessionId = resume?.sessionId ?? "acp_legacy_ckpt_1"
+          await client.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: "available_commands_update",
+              availableCommands: [{ name: "status", description: "Show status" }],
+            },
+          })
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.map((block) => (block.type === "text" ? block.text : `[${block.type}]`)).join("\n")
+              prompts.push({ sessionId, text })
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `ok-${prompts.length}` },
+                },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      })
+
+      const buildRuntime = (scope: Scope.Closeable) =>
+        Layer.buildWithScope(
+          AppNodeBuilder.build(
+            LayerNode.group([
+              Bus.node,
+              PersistentPty.node,
+              Shell.daemonNode,
+              Session.node,
+              SessionExecution.node,
+              SessionInbox.node,
+              InstructionEntry.node,
+              LocationServiceMap.node,
+            ]),
+            [
+              Global.node.replace(global),
+              Database.node.replace(Layer.succeedContext(database)),
+              LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+              PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+              Environment.node.replace(recordingEnvironmentLayer(spawns)),
+              Watcher.node.replace(Watcher.configured({ enabled: false })),
+              AcpBackend.node.replace(AcpBackend.layer([makeBackend()])),
+              offlineModels,
+            ],
+          ),
+          scope,
+        )
+
+      const stripLatestInstructionsHash = (sessionID: Session.ID) =>
+        Effect.gen(function* () {
+          const rows = yield* db
+            .select()
+            .from(SessionMessageTable)
+            .where(eq(SessionMessageTable.session_id, sessionID))
+            .all()
+            .pipe(Effect.orDie)
+          const latest = [...rows]
+            .reverse()
+            .find((row) => {
+              const data = row.data as { native?: { acp?: Record<string, unknown> } }
+              return Boolean(data.native?.acp && "instructionsHash" in data.native.acp)
+            })
+          if (!latest) return
+          const parsed = structuredClone(latest.data) as { native?: { acp?: Record<string, unknown> } }
+          delete parsed.native!.acp!.instructionsHash
+          yield* db
+            .update(SessionMessageTable)
+            .set({ data: parsed as typeof latest.data })
+            .where(eq(SessionMessageTable.id, latest.id))
+            .run()
+            .pipe(Effect.orDie)
+        })
+
+      // Runtime 1: initial turn creates checkpoint, then we strip instructionsHash to simulate a legacy checkpoint.
+      const scope1 = yield* Scope.make()
+      const runtime1 = yield* buildRuntime(scope1)
+      const sessions1 = Context.get(runtime1, Session.Service)
+      const session = yield* sessions1.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "ACP legacy checkpoint",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "skill", resource: "*", effect: "deny" }],
+      })
+      const services1 = Context.get(runtime1, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services1))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Legacy Checkpoint ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services1), Scope.provide(scope1))
+
+      yield* InstructionEntry.Service.use((entries) =>
+        entries.put({ sessionID: session.id, key: InstructionEntry.Key.make("legacy-rule"), value: "LEGACY_RULE_V1" }),
+      ).pipe(Effect.provide(runtime1))
+      yield* sessions1.prompt({ sessionID: session.id, text: "initial" })
+      yield* sessions1.wait(session.id)
+      expect(prompts[0].text).toContain("LEGACY_RULE_V1")
+      yield* Scope.close(scope1, Exit.void)
+
+      // Strip instructionsHash from persisted checkpoint and update rule before cold resume.
+      yield* stripLatestInstructionsHash(session.id)
+
+      // Runtime 2 (cold resume): bare slash command must not mark unsent updated rule as sent;
+      // following ordinary turn must send updated rule and then deduplicate.
+      const scope2 = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope2, Exit.void))
+      const runtime2 = yield* buildRuntime(scope2)
+      const sessions2 = Context.get(runtime2, Session.Service)
+      const services2 = Context.get(runtime2, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services2))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Legacy Checkpoint ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services2), Scope.provide(scope2))
+
+      yield* InstructionEntry.Service.use((entries) =>
+        entries.put({ sessionID: session.id, key: InstructionEntry.Key.make("legacy-rule"), value: "LEGACY_RULE_V2" }),
+      ).pipe(Effect.provide(runtime2))
+
+      yield* sessions2.prompt({ sessionID: session.id, text: "/status" })
+      yield* sessions2.wait(session.id)
+      expect(prompts[1].sessionId).toBe("acp_legacy_ckpt_1")
+      expect(prompts[1].text).toBe("/status")
+
+      yield* sessions2.prompt({ sessionID: session.id, text: "after slash" })
+      yield* sessions2.wait(session.id)
+      expect(prompts[2].sessionId).toBe("acp_legacy_ckpt_1")
+      expect(prompts[2].text).toContain("LEGACY_RULE_V2")
+
+      yield* sessions2.prompt({ sessionID: session.id, text: "unchanged" })
+      yield* sessions2.wait(session.id)
+      expect(prompts[3].sessionId).toBe("acp_legacy_ckpt_1")
+      expect(prompts[3].text).not.toContain("LEGACY_RULE_V2")
+
+      // Simulate another legacy checkpoint where all instructions were removed before resume.
+      yield* stripLatestInstructionsHash(session.id)
+      yield* InstructionEntry.Service.use((entries) =>
+        entries.remove({ sessionID: session.id, key: InstructionEntry.Key.make("legacy-rule") }),
+      ).pipe(Effect.provide(runtime2))
+
+      yield* sessions2.prompt({ sessionID: session.id, text: "removed on legacy resume" })
+      yield* sessions2.wait(session.id)
+      expect(prompts[4].sessionId).toBe("acp_legacy_ckpt_1")
+      expect(prompts[4].text).toContain(PROJECT_INSTRUCTIONS_REMOVED)
+
+      yield* sessions2.prompt({ sessionID: session.id, text: "still empty" })
+      yield* sessions2.wait(session.id)
+      expect(prompts[5].text).not.toContain(PROJECT_INSTRUCTIONS_REMOVED)
+
+      yield* InstructionEntry.Service.use((entries) =>
+        entries.put({ sessionID: session.id, key: InstructionEntry.Key.make("legacy-rule"), value: "LEGACY_RULE_V3" }),
+      ).pipe(Effect.provide(runtime2))
+      yield* sessions2.prompt({ sessionID: session.id, text: "re-added" })
+      yield* sessions2.wait(session.id)
+      expect(prompts[6].text).toContain("LEGACY_RULE_V3")
     }),
   )
 })

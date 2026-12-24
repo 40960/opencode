@@ -274,11 +274,11 @@ export function applyContextTools(
 }
 
 function allocateServerName(avoidNames?: ReadonlySet<string>) {
-  for (let attempt = 0; attempt < 32; attempt++) {
+  for (let attempt = 0; attempt < 64; attempt++) {
     const candidate = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
     if (!avoidNames?.has(candidate)) return candidate
   }
-  return `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
+  throw new Error("Unable to allocate a non-colliding ACP bridge server name")
 }
 
 /**

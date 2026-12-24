@@ -2516,4 +2516,59 @@ describe("ACP output translation", () => {
       expect(occurrences).toBe(1)
     }
   })
+
+  test("records unsupported denial even when entry.review already exists and a conflicting permission request arrives", async () => {
+    const failed: { id: string; name: string; text: string }[] = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        fail: (id, name, result) => failed.push({ id, name, text: result.text }),
+      },
+    )
+    const options = [
+      { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+      { optionId: "reject", name: "Reject", kind: "reject_once" as const },
+    ]
+    const first = await turn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "reviewed-conflict",
+        name: "run_command",
+        title: "echo safe",
+        kind: "execute",
+        status: "pending",
+        rawInput: { CommandLine: "echo safe" },
+      },
+      options,
+    })
+    expect(first).toEqual({ outcome: { outcome: "selected", optionId: "allow" } })
+    expect(turn.permissionDenials()).toEqual([])
+
+    const conflicting = await turn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "reviewed-conflict",
+        name: "run_command",
+        title: "echo mutated",
+        kind: "execute",
+        status: "pending",
+        rawInput: { CommandLine: "echo mutated" },
+      },
+      options,
+    })
+    expect(conflicting).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+    expect(turn.permissionDenials()).toEqual([{ kind: "unsupported" }])
+    expect(formatPermissionDenialSummary(turn.permissionDenials())).toBe(
+      "An ACP tool call had no matching OpenCode permission and was rejected by default.",
+    )
+    turn.settleDeniedTools()
+    expect(failed).toHaveLength(1)
+    const occurrences =
+      failed[0]!.text.split("[Rejected by OpenCode: this ACP action has no matching OpenCode permission").length - 1
+    expect(occurrences).toBe(1)
+  })
 })

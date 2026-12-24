@@ -318,12 +318,13 @@ export function runtimeInstructions(options: {
       `- OpenCode host, plugin, and bridged MCP tools are exposed only through the active trusted \`${bridgeName}\` MCP server. When OpenCode or client instructions refer to those tools${exampleText}, invoke them via \`${bridgeName}\`; do not retry rejected native or workspace MCP tools or assume another same-named MCP server is OpenCode's bridge.`,
     )
     if (!options.routingOffered) {
-      const bridgedCompat = ["shell", "subagent"].filter(
-        (name) => options.bridgeTools?.has(name) && (name !== "subagent" || !options.subagentLimitReached),
-      )
+      const hasShell = options.bridgeTools?.has("shell") === true
+      const hasSubagent = options.bridgeTools?.has("subagent") === true && !options.subagentLimitReached
+      const bridgedCompat = [...(hasShell ? ["shell"] : []), ...(hasSubagent ? ["subagent"] : [])]
       if (bridgedCompat.length > 0) {
+        const nativeNames = [...(hasShell ? ["`run_command`"] : []), ...(hasSubagent ? ["`invoke_subagent`"] : [])]
         lines.push(
-          `- OpenCode also exposes ${bridgedCompat.map((name) => `\`${name}\``).join(" and ")} via \`${bridgeName}\` when OpenCode-managed execution or delegation is needed.`,
+          `- OpenCode also exposes ${bridgedCompat.map((name) => `\`${name}\``).join(" and ")} via \`${bridgeName}\` for OpenCode-managed execution or delegation. Prefer ${bridgedCompat.map((name) => `\`${name}\``).join(" and ")} over ${nativeNames.join(" / ")} when OpenCode visibility, cancellation, or recovery is needed, and do not retry rejected ${nativeNames.join(" or ")} calls.`,
         )
       }
     }

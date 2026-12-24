@@ -88,11 +88,32 @@ const ACP_INSTRUCTION_KEYS = new Set([
 ])
 const isAcpInstructionKey = (key: string) => ACP_INSTRUCTION_KEYS.has(key) || key.startsWith("api/")
 
-const renderAcpSkills = (skills: ReadonlyArray<Skill.Info>) => {
+const renderAcpSkills = (skills: ReadonlyArray<Skill.Info>, hasSkillBridge: boolean) => {
   const available = skills
-    .filter((skill) => skill.description !== undefined && skill.autoinvoke !== false)
+    .filter(
+      (skill) =>
+        skill.description !== undefined &&
+        skill.autoinvoke !== false &&
+        (hasSkillBridge || Boolean(skill.path && !Skill.isUri(skill.path))),
+    )
     .toSorted((a, b) => a.id.localeCompare(b.id))
   if (available.length === 0) return undefined
+  if (!hasSkillBridge) {
+    return [
+      "Skills provide specialized instructions and workflows for specific tasks.",
+      "When a task matches a skill's description, read its SKILL.md file at the listed path before proceeding.",
+      "A skill already included in the user's message as <skill_content> does not need to be read again.",
+      "<available_skills>",
+      ...available.flatMap((skill) => [
+        "  <skill>",
+        `    <name>${skill.name}</name>`,
+        `    <description>${skill.description}</description>`,
+        `    <path>${skill.path}</path>`,
+        "  </skill>",
+      ]),
+      "</available_skills>",
+    ].join("\n")
+  }
   return [
     "Skills provide specialized instructions and workflows for specific tasks.",
     "When a task matches a skill's description, load it with OpenCode's `skill` tool using its `<id>` (or read its SKILL.md file at the listed `<path>` when present and the `skill` tool is unavailable).",
@@ -1128,6 +1149,7 @@ const layer = Layer.effect(
                         cwd: target.cwd,
                         onContextLimit: target.onContextLimit,
                         instructions: acpInstructions?.instructions,
+                        instructionsWithoutSkillBridge: acpInstructions?.instructionsWithoutSkillBridge,
                         agentInstructions: acpInstructions?.agentInstructions,
                         agentSystem: selected.agent.info.system,
                         toolPolicy,
@@ -1462,10 +1484,12 @@ const layer = Layer.effect(
       const agent = Instructions.join(rendered.filter((part) => part.key === AGENT_INSTRUCTION_KEY))
       const project = Instructions.join(rendered.filter((part) => part.key !== AGENT_INSTRUCTION_KEY))
       const policy = Permission.Policy.fromRules(selected.agent.info.permissions, selected.session.permissions ?? [])
-      const catalog = renderAcpSkills(Skill.available(yield* skills.list(), policy))
-      const combined = [project, catalog].filter((part): part is string => Boolean(part && part.trim())).join("\n\n")
+      const availableSkills = Skill.available(yield* skills.list(), policy)
+      const combine = (catalog: string | undefined) =>
+        [project, catalog].filter((part): part is string => Boolean(part && part.trim())).join("\n\n") || undefined
       return {
-        instructions: combined || undefined,
+        instructions: combine(renderAcpSkills(availableSkills, true)),
+        instructionsWithoutSkillBridge: combine(renderAcpSkills(availableSkills, false)),
         agentInstructions: agent.trim() || undefined,
       }
     })
