@@ -17,6 +17,7 @@ import { Watcher } from "../src/filesystem/watcher.js"
 import { LocationServiceMap } from "../src/location-service-map.js"
 import { Permission } from "../src/permission.js"
 import { Plugin } from "../src/plugin.js"
+import { PluginHooks } from "../src/plugin/hooks.js"
 import { Provider } from "../src/provider.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
@@ -393,7 +394,257 @@ describe("ACP skill tool bridge", () => {
       expect(prompts[0]).toContain("<name>disk-only</name>")
       expect(prompts[0]).toContain("read its SKILL.md file at the listed path before proceeding.")
       expect(prompts[0]).not.toContain("virtual-only")
-      expect(prompts[0]).not.toContain("load it with OpenCode's `skill` tool")
+      expect(prompts[0]).not.toContain("bridged skill tool")
+    }),
+  )
+
+  liveIt.live("omits the skill catalog entirely when a no-bridge peer only has virtual skills without disk SKILL.md", () =>
+    Effect.gen(function* () {
+      const daemon = yield* fakeDaemon()
+      const root = (yield* tmpdirScoped()).path
+      const data = path.join(root, "data")
+      const global = Global.layerWith({
+        data,
+        cache: path.join(root, "cache"),
+        config: path.join(root, "config"),
+        state: path.join(root, "state"),
+        tmp: path.join(root, "tmp"),
+        bin: path.join(root, "cache", "bin"),
+        log: path.join(data, "log"),
+        repos: path.join(data, "repos"),
+      })
+      const database = yield* Layer.build(Database.layer())
+      const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
+      const project = (yield* tmpdirScoped()).path
+      const spawns: ChildProcess.Command[] = []
+      const PROVIDER_ID = Provider.ID.make("acp-no-http-virtual-only")
+      const MODEL_ID = Model.ID.make("acp-no-http-virtual-only-model")
+      const prompts: string[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "No HTTP MCP Virtual Only ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async () => ({
+          sessionId: "acp_no_http_virtual_only_session",
+          mcpServers: [],
+          image: false,
+          closed: new Promise<void>(() => {}),
+          prompt: async (blocks, written) => {
+            written?.()
+            prompts.push(blocks.map((block) => (block.type === "text" ? block.text : `[${block.type}]`)).join("\n"))
+            return { stopReason: "end_turn" }
+          },
+          cancel: async () => {},
+          close: async () => {},
+        }),
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* Layer.buildWithScope(
+        AppNodeBuilder.build(
+          LayerNode.group([
+            Bus.node,
+            PersistentPty.node,
+            Shell.daemonNode,
+            Session.node,
+            SessionExecution.node,
+            SessionInbox.node,
+            LocationServiceMap.node,
+          ]),
+          [
+            Global.node.replace(global),
+            Database.node.replace(Layer.succeedContext(database)),
+            LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+            PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+            Environment.node.replace(recordingEnvironmentLayer(spawns)),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            AcpBackend.node.replace(AcpBackend.layer([backend])),
+            offlineModels,
+          ],
+        ),
+        scope,
+      )
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "ACP no HTTP MCP only virtual skill",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "No HTTP MCP Virtual Only ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* Skill.Service.use((skills) =>
+        skills.transform((editor) => {
+          editor.add({
+            id: Skill.ID.make("virtual-only"),
+            name: Skill.Name.make("virtual-only"),
+            description: "Virtual skill that cannot be loaded without a bridge",
+            path: AbsolutePath.make("skill://virtual-only/SKILL.md"),
+            content: "VIRTUAL_ONLY_BODY",
+          })
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "check virtual skill catalog" })
+      yield* sessions.wait(session.id)
+
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]).not.toContain("<available_skills>")
+      expect(prompts[0]).not.toContain("<id>virtual-only</id>")
+      expect(prompts[0]).not.toContain("<name>virtual-only</name>")
+      expect(prompts[0]).not.toContain("Virtual skill that cannot be loaded")
+      expect(prompts[0]).not.toContain("VIRTUAL_ONLY_BODY")
+      expect(prompts[0]).not.toContain("bridged skill tool")
+      expect(prompts[0]).not.toContain("read its SKILL.md file")
+    }),
+  )
+
+  liveIt.live("recognizes a renamed bridged skill tool alias from its underlying tool mapping", () =>
+    Effect.gen(function* () {
+      const daemon = yield* fakeDaemon()
+      const root = (yield* tmpdirScoped()).path
+      const data = path.join(root, "data")
+      const global = Global.layerWith({
+        data,
+        cache: path.join(root, "cache"),
+        config: path.join(root, "config"),
+        state: path.join(root, "state"),
+        tmp: path.join(root, "tmp"),
+        bin: path.join(root, "cache", "bin"),
+        log: path.join(data, "log"),
+        repos: path.join(data, "repos"),
+      })
+      const database = yield* Layer.build(Database.layer())
+      const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
+      const project = (yield* tmpdirScoped()).path
+      const spawns: ChildProcess.Command[] = []
+      const PROVIDER_ID = Provider.ID.make("acp-skill-renamed")
+      const MODEL_ID = Model.ID.make("acp-skill-renamed-model")
+      const prompts: string[] = []
+      let listedToolNames: string[] = []
+      let aliasResult: unknown
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Renamed Skill ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        bridgeToolMeta: antigravityBackend.bridgeToolMeta,
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, _client, _signal, _resume, mcpServers) => {
+          const server = mcpServers?.[0]
+          if (!server || !("type" in server) || server.type !== "http")
+            throw new Error("Expected HTTP bridge MCP server")
+          const listed = await bridgeRpc(server, { jsonrpc: "2.0", id: 1, method: "tools/list" })
+          listedToolNames = (listed.result?.tools ?? []).map((tool) => tool.name)
+          return {
+            sessionId: "acp_skill_renamed_session",
+            mcpServers: [server.name],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              prompts.push(blocks.map((block) => (block.type === "text" ? block.text : `[${block.type}]`)).join("\n"))
+              aliasResult = await bridgeRpc(server, {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "tools/call",
+                params: { name: "load_skill", arguments: { id: "virtual-guide" } },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* Layer.buildWithScope(
+        AppNodeBuilder.build(
+          LayerNode.group([
+            Bus.node,
+            PersistentPty.node,
+            Shell.daemonNode,
+            Session.node,
+            SessionExecution.node,
+            SessionInbox.node,
+            LocationServiceMap.node,
+          ]),
+          [
+            Global.node.replace(global),
+            Database.node.replace(Layer.succeedContext(database)),
+            LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+            PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+            Environment.node.replace(recordingEnvironmentLayer(spawns)),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            AcpBackend.node.replace(AcpBackend.layer([backend])),
+            offlineModels,
+          ],
+        ),
+        scope,
+      )
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "ACP renamed skill tool",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Renamed Skill ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* Skill.Service.use((skills) =>
+        skills.transform((editor) => {
+          editor.add({
+            id: Skill.ID.make("virtual-guide"),
+            name: Skill.Name.make("virtual-guide"),
+            description: "Virtual skill exposed through a renamed bridge tool",
+            path: AbsolutePath.make("skill://virtual-guide/SKILL.md"),
+            content: "RENAMED_SKILL_BODY",
+          })
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "context", (event) =>
+          Effect.sync(() => {
+            const skillTool = event.tools.skill
+            if (!skillTool) return
+            event.tools.load_skill = skillTool
+            delete event.tools.skill
+          }),
+        ),
+      ).pipe(Effect.provide(services), Effect.orDie)
+
+      yield* sessions.prompt({ sessionID: session.id, text: "load renamed skill" })
+      yield* sessions.wait(session.id)
+
+      expect(listedToolNames).toContain("load_skill")
+      expect(listedToolNames).not.toContain("skill")
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]).toContain("<id>virtual-guide</id>")
+      expect(prompts[0]).toContain("bridged skill tool")
+      const result = aliasResult as { result?: { content?: Array<{ text?: string }>; isError?: boolean } }
+      expect(result.result?.isError).not.toBe(true)
+      expect(result.result?.content?.[0]?.text).toContain("RENAMED_SKILL_BODY")
     }),
   )
 

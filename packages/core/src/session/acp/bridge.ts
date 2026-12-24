@@ -84,7 +84,10 @@ export interface ActiveTurn {
 export interface Instance {
   readonly mcpServer: McpServer
   readonly name: string
+  /** Advertised tool names as seen by the ACP peer (including context-hook aliases). */
   readonly toolNames: ReadonlySet<string>
+  /** Original OpenCode tool names reachable through the advertised names. */
+  readonly originalToolNames: ReadonlySet<string>
   readonly fingerprint: string
   readonly listed: () => boolean
   readonly bind: (turn: ActiveTurn) => void
@@ -273,9 +276,12 @@ export function applyContextTools(
   }
 }
 
-function allocateServerName(avoidNames?: ReadonlySet<string>) {
+export function allocateServerName(
+  avoidNames?: ReadonlySet<string>,
+  generateHex: () => string = () => randomBytes(4).toString("hex"),
+) {
   for (let attempt = 0; attempt < 64; attempt++) {
-    const candidate = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
+    const candidate = `${SERVER_NAME}-${generateHex()}`
     if (!avoidNames?.has(candidate)) return candidate
   }
   throw new Error("Unable to allocate a non-colliding ACP bridge server name")
@@ -294,6 +300,7 @@ export async function start(
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
   const expectedAuth = Buffer.from(`Bearer ${token}`)
   const name = allocateServerName(options?.avoidNames)
+  const originalToolNames = new Set(Array.from(selection.byName.values(), (item) => item.name))
   const mcpTools = selection.definitions.map((item) =>
     toMcpTool(item, selection.directNames.has(item.name), toolMeta),
   )
@@ -320,6 +327,7 @@ export async function start(
     fingerprint: selection.fingerprint,
     name,
     toolNames: new Set(selection.byName.keys()),
+    originalToolNames,
     listed: () => listed,
     mcpServer: {
       type: "http",

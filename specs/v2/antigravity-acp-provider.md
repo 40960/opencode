@@ -271,7 +271,9 @@ tool calls while an interactive ACP prompt is active.
   for long ones, delegate with OpenCode's `subagent`, and don't use `run_command`
   or `invoke_subagent`, whose work OpenCode can't show, stop or recover. The rule
   goes out on `session/resume` too, where agy also applies it, and it names the
-  tools, never a bridge instance, so a resume with a new bridge keeps it true.
+  active `opencode-<8hex>` bridge instance so a resumed or rebuilt session points
+  at its new bridge. When `systemPrompt.append` is unavailable, equivalent bridge
+  and no-retry guidance is sent in the bounded runtime context instead.
 - Once the rule went out with a bridge the agent was offered, and the agent has
   listed that bridge's tools, OpenCode rejects agy's own command permission
   requests without asking while the bridge offers `shell`. Requests from agy's
@@ -464,16 +466,21 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   Bridge permission auto-approval requires exact server-name match, authenticated `tools/list`
   verification on the active bridge, advertised server membership, and advertised tool membership;
   mismatched or unmapped MCP permission requests are rejected fail-closed (`unsupported`) and
-  included in the deduplicated end-of-turn denial summary. Portable user/project instructions
+  included in the deduplicated denial summary appended only when the turn completes with
+  `end_turn`, is not refused, and has no visible assistant text. Portable user/project instructions
   (`AGENTS.md`, `CLAUDE.md`, dynamic `core/cwd-instructions`, configured references, API
   instruction entries, and selected agent prompt) and an ACP skills catalog (listing `<id>`,
   `<name>`, `<description>`, and `<path>` for file-backed skills while supporting virtual
   `skill://` and MCP skills through the bridged `skill` tool) are injected on fresh sessions and
   updated or removed on live/resumed sessions via content-hash tracking (deduplicated when
-  unchanged and refreshed after compaction or `cwd` changes). Security-sensitive non-portable
-  instruction sources (`core/secrets`, `core/machines/v2`, etc.) remain excluded. Explicitly
-  invoked skills (`/skill`) are passed in the current prompt and summarized by name in bounded
-  prior history.
+  unchanged, on unknown legacy baselines, and refreshed after compaction or `cwd` changes).
+  When a peer has no HTTP MCP bridge or no callable bridged skill tool, only file-backed skills
+  with a concrete path are listed and the agent reads `SKILL.md` with its own native read tool,
+  which falls back to `agy`'s own read permission rather than OpenCode's `skill` permission;
+  virtual `skill://` and MCP skills are omitted because the peer cannot load them. Security-sensitive
+  non-portable instruction sources (`core/secrets`, `core/machines/v2`, etc.) remain excluded.
+  Explicitly invoked skills (`/skill`) are passed in the current prompt and summarized by name
+  in bounded prior history.
 - Filesystem and terminal client capabilities are not advertised to ACP.
 - No automatic cross-agent scheduling: the user selects the model for each turn.
 - History attachments are passed by name; images are inlined when the agent

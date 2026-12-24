@@ -115,14 +115,32 @@ describe("AcpToolBridge", () => {
     expect(compat).toContain("Prefer `shell` and `subagent` over `run_command` / `invoke_subagent`")
     expect(compat).toContain("do not retry rejected `run_command` or `invoke_subagent` calls")
   })
-  test("avoids colliding with workspace MCP server names when allocating bridge names", async () => {
+  test("allocates bridge names deterministically around collisions and throws after exhausting retries", async () => {
     const selection = await Effect.runPromise(
       AcpToolBridge.select(makeToolRegistry([{ id: "shell" }, { id: "skill", options: { codemode: false } }])),
     )
     if (!selection) throw new Error("Expected selection")
     expect(selection.byName.has("skill")).toBe(true)
     expect(selection.directNames.has("skill")).toBe(true)
-    const avoid = new Set(["opencode-deadbeef", "opencode-00000000"])
+    const avoid = new Set(["opencode-deadbeef"])
+    const queued = ["deadbeef", "cafebabe"]
+    let attempts = 0
+    const allocated = AcpToolBridge.allocateServerName(avoid, () => {
+      attempts += 1
+      return queued.shift() ?? "ffffffff"
+    })
+    expect(allocated).toBe("opencode-cafebabe")
+    expect(attempts).toBe(2)
+
+    let exhaustedAttempts = 0
+    expect(() =>
+      AcpToolBridge.allocateServerName(avoid, () => {
+        exhaustedAttempts += 1
+        return "deadbeef"
+      }),
+    ).toThrow("Unable to allocate a non-colliding ACP bridge server name")
+    expect(exhaustedAttempts).toBe(64)
+
     const bridge = await AcpToolBridge.start(selection, antigravityBackend.bridgeToolMeta, { avoidNames: avoid })
     try {
       expect(AcpToolBridge.isServerName(bridge.name)).toBe(true)

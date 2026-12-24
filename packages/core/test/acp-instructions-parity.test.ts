@@ -491,6 +491,12 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
           scope,
         )
 
+      const isRecord = (value: unknown): value is Record<string, unknown> =>
+        typeof value === "object" && value !== null && !Array.isArray(value)
+      const acpCheckpoint = (data: unknown): Record<string, unknown> | undefined => {
+        if (!isRecord(data) || !isRecord(data.native)) return undefined
+        return isRecord(data.native.acp) ? data.native.acp : undefined
+      }
       const stripLatestInstructionsHash = (sessionID: Session.ID) =>
         Effect.gen(function* () {
           const rows = yield* db
@@ -499,18 +505,18 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
             .where(eq(SessionMessageTable.session_id, sessionID))
             .all()
             .pipe(Effect.orDie)
-          const latest = [...rows]
-            .reverse()
-            .find((row) => {
-              const data = row.data as { native?: { acp?: Record<string, unknown> } }
-              return Boolean(data.native?.acp && "instructionsHash" in data.native.acp)
-            })
+          const latest = [...rows].reverse().find((row) => {
+            const acp = acpCheckpoint(row.data)
+            return acp !== undefined && "instructionsHash" in acp
+          })
           if (!latest) return
-          const parsed = structuredClone(latest.data) as { native?: { acp?: Record<string, unknown> } }
-          delete parsed.native!.acp!.instructionsHash
+          const parsed = structuredClone(latest.data)
+          const acp = acpCheckpoint(parsed)
+          if (!acp) return
+          delete acp.instructionsHash
           yield* db
             .update(SessionMessageTable)
-            .set({ data: parsed as typeof latest.data })
+            .set({ data: parsed })
             .where(eq(SessionMessageTable.id, latest.id))
             .run()
             .pipe(Effect.orDie)
@@ -518,33 +524,35 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
 
       // Runtime 1: initial turn creates checkpoint, then we strip instructionsHash to simulate a legacy checkpoint.
       const scope1 = yield* Scope.make()
-      const runtime1 = yield* buildRuntime(scope1)
-      const sessions1 = Context.get(runtime1, Session.Service)
-      const session = yield* sessions1.create({
-        location: { directory: AbsolutePath.make(project) },
-        title: "ACP legacy checkpoint",
-        agent: Agent.ID.make("build"),
-        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
-        permissions: [{ action: "skill", resource: "*", effect: "deny" }],
-      })
-      const services1 = Context.get(runtime1, LocationServiceMap.Service).get(session.location)
-      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services1))
-      yield* Provider.Service.use((providers) =>
-        providers.transform((editor) =>
-          editor.add({
-            info: { id: PROVIDER_ID, name: "Legacy Checkpoint ACP", activation: "enabled", package: "" },
-            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
-          }),
-        ),
-      ).pipe(Effect.provide(services1), Scope.provide(scope1))
+      const session = yield* Effect.gen(function* () {
+        const runtime1 = yield* buildRuntime(scope1)
+        const sessions1 = Context.get(runtime1, Session.Service)
+        const created = yield* sessions1.create({
+          location: { directory: AbsolutePath.make(project) },
+          title: "ACP legacy checkpoint",
+          agent: Agent.ID.make("build"),
+          model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+          permissions: [{ action: "skill", resource: "*", effect: "deny" }],
+        })
+        const services1 = Context.get(runtime1, LocationServiceMap.Service).get(created.location)
+        yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services1))
+        yield* Provider.Service.use((providers) =>
+          providers.transform((editor) =>
+            editor.add({
+              info: { id: PROVIDER_ID, name: "Legacy Checkpoint ACP", activation: "enabled", package: "" },
+              models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+            }),
+          ),
+        ).pipe(Effect.provide(services1), Scope.provide(scope1))
 
-      yield* InstructionEntry.Service.use((entries) =>
-        entries.put({ sessionID: session.id, key: InstructionEntry.Key.make("legacy-rule"), value: "LEGACY_RULE_V1" }),
-      ).pipe(Effect.provide(runtime1))
-      yield* sessions1.prompt({ sessionID: session.id, text: "initial" })
-      yield* sessions1.wait(session.id)
-      expect(prompts[0].text).toContain("LEGACY_RULE_V1")
-      yield* Scope.close(scope1, Exit.void)
+        yield* InstructionEntry.Service.use((entries) =>
+          entries.put({ sessionID: created.id, key: InstructionEntry.Key.make("legacy-rule"), value: "LEGACY_RULE_V1" }),
+        ).pipe(Effect.provide(runtime1))
+        yield* sessions1.prompt({ sessionID: created.id, text: "initial" })
+        yield* sessions1.wait(created.id)
+        expect(prompts[0].text).toContain("LEGACY_RULE_V1")
+        return created
+      }).pipe(Effect.ensuring(Scope.close(scope1, Exit.void)))
 
       // Strip instructionsHash from persisted checkpoint and update rule before cold resume.
       yield* stripLatestInstructionsHash(session.id)

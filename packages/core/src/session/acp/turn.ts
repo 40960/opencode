@@ -9,8 +9,6 @@ import { Provider } from "@opencode/schema/provider"
 import { Tool } from "../../tool.js"
 import { Cause, Clock, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
-import path from "node:path"
-import { isRecord } from "@opencode/util/record"
 import { TextBoundary } from "@opencode/util/text-boundary"
 import { Bus } from "../../bus.js"
 import { Credential } from "../../credential.js"
@@ -80,6 +78,7 @@ import { AcpToolBridge } from "./bridge.js"
 import { SubagentTool } from "../../tool/plugin/subagent.js"
 import { McpInstructions } from "../../mcp/instructions.js"
 import { generateTitle } from "./title.js"
+import { workspaceMcpServerNames } from "./workspace-mcp.js"
 
 export { generateTitle } from "./title.js"
 
@@ -97,6 +96,7 @@ type Input = {
   readonly prior: readonly SessionMessage.Info[]
   readonly current: readonly SessionMessage.Info[]
   readonly instructions?: string
+  /** Explicit no-bridge instructions; an empty string means none, while undefined means the caller did not compute one. */
   readonly instructionsWithoutSkillBridge?: string
   readonly agentInstructions?: string
   readonly agentSystem?: string
@@ -563,7 +563,7 @@ export const make = Effect.gen(function* () {
       setupSignal.throwIfAborted()
       if (accountChanged()) throw accountChangedError()
       const openedAtInvalidationSeq = invalidationSeq
-      const avoidNames = await workspaceMcpServerNames(cwd)
+      const avoidNames = bridgeSelection ? await workspaceMcpServerNames(cwd) : undefined
       const bridge = bridgeSelection
         ? await AcpToolBridge.start(bridgeSelection, backend.bridgeToolMeta, { avoidNames })
         : undefined
@@ -1229,7 +1229,9 @@ export const make = Effect.gen(function* () {
                     : contextInstructions === undefined && resumed && priorContextHash !== undefined
                       ? CONTEXT_INSTRUCTIONS_REMOVED
                       : undefined
-                const hasSkillBridge = Boolean(offered && selectedOwner.bridge?.toolNames.has("skill"))
+                const hasSkillBridge = Boolean(
+                  offered && selectedOwner.bridge?.originalToolNames.has("skill"),
+                )
                 const effectiveInstructions =
                   hasSkillBridge || input.instructionsWithoutSkillBridge === undefined
                     ? input.instructions
@@ -1243,7 +1245,13 @@ export const make = Effect.gen(function* () {
                   : offset > 0
                     ? (saved?.value.instructionsHash ?? matchedExternalContext?.instructionsHash)
                     : matchedExternalContext?.instructionsHash
-                const legacyUnknownBaseline = resumed && priorInstructionsHash === undefined && priorInstructionsSent
+                const externalUnknownBaseline =
+                  external !== undefined &&
+                  offset === 0 &&
+                  matchedExternalContext !== undefined &&
+                  priorInstructionsHash === undefined
+                const legacyUnknownBaseline =
+                  resumed && priorInstructionsHash === undefined && (priorInstructionsSent || externalUnknownBaseline)
                 const sendInstructions =
                   priorInstructionsHash !== undefined
                     ? currentInstructions !== undefined
@@ -2296,6 +2304,11 @@ export const make = Effect.gen(function* () {
                         if (dispatched) matchedOwner.produced = true
                         matchedOwner.activityVersion += 1
                         return { owner: matchedOwner, claimed: matchedClaim, callID: id }
+                      })
+                      trace?.("bridge.execute", {
+                        tool: name,
+                        bridge: bridge.name,
+                        listedBeforeCall: bridge.listed(),
                       })
                       try {
                         const outcome = await runEffect(
@@ -4052,16 +4065,3 @@ export const make = Effect.gen(function* () {
 
   return { run, compact, title, hasPeer, idlePeers, retire, accountEpoch }
 })
-
-const decodeWorkspaceMcpJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
-
-async function workspaceMcpServerNames(cwd: string): Promise<ReadonlySet<string> | undefined> {
-  const file = Bun.file(path.join(cwd, ".agents", "mcp_config.json"))
-  if (!(await file.exists())) return undefined
-  const raw = await file.text().catch(() => undefined)
-  if (!raw) return undefined
-  const parsed = Option.getOrUndefined(decodeWorkspaceMcpJson(raw))
-  if (!isRecord(parsed) || !isRecord(parsed.mcpServers)) return undefined
-  const names = Object.keys(parsed.mcpServers)
-  return names.length > 0 ? new Set(names) : undefined
-}

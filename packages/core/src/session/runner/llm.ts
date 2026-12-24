@@ -116,7 +116,7 @@ const renderAcpSkills = (skills: ReadonlyArray<Skill.Info>, hasSkillBridge: bool
   }
   return [
     "Skills provide specialized instructions and workflows for specific tasks.",
-    "When a task matches a skill's description, load it with OpenCode's `skill` tool using its `<id>` (or read its SKILL.md file at the listed `<path>` when present and the `skill` tool is unavailable).",
+    "When a task matches a skill's description, load it with OpenCode's bridged skill tool using its `<id>` (or read its SKILL.md file at the listed `<path>` when present and the skill tool is unavailable).",
     "A skill already included in the user's message as <skill_content> does not need to be loaded again.",
     "<available_skills>",
     ...available.flatMap((skill) => [
@@ -1489,7 +1489,8 @@ const layer = Layer.effect(
         [project, catalog].filter((part): part is string => Boolean(part && part.trim())).join("\n\n") || undefined
       return {
         instructions: combine(renderAcpSkills(availableSkills, true)),
-        instructionsWithoutSkillBridge: combine(renderAcpSkills(availableSkills, false)),
+        // Empty string records an explicitly empty no-bridge variant; undefined means it was not computed.
+        instructionsWithoutSkillBridge: combine(renderAcpSkills(availableSkills, false)) ?? "",
         agentInstructions: agent.trim() || undefined,
       }
     })
