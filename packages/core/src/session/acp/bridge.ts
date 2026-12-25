@@ -31,7 +31,6 @@ const EXCLUDED_TOOL_NAMES = new Set([
   "list",
   "webfetch",
   "websearch",
-  "skill",
   "todo",
   "todowrite",
   "todoread",
@@ -85,7 +84,10 @@ export interface ActiveTurn {
 export interface Instance {
   readonly mcpServer: McpServer
   readonly name: string
+  /** Advertised tool names as seen by the ACP peer (including context-hook aliases). */
   readonly toolNames: ReadonlySet<string>
+  /** Original OpenCode tool names reachable through the advertised names. */
+  readonly originalToolNames: ReadonlySet<string>
   readonly fingerprint: string
   readonly listed: () => boolean
   readonly bind: (turn: ActiveTurn) => void
@@ -104,14 +106,18 @@ export function isServerName(name: string) {
   return /^opencode-[0-9a-f]{8}$/.test(name)
 }
 
-export function routingInstructions(toolNames: ReadonlySet<string>): string | undefined {
+export function routingInstructions(
+  toolNames: ReadonlySet<string>,
+  options?: { readonly bridgeName?: string },
+): string | undefined {
   const shell = toolNames.has("shell")
   const subagent = toolNames.has("subagent")
   if (!shell && !subagent) return
   const ownership = shell && subagent ? "command execution and delegation" : shell ? "command execution" : "delegation"
-  const lines = [
-    `This session runs inside OpenCode, which owns ${ownership} here. OpenCode's tools are on its MCP server, whose name starts with \`opencode-\`.`,
-  ]
+  const serverLabel = options?.bridgeName
+    ? `its active MCP server \`${options.bridgeName}\``
+    : "its MCP server, whose name starts with `opencode-`"
+  const lines = [`This session runs inside OpenCode, which owns ${ownership} here. OpenCode's tools are on ${serverLabel}.`]
   if (shell)
     lines.push(
       "- Run every shell command with OpenCode's `shell` tool. Pass `background: true` for anything that may take more than a minute; its result comes back to you as a new message, so end your turn instead of waiting for it.",
@@ -119,16 +125,21 @@ export function routingInstructions(toolNames: ReadonlySet<string>): string | un
   if (subagent) lines.push("- Delegate work with OpenCode's `subagent` tool.")
   if (shell && subagent)
     lines.push(
-      "- Don't use `run_command` or `invoke_subagent`. OpenCode can't show, stop or recover the work they start, and the user sees a session that looks stuck. If a `run_command` call is rejected, run the same command with OpenCode's `shell` tool.",
+      "- Don't use `run_command` or `invoke_subagent`. OpenCode can't show, stop or recover the work they start, and the user sees a session that looks stuck. If a `run_command` call is rejected, do not retry `run_command`; run the command with OpenCode's `shell` tool instead.",
     )
   else if (shell)
     lines.push(
-      "- Don't use `run_command`. OpenCode can't show, stop or recover the work it starts, and the user sees a session that looks stuck. If a `run_command` call is rejected, run the same command with OpenCode's `shell` tool.",
+      "- Don't use `run_command`. OpenCode can't show, stop or recover the work it starts, and the user sees a session that looks stuck. If a `run_command` call is rejected, do not retry `run_command`; run the command with OpenCode's `shell` tool instead.",
     )
   else
     lines.push(
       "- Don't use `invoke_subagent`. OpenCode can't show, stop or recover the work it starts, and the user sees a session that looks stuck.",
     )
+  lines.push(
+    options?.bridgeName
+      ? `- For OpenCode host, plugin, and bridged MCP tools (including \`execute\` and direct tools), use only the active trusted \`${options.bridgeName}\` MCP server. Do not retry rejected native or workspace MCP tool calls, and do not assume another same-named MCP server is OpenCode's bridge.`
+      : "- For OpenCode host, plugin, and bridged MCP tools (including `execute` and direct tools), use only the active trusted `opencode-*` MCP server. Do not retry rejected native or workspace MCP tool calls, and do not assume another same-named MCP server is OpenCode's bridge.",
+  )
   return lines.join("\n")
 }
 
@@ -265,6 +276,17 @@ export function applyContextTools(
   }
 }
 
+export function allocateServerName(
+  avoidNames?: ReadonlySet<string>,
+  generateHex: () => string = () => randomBytes(4).toString("hex"),
+) {
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const candidate = `${SERVER_NAME}-${generateHex()}`
+    if (!avoidNames?.has(candidate)) return candidate
+  }
+  throw new Error("Unable to allocate a non-colliding ACP bridge server name")
+}
+
 /**
  * Starts a loopback Streamable HTTP MCP server bound to 127.0.0.1 with an ephemeral bearer token.
  * `node:http` is imported lazily so runtimes without a loopback listener (workerd) never evaluate it.
@@ -272,11 +294,13 @@ export function applyContextTools(
 export async function start(
   selection: Selection,
   toolMeta?: (name: string, info?: { readonly direct: boolean }) => Record<string, unknown> | undefined,
+  options?: { readonly avoidNames?: ReadonlySet<string> },
 ): Promise<Instance> {
   const { createServer } = await import("node:http")
   const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")
   const expectedAuth = Buffer.from(`Bearer ${token}`)
-  const name = `${SERVER_NAME}-${randomBytes(4).toString("hex")}`
+  const name = allocateServerName(options?.avoidNames)
+  const originalToolNames = new Set(Array.from(selection.byName.values(), (item) => item.name))
   const mcpTools = selection.definitions.map((item) =>
     toMcpTool(item, selection.directNames.has(item.name), toolMeta),
   )
@@ -303,6 +327,7 @@ export async function start(
     fingerprint: selection.fingerprint,
     name,
     toolNames: new Set(selection.byName.keys()),
+    originalToolNames,
     listed: () => listed,
     mcpServer: {
       type: "http",

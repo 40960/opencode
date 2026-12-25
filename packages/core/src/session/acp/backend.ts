@@ -19,6 +19,19 @@ import { antigravityBackend } from "../../plugin/provider/antigravity/backend.js
 import { Provider } from "../../provider.js"
 import { unmappedTools, type ToolAdapter } from "./tool.js"
 
+export interface LaunchContext {
+  readonly purpose?: "session" | "text"
+  readonly agent?: Agent.ID
+  readonly toolPolicy?: PermissionPolicy.Policy
+  readonly bridgeTools?: ReadonlySet<string>
+  readonly subagentLimitReached?: boolean
+}
+
+export interface LaunchInfo {
+  readonly key: string
+  readonly metadata?: Record<string, unknown>
+}
+
 export type Peer = Omit<
   Awaited<ReturnType<typeof connect>>,
   "session" | "agentInfo" | "agentCapabilities" | "setConfig" | "extension" | "permissionPending" | "onPermissionDrained"
@@ -32,6 +45,7 @@ export type Peer = Omit<
   readonly steer?: Awaited<ReturnType<typeof connect>>["prompt"]
   readonly permissionPending?: () => boolean
   readonly onPermissionDrained?: (listener: () => void) => () => void
+  readonly launch?: LaunchInfo
 }
 
 export type Account = {
@@ -59,7 +73,9 @@ export interface Descriptor {
     run: (profile: { command: Descriptor["command"]; cwd: string; env?: NodeJS.ProcessEnv }) => Promise<string>,
   ) => Promise<string>
   readonly flag?: Flag.Key
-  readonly connect: (...args: Parameters<typeof connect>) => Promise<Peer>
+  /** Deterministic identity of the managed launch profile for this context, when the backend uses one. */
+  readonly launchKey?: (context: LaunchContext) => string
+  readonly connect: (...args: [...Parameters<typeof connect>, context?: LaunchContext]) => Promise<Peer>
   readonly listSessions?: typeof listSessions
   readonly loadTools: () => Promise<ToolAdapter>
   readonly systemPromptMeta?: (initialized: InitializeResponse, text: string) => Record<string, unknown> | undefined

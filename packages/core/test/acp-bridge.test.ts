@@ -6,6 +6,7 @@ import { PermissionPolicy } from "../src/permission/policy.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
 import { AcpToolBridge } from "../src/session/acp/bridge.js"
+import { runtimeInstructions } from "../src/session/acp/history.js"
 import { SubagentTool } from "../src/tool/plugin/subagent.js"
 import type { Tool } from "../src/tool.js"
 import { tmpdir } from "./fixture/tmpdir"
@@ -98,6 +99,55 @@ describe("AcpToolBridge", () => {
     expect(subagent).toContain("Don't use `invoke_subagent`.")
     expect(subagent).not.toContain("`run_command`")
     expect(AcpToolBridge.routingInstructions(new Set(["other"]))).toBeUndefined()
+    const named = AcpToolBridge.routingInstructions(new Set(["shell", "subagent"]), {
+      bridgeName: "opencode-a1b2c3d4",
+    })
+    expect(named).toContain("`opencode-a1b2c3d4`")
+    expect(named).toContain("do not retry `run_command`")
+    expect(named).toContain("Do not retry rejected native or workspace MCP tool calls")
+    expect(named).toContain("do not assume another same-named MCP server is OpenCode's bridge")
+    const compat = runtimeInstructions({
+      bridgeName: "opencode-a1b2c3d4",
+      bridgeTools: new Set(["shell", "subagent", "skill"]),
+      routingOffered: false,
+    })
+    expect(compat).toContain("`opencode-a1b2c3d4`")
+    expect(compat).toContain("Prefer `shell` and `subagent` over `run_command` / `invoke_subagent`")
+    expect(compat).toContain("do not retry rejected `run_command` or `invoke_subagent` calls")
+  })
+  test("allocates bridge names deterministically around collisions and throws after exhausting retries", async () => {
+    const selection = await Effect.runPromise(
+      AcpToolBridge.select(makeToolRegistry([{ id: "shell" }, { id: "skill", options: { codemode: false } }])),
+    )
+    if (!selection) throw new Error("Expected selection")
+    expect(selection.byName.has("skill")).toBe(true)
+    expect(selection.directNames.has("skill")).toBe(true)
+    const avoid = new Set(["opencode-deadbeef"])
+    const queued = ["deadbeef", "cafebabe"]
+    let attempts = 0
+    const allocated = AcpToolBridge.allocateServerName(avoid, () => {
+      attempts += 1
+      return queued.shift() ?? "ffffffff"
+    })
+    expect(allocated).toBe("opencode-cafebabe")
+    expect(attempts).toBe(2)
+
+    let exhaustedAttempts = 0
+    expect(() =>
+      AcpToolBridge.allocateServerName(avoid, () => {
+        exhaustedAttempts += 1
+        return "deadbeef"
+      }),
+    ).toThrow("Unable to allocate a non-colliding ACP bridge server name")
+    expect(exhaustedAttempts).toBe(64)
+
+    const bridge = await AcpToolBridge.start(selection, antigravityBackend.bridgeToolMeta, { avoidNames: avoid })
+    try {
+      expect(AcpToolBridge.isServerName(bridge.name)).toBe(true)
+      expect(avoid.has(bridge.name)).toBe(false)
+    } finally {
+      await bridge.close()
+    }
   })
   test("advertises optional tool metadata", async () => {
     const selection = await Effect.runPromise(

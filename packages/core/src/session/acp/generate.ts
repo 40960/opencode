@@ -22,6 +22,8 @@ export class QuotaError extends Error {
 export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (input: Target & { prompt: string }) {
   const warnings: string[] = []
   let task: Promise<string> | undefined
+  const context = yield* Effect.context<never>()
+  const runEffect = Effect.runPromiseWith(context)
   return yield* Effect.tryPromise({
     try: (signal) => (task = generate(signal)),
     catch: (cause) => (cause instanceof Error ? cause : new Error(String(cause))),
@@ -98,7 +100,17 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
         undefined,
         undefined,
         profile.env,
+        undefined,
+        { purpose: "text" },
       )
+      if (peer.launch?.metadata) {
+        await runEffect(
+          Effect.logInfo("Antigravity ACP managed agent active", {
+            ...peer.launch.metadata,
+            purpose: "text",
+          }),
+        )
+      }
       active.addEventListener("abort", abort, { once: true })
       active.throwIfAborted()
       if (input.modelID !== undefined) {

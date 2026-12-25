@@ -214,6 +214,8 @@ test("switches providers through the session API and preserves ACP context", () 
         `--gemini-dir=${path.join(textRoot, "home", ".gemini")}`,
         expect.stringMatching(/^--cli_dir_name=opencode-strict-[a-zA-Z0-9]+$/),
         `--log-file=${path.join(textRoot, "agy.log")}`,
+        "--agent",
+        expect.stringMatching(/^opencode-acp-[0-9a-f]{16}$/),
       ])
       expect(profile).toMatchObject({
         mode: "default",
@@ -352,19 +354,40 @@ test("switches providers through the session API and preserves ACP context", () 
           expect(refreshed.transcript.at(-1)).toContain("<opencode_acp_runtime>")
           expect(refreshed.transcript.at(-1)).toContain(resumedCommand.bridgeName)
 
-          // A non-Plan agent whose effective policy denies all edits enters native Plan mode
-          // and transitions back to Default when switched to a writable agent on the same peer.
+          // A non-Plan agent whose effective policy denies all edits enters native Plan mode.
+          // Its trimmed managed tools require a new ACP agent profile, so the peer rebuilds;
+          // switching back to a writable agent rebuilds again with the default-mode profile.
           yield* call(`${modeRoot}/agent`, { agent: "acp-readonly" })
           yield* call(`${modeRoot}/prompt`, { text: "read-only policy enters plan" })
           yield* waitForMode()
           yield* call(`${modeRoot}/agent`, { agent: "build" })
           yield* call(`${modeRoot}/prompt`, { text: "writable agent returns to default" })
           yield* waitForMode()
-          const afterReadOnly = yield* Effect.promise(() =>
-            Bun.file(path.join(tmp.path, `.acp-fixture-${peerID}.json`)).json(),
+          const afterReadOnlyReplies = (
+            yield* call<SessionMessage.Info[]>(`${modeRoot}/message?order=asc&limit=40`)
           )
-          expect(afterReadOnly.promptModes.slice(-2)).toEqual(["plan", "default"])
-          expect(afterReadOnly.promptPids.at(-1)).toBe(afterReadOnly.promptPids.at(-2))
+            .filter((message) => message.type === "assistant")
+            .slice(-2)
+          const checkpointOf = (message: SessionMessage.Info | undefined) => {
+            if (message?.type !== "assistant") return undefined
+            const checkpoint = message.native?.acp
+            return Schema.is(Schema.Struct({ sessionId: Schema.String }))(checkpoint) ? checkpoint.sessionId : undefined
+          }
+          const readOnlyPeerID = checkpointOf(afterReadOnlyReplies[0])
+          const writablePeerID = checkpointOf(afterReadOnlyReplies[1])
+          expect(readOnlyPeerID).toBeString()
+          expect(writablePeerID).toBeString()
+          expect(writablePeerID).not.toBe(readOnlyPeerID)
+          expect(readOnlyPeerID).not.toBe(peerID)
+          const readOnlyState = yield* Effect.promise(() =>
+            Bun.file(path.join(tmp.path, `.acp-fixture-${readOnlyPeerID}.json`)).json(),
+          )
+          const writableState = yield* Effect.promise(() =>
+            Bun.file(path.join(tmp.path, `.acp-fixture-${writablePeerID}.json`)).json(),
+          )
+          expect(readOnlyState.promptModes.at(-1)).toBe("plan")
+          expect(writableState.promptModes.at(-1)).toBe("default")
+          expect(writableState.promptPids.at(-1)).not.toBe(readOnlyState.promptPids.at(-1))
         }
       }
       const peerOf = (items: SessionMessage.Info[]) => {
@@ -1178,6 +1201,7 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(listedTools.find((tool) => tool.name === "shell")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(listedTools.find((tool) => tool.name === "subagent")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(listedTools.find((tool) => tool.name === "question")?._meta).toEqual({ "antigravity/alwaysLoad": true })
+      expect(listedTools.find((tool) => tool.name === "skill")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(listedTools.find((tool) => tool.name === "execute")?._meta).toEqual({ "antigravity/alwaysLoad": true })
       expect(
         listedTools
@@ -1186,6 +1210,7 @@ test("switches providers through the session API and preserves ACP context", () 
               item.name !== "shell" &&
               item.name !== "subagent" &&
               item.name !== "question" &&
+              item.name !== "skill" &&
               item.name !== "execute" &&
               item._meta !== undefined,
           )
@@ -1213,7 +1238,11 @@ test("switches providers through the session API and preserves ACP context", () 
         noChildListing
           .filter(
             (item) =>
-              item.name !== "shell" && item.name !== "question" && item.name !== "execute" && item._meta !== undefined,
+              item.name !== "shell" &&
+              item.name !== "question" &&
+              item.name !== "skill" &&
+              item.name !== "execute" &&
+              item._meta !== undefined,
           )
           .map((item) => item.name),
       ).toEqual([])
@@ -2247,6 +2276,8 @@ test("switches providers through the session API and preserves ACP context", () 
             history: compactHistory,
             modelID: "gemini-one",
             reason: "auto",
+            agent: Agent.ID.make("build"),
+            launchContext: { purpose: "session", agent: Agent.ID.make("build") },
           })
           .pipe(Effect.forkScoped)
         const pid = yield* Effect.tryPromise(() =>

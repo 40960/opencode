@@ -25,6 +25,7 @@ import {
   parseAntigravityQuotaResetMs,
 } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityNativeMode } from "../src/plugin/provider/antigravity/connection.js"
+import { managedAgentSpec } from "../src/plugin/provider/antigravity/managed-agent.js"
 import { antigravityRoute } from "../src/plugin/provider/antigravity/models.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
@@ -1087,6 +1088,389 @@ describe("ACP permission denial surfacing", () => {
         "[Permission rejected by user: Use read-only check]",
       )
       expect(assistant.content.filter((part) => part.type === "text")).toHaveLength(0)
+    }),
+  )
+
+  liveIt.live("surfaces deduplicated summary when unsupported native MCP or spoofed bridge permission ends turn without text", () =>
+    Effect.gen(function* () {
+      const world = yield* makeTurnWorld
+      const PROVIDER_ID = Provider.ID.make("acp-unsupported-summary")
+      const MODEL_ID = Model.ID.make("acp-unsupported-summary-model")
+      let permissionResults: unknown[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: "acp-unsupported-summary",
+        name: "Unsupported Summary ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client, _signal, _resume, mcpServers) => {
+          const sessionId = "acp_unsupported_summary"
+          const bridge = mcpServers?.[0]
+          return {
+            sessionId,
+            mcpServers: bridge ? [bridge.name] : [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              const options = [
+                { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+                { optionId: "reject", name: "Reject", kind: "reject_once" as const },
+              ]
+              // 1. Native workspace MCP call (playwright-extension/browser_tabs) has no matching OpenCode permission.
+              const nativeCall = {
+                toolCallId: "call_native_mcp",
+                name: "mcp_playwright-extension_browser_tabs",
+                title: "browser_tabs",
+                kind: "other" as const,
+                status: "pending" as const,
+                rawInput: { action: "list" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...nativeCall } })
+              permissionResults.push(await client.requestPermission({ sessionId, toolCall: nativeCall, options }))
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "tool_call_update", toolCallId: nativeCall.toolCallId, status: "failed" },
+              })
+
+              // 2. Spoofed opencode-* bridge call (unlisted bridge or wrong opencode-00000000 name) is rejected fail-closed.
+              const spoofedCall = {
+                toolCallId: "call_spoofed_bridge",
+                name: "mcp_opencode-00000000_shell",
+                title: "shell",
+                kind: "other" as const,
+                status: "pending" as const,
+                rawInput: { command: "echo spoof" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...spoofedCall } })
+              permissionResults.push(await client.requestPermission({ sessionId, toolCall: spoofedCall, options }))
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "tool_call_update", toolCallId: spoofedCall.toolCallId, status: "failed" },
+              })
+
+              // 3. Even using the active bridge name fails closed when tools/list was never authenticated on the bridge.
+              if (bridge) {
+                const unlistedCall = {
+                  toolCallId: "call_unlisted_bridge",
+                  name: `mcp_${bridge.name}_shell`,
+                  title: "shell",
+                  kind: "other" as const,
+                  status: "pending" as const,
+                  rawInput: { command: "echo unlisted" },
+                }
+                await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...unlistedCall } })
+                permissionResults.push(await client.requestPermission({ sessionId, toolCall: unlistedCall, options }))
+                await client.sessionUpdate({
+                  sessionId,
+                  update: { sessionUpdate: "tool_call_update", toolCallId: unlistedCall.toolCallId, status: "failed" },
+                })
+              }
+
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* world.buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(world.project) },
+        title: "Unsupported MCP denial summary",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Unsupported Summary ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "open browser tabs" })
+      yield* sessions.wait(session.id)
+      expect(permissionResults).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+      ])
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      const text = assistant.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n")
+      expect(text).toBe("An ACP tool call had no matching OpenCode permission and was rejected by default.")
+    }),
+  )
+
+  liveIt.live("surfaces unsupported summary on silent end_turn when a reviewed tool call receives a conflicting permission request", () =>
+    Effect.gen(function* () {
+      const world = yield* makeTurnWorld
+      const PROVIDER_ID = Provider.ID.make("acp-reviewed-conflict")
+      const MODEL_ID = Model.ID.make("acp-reviewed-conflict-model")
+      const outcomes: unknown[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: "acp-reviewed-conflict",
+        name: "Reviewed Conflict ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "acp_reviewed_conflict"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              const options = [
+                { optionId: "allow", name: "Allow", kind: "allow_once" as const },
+                { optionId: "reject", name: "Reject", kind: "reject_once" as const },
+              ]
+              const firstCall = {
+                toolCallId: "call_reviewed_conflict",
+                name: "run_command",
+                title: "echo safe",
+                kind: "execute" as const,
+                status: "pending" as const,
+                rawInput: { CommandLine: "echo safe" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...firstCall } })
+              outcomes.push(await client.requestPermission({ sessionId, toolCall: firstCall, options }))
+              const mutatedCall = {
+                ...firstCall,
+                title: "echo mutated",
+                rawInput: { CommandLine: "echo mutated" },
+              }
+              outcomes.push(await client.requestPermission({ sessionId, toolCall: mutatedCall, options }))
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "tool_call_update", toolCallId: firstCall.toolCallId, status: "failed" },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* world.buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(world.project) },
+        title: "ACP reviewed conflict",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "shell", resource: "*", effect: "allow" }],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Reviewed Conflict ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "run shell" })
+      yield* sessions.wait(session.id)
+      expect(outcomes).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+      ])
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      const text = assistant.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n")
+      expect(text).toBe("An ACP tool call had no matching OpenCode permission and was rejected by default.")
+    }),
+  )
+
+  liveIt.live("leaves custom non-Antigravity ACP backend commands unchanged without --agent", () =>
+    Effect.gen(function* () {
+      const world = yield* makeTurnWorld
+      const PROVIDER_ID = Provider.ID.make("custom-plain-acp")
+      const MODEL_ID = Model.ID.make("custom-plain-acp-model")
+      let capturedCommand: readonly string[] | undefined
+      const backend: AcpBackend.Descriptor = {
+        id: "custom-plain-acp",
+        name: "Custom Plain ACP",
+        providerID: PROVIDER_ID,
+        command: ["custom-acp", "--flag"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (command, _cwd, client) => {
+          capturedCommand = command
+          const sessionId = "custom_plain_acp_session"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "CUSTOM_ACP_OK" },
+                },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* world.buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(world.project) },
+        title: "Custom plain ACP",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Custom Plain ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "hello custom acp" })
+      yield* sessions.wait(session.id)
+      expect(capturedCommand).toEqual(["custom-acp", "--flag"])
+      expect(capturedCommand).not.toContain("--agent")
+    }),
+  )
+
+  liveIt.live("passes the trimmed managed launch context into cold-start ACP compaction", () =>
+    Effect.gen(function* () {
+      const world = yield* makeTurnWorld
+      const PROVIDER_ID = Provider.ID.make("acp-cold-compact")
+      const MODEL_ID = Model.ID.make("acp-cold-compact-model")
+      const contexts: Array<AcpBackend.LaunchContext | undefined> = []
+      const makeBackend = (): AcpBackend.Descriptor => ({
+        id: "acp-cold-compact",
+        name: "Cold Compact ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        launchKey: antigravityBackend.launchKey,
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client, _signal, _resume, _mcp, _env, _meta, context) => {
+          contexts.push(context)
+          const sessionId = `cold_compact_${contexts.length}`
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: contexts.length === 1 ? "seed reply" : "COLD_COMPACT_SUMMARY" },
+                },
+              })
+              return { stopReason: "end_turn" }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      })
+      const scope1 = yield* Scope.make()
+      const runtime1 = yield* world.buildServer(scope1, makeBackend())
+      const sessions1 = Context.get(runtime1, Session.Service)
+      const session = yield* sessions1.create({
+        location: { directory: AbsolutePath.make(world.project) },
+        title: "Cold compact managed context",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "edit", resource: "*", effect: "deny" }],
+      })
+      const services1 = Context.get(runtime1, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services1))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Cold Compact ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services1), Scope.provide(scope1))
+      yield* sessions1.prompt({ sessionID: session.id, text: "seed history" })
+      yield* sessions1.wait(session.id)
+      const firstContext = contexts[0]
+      expect(firstContext).toBeDefined()
+      yield* Scope.close(scope1, Exit.void)
+
+      const scope2 = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope2, Exit.void))
+      const runtime2 = yield* world.buildServer(scope2, makeBackend())
+      const sessions2 = Context.get(runtime2, Session.Service)
+      const services2 = Context.get(runtime2, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services2))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Cold Compact ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services2), Scope.provide(scope2))
+
+      yield* sessions2.compact({ sessionID: session.id })
+      yield* sessions2.wait(session.id)
+      expect(contexts).toHaveLength(2)
+      const coldContext = contexts[1]
+      expect(coldContext).toBeDefined()
+      if (!coldContext) return
+      expect(coldContext).toMatchObject({ purpose: "session", agent: Agent.ID.make("build") })
+      expect(coldContext.toolPolicy).toBeDefined()
+      expect(coldContext.bridgeTools?.has("shell")).toBe(true)
+      expect(coldContext.bridgeTools?.has("subagent")).toBe(true)
+      const trimmed = managedAgentSpec(coldContext)
+      expect(trimmed.tools).toContain("read_file")
+      for (const tool of [
+        "edit_file",
+        "write_file",
+        "run_command",
+        "invoke_subagent",
+        "define_subagent",
+        "manage_subagents",
+        "generate_image",
+      ]) {
+        expect(trimmed.tools).not.toContain(tool)
+      }
     }),
   )
 })

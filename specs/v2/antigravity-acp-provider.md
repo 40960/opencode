@@ -165,8 +165,9 @@ The plugin skips registration where opencode cannot start local processes
   recorded through the normal Message, Part, Tool, Permission, and Event mechanisms.
 - Each interactive prompt identifies the active OpenCode agent and includes its
   current instructions. That block replaces earlier agent instructions, including
-  when switching back to Build after Plan. Project instructions and skills still
-  go out when the ACP conversation starts or is rebuilt. A bare leading slash
+  when switching back to Build after Plan. Project instructions and skills are
+  injected when the ACP conversation starts or is rebuilt, and updated or removed
+  on live and resumed sessions whenever their content hash changes. A bare leading slash
   command that agy advertised keeps its original prompt blocks.
 - When agy offers both `plan` and `default`, OpenCode selects `plan` for its Plan
   agent and agents whose effective permission policy denies all edits, and
@@ -244,7 +245,7 @@ tool calls while an interactive ACP prompt is active.
   ordinary prompt.
 - The bridge also offers OpenCode's `shell`, always as a direct tool with
   `background` and `timeout`, and `subagent` whenever the session has not
-  reached `experimental.subagent_depth` (default `1`). Subagents can inherit the
+  reached `experimental.subagent_depth` (default `2`). Subagents can inherit the
   parent's ACP model and variant or explicitly select an ACP or non-ACP model. A
   background command's completion and a subagent's report start the parent
   agent's next turn. Both descriptions say that only OpenCode's tools report
@@ -270,7 +271,9 @@ tool calls while an interactive ACP prompt is active.
   for long ones, delegate with OpenCode's `subagent`, and don't use `run_command`
   or `invoke_subagent`, whose work OpenCode can't show, stop or recover. The rule
   goes out on `session/resume` too, where agy also applies it, and it names the
-  tools, never a bridge instance, so a resume with a new bridge keeps it true.
+  active `opencode-<8hex>` bridge instance so a resumed or rebuilt session points
+  at its new bridge. When `systemPrompt.append` is unavailable, equivalent bridge
+  and no-retry guidance is sent in the bounded runtime context instead.
 - Once the rule went out with a bridge the agent was offered, and the agent has
   listed that bridge's tools, OpenCode rejects agy's own command permission
   requests without asking while the bridge offers `shell`. Requests from agy's
@@ -327,7 +330,7 @@ the assistant's native metadata:
 - the fingerprint of the history before that turn,
 - the fingerprint of the reply content,
 - the working directory and whether the agent used the legacy model list,
-- the active account key (`accountKey`, omitted only when no Antigravity credential is selected and ambient default `HOME` is used; an explicit external profile credential with an empty path still runs against default `HOME` but records its credential ID as `accountKey`).
+- the active account key (`accountKey`, omitted only when no Antigravity credential is selected and ambient default `HOME` is used as the source profile for a derived isolated ACP profile; an explicit external profile credential with an empty path uses the same derived isolated profile source but records its credential ID as `accountKey`).
 
 A separate KV entry per backend and OpenCode session remembers the latest mapping (including `accountKey`).
 Antigravity retains the existing `antigravity:<session>` key and can read checkpoints
@@ -449,22 +452,59 @@ appear as `sha256:` followed by the SHA-256 of the ID text.
 - `peer.response`: a response was received, with a recognized stop reason and
   whether usage was supplied. `interrupted` and `failed` describe local termination.
 
+Managed Antigravity launches also emit an info log record named
+`Antigravity ACP managed agent active` when a new peer starts, carrying the managed
+agent name, `inheritMcp: false`, trimmed native tools, and profile kind (`account`,
+`isolated`, or `text`); it includes no profile path or credentials. When an
+existing external ACP session is resumed, the record instead uses
+`Antigravity ACP external session resumed with managed launch profile` with
+`requestedAgent`, `originalSessionAgentRetained: true`, and
+`isolationRetroactiveGuarantee: false`, deliberately omitting `inheritMcp` and
+`tools` because the original session agent and its tool set remain in effect.
+
 These records do not include message bodies, filenames, images, tool arguments or
 results, remote ACP session IDs, raw peer errors, or credentials.
 
 ## Not Implemented
 
-- OpenCode's built-in file tools are not forwarded to the agent; the agent uses its
-  own harness for those operations, and reaches OpenCode's `shell` and `subagent`
-  only through the bridge. Its own `invoke_subagent` asks no permission, so only
-  the system prompt rule steers delegation. Portable user/project instructions (`AGENTS.md`,
-  `CLAUDE.md`, configured references, API instruction entries, and selected agent prompt)
-  and an ACP skills catalog (with `SKILL.md` file paths for on-demand reading) are
-  injected when starting or rebuilding an ACP session (including after compaction).
-  Mid-session changes to instruction files, skills, or the selected agent prompt are
-  not pushed into an already-live or resumed ACP session until it starts fresh or
-  rebuilds. Explicitly invoked skills (`/skill`) are passed in the current prompt and
-  summarized by name in bounded prior history.
+- OpenCode's built-in file tools (`read`, `write`, `edit`, `patch`, `grep`, `glob`, `list`) are
+  not forwarded to the agent; the agent uses its own harness for those operations, and reaches
+  OpenCode's `shell`, `subagent`, `question`, and `skill` tools through the authenticated
+  `opencode-<8hex>` HTTP MCP bridge. Managed `agy acp` launches use an isolated profile and write a
+  deterministic content-hash agent definition at
+  `<profile>/.gemini/config/agents/opencode-acp-<hash>/agent.md` with `mainAgent: true`,
+  `inheritMcp: false`, and a dynamically trimmed `tools` list, then pass `--agent opencode-acp-<hash>`.
+  This prevents `agy` from launching workspace `.agents/mcp_config.json` MCP servers (including
+  `.agents/plugins/*/mcp_config.json`) for managed sessions and trims native tools replaced by OpenCode
+  bridges or denied by the active policy (for example `run_command` when the bridge exposes `shell`,
+  native subagent tools when `subagent` is bridged, write/edit tools for read-only agents, and always
+  `ask_question`/`swarm`). Agent definitions are written atomically (temp file + rename) using
+  Node-compatible filesystem APIs, and hash-derived names keep concurrent sessions with different tool
+  sets from overwriting each other. If the installed `agy` does not support `--agent` or `inheritMcp: false`
+  (verified with `agy 1.6.3`), startup fails closed with an explicit diagnostic error and never silently
+  retries without the flag. Existing external ACP sessions resumed via `session/resume` retain their
+  original session agent (so pre-existing default-agent external sessions cannot be retroactively isolated
+  until recreated); custom non-Antigravity ACP providers never receive `--agent`. Its own `invoke_subagent`
+  asks no permission when present, and prompt routing rules remain model guidance only—they cannot block
+  plugin hooks or unprompted native tool actions that remain exposed by the agent definition.
+  Bridge permission auto-approval requires exact server-name match, authenticated `tools/list`
+  verification on the active bridge, advertised server membership, and advertised tool membership;
+  mismatched or unmapped MCP permission requests are rejected fail-closed (`unsupported`) and
+  included in the deduplicated denial summary appended only when the turn completes with
+  `end_turn`, is not refused, and has no visible assistant text. Portable user/project instructions
+  (`AGENTS.md`, `CLAUDE.md`, dynamic `core/cwd-instructions`, configured references, API
+  instruction entries, and selected agent prompt) and an ACP skills catalog (listing `<id>`,
+  `<name>`, `<description>`, and `<path>` for file-backed skills while supporting virtual
+  `skill://` and MCP skills through the bridged `skill` tool) are injected on fresh sessions and
+  updated or removed on live/resumed sessions via content-hash tracking (deduplicated when
+  unchanged, on unknown legacy baselines, and refreshed after compaction or `cwd` changes).
+  When a peer has no HTTP MCP bridge or no callable bridged skill tool, only file-backed skills
+  with a concrete path are listed and the agent reads `SKILL.md` with its own native read tool,
+  which falls back to `agy`'s own read permission rather than OpenCode's `skill` permission;
+  virtual `skill://` and MCP skills are omitted because the peer cannot load them. Security-sensitive
+  non-portable instruction sources (`core/secrets`, `core/machines/v2`, etc.) remain excluded.
+  Explicitly invoked skills (`/skill`) are passed in the current prompt and summarized by name
+  in bounded prior history.
 - Filesystem and terminal client capabilities are not advertised to ACP.
 - No automatic cross-agent scheduling: the user selects the model for each turn.
 - History attachments are passed by name; images are inlined when the agent
@@ -517,7 +557,7 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   permission requests fail closed (`cancelled`).
 - There are two distinct subagent paths:
   - **OpenCode bridged `subagent`** (preferred): exposed via the HTTP MCP bridge while below
-    `experimental.subagent_depth` (default `1`). Runs real OpenCode child sessions (which can
+    `experimental.subagent_depth` (default `2`). Runs real OpenCode child sessions (which can
     inherit the parent's ACP model/variant or select another model), is visible, stoppable,
     and recoverable in OpenCode, and wakes the parent session when finished.
   - **Antigravity built-in subagents (`invoke_subagent` / `manage_subagents`)**: internal to
@@ -525,10 +565,10 @@ results, remote ACP session IDs, raw peer errors, or credentials.
     do not stream child activity or tool result bodies over ACP v1. OpenCode renders those
     parent tool calls with readable summaries and displays the parent agent's final response,
     without mirroring Antigravity's private local brain directory.
-- Default model selection (`Model.default()` and implicit agent/previous-model
-  fallback in `SessionRunnerModel`) excludes registered ACP providers so subagents and
-  non-interactive callers cannot accidentally select an ACP model; users select
-  Antigravity explicitly on interactive sessions.
+- Default model selection (`Model.default()` and `ModelResolver.fallback()`) treats enabled ACP
+  providers like ordinary providers for interactive sessions and subagent inheritance, while
+  `ModelResolver.nativeFallback()` and `SessionRunnerModel.select(..., { nativeOnly: true })`
+  exclude ACP providers for stateless native AI SDK callers and non-local sessions.
 
 ## Stateless text generation
 
@@ -550,9 +590,12 @@ providers without a restricted text profile do not launch ACP titles or gain
 `agents.title.model` selects a supported title model).
 
 Each call uses a private temporary HOME, Gemini root with empty migrated config,
-CLI settings, cwd, runtime and log. Only executable lookup, platform, locale,
-HTTP proxy and CA settings pass through, plus the Linux session bus for default
-keyring access. The launcher disables default
+CLI settings, cwd, runtime and log. Antigravity also writes a restricted managed agent
+(`mainAgent: true`, `inheritMcp: false`, empty tools) in that disposable profile and passes
+`--agent` using the same fail-closed managed-agent launch behavior as interactive ACP sessions,
+preventing workspace MCP config loading during title and shared text generation. Only executable
+lookup, platform, locale, HTTP proxy and CA settings pass through, plus the Linux session bus
+for default keyring access. The launcher disables default
 customizations, telemetry and automatic approval, enables terminal sandboxing,
 writes [strict settings](https://antigravity.google/docs/agent-settings/)
 (`agentMode: ""`, `toolPermission: "strict"`), and selects `default` when a
@@ -597,9 +640,25 @@ unlinks the application link before recursive cleanup of the disposable tree. A
 failed unlink leaves the tree in place and emits a warning. External profile
 directories are assumed to be trusted, user-owned directories. This is not OS
 isolation: the linked application state is accessible, system policy still
-applies, and native actions may precede notifications. Default-HOME chat and
-catalog launches are unchanged; isolated profiles apply the forced file-storage
-environment and legacy marker migration below.
+applies, and native actions may precede notifications. Default-HOME ACP launches
+are not left on ambient `HOME`: when no explicit profile environment is
+selected, OpenCode derives a stable isolated profile under
+`<OpenCode data root>/antigravity-profiles/acp-home-<hash>` (using the same
+OpenCode data-root resolution as `Global.Path.data`, including
+`XDG_DATA_HOME` and `<home>/.local/share`), with fresh `.gemini/config`,
+`tmp`, and managed agents. The source `HOME` is never modified: if the source
+`.gemini/antigravity-cli` exists it is linked into the derived profile to
+share login/session application state; if the source application directory is
+missing (for example an unauthenticated default `HOME` or an explicit external
+profile with an empty path), the derived profile is still created with its
+fresh config but no source directory is created, and `agy` may initialize
+private application state inside the derived profile while remaining
+unauthenticated until a login exists.
+Derived default-HOME profiles inherit the source environment, do not proactively
+set `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, and do not run the forced-marker
+migration below. Only explicit account profiles (managed in-app accounts, or
+external profiles whose forced-storage flag is present) apply the forced
+file-storage environment and legacy marker migration described below.
 
 **Login selection on agy 1.5.30:** normal storage uses
 `.gemini/antigravity-unified-session`; forced storage

@@ -80,27 +80,51 @@ import {
 } from "../acp/mapping.js"
 
 const AGENT_INSTRUCTION_KEY = "core/agent"
-const ACP_INSTRUCTION_KEYS = new Set(["core/instructions", "core/reference-guidance", AGENT_INSTRUCTION_KEY])
+const ACP_INSTRUCTION_KEYS = new Set([
+  "core/instructions",
+  "core/cwd-instructions",
+  "core/reference-guidance",
+  AGENT_INSTRUCTION_KEY,
+])
 const isAcpInstructionKey = (key: string) => ACP_INSTRUCTION_KEYS.has(key) || key.startsWith("api/")
 
-const renderAcpSkills = (skills: ReadonlyArray<Skill.Info>) => {
+const renderAcpSkills = (skills: ReadonlyArray<Skill.Info>, hasSkillBridge: boolean) => {
   const available = skills
     .filter(
       (skill) =>
-        skill.description !== undefined && skill.autoinvoke !== false && skill.path && !Skill.isUri(skill.path),
+        skill.description !== undefined &&
+        skill.autoinvoke !== false &&
+        (hasSkillBridge || Boolean(skill.path && !Skill.isUri(skill.path))),
     )
     .toSorted((a, b) => a.id.localeCompare(b.id))
   if (available.length === 0) return undefined
+  if (!hasSkillBridge) {
+    return [
+      "Skills provide specialized instructions and workflows for specific tasks.",
+      "When a task matches a skill's description, read its SKILL.md file at the listed path before proceeding.",
+      "A skill already included in the user's message as <skill_content> does not need to be read again.",
+      "<available_skills>",
+      ...available.flatMap((skill) => [
+        "  <skill>",
+        `    <name>${skill.name}</name>`,
+        `    <description>${skill.description}</description>`,
+        `    <path>${skill.path}</path>`,
+        "  </skill>",
+      ]),
+      "</available_skills>",
+    ].join("\n")
+  }
   return [
     "Skills provide specialized instructions and workflows for specific tasks.",
-    "When a task matches a skill's description, read its SKILL.md file at the listed path before proceeding.",
-    "A skill already included in the user's message as <skill_content> does not need to be read again.",
+    "When a task matches a skill's description, load it with OpenCode's bridged skill tool using its `<id>` (or read its SKILL.md file at the listed `<path>` when present and the skill tool is unavailable).",
+    "A skill already included in the user's message as <skill_content> does not need to be loaded again.",
     "<available_skills>",
     ...available.flatMap((skill) => [
       "  <skill>",
+      `    <id>${skill.id}</id>`,
       `    <name>${skill.name}</name>`,
       `    <description>${skill.description}</description>`,
-      `    <path>${skill.path}</path>`,
+      ...(skill.path && !Skill.isUri(skill.path) ? [`    <path>${skill.path}</path>`] : []),
       "  </skill>",
     ]),
     "</available_skills>",
@@ -443,6 +467,18 @@ const layer = Layer.effect(
                       const history = transcript(yield* store.context(sessionID, "local")).filter(
                         (message) => !carriedSet.has(message.id),
                       )
+                      const toolPolicy = Permission.Policy.fromRules(
+                        selected.agent.info.permissions,
+                        selected.session.permissions ?? [],
+                      )
+                      const launchContext = yield* acp.resolveLaunchContext({
+                        sessionID,
+                        agent: selected.agent.id,
+                        toolPolicy,
+                        model: target.model,
+                        backendID: backend.id,
+                        messages: history,
+                      })
                       return yield* acp.compact({
                         sessionID,
                         model: target.model,
@@ -456,6 +492,9 @@ const layer = Layer.effect(
                         reason: "manual",
                         inputID,
                         unavailable: target.unavailable,
+                        agent: selected.agent.id,
+                        toolPolicy,
+                        launchContext,
                       })
                     }
                     const resolved = yield* context.resolveModel(selected.session, {
@@ -713,6 +752,22 @@ const layer = Layer.effect(
                   }
                   if (deferred.compact && autoCompact && backend) {
                     const carriedSet = new Set(carriedInputIDs ?? [])
+                    const history = (promoted
+                      ? transcript(yield* store.context(sessionID, "local"))
+                      : autoCompact.priorMessages
+                    ).filter((message) => !carriedSet.has(message.id))
+                    const toolPolicy = Permission.Policy.fromRules(
+                      selected.agent.info.permissions,
+                      selected.session.permissions ?? [],
+                    )
+                    const launchContext = yield* acp.resolveLaunchContext({
+                      sessionID,
+                      agent: selected.agent.id,
+                      toolPolicy,
+                      model: autoCompact.target.model,
+                      backendID: backend.id,
+                      messages: history,
+                    })
                     const compacted = yield* acp.compact({
                       sessionID,
                       model: autoCompact.target.model,
@@ -722,12 +777,12 @@ const layer = Layer.effect(
                       accountEpoch: autoCompact.target.accountEpoch,
                       verifyAccount: autoCompact.target.verifyAccount,
                       cwd: autoCompact.target.cwd,
-                      history: (promoted
-                        ? transcript(yield* store.context(sessionID, "local"))
-                        : autoCompact.priorMessages
-                      ).filter((message) => !carriedSet.has(message.id)),
+                      history,
                       reason: "auto",
                       unavailable: autoCompact.target.unavailable,
+                      agent: selected.agent.id,
+                      toolPolicy,
+                      launchContext,
                     })
                     // Recoverable compaction failures (e.g. peer disconnect, timeout, truncated/empty summary)
                     // fall back to promoting the user prompt onto a fresh peer with bounded history.
@@ -1125,6 +1180,7 @@ const layer = Layer.effect(
                         cwd: target.cwd,
                         onContextLimit: target.onContextLimit,
                         instructions: acpInstructions?.instructions,
+                        instructionsWithoutSkillBridge: acpInstructions?.instructionsWithoutSkillBridge,
                         agentInstructions: acpInstructions?.agentInstructions,
                         agentSystem: selected.agent.info.system,
                         toolPolicy,
@@ -1459,10 +1515,13 @@ const layer = Layer.effect(
       const agent = Instructions.join(rendered.filter((part) => part.key === AGENT_INSTRUCTION_KEY))
       const project = Instructions.join(rendered.filter((part) => part.key !== AGENT_INSTRUCTION_KEY))
       const policy = Permission.Policy.fromRules(selected.agent.info.permissions, selected.session.permissions ?? [])
-      const catalog = renderAcpSkills(Skill.available(yield* skills.list(), policy))
-      const combined = [project, catalog].filter((part): part is string => Boolean(part && part.trim())).join("\n\n")
+      const availableSkills = Skill.available(yield* skills.list(), policy)
+      const combine = (catalog: string | undefined) =>
+        [project, catalog].filter((part): part is string => Boolean(part && part.trim())).join("\n\n") || undefined
       return {
-        instructions: combined || undefined,
+        instructions: combine(renderAcpSkills(availableSkills, true)),
+        // Empty string records an explicitly empty no-bridge variant; undefined means it was not computed.
+        instructionsWithoutSkillBridge: combine(renderAcpSkills(availableSkills, false)) ?? "",
         agentInstructions: agent.trim() || undefined,
       }
     })

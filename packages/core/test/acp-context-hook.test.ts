@@ -27,9 +27,11 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { AcpBackend, type Peer } from "@opencode/core/session/acp/backend"
 import { SessionAcpExternal } from "@opencode/core/session/acp/external"
-import { CONTEXT_INSTRUCTIONS_REMOVED } from "@opencode/core/session/acp/history"
+import { CONTEXT_INSTRUCTIONS_REMOVED, PROJECT_INSTRUCTIONS_REMOVED } from "@opencode/core/session/acp/history"
+import { ExternalContextState, externalContextKey } from "@opencode/core/session/acp/mapping"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
+import { InstructionEntry } from "@opencode/core/session/instruction-entry"
 import { SessionRunnerLLM } from "@opencode/core/session/runner/llm"
 import { SessionStore } from "@opencode/core/session/store"
 import { ShellSelect } from "@opencode/core/shell/select"
@@ -37,7 +39,7 @@ import { Snapshot } from "@opencode/core/snapshot"
 import { Tool } from "@opencode/core/tool"
 import { McpTool } from "@opencode/core/tool/mcp"
 import { LayerNode } from "@opencode/util/effect/layer-node"
-import { Effect, Layer, Schema } from "effect"
+import { Effect, Layer, Option, Schema } from "effect"
 import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
@@ -265,6 +267,7 @@ const makeRuntime = (directory: string, backend: AcpBackend.Descriptor, options?
         FileAccess.node,
         Flag.node,
         Instance.node,
+        InstructionEntry.node,
         Job.node,
         KV.node,
         Location.node,
@@ -1394,5 +1397,99 @@ describe("ACP session.hook('context') parity", () => {
         },
       },
     ),
+  )
+
+  it.live(
+    "external ACP session revokes deleted project instructions after compaction when legacy external context has no instructionsHash",
+    () =>
+      withHarness(
+        ({ dir, fake, inLocation, sendTurn }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const seed = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "External legacy rules host",
+            })
+            const opened = yield* inLocation(
+              seed,
+              SessionAcpExternal.openExternalSession({
+                backendID: providerID,
+                sessionId: "ext-inst-legacy-1",
+                title: "External legacy rules thread",
+              }),
+            )
+            const externalSession = opened.session
+
+            yield* inLocation(
+              externalSession,
+              Agent.Service.use((agents) =>
+                agents.transform((editor) =>
+                  editor.update(Agent.ID.make("build"), (agent) => {
+                    agent.permissions = [
+                      ...(agent.permissions ?? []),
+                      { action: "skill", resource: "*", effect: "deny" },
+                    ]
+                  }),
+                ),
+              ),
+            )
+            yield* inLocation(
+              externalSession,
+              InstructionEntry.Service.use((entries) =>
+                entries.put({
+                  sessionID: externalSession.id,
+                  key: InstructionEntry.Key.make("external-rule"),
+                  value: "EXTERNAL_LEGACY_PROJECT_RULE",
+                }),
+              ),
+            )
+
+            yield* sendTurn(externalSession, "turn 1 with project instructions")
+            expect(fake.peers).toHaveLength(1)
+            expect(fake.peers[0]!.sessionId).toBe("ext-inst-legacy-1")
+            expect(fake.peers[0]!.prompts[0]).toContain("EXTERNAL_LEGACY_PROJECT_RULE")
+
+            // Strip instructionsHash from persisted external context to simulate a legacy context record.
+            yield* inLocation(
+              externalSession,
+              Effect.gen(function* () {
+                const kv = yield* KV.Service
+                const key = externalContextKey(externalSession.id, providerID)
+                const decoded = Schema.decodeUnknownOption(ExternalContextState)(yield* kv.get(key))
+                if (Option.isNone(decoded)) return yield* Effect.die("Expected external context state")
+                const { instructionsHash: _removed, ...legacy } = decoded.value
+                yield* kv.set(key, legacy)
+              }),
+            )
+
+            // Manual compaction resets the local checkpoint cursor (offset === 0) and removes the peer.
+            yield* sessions.compact({ sessionID: externalSession.id })
+            yield* sessions.wait(externalSession.id)
+
+            // Delete project instructions, then resume the original external ACP session.
+            yield* inLocation(
+              externalSession,
+              InstructionEntry.Service.use((entries) =>
+                entries.remove({
+                  sessionID: externalSession.id,
+                  key: InstructionEntry.Key.make("external-rule"),
+                }),
+              ),
+            )
+
+            yield* sendTurn(externalSession, "turn 2 after compaction with removed rules")
+            expect(fake.peers.every((peer) => peer.sessionId === "ext-inst-legacy-1")).toBe(true)
+            const turn2Prompt = fake.peers.at(-1)!.prompts.at(-1)!
+            expect(turn2Prompt).toContain(PROJECT_INSTRUCTIONS_REMOVED)
+            expect(turn2Prompt).not.toContain("EXTERNAL_LEGACY_PROJECT_RULE")
+
+            yield* sendTurn(externalSession, "turn 3 steady state")
+            const turn3Prompt = fake.peers.at(-1)!.prompts.at(-1)!
+            expect(turn3Prompt).not.toContain(PROJECT_INSTRUCTIONS_REMOVED)
+          }),
+        {
+          externalSessions: [{ sessionId: "ext-inst-legacy-1", title: "External legacy rules thread" }],
+        },
+      ),
   )
 })
