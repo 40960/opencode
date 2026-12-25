@@ -9,10 +9,13 @@ export type ToolPermission =
   | { action: "read"; paths: string[] }
   | { action: "edit"; paths: string[]; files: FileDiff.Info[] }
 
+export type ToolRejection = { readonly kind: "unknown-mcp"; readonly message: string }
+
 export type NormalizedTool = {
   name: string
   input: Record<string, unknown>
   permission?: ToolPermission
+  rejection?: ToolRejection
 }
 
 export type ToolResult = { text: string; metadata?: Record<string, unknown> }

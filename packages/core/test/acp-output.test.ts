@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test"
 import type { StreamEvent } from "@opencode/ai/effect"
-import { formatPermissionDenialSummary, output } from "../src/session/acp/output.js"
+import { Global } from "@opencode/util/global"
+import { mkdir, symlink, writeFile } from "node:fs/promises"
+import path from "node:path"
+import { formatPermissionDenialSummary, output, type AskDecision } from "../src/session/acp/output.js"
 import { unmappedTools } from "../src/session/acp/tool.js"
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
+import { tmpdir } from "./fixture/tmpdir.js"
 
 const permissionRequest = (tool: ToolCallUpdate, cwd?: string) => antigravityTools.normalize(tool, cwd).permission
 const bridgeServer = "opencode-12345678"
@@ -1135,7 +1139,7 @@ describe("ACP output translation", () => {
   })
 
   test("never selects always options, cancels when once options are missing, and notes unsupported rejections", async () => {
-    const completed: Array<{ text: string }> = []
+    const failed: Array<{ text: string }> = []
     const asked: string[] = []
     const turn = output(
       antigravityTools,
@@ -1146,7 +1150,7 @@ describe("ACP output translation", () => {
       },
       () => {},
       new AbortController().signal,
-      { complete: (_id, _name, result) => completed.push(result) },
+      { fail: (_id, _name, result) => failed.push(result) },
     )
     const onlyAlways = await turn.permission({
       sessionId: "s",
@@ -1206,7 +1210,7 @@ describe("ACP output translation", () => {
       rawOutput: { output: "denied" },
     })
     expect(asked).toEqual(["run-once-and-always", "deny-only-always"])
-    expect(completed.at(-1)?.text).toContain("no matching OpenCode permission")
+    expect(failed.at(-1)?.text).toContain("no matching OpenCode permission")
   })
 
   test("inherits omitted permission fields but refuses targets inconsistent with the published call", async () => {
@@ -2385,13 +2389,13 @@ describe("ACP output translation", () => {
     ])
     expect(failed.map((item) => item.text)).toEqual([
       "user denied permission\n[Denied by OpenCode permission policy: Permission denied for shell: git push]",
+      "skipped\n[Denied by OpenCode permission policy: Permission denied for edit: secret.env]",
       "[Permission declined by user.]",
       "denied\n[Permission rejected by user: Use read-only status instead]",
       "use bridged shell",
     ])
-    expect(completed.filter((item) => item.name === "write").map((item) => item.text)).toEqual([
-      "skipped\n[Denied by OpenCode permission policy: Permission denied for edit: secret.env]",
-    ])
+    // A denied tool is reported as failed even when the peer later reports it completed (for example skipped).
+    expect(completed.filter((item) => item.name === "write")).toEqual([])
 
     // Aborted permission requests never record a denial.
     const abortController = new AbortController()
@@ -2479,8 +2483,8 @@ describe("ACP output translation", () => {
         sessionId: "s",
         toolCall: {
           toolCallId: callId,
-          name: "mcp_playwright-extension_browser_tabs",
-          title: "browser_tabs",
+          name: "custom_unmapped_action",
+          title: "Custom action",
           kind: "other",
           status: "pending",
           rawInput: { action: "list" },
@@ -2570,5 +2574,366 @@ describe("ACP output translation", () => {
     const occurrences =
       failed[0]!.text.split("[Rejected by OpenCode: this ACP action has no matching OpenCode permission").length - 1
     expect(occurrences).toBe(1)
+  })
+
+  test.skipIf(process.platform === "win32")(
+    "normalizes symlinked path aliases for ACP permissions and review updates",
+    async () => {
+      await using temp = await tmpdir()
+      const real = path.join(temp.path, "private", "tmp")
+      const link = path.join(temp.path, "tmp")
+      await mkdir(real, { recursive: true })
+      await writeFile(path.join(real, "note.txt"), "hello")
+      await symlink(real, link)
+      const aliased = path.join(link, "note.txt")
+      const canonical = path.join(real, "note.txt")
+      const aliasedMissing = path.join(link, "missing.txt")
+      const canonicalMissing = path.join(real, "missing.txt")
+
+      expect(
+        permissionRequest(
+          { toolCallId: "alias-read", kind: "read", locations: [{ path: aliased }], rawInput: { Path: canonical } },
+          temp.path,
+        ),
+      ).toEqual({ action: "read", paths: [aliased] })
+      expect(
+        permissionRequest(
+          {
+            toolCallId: "alias-read-missing",
+            kind: "read",
+            locations: [{ path: aliasedMissing }],
+            rawInput: { Path: canonicalMissing },
+          },
+          temp.path,
+        ),
+      ).toEqual({ action: "read", paths: [aliasedMissing] })
+      expect(
+        permissionRequest(
+          {
+            toolCallId: "alias-edit",
+            kind: "edit",
+            name: "edit_file",
+            locations: [{ path: aliased }],
+            rawInput: { TargetFile: canonical, Target: "old", Replacement: "new" },
+            content: [{ type: "diff", path: canonical, oldText: "old", newText: "new" }],
+          },
+          temp.path,
+        ),
+      ).toMatchObject({
+        action: "edit",
+        paths: [aliased],
+        files: [expect.objectContaining({ file: "private/tmp/note.txt", status: "modified" })],
+      })
+
+      let finishAsk: ((allowed: boolean) => void) | undefined
+      const asked = Promise.withResolvers<void>()
+      const turn = output(
+        antigravityTools,
+        () => {},
+        async () => {
+          asked.resolve()
+          return await new Promise<boolean>((resolve) => {
+            finishAsk = resolve
+          })
+        },
+        () => {},
+        new AbortController().signal,
+        { cwd: temp.path },
+      )
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "alias-review",
+        kind: "edit",
+        name: "edit_file",
+        title: "Edit",
+        locations: [{ path: aliased }],
+        rawInput: { TargetFile: aliased, Target: "old", Replacement: "new" },
+        content: [{ type: "diff", path: aliased, oldText: "old", newText: "new" }],
+        status: "pending",
+      })
+      const pending = turn.permission({
+        sessionId: "s",
+        toolCall: { toolCallId: "alias-review", rawInput: { TargetFile: canonical } },
+        options: [
+          { kind: "allow_once", name: "Allow", optionId: "allow" },
+          { kind: "reject_once", name: "Reject", optionId: "reject" },
+        ],
+      })
+      await asked.promise
+      turn.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "alias-review",
+        rawInput: { TargetFile: canonical },
+        status: "pending",
+      })
+      finishAsk?.(true)
+      expect(await pending).toEqual({ outcome: { outcome: "selected", optionId: "allow" } })
+      expect(turn.permissionDenials()).toEqual([])
+    },
+  )
+
+  test("normalizes home path aliases for ACP permissions", () => {
+    const homePath = path.join(Global.Path.home, "alias-permission-note.txt")
+    expect(
+      permissionRequest({
+        toolCallId: "alias-home",
+        kind: "read",
+        locations: [{ path: "~/alias-permission-note.txt" }],
+        rawInput: { Path: homePath },
+      }),
+    ).toEqual({ action: "read", paths: ["~/alias-permission-note.txt"] })
+  })
+
+  test("separates unknown MCP tools from unmapped ACP actions", async () => {
+    const failed: Array<{ text: string }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      { fail: (_id, _name, result) => failed.push({ text: result.text }) },
+    )
+    const options = [
+      { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+      { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+    ]
+    const mcp = await turn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "unknown-mcp",
+        name: "mcp_external-server_echo",
+        title: "Echo",
+        kind: "other",
+        status: "pending",
+        rawInput: { query: "hi" },
+      },
+      options,
+    })
+    expect(mcp).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+    expect(turn.permissionDenials()).toEqual([
+      {
+        kind: "unknown-mcp",
+        message:
+          'Unknown or untrusted MCP tool "mcp_external-server_echo". Only tools from the active OpenCode bridge server are allowed.',
+      },
+    ])
+    expect(formatPermissionDenialSummary(turn.permissionDenials())).not.toContain("no matching OpenCode permission")
+    expect(formatPermissionDenialSummary(turn.permissionDenials())).not.toContain("permission policy")
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "unknown-mcp",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "skipped" } }],
+    })
+    expect(failed[0]?.text).toContain(
+      '[Rejected by OpenCode: Unknown or untrusted MCP tool "mcp_external-server_echo".',
+    )
+    expect(failed[0]?.text).not.toContain("no matching OpenCode permission")
+
+    const unmapped = await turn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "unmapped-action",
+        name: "custom_unmapped_action",
+        title: "Custom",
+        kind: "delete",
+        status: "pending",
+        rawInput: { path: "a" },
+      },
+      options,
+    })
+    expect(unmapped).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+    expect(turn.permissionDenials()[1]).toEqual({ kind: "unsupported" })
+    expect(formatPermissionDenialSummary([turn.permissionDenials()[1]!])).toBe(
+      "An ACP tool call had no matching OpenCode permission and was rejected by default.",
+    )
+  })
+
+  test("preserves raw output diagnostics and bridge errors instead of generic empty failure text", async () => {
+    const failed: Array<{ text: string; metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      { fail: (_id, _name, result) => failed.push({ text: result.text, metadata: result.metadata }) },
+    )
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "diag-code",
+      name: "run_command",
+      title: "Shell",
+      kind: "execute",
+      status: "failed",
+      rawInput: { CommandLine: "cat /secret" },
+      rawOutput: { code: "EACCES" },
+    })
+    expect(failed[0]?.text).toBe("EACCES")
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "diag-exit-zero",
+      name: "run_command",
+      title: "Shell",
+      kind: "execute",
+      status: "failed",
+      rawInput: { CommandLine: "true" },
+      rawOutput: { exit_code: 0 },
+    })
+    expect(failed[1]?.text).toBe("[exit code: 0]")
+
+    const customFailed: Array<{ text: string }> = []
+    const custom = output(
+      {
+        normalize: () => ({ name: "custom_tool", input: {} }),
+        format: () => ({ text: "" }),
+      },
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      { fail: (_id, _name, result) => customFailed.push({ text: result.text }) },
+    )
+    custom.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "custom-stderr",
+      title: "Custom",
+      status: "failed",
+      rawOutput: { stderr: "diagnostic stderr" },
+    })
+    expect(customFailed[0]?.text).toBe("diagnostic stderr")
+
+    const bridgeFailed: Array<{ text: string }> = []
+    const bridgeTurn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      { fail: (_id, _name, result) => bridgeFailed.push({ text: result.text }) },
+    )
+    const call = {
+      sessionUpdate: "tool_call",
+      toolCallId: "bridge-error",
+      name: `mcp_${bridgeServer}_shell`,
+      title: "Shell",
+      kind: "other",
+      status: "pending",
+      rawInput: { command: "echo hi" },
+    } as const
+    bridgeTurn.update(call)
+    await approveBridge(bridgeTurn, call)
+    const claim = bridgeTurn.claimBridge(bridgeServer, "shell", { command: "echo hi" })
+    expect(claim).toBeDefined()
+    bridgeTurn.bridgeResult(claim!, { error: "bridge unavailable" })
+    bridgeTurn.update({ sessionUpdate: "tool_call_update", toolCallId: "bridge-error", status: "failed" })
+    expect(bridgeFailed[0]?.text).toBe("bridge unavailable")
+  })
+
+  test("reports structured tool failure types and fails denied tools reported completed", async () => {
+    const failed: Array<{ toolCallId: string; type: string; text: string }> = []
+    const completed: string[] = []
+    const decisions = new Map<string, AskDecision>([
+      ["blocked", { allowed: false, denial: { kind: "blocked", message: "policy" } }],
+      ["corrected", { allowed: false, denial: { kind: "corrected", feedback: "fix it" } }],
+      ["declined", { allowed: false, denial: { kind: "declined" } }],
+      [
+        "routed",
+        {
+          allowed: false,
+          denial: {
+            kind: "routed",
+            message:
+              "native run_command was intercepted because OpenCode provides its own shell tool; use the bridged OpenCode shell tool instead.",
+          },
+        },
+      ],
+    ])
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async (_permission, tool) => decisions.get(tool.toolCallId ?? "") ?? true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (_id, name) => completed.push(name),
+        fail: (_id, _name, result, failure) => failed.push({ toolCallId: "", type: failure.type, text: result.text }),
+      },
+    )
+    const options = [
+      { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+      { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+    ]
+    for (const id of ["blocked", "corrected", "declined", "routed"]) {
+      await turn.permission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: id,
+          name: "run_command",
+          kind: "execute",
+          title: "Run",
+          status: "pending",
+          rawInput: { CommandLine: "echo hi" },
+        },
+        options,
+      })
+      turn.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: id,
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: "skipped" } }],
+      })
+    }
+    const unsupported = await turn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "unsupported",
+        name: "custom_unmapped_action",
+        kind: "delete",
+        title: "Custom",
+        status: "pending",
+        rawInput: { path: "a" },
+      },
+      options,
+    })
+    expect(unsupported).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "unsupported",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "skipped" } }],
+    })
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "normal-fail",
+      name: "run_command",
+      kind: "execute",
+      title: "Run",
+      status: "failed",
+      rawInput: { CommandLine: "false" },
+      content: [{ type: "content", content: { type: "text", text: "command failed" } }],
+    })
+    expect(completed).toEqual([])
+    expect(failed.map((item) => ({ type: item.type, text: item.text }))).toEqual([
+      {
+        type: "permission.rejected",
+        text: "skipped\n[Denied by OpenCode permission policy: policy]",
+      },
+      {
+        type: "permission.rejected",
+        text: "skipped\n[Permission rejected by user: fix it]",
+      },
+      { type: "aborted", text: "skipped\n[Permission declined by user.]" },
+      {
+        type: "tool.execution",
+        text: "skipped\n[Blocked by OpenCode shell routing: native run_command was intercepted because OpenCode provides its own shell tool; use the bridged OpenCode shell tool instead.]",
+      },
+      {
+        type: "permission.rejected",
+        text: "skipped\n[Rejected by OpenCode: this ACP action has no matching OpenCode permission, so it is denied by default.]",
+      },
+      { type: "tool.execution", text: "command failed" },
+    ])
   })
 })

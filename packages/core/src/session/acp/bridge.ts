@@ -7,6 +7,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import type { IncomingMessage, ServerResponse } from "node:http"
 import type { AddressInfo } from "node:net"
 import { Effect, JsonSchema, Option, Schema } from "effect"
+import { Permission } from "../../permission.js"
 import { PermissionPolicy } from "../../permission/policy.js"
 import { Tool } from "../../tool.js"
 import { CodeModeCatalog } from "../../codemode/catalog.js"
@@ -396,6 +397,52 @@ function authorized(header: string | undefined, expected: Buffer) {
   return timingSafeEqual(actual, expected)
 }
 
+function permissionTagMessage(error: Record<string, unknown>) {
+  switch (error._tag) {
+    case "Permission.DeclinedError":
+      return "Permission declined by user."
+    case "Permission.CancelledError":
+      return typeof error.message === "string" && error.message.trim()
+        ? error.message
+        : "Permission request cancelled."
+    case "Permission.BlockedError": {
+      if (typeof error.reason === "string" && error.reason.trim())
+        return `Blocked by OpenCode permission policy: ${error.reason}`
+      if (typeof error.permission === "string" && error.permission)
+        return `Blocked by OpenCode permission policy: Permission denied for ${error.permission}`
+      return "Blocked by OpenCode permission policy."
+    }
+    case "Permission.CorrectedError":
+      return typeof error.feedback === "string" && error.feedback.trim()
+        ? `Permission rejected by user: ${error.feedback}`
+        : "Permission rejected by user."
+  }
+  return undefined
+}
+
+function permissionErrorMessage(error: unknown): string | undefined {
+  if (error instanceof Permission.DeclinedError) return "Permission declined by user."
+  if (error instanceof Permission.CancelledError)
+    return error.message.trim() ? error.message : "Permission request cancelled."
+  if (error instanceof Permission.BlockedError)
+    return `Blocked by OpenCode permission policy: ${error.reason ?? `Permission denied for ${error.permission}`}`
+  if (error instanceof Permission.CorrectedError)
+    return error.feedback.trim() ? `Permission rejected by user: ${error.feedback}` : "Permission rejected by user."
+  if (isRecord(error)) return permissionTagMessage(error)
+  return undefined
+}
+
+function toolCallErrorMessage(error: unknown): string {
+  const permission = permissionErrorMessage(error)
+  if (permission) return permission
+  if (isRecord(error) && error.cause !== undefined && error.cause !== error) {
+    const nested = toolCallErrorMessage(error.cause)
+    if (nested !== "Tool execution failed without returning an error message.") return nested
+  }
+  if (error instanceof Error && error.message.trim()) return error.message
+  return typeof error === "string" && error.trim() ? error : "Tool execution failed without returning an error message."
+}
+
 function writeJson(response: ServerResponse, status: number, payload: unknown) {
   if (response.writableEnded) return
   response.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(payload))
@@ -548,11 +595,10 @@ async function handleRequest(
         },
       })
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
       writeJson(response, 200, {
         jsonrpc: "2.0",
         id,
-        result: { content: [{ type: "text", text: message || "Tool execution failed" }], isError: true },
+        result: { content: [{ type: "text", text: toolCallErrorMessage(error) }], isError: true },
       })
     } finally {
       response.off("close", onClose)

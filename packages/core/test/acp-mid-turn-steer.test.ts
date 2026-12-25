@@ -5562,7 +5562,10 @@ rl.on("line", (line) => {
               "[Permission rejected by user: Use read-only check]",
             )
             expect(assistants.flatMap((m) => m.content).filter((part) => part.type === "text")).toHaveLength(0)
-            expect(assistants.some((m) => m.error?.message.includes("ACP agent cancelled the turn"))).toBe(true)
+            expect(assistants.find((m) => m.error?.message.includes("ACP agent cancelled the turn"))?.error).toEqual({
+              type: "aborted",
+              message: "The ACP agent cancelled the turn on its own.",
+            })
             expect(assistants.some((m) => m.error?.message.includes("Step interrupted"))).toBe(false)
           }),
         {

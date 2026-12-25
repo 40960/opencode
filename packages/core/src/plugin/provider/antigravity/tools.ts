@@ -4,6 +4,7 @@ import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { fileDiff } from "../../../tool/plugin/file-diff.js"
 import { TodoTool } from "../../../tool/plugin/todo.js"
+import { PathAlias } from "../../../path-alias.js"
 import { AcpToolBridge } from "../../../session/acp/bridge.js"
 import {
   extractText,
@@ -309,6 +310,25 @@ function translateTool(update: ToolCallUpdate): { name: string; input: Record<st
   return unmappedTool(update)
 }
 
+function mcpToolDescription(update: ToolCallUpdate) {
+  const name = update.name?.trim()
+  if (name && name.toLowerCase() !== "call_mcp_tool") return name
+  const raw = isRecord(update.rawInput) ? update.rawInput : undefined
+  const server = firstString(raw, "ServerName", "serverName", "server_name")
+  const tool = firstString(raw, "ToolName", "toolName", "tool_name")
+  if (server || tool) return [server, tool].filter((value): value is string => value !== undefined).join("/")
+  return name || update.title?.trim() || "MCP tool"
+}
+
+function mcpRejection(update: ToolCallUpdate) {
+  const lower = update.name?.toLowerCase()
+  if (lower !== "call_mcp_tool" && !lower?.startsWith("mcp_")) return
+  return {
+    kind: "unknown-mcp" as const,
+    message: `Unknown or untrusted MCP tool "${mcpToolDescription(update)}". Only tools from the active OpenCode bridge server are allowed.`,
+  }
+}
+
 /** What OpenCode's own tool would ask permission for to do the same work; undefined when nothing maps. */
 function permissionRequest(tool: ToolCallUpdate, translated: NormalizedTool, cwd?: string): ToolPermission | undefined {
   if (tool.name?.toLowerCase() === "call_mcp_tool" || tool.name?.toLowerCase().startsWith("mcp_")) {
@@ -342,10 +362,11 @@ function permissionRequest(tool: ToolCallUpdate, translated: NormalizedTool, cwd
       ? [translated.input.path]
       : []
   if (!paths.length) return
-  const targets = new Set(paths.map((file) => path.resolve(cwd ?? ".", file)))
+  const resolveTarget = (file: string) => PathAlias.normalize(file, cwd ?? ".")
+  const targets = new Set(paths.map(resolveTarget))
   const targetPath = translated.input.path
-  if (typeof targetPath !== "string" || !targets.has(path.resolve(cwd ?? ".", targetPath))) return
-  if (tool.content?.some((item) => item.type === "diff" && !targets.has(path.resolve(cwd ?? ".", item.path)))) return
+  if (typeof targetPath !== "string" || !targets.has(resolveTarget(targetPath))) return
+  if (tool.content?.some((item) => item.type === "diff" && !targets.has(resolveTarget(item.path)))) return
   if (tool.kind === "read") return { action: "read" as const, paths }
   const files = extractDiffs(tool.content, cwd)
   const input = translated.input
@@ -387,11 +408,11 @@ function extractRawText(raw: unknown) {
   const stdout = firstString(raw, "stdout")
   const stderr = firstString(raw, "stderr")
   if (stdout?.trim() && stderr?.trim()) return `${stdout.trimEnd()}\n${stderr}`
-  for (const key of ["stdout", "stderr", "text", "content", "result", "message", "error"]) {
+  for (const key of ["stdout", "stderr", "text", "content", "result", "message", "error", "code"]) {
     const value = raw[key]
     if (typeof value === "string" && value.trim().length > 0) return value
   }
-  return firstString(raw, "output", "stdout", "stderr", "text", "content", "result", "message", "error")
+  return firstString(raw, "output", "stdout", "stderr", "text", "content", "result", "message", "error", "code")
 }
 
 function formatResult(
@@ -432,8 +453,9 @@ function formatResultBody(
     const exitCode = firstNumber(raw, "exit_code", "exitCode", "code")
     const rawText = extractRawText(update.rawOutput)
     const outputText = (rawText?.trim() ? rawText : extractText(update.content)) ?? ""
+    const failed = update.status === "failed"
     const formatted =
-      exitCode !== undefined && exitCode !== 0
+      exitCode !== undefined && (exitCode !== 0 || failed)
         ? outputText
           ? `${outputText}\n[exit code: ${exitCode}]`
           : `[exit code: ${exitCode}]`
@@ -516,7 +538,9 @@ export const antigravityTools: ToolAdapter = {
   fromSubagent: (update) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:call_/i.test(update.toolCallId),
   normalize(update, cwd) {
     const translated = translateTool(update)
-    return { ...translated, permission: permissionRequest(update, translated, cwd) }
+    const permission = permissionRequest(update, translated, cwd)
+    const rejection = permission ? undefined : mcpRejection(update)
+    return { ...translated, permission, ...(rejection ? { rejection } : {}) }
   },
   format: formatResult,
   title: (name, _update, input) => passthroughTitle(name, input),

@@ -20,6 +20,7 @@ import { SessionSchema } from "./session/schema.js"
 import { SessionStore } from "./session/store.js"
 import { PermissionPolicy } from "./permission/policy.js"
 import { PermissionSaved } from "./permission/saved.js"
+import { PathAlias } from "./path-alias.js"
 import { PluginHooks } from "./plugin/hooks.js"
 
 export * as Policy from "./permission/policy.js"
@@ -208,6 +209,11 @@ const layer = Layer.effect(
     const saved = yield* PermissionSaved.Service
     const hooks = yield* PluginHooks.Service
     const options = yield* evaluateOptions
+    const policyOptions: PermissionPolicy.EvaluateOptions = {
+      ...(options ?? {}),
+      resourceVariants: (action, resource) =>
+        PermissionPolicy.pathActions.some((item) => item === action) ? PathAlias.variants(resource) : [resource],
+    }
     const pending = new Map<ID, Pending>()
     const parents = new Map<string, Tool.CallID>()
     let closed = false
@@ -262,13 +268,13 @@ const layer = Layer.effect(
     const evaluateInput = Effect.fnUntraced(function* (input: AssertInput) {
       const statements = ManagedPolicy.statements(yield* config.entries())
       const base = yield* configured(input.sessionID, input.agent)
-      if (PermissionPolicy.evaluateAll(base, input.action, input.resources, options) === "deny")
+      if (PermissionPolicy.evaluateAll(base, input.action, input.resources, policyOptions) === "deny")
         return { effect: "deny" as const, policy: base }
-      const policy = ManagedPolicy.toolPolicy(statements, input, options)
+      const policy = ManagedPolicy.toolPolicy(statements, input, policyOptions)
       if (policy?.effect === "deny") return { effect: "deny" as const, message: policy.message, policy: base }
-      const saveDenied = ManagedPolicy.saveDenied(statements, input, options)
+      const saveDenied = ManagedPolicy.saveDenied(statements, input, policyOptions)
       const effective = saveDenied ? base : PermissionPolicy.fallback(base, yield* savedPolicy())
-      const effect = PermissionPolicy.evaluateAll(effective, input.action, input.resources, options)
+      const effect = PermissionPolicy.evaluateAll(effective, input.action, input.resources, policyOptions)
       const event = yield* hooks.trigger("permission", "evaluate", {
         sessionID: input.sessionID,
         agent: input.agent,
@@ -297,7 +303,7 @@ const layer = Layer.effect(
         effect === "ask" ? PermissionPolicy.override(effective, unattended) : PermissionPolicy.fromRules(unattended)
       if (
         (effect === "ask" || input.resources.length > 0) &&
-        PermissionPolicy.evaluateAll(settled, input.action, input.resources, options) === "allow"
+        PermissionPolicy.evaluateAll(settled, input.action, input.resources, policyOptions) === "allow"
       )
         return { effect: "allow" as const, policy: effective }
       return {

@@ -242,6 +242,11 @@ class QuotaError extends Error {
     this.retryAfterMs = retryAfterMs
   }
 }
+class AgentCancelledError extends Error {
+  constructor() {
+    super("The ACP agent cancelled the turn on its own.")
+  }
+}
 
 const causeMessage = (cause: Cause.Cause<string>) =>
   Option.getOrElse(Cause.findErrorOption(cause), () => Cause.pretty(cause))
@@ -1638,7 +1643,15 @@ export const make = Effect.gen(function* () {
                           selectedOwner.bridge.listed() &&
                           selectedOwner.peer.mcpServers.includes(request.server) &&
                           selectedOwner.bridge.toolNames.has(request.tool)
-                        return trusted ? true : { allowed: false, denial: { kind: "unsupported" } }
+                        return trusted
+                          ? true
+                          : {
+                              allowed: false,
+                              denial: {
+                                kind: "unknown-mcp" as const,
+                                message: `Unknown or untrusted MCP tool "${request.tool}" on server "${request.server}". Only tools from the active OpenCode bridge server are allowed.`,
+                              },
+                            }
                       }
                       if (
                         request.action === "shell" &&
@@ -1647,7 +1660,13 @@ export const make = Effect.gen(function* () {
                         selectedOwner.bridge.listed() &&
                         tools.fromSubagent?.(tool) !== true
                       )
-                        return false
+                        return {
+                          allowed: false,
+                          denial: {
+                            kind: "routed" as const,
+                            message: `native ${tool.name ?? "run_command"} was intercepted because OpenCode provides its own shell tool; use the bridged OpenCode shell tool instead.`,
+                          },
+                        }
                       return runEffect(
                         authorize(
                           request,
@@ -1662,27 +1681,53 @@ export const make = Effect.gen(function* () {
                           input.cwd,
                         ).pipe(
                           Effect.map((allowed): AskDecision => ({ allowed })),
-                          Effect.catchDefect((defect) =>
-                            defect instanceof Permission.DeclinedError || defect instanceof Permission.CancelledError
-                              ? Effect.succeed<AskDecision>({ allowed: false, denial: { kind: "declined" } })
-                              : Effect.die(defect),
+                          Effect.catchCause((cause) =>
+                            Effect.gen(function* () {
+                              if (askSignal.aborted || Cause.hasInterrupts(cause))
+                                return { allowed: false } as AskDecision
+                              const error = Cause.squash(cause)
+                              if (error instanceof Permission.DeclinedError)
+                                return { allowed: false, denial: { kind: "declined" } } as AskDecision
+                              if (error instanceof Permission.CancelledError)
+                                return { allowed: false, denial: { kind: "declined" } } as AskDecision
+                              if (error instanceof Permission.BlockedError)
+                                return {
+                                  allowed: false,
+                                  denial: { kind: "blocked", message: error.message },
+                                } as AskDecision
+                              if (error instanceof Permission.CorrectedError)
+                                return {
+                                  allowed: false,
+                                  denial: { kind: "corrected", feedback: error.feedback },
+                                } as AskDecision
+                              const message = error instanceof Error ? error.message : String(error)
+                              const readable = message.trim() || "Permission check failed without an error message."
+                              yield* Effect.logError("ACP permission authorization failed", {
+                                action: request.action,
+                                tool: tool.name ?? tool.title,
+                                message: readable,
+                              })
+                              return {
+                                allowed: false,
+                                denial: { kind: "error", message: readable },
+                              } as AskDecision
+                            }),
                           ),
-                          Effect.catch((error) => {
-                            if (error instanceof Permission.BlockedError)
-                              return Effect.succeed<AskDecision>({
-                                allowed: false,
-                                denial: { kind: "blocked", message: error.message },
-                              })
-                            if (error instanceof Permission.CorrectedError)
-                              return Effect.succeed<AskDecision>({
-                                allowed: false,
-                                denial: { kind: "corrected", feedback: error.feedback },
-                              })
-                            return Effect.fail(error)
-                          }),
                         ),
                         { signal: askSignal },
-                      ).catch(() => false)
+                      ).catch(async (cause) => {
+                        if (askSignal.aborted) return false as AskDecision
+                        const message = cause instanceof Error ? cause.message : String(cause)
+                        const readable = message.trim() || "Permission check failed without an error message."
+                        await runEffect(
+                          Effect.logError("ACP permission authorization failed", {
+                            action: request.action,
+                            tool: tool.name ?? tool.title,
+                            message: readable,
+                          }),
+                        ).catch(() => {})
+                        return { allowed: false, denial: { kind: "error", message: readable } } as AskDecision
+                      })
                     },
                     (id, update, toolInput) =>
                       enqueue(
@@ -1697,10 +1742,8 @@ export const make = Effect.gen(function* () {
                       noticePrefix: input.backend.noticePrefix,
                       cwd: input.cwd,
                       permissionSignal,
-                      fail: (id, _name, result) =>
-                        enqueue(
-                          segment.publisher.failTool(id, { type: "tool.execution", message: result.text }, result.metadata),
-                        ),
+                      fail: (id, _name, result, failure) =>
+                        enqueue(segment.publisher.failTool(id, failure, result.metadata)),
                       complete: (id, name, result) => {
                         enqueue(
                           segment.publisher.toolExecution(id, name, {
@@ -2530,7 +2573,7 @@ export const make = Effect.gen(function* () {
                             }
                           } else if (response.stopReason === "cancelled" && !signal.aborted) {
                             peerCancelled = true
-                            finishTurn({ ok: false, error: new Error("ACP agent cancelled the turn") })
+                            finishTurn({ ok: false, error: new AgentCancelledError() })
                           }
                           if (owner.deferredClose && owner.outstandingRpcs.size === 0 && !owner.usageFinalized) {
                             const deferred = owner.deferredClose
@@ -2555,7 +2598,7 @@ export const make = Effect.gen(function* () {
                             selectedOwner.retireAfterTurn = true
                           } else if (response.stopReason === "cancelled" && !signal.aborted) {
                             peerCancelled = true
-                            finishTurn({ ok: false, error: new Error("ACP agent cancelled the turn") })
+                            finishTurn({ ok: false, error: new AgentCancelledError() })
                           }
                         }
                         return
@@ -3206,7 +3249,7 @@ export const make = Effect.gen(function* () {
                   signal.throwIfAborted()
                   if (response.stopReason === "cancelled") {
                     peerCancelled = true
-                    throw new Error("ACP agent cancelled the turn")
+                    throw new AgentCancelledError()
                   }
                   await Promise.allSettled(pendingPermissions)
                   await eventChain
@@ -3254,6 +3297,8 @@ export const make = Effect.gen(function* () {
                       const denials = currentSegment.output.permissionDenials()
                       if (denials.length > 0) {
                         currentSegment.output.appendText(formatPermissionDenialSummary(denials))
+                      } else if (!currentSegment.output.hasTools()) {
+                        currentSegment.output.appendText("The ACP agent finished the turn without returning a response.")
                       }
                     }
                   }
@@ -3342,16 +3387,18 @@ export const make = Effect.gen(function* () {
               })
             },
             catch: (cause) =>
-              cause instanceof QuotaError
-                ? ({
-                    type: "provider.quota",
-                    message: cause.message,
-                    ...(cause.retryAfterMs === undefined ? {} : { retryAfterMs: cause.retryAfterMs }),
-                  } as const)
-                : ({
-                    type: "unknown",
-                    message: `${input.backend.name}: ${cause instanceof Error ? cause.message : String(cause)}`,
-                  } as const),
+              cause instanceof AgentCancelledError
+                ? ({ type: "aborted", message: cause.message } as const)
+                : cause instanceof QuotaError
+                  ? ({
+                      type: "provider.quota",
+                      message: cause.message,
+                      ...(cause.retryAfterMs === undefined ? {} : { retryAfterMs: cause.retryAfterMs }),
+                    } as const)
+                  : ({
+                      type: "unknown",
+                      message: `${input.backend.name}: ${cause instanceof Error ? cause.message : String(cause)}`,
+                    } as const),
           }),
         ).pipe(Effect.exit)
         const reason = input.interruption?.()
@@ -3686,7 +3733,7 @@ export const make = Effect.gen(function* () {
         } = result.value
         yield* currentSegment.publisher.failUnsettledTools({
           type: "tool.result-missing",
-          message: "ACP tool returned no terminal update",
+          message: "The ACP agent started this tool but ended the turn before reporting whether it finished.",
         })
         if (usageUpdate && usageUpdate.size > 0 && input.onContextLimit) yield* input.onContextLimit(usageUpdate.size)
         // Fall back to cumulative occupancy ONLY on the initial segment once ALL RPCs targeting it
