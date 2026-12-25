@@ -114,11 +114,6 @@ function matchLast(
   options?: InternalEvaluateOptions,
 ): Permission.Rule | undefined {
   const ignoreCase = ignoresCase(action, resource, options)
-  // Direct spellings keep last-match-wins semantics before considering path aliases.
-  const direct = rules.findLast(
-    (rule) => matchesAction(rule, action) && Wildcard.match(resource, rule.resource, ignoreCase),
-  )
-  if (direct) return direct
   const requestVariants = options?.resourceVariants?.(action, resource) ?? [resource]
   return rules.findLast((rule) => {
     if (!matchesAction(rule, action)) return false
@@ -143,7 +138,11 @@ function evaluateRule(
     case "fallback": {
       const primary = evaluateRule(policy.base, action, resource, options)
       if (primary !== undefined && primary.effect !== "ask") return primary
-      return evaluateRule(policy.secondary, action, resource, options) ?? primary
+      const secondaryOptions =
+        options?.ruleVariants || !options?.resourceVariants
+          ? options
+          : { ...options, ruleVariants: options.resourceVariants }
+      return evaluateRule(policy.secondary, action, resource, secondaryOptions) ?? primary
     }
   }
 }
@@ -157,8 +156,10 @@ export function evaluate(policy: Policy, action: string, resource: string, optio
   const variants = options?.resourceVariants
   if (!variants) return evaluateRule(policy, action, resource, options) ?? { action, resource: "*", effect: "ask" }
   const requestVariants = [...new Set([resource, ...variants(action, resource)])]
+  const direct = requestVariants.map((variant) => evaluateRule(policy, action, variant, options))
   const withRuleAliases: InternalEvaluateOptions = { ...options, ruleVariants: variants }
-  const matched = pickMatchedRule(requestVariants.map((variant) => evaluateRule(policy, action, variant, withRuleAliases)))
+  const aliased = requestVariants.map((variant) => evaluateRule(policy, action, variant, withRuleAliases))
+  const matched = pickMatchedRule([...direct, ...aliased])
   return matched ?? { action, resource: "*", effect: "ask" }
 }
 

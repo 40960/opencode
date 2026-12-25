@@ -52,6 +52,7 @@ export const cancelled = () => ({ outcome: { outcome: "cancelled" as const } })
 
 const pathFields = new Set([
   "path",
+  "paths",
   "file",
   "targetfile",
   "target_file",
@@ -61,6 +62,23 @@ const pathFields = new Set([
   "searchpath",
   "searchdirectory",
   "directorypath",
+  "directory",
+  "directories",
+  "folder",
+  "folders",
+  "root",
+  "roots",
+  "source",
+  "destination",
+  "target",
+  "oldpath",
+  "old_path",
+  "newpath",
+  "new_path",
+  "sourcepath",
+  "source_path",
+  "destinationpath",
+  "destination_path",
   "cwd",
   "workdir",
 ])
@@ -99,6 +117,12 @@ function samePermissionTarget(expected: ToolPermission, actual: ToolPermission |
   }
   if (expected.action === "read" && actual.action === "read")
     return sameStringList(expected.paths, actual.paths, cwd)
+  if (expected.action === "grep" && actual.action === "grep")
+    return expected.pattern === actual.pattern && sameStringList(expected.paths, actual.paths, cwd)
+  if (expected.action === "glob" && actual.action === "glob")
+    return expected.pattern === actual.pattern && sameStringList(expected.paths, actual.paths, cwd)
+  if (expected.action === "websearch" && actual.action === "websearch")
+    return expected.query === actual.query
   if (expected.action === "shell" && actual.action === "shell")
     return expected.command === actual.command && sameOptionalPath(expected.cwd, actual.cwd, cwd)
   return isDeepStrictEqual(expected, actual)
@@ -209,7 +233,9 @@ function failureFor(denial: PermissionDenial | undefined, message: string): Tool
     denial?.kind === "blocked" ||
     denial?.kind === "corrected" ||
     denial?.kind === "declined" ||
-    denial?.kind === "unsupported"
+    denial?.kind === "unsupported" ||
+    denial?.kind === "unknown-mcp" ||
+    denial?.kind === "routed"
   )
     return { type: "permission.rejected", message }
   return { type: "tool.execution", message }

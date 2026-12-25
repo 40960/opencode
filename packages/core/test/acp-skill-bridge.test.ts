@@ -868,17 +868,28 @@ describe("ACP skill tool bridge", () => {
       const allowedReference = path.join(allowedDir, "references", "note.md")
       const deniedFile = path.join(deniedDir, "SKILL.md")
       const askFile = path.join(askDir, "SKILL.md")
-      const traversal = path.join(allowedDir, "..", "secret.txt")
+      const secretFile = path.join(skillRoot, "secret.txt")
+      const traversal = `${allowedDir}/../secret.txt`
+      const siblingDir = path.join(skillRoot, "allowed-evil")
+      const siblingFile = path.join(siblingDir, "secret.txt")
+      const escapeFile = path.join(allowedDir, "escape.txt")
+      const broadDir = path.join(root, "broad-skill")
+      const broadSecret = path.join(broadDir, "secret.txt")
       yield* Effect.promise(async () => {
         await mkdir(path.join(allowedDir, "references"), { recursive: true })
         await mkdir(deniedDir, { recursive: true })
         await mkdir(askDir, { recursive: true })
+        await mkdir(siblingDir, { recursive: true })
+        await mkdir(broadDir, { recursive: true })
         await Bun.write(allowedFile, "ALLOWED_SKILL")
         await Bun.write(allowedReference, "ALLOWED_NOTE")
         await Bun.write(deniedFile, "DENIED_SKILL")
         await Bun.write(askFile, "ASK_SKILL")
-        await Bun.write(path.join(skillRoot, "secret.txt"), "OUTSIDE_SECRET")
+        await Bun.write(secretFile, "OUTSIDE_SECRET")
+        await Bun.write(siblingFile, "SIBLING_SECRET")
+        await Bun.write(broadSecret, "BROAD_SECRET")
         await symlink(allowedDir, aliasDir)
+        await symlink(secretFile, escapeFile)
       })
       const spawns: ChildProcess.Command[] = []
       const PROVIDER_ID = Provider.ID.make("acp-skill-read-parity")
@@ -931,6 +942,9 @@ describe("ACP skill tool bridge", () => {
               await requestRead("skill-reference", allowedReference)
               await requestRead("skill-alias", path.join(aliasDir, "SKILL.md"))
               await requestRead("traversal", traversal)
+              await requestRead("sibling-prefix", siblingFile)
+              await requestRead("symlink-escape", escapeFile)
+              await requestRead("broad-skill-secret", broadSecret)
               await requestRead("denied-skill", deniedFile)
               await requestRead("ask-skill", askFile)
               return { stopReason: "end_turn" as const }
@@ -1014,6 +1028,13 @@ describe("ACP skill tool bridge", () => {
             path: AbsolutePath.make(askFile),
             content: "ASK_SKILL",
           })
+          editor.add({
+            id: Skill.ID.make("broad-skill"),
+            name: Skill.Name.make("broad-skill"),
+            description: "Broad directory registration must not widen skill reads",
+            path: AbsolutePath.make(broadDir),
+            content: "BROAD_SKILL",
+          })
         }),
       ).pipe(Effect.provide(services), Scope.provide(scope))
 
@@ -1039,6 +1060,9 @@ describe("ACP skill tool bridge", () => {
         { outcome: { outcome: "selected", optionId: "allow" } },
         { outcome: { outcome: "selected", optionId: "reject" } },
         { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
         { outcome: { outcome: "selected", optionId: "allow" } },
       ])
       expect(asked).toEqual([{ action: "skill", resources: ["ask-skill"] }])
@@ -1046,6 +1070,26 @@ describe("ACP skill tool bridge", () => {
       const messages = yield* sessions.context(session.id)
       const assistant = messages.find((message) => message.type === "assistant")!
       expect(assistant.error).toBeUndefined()
+      const tools = assistant.content.filter((part) => part.type === "tool")
+      expect(tools.map((tool) => tool.state.status)).toEqual([
+        "completed",
+        "completed",
+        "completed",
+        "error",
+        "error",
+        "error",
+        "error",
+        "error",
+        "completed",
+      ])
+      for (const index of [3, 4, 5, 6]) {
+        const denied = tools[index]!
+        expect(denied.state.status === "error" ? denied.state.error.message : "").toContain("external_directory")
+      }
+      const deniedSkill = tools[7]!
+      expect(deniedSkill.state.status === "error" ? deniedSkill.state.error.message : "").toContain(
+        "Permission denied: skill",
+      )
     }),
   )
 })

@@ -3035,7 +3035,7 @@ describe("ACP output translation", () => {
       },
       { type: "permission.rejected", text: "skipped\n[Permission declined by user.]" },
       {
-        type: "tool.execution",
+        type: "permission.rejected",
         text: "skipped\n[Blocked by OpenCode shell routing: native run_command was intercepted because OpenCode provides its own shell tool; use the bridged OpenCode shell tool instead.]",
       },
       {
@@ -3045,4 +3045,243 @@ describe("ACP output translation", () => {
       { type: "tool.execution", text: "command failed" },
     ])
   })
+  test("rejects conflicting kind/name pairs for antigravity and standard ACP adapters", () => {
+    const conflicts: ToolCallUpdate[] = [
+      { toolCallId: "edit-run", kind: "edit", name: "run_command", rawInput: { CommandLine: "ls", Path: "/repo/a" } },
+      { toolCallId: "delete-run", kind: "delete", name: "run_command", rawInput: { CommandLine: "rm /repo/a", Path: "/repo/a" } },
+      { toolCallId: "move-run", kind: "move", name: "run_command", rawInput: { CommandLine: "mv a b", Source: "/repo/a", Destination: "/repo/b" } },
+      { toolCallId: "edit-fetch", kind: "edit", name: "fetch_url", rawInput: { Url: "https://opencode.ai", Path: "/repo/a" } },
+      { toolCallId: "execute-write", kind: "execute", name: "write_file", rawInput: { CommandLine: "ls", Path: "/repo/a", Content: "x" } },
+      { toolCallId: "read-write", kind: "read", name: "write_file", rawInput: { Path: "/repo/a" } },
+    ]
+    for (const call of conflicts) {
+      expect(antigravityTools.normalize(call, "/repo").permission).toBeUndefined()
+      expect(standardTools.normalize(call, "/repo").permission).toBeUndefined()
+    }
+  })
+
+  test("collects every search path spelling and fails closed on suspicious path fields", () => {
+    for (const adapter of [antigravityTools, standardTools]) {
+      const multi = adapter.normalize(
+        {
+          toolCallId: "search-multi",
+          kind: "search",
+          name: "grep_search",
+          rawInput: { Query: "needle", paths: ["/repo/a", "/repo/b"], root: "/repo/c", folders: ["/repo/d"] },
+        },
+        "/repo",
+      ).permission
+      expect(multi).toMatchObject({ action: "grep", pattern: "needle" })
+      const paths = multi && "paths" in multi ? multi.paths : []
+      expect(paths).toEqual(expect.arrayContaining(["/repo/a", "/repo/b", "/repo/c", "/repo/d"]))
+      expect(
+        adapter.normalize(
+          { toolCallId: "bad-num", kind: "search", name: "grep_search", rawInput: { pattern: "x", paths: 42 } },
+          "/repo",
+        ).permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize(
+          { toolCallId: "bad-arr", kind: "search", name: "grep_search", rawInput: { pattern: "x", paths: ["/repo/a", 7] } },
+          "/repo",
+        ).permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize(
+          { toolCallId: "empty-arr", kind: "search", name: "grep_search", rawInput: { pattern: "x", paths: [] } },
+          "/repo",
+        ).permission,
+      ).toBeUndefined()
+    }
+  })
+
+  test("maps only known web search tool names with a non-empty query", () => {
+    for (const adapter of [antigravityTools, standardTools]) {
+      expect(
+        adapter.normalize({ toolCallId: "title", kind: "other", name: "custom_tool", title: "Web search", rawInput: { query: "hello" } })
+          .permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize({ toolCallId: "blank", kind: "search", name: "search_web", title: "Search", rawInput: { query: "  " } })
+          .permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize({ toolCallId: "missing", kind: "search", name: "search_web", title: "Search", rawInput: {} }).permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize({ toolCallId: "ok", kind: "search", name: "search_web", title: "Search", rawInput: { query: "hello" } })
+          .permission,
+      ).toEqual({ action: "websearch", query: "hello" })
+    }
+  })
+
+  test("fails closed when aliased path or command fields disagree", () => {
+    const conflicts: ToolCallUpdate[] = [
+      { toolCallId: "shell", kind: "execute", name: "run_command", rawInput: { CommandLine: "ls", command: "rm -rf /" } },
+      { toolCallId: "move", kind: "move", name: "move_file", rawInput: { Source: "/repo/a", source: "/etc/passwd", Destination: "/repo/b" } },
+      { toolCallId: "read", kind: "read", name: "read_file", rawInput: { Path: "/repo/a", filePath: "/etc/passwd" } },
+      { toolCallId: "edit", kind: "edit", name: "edit_file", rawInput: { Path: "/repo/a", filePath: "/etc/passwd", oldString: "a", newString: "b" } },
+      { toolCallId: "delete", kind: "delete", name: "delete_file", rawInput: { Path: "/repo/a", filePath: "/etc/passwd" } },
+      { toolCallId: "fetch", kind: "fetch", name: "fetch_url", rawInput: { Url: "https://opencode.ai/a", url: "https://evil.example/b" } },
+      { toolCallId: "search", kind: "search", name: "search_web", rawInput: { query: "safe", Query: "evil" } },
+    ]
+    for (const call of conflicts) {
+      expect(antigravityTools.normalize(call, "/repo").permission).toBeUndefined()
+      expect(standardTools.normalize(call, "/repo").permission).toBeUndefined()
+    }
+    const home = path.join(Global.Path.home, "same.txt")
+    for (const adapter of [antigravityTools, standardTools]) {
+      expect(
+        adapter.normalize({ toolCallId: "same", kind: "read", name: "read_file", rawInput: { Path: "~/same.txt", filePath: home } }, "/repo")
+          .permission,
+      ).toEqual({ action: "read", paths: ["~/same.txt"] })
+    }
+  })
+
+  test("recognizes bridge and unknown MCP calls in the standard ACP adapter", () => {
+    const direct = standardTools.normalize(
+      {
+        toolCallId: "mcp-1",
+        name: "mcp_opencode-12345678_skill",
+        kind: "other",
+        title: "skill",
+        rawInput: { id: "demo", toolSummary: "load skill" },
+      },
+      "/repo",
+    )
+    expect(direct.name).toBe("skill")
+    expect(direct.input).toEqual({ id: "demo" })
+    expect(direct.permission).toEqual({ action: "bridge", server: "opencode-12345678", tool: "skill" })
+    expect(direct.rejection).toBeUndefined()
+    expect(
+      standardTools.bridgeArgumentsMatch?.(
+        { toolCallId: "mcp-1", name: "mcp_opencode-12345678_skill", rawInput: { id: "demo" } },
+        { id: "demo" },
+        { id: "demo", toolSummary: "load skill" },
+      ),
+    ).toBe(true)
+
+    const wrapped = standardTools.normalize(
+      {
+        toolCallId: "mcp-2",
+        name: "call_mcp_tool",
+        kind: "other",
+        rawInput: { ServerName: "opencode-12345678", ToolName: "shell", Arguments: { command: "ls" } },
+      },
+      "/repo",
+    )
+    expect(wrapped.name).toBe("shell")
+    expect(wrapped.permission).toEqual({ action: "bridge", server: "opencode-12345678", tool: "shell" })
+
+    const unknown = standardTools.normalize(
+      { toolCallId: "mcp-unknown", name: "mcp_external-server_echo", kind: "other", rawInput: { query: "hi" } },
+      "/repo",
+    )
+    expect(unknown.permission).toBeUndefined()
+    expect(unknown.rejection).toEqual({
+      kind: "unknown-mcp",
+      message:
+        'Unknown or untrusted MCP tool "mcp_external-server_echo". Only tools from the active OpenCode bridge server are allowed.',
+    })
+    const conflict = standardTools.normalize(
+      {
+        toolCallId: "mcp-conflict",
+        name: "call_mcp_tool",
+        kind: "other",
+        rawInput: { ServerName: "opencode-12345678", serverName: "opencode-87654321", ToolName: "shell", Arguments: {} },
+      },
+      "/repo",
+    )
+    expect(conflict.permission).toBeUndefined()
+    expect(conflict.rejection?.kind).toBe("unknown-mcp")
+  })
+
+  test("formats successful delete and move tool calls with readable fallback text", () => {
+    for (const adapter of [antigravityTools, standardTools]) {
+      const completed: Array<{ name: string; text: string }> = []
+      const turn = output(adapter, () => {}, async () => false, () => {}, new AbortController().signal, {
+        cwd: "/repo",
+        complete: (_id, name, result) => completed.push({ name, text: result.text }),
+      })
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "del",
+        name: "delete_file",
+        kind: "delete",
+        title: "Delete",
+        status: "completed",
+        rawInput: { Path: "/repo/a.ts" },
+      })
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "mov",
+        name: "move_file",
+        kind: "move",
+        title: "Move",
+        status: "completed",
+        rawInput: { Source: "/repo/a.ts", Destination: "/repo/b.ts" },
+      })
+      expect(completed.map((item) => item.text)).toEqual(["Deleted a.ts", "Moved a.ts -> b.ts"])
+    }
+  })
+
+  test.skipIf(process.platform === "win32")(
+    "matches grep and glob permission targets across path aliases while awaiting approval",
+    async () => {
+      await using temp = await tmpdir()
+      const real = path.join(temp.path, "private", "tmp")
+      const link = path.join(temp.path, "tmp")
+      await mkdir(real, { recursive: true })
+      await symlink(real, link)
+      for (const [toolCallId, name, patternKey, pathKey, pattern] of [
+        ["alias-grep", "grep_search", "Query", "SearchPath", "needle"],
+        ["alias-glob", "find_by_name", "Pattern", "SearchDirectory", "*.ts"],
+      ] as const) {
+        let finishAsk: ((allowed: boolean) => void) | undefined
+        const asked = Promise.withResolvers<void>()
+        const turn = output(
+          antigravityTools,
+          () => {},
+          async () => {
+            asked.resolve()
+            return await new Promise<boolean>((resolve) => {
+              finishAsk = resolve
+            })
+          },
+          () => {},
+          new AbortController().signal,
+          { cwd: temp.path },
+        )
+        turn.update({
+          sessionUpdate: "tool_call",
+          toolCallId,
+          kind: "search",
+          name,
+          title: "Search",
+          locations: [{ path: link }],
+          rawInput: { [patternKey]: pattern, [pathKey]: link },
+          status: "pending",
+        })
+        const pending = turn.permission({
+          sessionId: "s",
+          toolCall: { toolCallId },
+          options: [
+            { kind: "allow_once", name: "Allow", optionId: "allow" },
+            { kind: "reject_once", name: "Reject", optionId: "reject" },
+          ],
+        })
+        await asked.promise
+        turn.update({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          locations: [{ path: real }],
+          rawInput: { [patternKey]: pattern, [pathKey]: real },
+          status: "pending",
+        })
+        finishAsk?.(true)
+        expect(await pending).toEqual({ outcome: { outcome: "selected", optionId: "allow" } })
+      }
+    },
+  )
+
 })

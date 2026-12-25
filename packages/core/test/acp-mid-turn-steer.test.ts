@@ -5549,10 +5549,12 @@ rl.on("line", (line) => {
             )
 
             yield* sessions.prompt({ sessionID: session.id, text: "Steer while tool unsettled", delivery: "steer" })
-            yield* Deferred.await(p2Written).pipe(Effect.timeout("5 seconds"))
+            const p2 = yield* Deferred.await(p2Written).pipe(Effect.timeout("5 seconds"))
 
-            // Old RPC returns cancelled without sending a terminal tool_call_update.
+            // Older RPC returns cancelled without a terminal tool_call_update. The permission rejection
+            // is not reported as an agent cancellation, and the steered prompt settles normally.
             p1.resolve({ stopReason: "cancelled" })
+            p2.resolve({ stopReason: "end_turn" })
             yield* sessions.wait(session.id).pipe(Effect.timeout("5 seconds"))
 
             const messages = yield* store.context(session.id, "local")
@@ -5561,21 +5563,33 @@ rl.on("line", (line) => {
             expect(tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "").toContain(
               "[Permission rejected by user: Use read-only check]",
             )
-            expect(assistants.flatMap((m) => m.content).filter((part) => part.type === "text")).toHaveLength(0)
-            expect(assistants.find((m) => m.error?.message.includes("ACP agent cancelled the turn"))?.error).toEqual({
-              type: "aborted",
-              message: "The ACP agent cancelled the turn on its own.",
-            })
+            expect(assistants.every((m) => m.error === undefined)).toBe(true)
+            expect(assistants.some((m) => m.error?.message.includes("ACP agent cancelled the turn"))).toBe(false)
             expect(assistants.some((m) => m.error?.message.includes("Step interrupted"))).toBe(false)
+            const synthetic = messages
+              .filter((m) => m.type === "synthetic")
+              .map((m) => m.text)
+              .join("\n")
+            expect(synthetic).toContain("Use read-only check")
+            const text = assistants
+              .flatMap((m) => m.content)
+              .filter((part) => part.type === "text")
+              .map((part) => part.text)
+              .join("\n")
+            expect(text).toContain("Permission for a requested tool call was rejected by user (Use read-only check).")
           }),
         {
           onCall: (_peer, call) => {
             call.notifyWritten()
-            if (call.text.includes("Steer while tool unsettled")) {
+            if (call.text.includes("The user rejected a tool permission request")) {
+              call.resolve({ stopReason: "end_turn" })
+              return
+            }
+            if (call.kind === "steer" && call.text.includes("Steer while tool unsettled")) {
               Effect.runSync(Deferred.succeed(p2Written, call))
               return
             }
-            if (call.text.includes("First tool prompt")) {
+            if (call.kind === "prompt" && call.text.includes("First tool prompt")) {
               Effect.runSync(Deferred.succeed(p1Started, call))
             }
           },

@@ -2551,6 +2551,14 @@ describe("ACP permission denial surfacing", () => {
                 locations: [{ path: project }],
               })
               await ask({
+                toolCallId: "grep-path-array",
+                name: "grep_search",
+                kind: "search",
+                title: "Search array paths",
+                status: "pending",
+                rawInput: { Query: "secret", paths: [project, outside], root: outside },
+              })
+              await ask({
                 toolCallId: "web-search",
                 name: "search_web",
                 kind: "search",
@@ -2598,12 +2606,120 @@ describe("ACP permission denial surfacing", () => {
         { outcome: { outcome: "selected", optionId: "reject" } },
         { outcome: { outcome: "selected", optionId: "allow" } },
         { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
       ])
       const messages = yield* sessions.context(session.id)
       const assistant = messages.find((message) => message.type === "assistant")!
       expect(assistant.error).toBeUndefined()
       const tools = assistant.content.filter((part) => part.type === "tool")
-      expect(tools.map((tool) => tool.state.status)).toEqual(["error", "completed", "error"])
+      expect(tools.map((tool) => tool.state.status)).toEqual(["error", "completed", "error", "error"])
+      const arrayDenied = tools[2]!
+      expect(arrayDenied.state.status === "error" ? arrayDenied.state.error.message : "").toContain("external_directory")
+      const webSearchDenied = tools[3]!
+      expect(webSearchDenied.state.status === "error" ? webSearchDenied.state.error.message : "").toContain("websearch")
+    }),
+  )
+
+  symlinkLive("does not let earlier canonical or wildcard allow short-circuit later alias deny", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const root = (yield* tmpdirScoped()).path
+      const real = path.join(root, "private-tmp")
+      const link = path.join(root, "tmp")
+      yield* Effect.promise(async () => {
+        await mkdir(real, { recursive: true })
+        await writeFile(path.join(real, "blocked-by-star.txt"), "blocked")
+        await writeFile(path.join(real, "named.txt"), "named")
+        await writeFile(path.join(real, "ok.txt"), "ok")
+        await symlink(real, link)
+      })
+      const canonicalRoot = yield* Effect.promise(() => realpath(real))
+      const responses: unknown[] = []
+      const options = [
+        { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+        { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+      ]
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Deny Alias Priority ACP",
+        providerID: PROVIDER_ID,
+        command: ["deny-alias-priority-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "deny_alias_priority_session"
+          const calls = [
+            { toolCallId: "blocked-star", name: "read_file", kind: "read" as const, title: "Read", status: "pending" as const, locations: [{ path: path.join(canonicalRoot, "blocked-by-star.txt") }], rawInput: { Path: path.join(canonicalRoot, "blocked-by-star.txt") } },
+            { toolCallId: "named-override", name: "read_file", kind: "read" as const, title: "Read", status: "pending" as const, locations: [{ path: path.join(canonicalRoot, "named.txt") }], rawInput: { Path: path.join(canonicalRoot, "named.txt") } },
+            { toolCallId: "allowed", name: "read_file", kind: "read" as const, title: "Read", status: "pending" as const, locations: [{ path: path.join(canonicalRoot, "ok.txt") }], rawInput: { Path: path.join(canonicalRoot, "ok.txt") } },
+          ]
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              for (const call of calls) {
+                await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+                responses.push(await client.requestPermission({ sessionId, toolCall: call, options }))
+                await client.sessionUpdate({
+                  sessionId,
+                  update: { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, status: "completed" },
+                })
+              }
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Deny alias priority ACP",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [
+          { action: "external_directory", resource: "*", effect: "allow" },
+          { action: "read", resource: "*", effect: "allow" },
+          { action: "read", resource: path.join(link, "blocked-by-star.txt"), effect: "deny" },
+          { action: "read", resource: path.join(canonicalRoot, "named.txt"), effect: "allow" },
+          { action: "read", resource: path.join(link, "named.txt"), effect: "deny" },
+        ],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Deny Alias Priority ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "read files" })
+      yield* sessions.wait(session.id)
+      expect(responses).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "allow" } },
+      ])
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      expect(assistant.error).toBeUndefined()
+      const tools = assistant.content.filter((part) => part.type === "tool")
+      expect(tools.map((tool) => tool.state.status)).toEqual(["error", "error", "completed"])
+      for (const denied of tools.slice(0, 2)) {
+        expect(denied.state.status === "error" ? denied.state.error.message : "").toContain(
+          "[Denied by OpenCode permission policy: Permission denied: read]",
+        )
+      }
     }),
   )
 

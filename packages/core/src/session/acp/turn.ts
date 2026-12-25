@@ -2597,7 +2597,11 @@ export const make = Effect.gen(function* () {
                                 }),
                               )
                             }
-                          } else if (response.stopReason === "cancelled" && !signal.aborted) {
+                          } else if (
+                            response.stopReason === "cancelled" &&
+                            !signal.aborted &&
+                            !permissionCancelled
+                          ) {
                             peerCancelled = true
                             finishTurn({ ok: false, error: new AgentCancelledError() })
                           }
@@ -2622,7 +2626,11 @@ export const make = Effect.gen(function* () {
                             orderReconcilable = false
                             invalidateSession(selectedOwner.targetKey)
                             selectedOwner.retireAfterTurn = true
-                          } else if (response.stopReason === "cancelled" && !signal.aborted) {
+                          } else if (
+                            response.stopReason === "cancelled" &&
+                            !signal.aborted &&
+                            !permissionCancelled
+                          ) {
                             peerCancelled = true
                             finishTurn({ ok: false, error: new AgentCancelledError() })
                           }

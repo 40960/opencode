@@ -107,12 +107,19 @@ export const make = Effect.gen(function* () {
     }
 
     if (request.action === "read") {
+      const skillService = Option.getOrUndefined(skills)
       const registered =
-        environment.local && Option.isSome(skills)
-          ? (yield* skills.value.list()).flatMap((skill) => {
+        environment.local && skillService
+          ? (yield* skillService.list()).flatMap((skill) => {
               if (Skill.isUri(skill.path) || !path.isAbsolute(skill.path)) return []
-              const directory = path.dirname(PathAlias.normalize(skill.path, cwd))
-              return [{ skill, directory }]
+              const definition = PathAlias.normalize(skill.path, cwd)
+              const basename = path.basename(definition)
+              const isManifest = basename === "SKILL.md"
+              // Only concrete skill definition files are eligible. Per-skill SKILL.md folders allow
+              // their supporting files; flat <id>.md definitions allow only that exact file.
+              if (!isManifest && basename !== `${String(skill.id)}.md`) return []
+              const directory = path.dirname(definition)
+              return [{ skill, directory, exact: isManifest ? undefined : definition }]
             })
           : []
       const matchedSkills: Skill.Info[] = []
@@ -120,7 +127,11 @@ export const make = Effect.gen(function* () {
       for (const file of request.paths) {
         const target = PathAlias.normalize(file, cwd)
         const match = registered
-          .filter((entry) => FSUtil.contains(entry.directory, target, environment.path))
+          .filter((entry) =>
+            entry.exact
+              ? target === entry.exact
+              : FSUtil.contains(entry.directory, target, environment.path),
+          )
           .toSorted((left, right) => right.directory.length - left.directory.length)[0]
         if (!match) {
           regularPaths.push(file)
@@ -128,13 +139,14 @@ export const make = Effect.gen(function* () {
         }
         if (!matchedSkills.some((skill) => skill.id === match.skill.id)) matchedSkills.push(match.skill)
       }
-      for (const skill of matchedSkills) {
-        if (Option.isNone(skills)) break
-        yield* assert({
-          action: "skill",
-          ...(yield* skills.value.approval(skill.id)),
-          metadata: { ...metadata, skill: skill.id },
-        })
+      if (skillService) {
+        for (const skill of matchedSkills) {
+          yield* assert({
+            action: "skill",
+            ...(yield* skillService.approval(skill.id)),
+            metadata: { ...metadata, skill: skill.id },
+          })
+        }
       }
       if (regularPaths.length > 0) {
         const targets = yield* Effect.forEach(regularPaths, (file) =>

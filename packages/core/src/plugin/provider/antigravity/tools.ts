@@ -1,15 +1,18 @@
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk"
-import { isDeepStrictEqual } from "node:util"
 import { fileDiff } from "../../../tool/plugin/file-diff.js"
 import { TodoTool } from "../../../tool/plugin/todo.js"
-import { AcpToolBridge } from "../../../session/acp/bridge.js"
 import {
+  bridgeArgumentsMatch,
+  bridgePermissionRequest,
+  bridgeTarget,
   extractDiffFiles,
   extractText,
+  fileActionFallback,
   firstDefinedString,
   firstString,
   hasNonEmptyOutput,
   isRecord,
+  mcpRejection,
   parseTodos,
   permissionForTool,
   relativeFile,
@@ -158,42 +161,6 @@ const toolsByKind: Readonly<Record<string, string>> = {
   fetch: "webfetch",
 }
 
-const directBridgeName = /^mcp_(opencode-[0-9a-f]{8})_(.+)$/
-
-// agy adds its own toolSummary to direct MCP calls; it is display metadata, not an MCP argument.
-function withoutToolSummary(args: Record<string, unknown>) {
-  const { toolSummary, ...rest } = args
-  void toolSummary
-  return rest
-}
-
-function bridgeTarget(update: ToolCallUpdate) {
-  if (!isRecord(update.rawInput)) return
-  const raw = update.rawInput
-  const direct = directBridgeName.exec(update.name ?? "")
-  if (direct) {
-    const [, server, tool] = direct
-    if (!AcpToolBridge.isServerName(server) || AcpToolBridge.isExcludedTool(tool)) return
-    return { server, tool, args: withoutToolSummary(raw) }
-  }
-  if (update.name?.toLowerCase() !== "call_mcp_tool") return
-  const alias = (...keys: string[]) => {
-    const values = keys.filter((key) => Object.hasOwn(raw, key)).map((key) => raw[key])
-    if (values.some((value) => !isDeepStrictEqual(value, values[0]))) return { conflict: true as const }
-    return { value: values[0] }
-  }
-  const server = alias("ServerName", "serverName", "server_name")
-  const tool = alias("ToolName", "toolName", "tool_name")
-  const args = alias("Arguments", "arguments")
-  if (server.conflict || tool.conflict || args.conflict) return
-  if (typeof server.value !== "string" || !AcpToolBridge.isServerName(server.value)) return
-  if (typeof tool.value !== "string" || !tool.value || AcpToolBridge.isExcludedTool(tool.value)) return
-  // Omitted arguments are empty; an explicit non-record value is malformed and must not match an empty call.
-  const wrapped = args.value
-  if (wrapped !== undefined && !isRecord(wrapped)) return
-  return { server: server.value, tool: tool.value, args: wrapped ?? {} }
-}
-
 // Mapped tools keep only the fields of OpenCode's own tool, so stored inputs and renderers match native calls.
 function translateTool(update: ToolCallUpdate): { name: string; input: Record<string, unknown> } {
   const raw = isRecord(update.rawInput) ? update.rawInput : undefined
@@ -334,33 +301,10 @@ function translateTool(update: ToolCallUpdate): { name: string; input: Record<st
   return unmappedTool(update)
 }
 
-function mcpToolDescription(update: ToolCallUpdate) {
-  const name = update.name?.trim()
-  if (name && name.toLowerCase() !== "call_mcp_tool") return name
-  const raw = isRecord(update.rawInput) ? update.rawInput : undefined
-  const server = firstString(raw, "ServerName", "serverName", "server_name")
-  const tool = firstString(raw, "ToolName", "toolName", "tool_name")
-  if (server || tool) return [server, tool].filter((value): value is string => value !== undefined).join("/")
-  return name || update.title?.trim() || "MCP tool"
-}
-
-function mcpRejection(update: ToolCallUpdate) {
-  const lower = update.name?.toLowerCase()
-  if (lower !== "call_mcp_tool" && !lower?.startsWith("mcp_")) return
-  return {
-    kind: "unknown-mcp" as const,
-    message: `Unknown or untrusted MCP tool "${mcpToolDescription(update)}". Only tools from the active OpenCode bridge server are allowed.`,
-  }
-}
-
 /** What OpenCode's own tool would ask permission for to do the same work; undefined when nothing maps. */
 function permissionRequest(tool: ToolCallUpdate, translated: NormalizedTool, cwd?: string): ToolPermission | undefined {
   const lower = tool.name?.toLowerCase()
-  if (lower === "call_mcp_tool" || lower?.startsWith("mcp_")) {
-    const target = bridgeTarget(tool)
-    if (target && translated.name === target.tool) return { action: "bridge", server: target.server, tool: target.tool }
-    return
-  }
+  if (lower === "call_mcp_tool" || lower?.startsWith("mcp_")) return bridgePermissionRequest(tool, translated)
   return permissionForTool(tool, translated, cwd)
 }
 
@@ -456,6 +400,10 @@ function formatResultBody(
     const file = relativeFile(input.path, cwd)
     return { text: name === "write" ? `Wrote file successfully: ${file}` : `Edited ${file}` }
   }
+  if (update.status !== "failed") {
+    const fallback = fileActionFallback(name, input, cwd)
+    if (fallback) return { text: fallback }
+  }
   if (passthrough && !hasNonEmptyOutput(update)) {
     if (name === "invoke_subagent") {
       const role = typeof input.role === "string" && input.role.length > 0 ? input.role : undefined
@@ -495,10 +443,7 @@ function formatResultBody(
 }
 
 export const antigravityTools: ToolAdapter = {
-  bridgeArgumentsMatch(update, approved, args) {
-    if (!directBridgeName.test(update.name ?? "")) return false
-    return isDeepStrictEqual(approved, withoutToolSummary(args))
-  },
+  bridgeArgumentsMatch,
   fromSubagent: (update) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:call_/i.test(update.toolCallId),
   normalize(update, cwd) {
     const translated = translateTool(update)

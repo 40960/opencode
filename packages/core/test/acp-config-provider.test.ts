@@ -205,6 +205,22 @@ describe("Config-driven ACP provider trust boundaries and availability", () => {
       configuredTools.normalize({ toolCallId: "unknown", kind: "other", name: "custom_tool", rawInput: { path: "a" } })
         .permission,
     ).toBeUndefined()
+    const configuredBridge = configuredTools.normalize({
+      toolCallId: "bridge",
+      kind: "other",
+      name: "mcp_opencode-12345678_skill",
+      rawInput: { id: "demo", toolSummary: "load skill" },
+    })
+    expect(configuredBridge.name).toBe("skill")
+    expect(configuredBridge.permission).toEqual({ action: "bridge", server: "opencode-12345678", tool: "skill" })
+    const configuredUnknownMcp = configuredTools.normalize({
+      toolCallId: "unknown-mcp",
+      kind: "other",
+      name: "mcp_external-server_echo",
+      rawInput: { query: "hi" },
+    })
+    expect(configuredUnknownMcp.permission).toBeUndefined()
+    expect(configuredUnknownMcp.rejection?.kind).toBe("unknown-mcp")
     expect(localResult.disabledGet).toBeUndefined()
     expect(localResult.disabledById).toBeUndefined()
     expect(localResult.ownsDisabled).toBe(true)
