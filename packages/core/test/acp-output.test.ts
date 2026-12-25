@@ -4,7 +4,7 @@ import { Global } from "@opencode/util/global"
 import { mkdir, symlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { formatPermissionDenialSummary, output, type AskDecision } from "../src/session/acp/output.js"
-import { unmappedTools } from "../src/session/acp/tool.js"
+import { standardTools, unmappedTools } from "../src/session/acp/tool.js"
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
@@ -1135,6 +1135,115 @@ describe("ACP output translation", () => {
     })
     expect(
       permissionRequest({ toolCallId: "delete", kind: "delete", locations: [{ path: "/repo/a" }] }),
+    ).toEqual({ action: "edit", paths: ["/repo/a"], files: [] })
+  })
+
+  test("maps delete, move, and search permissions through the shared builder with path aliases", () => {
+    expect(
+      permissionRequest({
+        toolCallId: "delete-file",
+        kind: "delete",
+        name: "delete_file",
+        rawInput: { Path: "/repo/old.ts" },
+      }),
+    ).toEqual({ action: "edit", paths: ["/repo/old.ts"], files: [] })
+    expect(
+      permissionRequest({
+        toolCallId: "move-file",
+        kind: "move",
+        name: "move_file",
+        rawInput: { Source: "~/from.ts", Destination: "~/to.ts" },
+      }),
+    ).toEqual({ action: "edit", paths: ["~/from.ts", "~/to.ts"], files: [] })
+    // A move must validate both source and target.
+    expect(
+      permissionRequest({
+        toolCallId: "move-missing",
+        kind: "move",
+        name: "move_file",
+        rawInput: { Source: "~/from.ts" },
+      }),
+    ).toBeUndefined()
+    expect(
+      permissionRequest({
+        toolCallId: "grep",
+        kind: "search",
+        name: "grep_search",
+        locations: [{ path: "/repo/packages" }],
+        rawInput: { Query: "permission", SearchPath: "/repo/packages" },
+      }),
+    ).toEqual({ action: "grep", paths: ["/repo/packages"], pattern: "permission" })
+    expect(
+      permissionRequest({
+        toolCallId: "glob",
+        kind: "search",
+        name: "find_by_name",
+        locations: [{ path: "/repo" }],
+        rawInput: { Pattern: "*.ts", SearchDirectory: "/repo" },
+      }),
+    ).toEqual({ action: "glob", paths: ["/repo"], pattern: "*.ts" })
+    expect(
+      permissionRequest({
+        toolCallId: "list",
+        kind: "search",
+        name: "list_dir",
+        rawInput: { DirectoryPath: "/repo" },
+      }),
+    ).toEqual({ action: "glob", paths: ["/repo"], pattern: "*" })
+    expect(
+      permissionRequest({
+        toolCallId: "web",
+        kind: "search",
+        name: "search_web",
+        rawInput: { query: "opencode acp" },
+      }),
+    ).toEqual({ action: "websearch", query: "opencode acp" })
+  })
+
+  test("maps standard ACP tool kinds to OpenCode permission requests and fails closed on unknown or contradictory calls", () => {
+    const permission = (tool: ToolCallUpdate, cwd?: string) => standardTools.normalize(tool, cwd).permission
+    expect(
+      permission({ toolCallId: "read", kind: "read", locations: [{ path: "/repo/a.ts" }] }, "/repo"),
+    ).toEqual({ action: "read", paths: ["/repo/a.ts"] })
+    expect(
+      permission(
+        {
+          toolCallId: "edit",
+          kind: "edit",
+          locations: [{ path: "/repo/a.ts" }],
+          rawInput: { path: "/repo/a.ts", oldString: "a", newString: "b" },
+        },
+        "/repo",
+      ),
+    ).toEqual({ action: "edit", paths: ["/repo/a.ts"], files: [expect.objectContaining({ file: "a.ts" })] })
+    expect(
+      permission({ toolCallId: "delete", kind: "delete", rawInput: { path: "/repo/a.ts" } }, "/repo"),
+    ).toEqual({ action: "edit", paths: ["/repo/a.ts"], files: [] })
+    expect(
+      permission(
+        {
+          toolCallId: "move",
+          kind: "move",
+          rawInput: { source: "/repo/a.ts", destination: "/repo/b.ts" },
+        },
+        "/repo",
+      ),
+    ).toEqual({ action: "edit", paths: ["/repo/a.ts", "/repo/b.ts"], files: [] })
+    expect(
+      permission({ toolCallId: "run", kind: "execute", rawInput: { command: "git status" } }),
+    ).toEqual({ action: "shell", command: "git status" })
+    expect(
+      permission({ toolCallId: "fetch", kind: "fetch", rawInput: { url: "https://opencode.ai/docs" } }),
+    ).toEqual({ action: "webfetch", url: "https://opencode.ai/docs" })
+    expect(
+      permission({ toolCallId: "search", kind: "search", rawInput: { pattern: "needle", path: "/repo" } }),
+    ).toEqual({ action: "grep", paths: ["/repo"], pattern: "needle" })
+    // Unknown actions, missing move targets, and contradictory kind/name pairs stay fail-closed.
+    expect(permission({ toolCallId: "unknown", kind: "other", name: "custom_tool", rawInput: { path: "/repo/a" } }))
+      .toBeUndefined()
+    expect(permission({ toolCallId: "move", kind: "move", rawInput: { source: "/repo/a" } })).toBeUndefined()
+    expect(
+      permission({ toolCallId: "mixed", kind: "read", name: "write_file", rawInput: { path: "/repo/a" } }),
     ).toBeUndefined()
   })
 
@@ -2737,7 +2846,7 @@ describe("ACP output translation", () => {
         toolCallId: "unmapped-action",
         name: "custom_unmapped_action",
         title: "Custom",
-        kind: "delete",
+        kind: "other",
         status: "pending",
         rawInput: { path: "a" },
       },
@@ -2890,7 +2999,7 @@ describe("ACP output translation", () => {
       toolCall: {
         toolCallId: "unsupported",
         name: "custom_unmapped_action",
-        kind: "delete",
+        kind: "other",
         title: "Custom",
         status: "pending",
         rawInput: { path: "a" },
@@ -2924,7 +3033,7 @@ describe("ACP output translation", () => {
         type: "permission.rejected",
         text: "skipped\n[Permission rejected by user: fix it]",
       },
-      { type: "aborted", text: "skipped\n[Permission declined by user.]" },
+      { type: "permission.rejected", text: "skipped\n[Permission declined by user.]" },
       {
         type: "tool.execution",
         text: "skipped\n[Blocked by OpenCode shell routing: native run_command was intercepted because OpenCode provides its own shell tool; use the bridged OpenCode shell tool instead.]",

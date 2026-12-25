@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { mkdir, realpath, symlink, writeFile } from "node:fs/promises"
 import path from "node:path"
-import { Context, Effect, Exit, Layer, Scope, Stream } from "effect"
+import { Context, Deferred, Effect, Exit, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
 import { TestLLM } from "@opencode/ai/testing"
@@ -34,6 +34,7 @@ import { Provider } from "../src/provider.js"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { AbsolutePath } from "../src/schema.js"
 import { Session } from "../src/session.js"
+import { SessionEvent } from "@opencode/core/session/event"
 import { AcpBackend } from "../src/session/acp/backend.js"
 import { generateText, ProfileError } from "../src/session/acp/generate.js"
 import { generateTitle } from "../src/session/acp/title.js"
@@ -453,6 +454,7 @@ describe("ACP permission denial surfacing", () => {
   }) =>
     Effect.gen(function* () {
       const { project, buildServer } = yield* makeTurnWorld
+      const prompts: string[] = []
       const backend: AcpBackend.Descriptor = {
         id: PROVIDER_ID,
         name: "Perm ACP",
@@ -467,8 +469,10 @@ describe("ACP permission denial surfacing", () => {
             image: false,
             mcpServers: [],
             closed: new Promise<void>(() => {}),
-            prompt: async (_blocks, written) => {
+            prompt: async (blocks, written) => {
               written?.()
+              prompts.push(blocks.map((block) => (block.type === "text" ? block.text : `[${block.type}]`)).join("\n"))
+              if (prompts.length > 1) return { stopReason: "end_turn" as const }
               const call = {
                 toolCallId: "shell-1",
                 name: "run_command",
@@ -551,13 +555,16 @@ describe("ACP permission denial surfacing", () => {
       yield* sessions.prompt({ sessionID: session.id, text: "run shell" })
       yield* sessions.wait(session.id)
       const messages = yield* sessions.context(session.id)
-      return messages.find((message) => message.type === "assistant")!
+      return {
+        assistant: messages.find((message) => message.type === "assistant")!,
+        prompts,
+      }
     })
 
   liveIt.live("surfaces BlockedError reason on failed and completed tools and adds fallback text on silent end_turn", () =>
     Effect.gen(function* () {
       for (const terminalStatus of ["failed", "completed"] as const) {
-        const assistant = yield* runPermissionCase({
+        const { assistant } = yield* runPermissionCase({
           permissions: [{ action: "shell", resource: "*", effect: "deny" }],
           terminalStatus,
         })
@@ -585,7 +592,7 @@ describe("ACP permission denial surfacing", () => {
 
   liveIt.live("does not append duplicate fallback text when the peer emits its own text or cancels", () =>
     Effect.gen(function* () {
-      const withText = yield* runPermissionCase({
+      const { assistant: withText } = yield* runPermissionCase({
         permissions: [{ action: "shell", resource: "*", effect: "deny" }],
         terminalStatus: "failed",
         peerText: "I could not run that command.",
@@ -596,7 +603,7 @@ describe("ACP permission denial surfacing", () => {
         .join("\n")
       expect(texts).toBe("I could not run that command.")
 
-      const cancelledTurn = yield* runPermissionCase({
+      const { assistant: cancelledTurn } = yield* runPermissionCase({
         permissions: [{ action: "shell", resource: "*", effect: "deny" }],
         terminalStatus: "failed",
         stopReason: "cancelled",
@@ -608,11 +615,14 @@ describe("ACP permission denial surfacing", () => {
 
   liveIt.live("surfaces DeclinedError and CorrectedError reasons on tool output and silent end_turn", () =>
     Effect.gen(function* () {
-      const declined = yield* runPermissionCase({
+      const { assistant: declined, prompts: declinedPrompts } = yield* runPermissionCase({
         permissions: [{ action: "shell", resource: "*", effect: "ask" }],
         terminalStatus: "failed",
         reply: { reply: "reject" },
       })
+      // A plain rejection cancels and ends cleanly without an automatic continuation.
+      expect(declinedPrompts).toHaveLength(1)
+      expect(declined.error).toBeUndefined()
       const declinedTool = declined.content.find((part) => part.type === "tool")
       expect(declinedTool?.type === "tool" && declinedTool.state.status === "error" ? declinedTool.state.error.message : "").toContain(
         "[Permission declined by user.]",
@@ -624,11 +634,14 @@ describe("ACP permission denial surfacing", () => {
           .join("\n"),
       ).toContain("Permission for a requested tool call was declined by user.")
 
-      const corrected = yield* runPermissionCase({
+      const { assistant: corrected, prompts: correctedPrompts } = yield* runPermissionCase({
         permissions: [{ action: "shell", resource: "*", effect: "ask" }],
         terminalStatus: "failed",
         reply: { reply: "reject", message: "Use ls instead" },
       })
+      expect(correctedPrompts).toHaveLength(2)
+      expect(correctedPrompts[1]).toContain("Use ls instead")
+      expect(correctedPrompts[1]).toContain("rejected a tool permission request")
       const correctedTool = corrected.content.find((part) => part.type === "tool")
       expect(
         correctedTool?.type === "tool" && correctedTool.state.status === "error" ? correctedTool.state.error.message : "",
@@ -762,6 +775,7 @@ describe("ACP permission denial surfacing", () => {
         resolve: () => ({}),
         connect: async (_command, _cwd, client) => {
           const sessionId = "perm-unsettled"
+          let promptCount = 0
           return {
             sessionId,
             image: false,
@@ -769,6 +783,7 @@ describe("ACP permission denial surfacing", () => {
             closed: new Promise<void>(() => {}),
             prompt: async (_blocks, written) => {
               written?.()
+              if (promptCount++ > 0) return { stopReason: "end_turn" as const }
               // Emit intro text first so wroteText() is true, then request permission and end_turn WITHOUT terminal tool_call_update.
               await client.sessionUpdate({
                 sessionId,
@@ -862,6 +877,7 @@ describe("ACP permission denial surfacing", () => {
         resolve: () => ({}),
         connect: async (_command, _cwd, client) => {
           const sessionId = "acp_perm_max_tokens"
+          let promptCount = 0
           return {
             sessionId,
             mcpServers: [],
@@ -869,6 +885,7 @@ describe("ACP permission denial surfacing", () => {
             closed: new Promise<void>(() => {}),
             prompt: async (_blocks, written) => {
               written?.()
+              if (promptCount++ > 0) return { stopReason: "end_turn" as const }
               const call = {
                 toolCallId: "call_max_tokens",
                 name: "run_command",
@@ -1025,6 +1042,7 @@ describe("ACP permission denial surfacing", () => {
         resolve: () => ({}),
         connect: async (_command, _cwd, client) => {
           const sessionId = "acp_perm_cancelled_unsettled"
+          let promptCount = 0
           return {
             sessionId,
             mcpServers: [],
@@ -1032,6 +1050,7 @@ describe("ACP permission denial surfacing", () => {
             closed: new Promise<void>(() => {}),
             prompt: async (_blocks, written) => {
               written?.()
+              if (promptCount++ > 0) return { stopReason: "end_turn" as const }
               const call = {
                 toolCallId: "call_cancelled_denied",
                 name: "run_command",
@@ -1098,7 +1117,13 @@ describe("ACP permission denial surfacing", () => {
       expect(tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "").toContain(
         "[Permission rejected by user: Use read-only check]",
       )
-      expect(assistant.content.filter((part) => part.type === "text")).toHaveLength(0)
+      expect(assistant.error).toBeUndefined()
+      expect(
+        assistant.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n"),
+      ).toContain("Permission for a requested tool call was rejected by user (Use read-only check).")
     }),
   )
 
@@ -1852,4 +1877,734 @@ describe("ACP permission denial surfacing", () => {
       })
     }),
   )
+
+  liveIt.live("auto-continues ACP max_tokens like native output-limit continuation", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const prompts: string[] = []
+      let promptCount = 0
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Continuation ACP",
+        providerID: PROVIDER_ID,
+        command: ["continuation-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "acp_continuation"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              prompts.push(blocks.map((block) => (block.type === "text" ? block.text : `[${block.type}]`)).join("\n"))
+              promptCount += 1
+              const text = promptCount === 1 ? "Part one." : "Part two."
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+              })
+              return { stopReason: promptCount === 1 ? ("max_tokens" as const) : ("end_turn" as const) }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Continuation ACP",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Continuation ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "answer in parts" })
+      yield* sessions.wait(session.id)
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1]).toContain("Your last response hit the output token limit")
+      const messages = yield* sessions.context(session.id)
+      const assistants = messages.filter((message) => message.type === "assistant")
+      expect(assistants).toHaveLength(2)
+      expect(assistants.map((message) => message.finish)).toEqual(["length", "stop"])
+      expect(assistants.map((message) => message.rawFinish)).toEqual(["max_tokens", "end_turn"])
+      expect(assistants.every((message) => message.error === undefined)).toBe(true)
+      expect(
+        messages.filter((message) => message.type === "synthetic").map((message) => message.text),
+      ).toContain("Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.")
+      expect(
+        assistants
+          .map((message) =>
+            message.content
+              .filter((part) => part.type === "text")
+              .map((part) => part.text)
+              .join(""),
+          ),
+      ).toEqual(["Part one.", "Part two."])
+    }),
+  )
+
+  liveIt.live("caps consecutive ACP max_tokens continuations after two nudges", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      let promptCount = 0
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Capped Continuation ACP",
+        providerID: PROVIDER_ID,
+        command: ["capped-continuation-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "acp_continuation_capped"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              promptCount += 1
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `Partial ${promptCount}` } },
+              })
+              return { stopReason: "max_tokens" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const bus = Context.get(runtime, Bus.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Capped Continuation ACP",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const failures: Array<{ type: string; message: string }> = []
+      yield* bus.subscribe(SessionEvent.Execution.Failed).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.runForEach((event) =>
+          Effect.sync(() => {
+            const error = event.data.error
+            if (typeof error === "object" && error !== null && "type" in error && "message" in error)
+              failures.push({ type: String(error.type), message: String(error.message) })
+          }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Capped Continuation ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "keep truncating" })
+      yield* sessions.wait(session.id)
+      expect(promptCount).toBe(3)
+      const messages = yield* sessions.context(session.id)
+      expect(messages.filter((message) => message.type === "synthetic")).toHaveLength(2)
+      expect(
+        messages.filter((message) => message.type === "assistant").map((message) => message.finish),
+      ).toEqual(["length", "length", "length"])
+      expect(
+        messages
+          .filter((message) => message.type === "assistant")
+          .every((message) => message.error === undefined),
+      ).toBe(true)
+      expect(failures).toContainEqual({
+        type: "output-limit",
+        message: "Response still truncated after two output token limit continuations",
+      })
+    }),
+  )
+
+  liveIt.live("maps max_turn_requests and unknown stop reasons separately with readable notices", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const stops = ["max_turn_requests", "mystery_stop"]
+      let promptCount = 0
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Stop Reason ACP",
+        providerID: PROVIDER_ID,
+        command: ["stop-reason-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "acp_stop_reasons"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              promptCount += 1
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial" } },
+              })
+              return { stopReason: stops[promptCount - 1] as never }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Stop Reason ACP",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Stop Reason ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "hit max turn requests" })
+      yield* sessions.wait(session.id)
+      const first = (yield* sessions.context(session.id)).findLast((message) => message.type === "assistant")!
+      expect(first.finish).toBe("stop")
+      expect(first.rawFinish).toBe("max_turn_requests")
+      expect(first.error).toBeUndefined()
+      const firstText = first.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n")
+      expect(firstText).toContain("per-turn request limit (max_turn_requests)")
+      expect(firstText).not.toContain("output token limit")
+
+      yield* sessions.prompt({ sessionID: session.id, text: "hit unknown stop reason" })
+      yield* sessions.wait(session.id)
+      const second = (yield* sessions.context(session.id)).findLast((message) => message.type === "assistant")!
+      expect(second.finish).toBe("stop")
+      expect(second.rawFinish).toBe("mystery_stop")
+      expect(second.error).toBeUndefined()
+      const secondText = second.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n")
+      expect(secondText).toContain("unrecognized stop reason: \"mystery_stop\"")
+      expect(promptCount).toBe(2)
+      const messages = yield* sessions.context(session.id)
+      expect(messages.filter((message) => message.type === "synthetic")).toHaveLength(0)
+    }),
+  )
+
+  liveIt.live("accepts always permission for parallel ACP requests and matches saved rules across path aliases", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const root = (yield* tmpdirScoped()).path
+      const real = path.join(root, "private-tmp")
+      const link = path.join(root, "tmp")
+      yield* Effect.promise(async () => {
+        await mkdir(real, { recursive: true })
+        await writeFile(path.join(real, "first.txt"), "one")
+        await writeFile(path.join(real, "second.txt"), "two")
+        await writeFile(path.join(real, "third.txt"), "three")
+        await symlink(real, link)
+      })
+      const canonicalRoot = yield* Effect.promise(() => realpath(real))
+      const options = [
+        { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+        { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+      ]
+      const responses: unknown[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Always Alias ACP",
+        providerID: PROVIDER_ID,
+        command: ["always-alias-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "always_alias_session"
+          const calls = [
+            { toolCallId: "parallel-alias", name: "read_file", kind: "read" as const, title: "Read", status: "pending" as const, locations: [{ path: path.join(link, "first.txt") }], rawInput: { Path: path.join(link, "first.txt") } },
+            { toolCallId: "parallel-canonical", name: "read_file", kind: "read" as const, title: "Read", status: "pending" as const, locations: [{ path: path.join(real, "second.txt") }], rawInput: { Path: path.join(real, "second.txt") } },
+            { toolCallId: "subsequent-canonical", name: "read_file", kind: "read" as const, title: "Read", status: "pending" as const, locations: [{ path: path.join(real, "third.txt") }], rawInput: { Path: path.join(real, "third.txt") } },
+          ]
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              for (const call of calls.slice(0, 2)) {
+                await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+              }
+              const [first, second] = await Promise.all([
+                client.requestPermission({ sessionId, toolCall: calls[0]!, options }),
+                client.requestPermission({ sessionId, toolCall: calls[1]!, options }),
+              ])
+              responses.push(first, second)
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...calls[2]! } })
+              responses.push(await client.requestPermission({ sessionId, toolCall: calls[2]!, options }))
+              for (const call of calls) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "tool_call_update",
+                    toolCallId: call.toolCallId,
+                    status: "completed",
+                    content: [{ type: "content", content: { type: "text", text: "ok" } }],
+                  },
+                })
+              }
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const bus = Context.get(runtime, Bus.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Always alias ACP",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [
+          { action: "external_directory", resource: "*", effect: "ask" },
+          { action: "read", resource: "*", effect: "allow" },
+        ],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Always Alias ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      const bothAsked = yield* Deferred.make<void>()
+      const asked: Array<{ action: string; resources: readonly string[] }> = []
+      yield* bus.subscribe(Permission.Event.Asked).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.take(2),
+        Stream.runForEach((event) =>
+          Effect.gen(function* () {
+            asked.push({ action: event.data.action, resources: event.data.resources })
+            if (asked.length === 2) yield* Deferred.succeed(bothAsked, undefined)
+          }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+      yield* sessions.prompt({ sessionID: session.id, text: "read files in parallel" })
+      yield* Deferred.await(bothAsked).pipe(Effect.timeout("5 seconds"))
+      // Both parallel requests are already pending; approving the first with always auto-resolves the second
+      // and saves a rule that also matches the canonicalized subsequent request.
+      expect(asked.map((item) => item.action)).toEqual(["external_directory", "external_directory"])
+      expect(asked.every((item) => item.resources.length > 0)).toBe(true)
+      const requests = yield* Permission.Service.use((permission) => permission.list()).pipe(Effect.provide(services))
+      const firstRequest =
+        requests.find(
+          (request) =>
+            request.sessionID === session.id &&
+            request.resources.some((resource) => resource.startsWith(`${link}${path.sep}`)),
+        ) ?? requests.find((request) => request.sessionID === session.id)
+      expect(firstRequest).toBeDefined()
+      yield* Permission.Service.use((permission) =>
+        permission.reply({ requestID: firstRequest!.id, reply: "always" }),
+      ).pipe(Effect.provide(services))
+      yield* sessions.wait(session.id)
+      expect(responses).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow" } },
+        { outcome: { outcome: "selected", optionId: "allow" } },
+        { outcome: { outcome: "selected", optionId: "allow" } },
+      ])
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      expect(assistant.error).toBeUndefined()
+      expect(
+        assistant.content.filter((part) => part.type === "tool").map((part) => part.state.status),
+      ).toEqual(["completed", "completed", "completed"])
+      expect(canonicalRoot).not.toBe(link)
+    }),
+  )
+
+  symlinkLive("validates both move source and destination paths through PathAlias normalization", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const root = (yield* tmpdirScoped()).path
+      const real = path.join(root, "private-tmp")
+      const link = path.join(root, "tmp")
+      yield* Effect.promise(async () => {
+        await mkdir(real, { recursive: true })
+        await writeFile(path.join(real, "a.txt"), "a")
+        await writeFile(path.join(real, "b.txt"), "b")
+        await symlink(real, link)
+      })
+      const canonicalRoot = yield* Effect.promise(() => realpath(real))
+      const options = [
+        { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+        { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+      ]
+      const responses: unknown[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Move Alias ACP",
+        providerID: PROVIDER_ID,
+        command: ["move-alias-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "move_alias_session"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              for (const [id, source, destination] of [
+                ["move-allowed", path.join(link, "a.txt"), path.join(real, "b.txt")],
+                ["move-denied", path.join(link, "a.txt"), path.join(real, "c.txt")],
+              ] as const) {
+                const call = {
+                  toolCallId: id,
+                  name: "move_file",
+                  kind: "move" as const,
+                  title: "Move file",
+                  status: "pending" as const,
+                  locations: [{ path: source }, { path: destination }],
+                  rawInput: { Source: source, Destination: destination },
+                }
+                await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+                responses.push(await client.requestPermission({ sessionId, toolCall: call, options }))
+                await client.sessionUpdate({
+                  sessionId,
+                  update: { sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" },
+                })
+              }
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Move alias ACP",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [
+          { action: "external_directory", resource: "*", effect: "allow" },
+          { action: "edit", resource: path.join(canonicalRoot, "*"), effect: "deny" },
+          { action: "edit", resource: path.join(canonicalRoot, "a.txt"), effect: "allow" },
+          { action: "edit", resource: path.join(canonicalRoot, "b.txt"), effect: "allow" },
+        ],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Move Alias ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "move files" })
+      yield* sessions.wait(session.id)
+      expect(responses).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+      ])
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      expect(assistant.error).toBeUndefined()
+      const tools = assistant.content.filter((part) => part.type === "tool")
+      expect(tools.map((tool) => tool.state.status)).toEqual(["completed", "error"])
+      const denied = tools[1]!
+      expect(denied.state.status).toBe("error")
+      if (denied.state.status === "error") expect(denied.state.error.type).toBe("permission.rejected")
+    }),
+  )
+
+  liveIt.live("cancels the ACP turn on a plain permission rejection and blocks subsequent same-turn tool requests", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      let promptCount = 0
+      let cancelCalls = 0
+      let subsequent: unknown
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Declined Cancel ACP",
+        providerID: PROVIDER_ID,
+        command: ["declined-cancel-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "declined_cancel_session"
+          const options = [
+            { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+            { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+          ]
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              promptCount += 1
+              if (promptCount > 1) return { stopReason: "end_turn" as const }
+              const first = {
+                toolCallId: "declined-first",
+                name: "run_command",
+                kind: "execute" as const,
+                title: "Run command",
+                status: "pending" as const,
+                rawInput: { CommandLine: "echo secret" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...first } })
+              const firstResponse = await client.requestPermission({ sessionId, toolCall: first, options })
+              expect(firstResponse).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+              const second = {
+                toolCallId: "declined-second",
+                name: "run_command",
+                kind: "execute" as const,
+                title: "Run another command",
+                status: "pending" as const,
+                rawInput: { CommandLine: "echo later" },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...second } })
+              subsequent = await client.requestPermission({ sessionId, toolCall: second, options })
+              return { stopReason: "cancelled" as const }
+            },
+            cancel: async () => {
+              cancelCalls += 1
+            },
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const bus = Context.get(runtime, Bus.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Declined Cancel ACP",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [{ action: "shell", resource: "*", effect: "ask" }],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Declined Cancel ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* bus.subscribe(Permission.Event.Asked).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.take(1),
+        Stream.runForEach((event) =>
+          Permission.Service.use((permissions) =>
+            permissions.reply({ requestID: event.data.id, reply: "reject" }),
+          ).pipe(Effect.provide(services), Effect.ignore),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+
+      yield* sessions.prompt({ sessionID: session.id, text: "run two commands" })
+      yield* sessions.wait(session.id)
+      expect(promptCount).toBe(1)
+      expect(cancelCalls).toBeGreaterThanOrEqual(1)
+      expect(subsequent).toEqual({ outcome: { outcome: "cancelled" } })
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      expect(assistant.error).toBeUndefined()
+      expect(assistant.finish).toBe("stop")
+      expect(assistant.rawFinish).toBe("cancelled")
+      const firstTool = assistant.content.find((part) => part.type === "tool")
+      expect(firstTool?.type === "tool" && firstTool.state.status === "error" ? firstTool.state.error : undefined).toEqual({
+        type: "permission.rejected",
+        message: "[Permission declined by user.]",
+      })
+      expect(
+        assistant.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n"),
+      ).toContain("Permission for a requested tool call was declined by user.")
+    }),
+  )
+
+  liveIt.live("checks external directories for local grep/glob search and maps web search to websearch permission", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const outside = (yield* tmpdirScoped()).path
+      const responses: unknown[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Search Permission ACP",
+        providerID: PROVIDER_ID,
+        command: ["search-permission-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "search_permission_session"
+          const options = [
+            { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+            { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+          ]
+          const ask = async (call: {
+            toolCallId: string
+            name: string
+            kind: "search"
+            title: string
+            status: "pending"
+            rawInput: Record<string, unknown>
+            locations?: Array<{ path: string }>
+          }) => {
+            await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+            const response = await client.requestPermission({ sessionId, toolCall: call, options })
+            await client.sessionUpdate({
+              sessionId,
+              update: { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, status: "completed" },
+            })
+            responses.push(response)
+          }
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              await ask({
+                toolCallId: "grep-external",
+                name: "grep_search",
+                kind: "search",
+                title: "Search outside",
+                status: "pending",
+                rawInput: { Query: "secret", SearchPath: outside },
+                locations: [{ path: outside }],
+              })
+              await ask({
+                toolCallId: "glob-project",
+                name: "find_by_name",
+                kind: "search",
+                title: "Find files",
+                status: "pending",
+                rawInput: { Pattern: "*.ts", SearchDirectory: project },
+                locations: [{ path: project }],
+              })
+              await ask({
+                toolCallId: "web-search",
+                name: "search_web",
+                kind: "search",
+                title: "Web search",
+                status: "pending",
+                rawInput: { query: "opencode acp" },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Search permission ACP",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [
+          { action: "external_directory", resource: "*", effect: "deny" },
+          { action: "grep", resource: "*", effect: "allow" },
+          { action: "glob", resource: "*", effect: "allow" },
+          { action: "websearch", resource: "*", effect: "deny" },
+        ],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Search Permission ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "search" })
+      yield* sessions.wait(session.id)
+      expect(responses).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "allow" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+      ])
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      expect(assistant.error).toBeUndefined()
+      const tools = assistant.content.filter((part) => part.type === "tool")
+      expect(tools.map((tool) => tool.state.status)).toEqual(["error", "completed", "error"])
+    }),
+  )
+
 })

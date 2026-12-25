@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { mkdir, symlink } from "node:fs/promises"
 import path from "node:path"
 import { Context, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
@@ -255,9 +256,14 @@ describe("ACP skill tool bridge", () => {
       expect(listedToolNames).not.toContain("write")
       expect(listedToolNames).not.toContain("edit")
 
-      // Initial ACP catalog includes both local and virtual skills by <id>, omits blocked skill, and never leaks skill:// URIs.
+      // Initial ACP catalog includes both local and virtual skills by <id>, prioritizes the bridged skill tool,
+      // omits raw skill paths, the blocked skill, and skill:// URIs.
       expect(prompts[0]).toContain("<id>disk-demo</id>")
       expect(prompts[0]).toContain("<id>virtual-guide</id>")
+      expect(prompts[0]).toContain("bridged skill tool")
+      expect(prompts[0]).not.toContain("<path>")
+      expect(prompts[0]).not.toContain("read its SKILL.md")
+      expect(prompts[0]).not.toContain(path.join(project, ".opencode", "skills", "disk-demo", "SKILL.md"))
       expect(prompts[0]).not.toContain("blocked-skill")
       expect(prompts[0]).not.toContain("skill://")
 
@@ -670,6 +676,7 @@ describe("ACP skill tool bridge", () => {
       const PROVIDER_ID = Provider.ID.make("acp-skill-ask")
       const MODEL_ID = Model.ID.make("acp-skill-ask-model")
       let askRejectedResult: unknown
+      let correctedResult: unknown
       let resolverResult: unknown
       const backend: AcpBackend.Descriptor = {
         id: PROVIDER_ID,
@@ -702,6 +709,12 @@ describe("ACP skill tool bridge", () => {
                 id: 3,
                 method: "tools/call",
                 params: { name: "skill", arguments: { id: "ask-skill" } },
+              })
+              correctedResult = await bridgeRpc(server, {
+                jsonrpc: "2.0",
+                id: 4,
+                method: "tools/call",
+                params: { name: "skill", arguments: { id: "corrected-skill" } },
               })
               return { stopReason: "end_turn" }
             },
@@ -743,7 +756,10 @@ describe("ACP skill tool bridge", () => {
         title: "ACP skill ask and resolver",
         agent: Agent.ID.make("build"),
         model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
-        permissions: [{ action: "skill", resource: "ask-skill", effect: "ask" }],
+        permissions: [
+          { action: "skill", resource: "ask-skill", effect: "ask" },
+          { action: "skill", resource: "corrected-skill", effect: "ask" },
+        ],
       })
       const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
       yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
@@ -763,6 +779,13 @@ describe("ACP skill tool bridge", () => {
             description: "Skill gated by ask permission",
             path: AbsolutePath.make("skill://ask-skill/SKILL.md"),
             content: "SECRET_ASK_SKILL_BODY",
+          })
+          editor.add({
+            id: Skill.ID.make("corrected-skill"),
+            name: Skill.Name.make("corrected-skill"),
+            description: "Skill rejected with correction feedback",
+            path: AbsolutePath.make("skill://corrected-skill/SKILL.md"),
+            content: "SECRET_CORRECTED_SKILL_BODY",
           })
           editor.add(
             {
@@ -784,10 +807,14 @@ describe("ACP skill tool bridge", () => {
 
       const rejectFiber = yield* bus.subscribe(Permission.Event.Asked).pipe(
         Stream.filter((event) => event.data.sessionID === session.id && event.data.action === "skill"),
-        Stream.take(1),
+        Stream.take(2),
         Stream.runForEach((event) =>
           Permission.Service.use((permission) =>
-            permission.reply({ requestID: event.data.id, reply: "reject" }),
+            permission.reply({
+              requestID: event.data.id,
+              reply: "reject",
+              ...(event.data.resources.includes("corrected-skill") ? { message: "Use the policy document" } : {}),
+            }),
           ).pipe(Effect.provide(services)),
         ),
         Effect.forkChild({ startImmediately: true }),
@@ -801,10 +828,225 @@ describe("ACP skill tool bridge", () => {
       expect(askRes.result?.isError).toBe(true)
       expect(askRes.result?.content?.[0]?.text ?? "").not.toContain("SECRET_ASK_SKILL_BODY")
 
+      // Bridged tools return user correction feedback through the MCP isError result.
+      const correctedRes = correctedResult as { result?: { content?: Array<{ text?: string }>; isError?: boolean } }
+      expect(correctedRes.result?.isError).toBe(true)
+      expect(correctedRes.result?.content?.[0]?.text ?? "").toContain("Permission rejected by user: Use the policy document")
+      expect(correctedRes.result?.content?.[0]?.text ?? "").not.toContain("SECRET_CORRECTED_SKILL_BODY")
+
       const resolved = resolverResult as { result?: { content?: Array<{ text?: string }>; isError?: boolean } }
       expect(resolved.result?.content?.[0]?.text).toContain("MCP_RESOLVED_SKILL_BODY")
       expect(resolved.result?.content?.[0]?.text).toContain('This skill comes from MCP server "mcp-srv"')
       expect(resolved.result?.isError).not.toBe(true)
     }),
   )
+
+  liveIt.live("authorizes registered skill file reads with skill permission and blocks traversal outside skill directories", () =>
+    Effect.gen(function* () {
+      const daemon = yield* fakeDaemon()
+      const root = (yield* tmpdirScoped()).path
+      const data = path.join(root, "data")
+      const global = Global.layerWith({
+        data,
+        cache: path.join(root, "cache"),
+        config: path.join(root, "config"),
+        state: path.join(root, "state"),
+        tmp: path.join(root, "tmp"),
+        bin: path.join(root, "cache", "bin"),
+        log: path.join(data, "log"),
+        repos: path.join(data, "repos"),
+      })
+      const database = yield* Layer.build(Database.layer())
+      const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
+      const project = (yield* tmpdirScoped()).path
+      const skillRoot = path.join(root, "skills")
+      const allowedDir = path.join(skillRoot, "allowed")
+      const deniedDir = path.join(skillRoot, "denied")
+      const askDir = path.join(skillRoot, "ask")
+      const aliasDir = path.join(root, "allowed-link")
+      const allowedFile = path.join(allowedDir, "SKILL.md")
+      const allowedReference = path.join(allowedDir, "references", "note.md")
+      const deniedFile = path.join(deniedDir, "SKILL.md")
+      const askFile = path.join(askDir, "SKILL.md")
+      const traversal = path.join(allowedDir, "..", "secret.txt")
+      yield* Effect.promise(async () => {
+        await mkdir(path.join(allowedDir, "references"), { recursive: true })
+        await mkdir(deniedDir, { recursive: true })
+        await mkdir(askDir, { recursive: true })
+        await Bun.write(allowedFile, "ALLOWED_SKILL")
+        await Bun.write(allowedReference, "ALLOWED_NOTE")
+        await Bun.write(deniedFile, "DENIED_SKILL")
+        await Bun.write(askFile, "ASK_SKILL")
+        await Bun.write(path.join(skillRoot, "secret.txt"), "OUTSIDE_SECRET")
+        await symlink(allowedDir, aliasDir)
+      })
+      const spawns: ChildProcess.Command[] = []
+      const PROVIDER_ID = Provider.ID.make("acp-skill-read-parity")
+      const MODEL_ID = Model.ID.make("acp-skill-read-parity-model")
+      const outcomes: unknown[] = []
+      const asked: Array<{ action: string; resources: readonly string[] }> = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Skill Read Parity ACP",
+        providerID: PROVIDER_ID,
+        command: ["unused"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "acp_skill_read_parity"
+          const requestRead = async (id: string, file: string) => {
+            const call = {
+              toolCallId: id,
+              name: "read_file",
+              title: "Read file",
+              kind: "read" as const,
+              status: "pending" as const,
+              rawInput: { Path: file },
+              locations: [{ path: file }],
+            }
+            await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+            outcomes.push(
+              await client.requestPermission({
+                sessionId,
+                toolCall: call,
+                options: [
+                  { kind: "allow_once", name: "Allow", optionId: "allow" },
+                  { kind: "reject_once", name: "Reject", optionId: "reject" },
+                ],
+              }),
+            )
+            await client.sessionUpdate({
+              sessionId,
+              update: { sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" },
+            })
+          }
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              await requestRead("skill-file", allowedFile)
+              await requestRead("skill-reference", allowedReference)
+              await requestRead("skill-alias", path.join(aliasDir, "SKILL.md"))
+              await requestRead("traversal", traversal)
+              await requestRead("denied-skill", deniedFile)
+              await requestRead("ask-skill", askFile)
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* Layer.buildWithScope(
+        AppNodeBuilder.build(
+          LayerNode.group([
+            Bus.node,
+            PersistentPty.node,
+            Shell.daemonNode,
+            Session.node,
+            SessionExecution.node,
+            SessionInbox.node,
+            LocationServiceMap.node,
+          ]),
+          [
+            Global.node.replace(global),
+            Database.node.replace(Layer.succeedContext(database)),
+            LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
+            PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
+            Environment.node.replace(recordingEnvironmentLayer(spawns)),
+            Watcher.node.replace(Watcher.configured({ enabled: false })),
+            AcpBackend.node.replace(AcpBackend.layer([backend])),
+            offlineModels,
+          ],
+        ),
+        scope,
+      )
+      const sessions = Context.get(runtime, Session.Service)
+      const bus = Context.get(runtime, Bus.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "ACP skill read parity",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [
+          { action: "read", resource: "*", effect: "deny" },
+          { action: "external_directory", resource: "*", effect: "deny" },
+          { action: "skill", resource: "allowed-skill", effect: "allow" },
+          { action: "skill", resource: "denied-skill", effect: "deny" },
+          { action: "skill", resource: "ask-skill", effect: "ask" },
+        ],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Skill Read Parity ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* Skill.Service.use((skills) =>
+        skills.transform((editor) => {
+          editor.add({
+            id: Skill.ID.make("allowed-skill"),
+            name: Skill.Name.make("allowed-skill"),
+            description: "Allowed disk skill",
+            path: AbsolutePath.make(allowedFile),
+            content: "ALLOWED_SKILL",
+          })
+          editor.add({
+            id: Skill.ID.make("denied-skill"),
+            name: Skill.Name.make("denied-skill"),
+            description: "Denied disk skill",
+            path: AbsolutePath.make(deniedFile),
+            content: "DENIED_SKILL",
+          })
+          editor.add({
+            id: Skill.ID.make("ask-skill"),
+            name: Skill.Name.make("ask-skill"),
+            description: "Asked disk skill",
+            path: AbsolutePath.make(askFile),
+            content: "ASK_SKILL",
+          })
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* bus.subscribe(Permission.Event.Asked).pipe(
+        Stream.filter((event) => event.data.sessionID === session.id),
+        Stream.runForEach((event) =>
+          Effect.gen(function* () {
+            asked.push({ action: event.data.action, resources: event.data.resources })
+            yield* Permission.Service.use((permissions) =>
+              permissions.reply({ requestID: event.data.id, reply: "once" }),
+            ).pipe(Effect.provide(services))
+          }),
+        ),
+        Effect.forkScoped({ startImmediately: true }),
+      )
+
+      yield* sessions.prompt({ sessionID: session.id, text: "read skill files" })
+      yield* sessions.wait(session.id)
+
+      expect(outcomes).toEqual([
+        { outcome: { outcome: "selected", optionId: "allow" } },
+        { outcome: { outcome: "selected", optionId: "allow" } },
+        { outcome: { outcome: "selected", optionId: "allow" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "allow" } },
+      ])
+      expect(asked).toEqual([{ action: "skill", resources: ["ask-skill"] }])
+      expect(asked.some((item) => item.action === "external_directory" || item.action === "read")).toBe(false)
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      expect(assistant.error).toBeUndefined()
+    }),
+  )
 })
+

@@ -1,14 +1,18 @@
 export * as SessionAcpPermission from "./permission.js"
 
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk"
-import { Array, Effect } from "effect"
+import { FSUtil } from "@opencode/util/fs-util"
+import { Array, Effect, Option } from "effect"
+import path from "node:path"
 import { Agent } from "../../agent.js"
 import { Environment } from "../../environment/index.js"
 import { FileAccess } from "../../file-access.js"
+import { PathAlias } from "../../path-alias.js"
 import { Permission } from "../../permission.js"
 import { ShellPermissions } from "../../shell/permissions.js"
 import { ShellSelect } from "../../shell/select.js"
 import { AbsolutePath } from "../../schema.js"
+import { Skill } from "../../skill.js"
 import { fetchURL } from "../../tool/plugin/webfetch.js"
 import { SessionStore } from "../store.js"
 import type { ToolPermission } from "./tool.js"
@@ -25,6 +29,7 @@ export const make = Effect.gen(function* () {
   const select = yield* ShellSelect.Service
   const agents = yield* Agent.Service
   const store = yield* SessionStore.Service
+  const skills = yield* Effect.serviceOption(Skill.Service)
 
   /** Fails when OpenCode rejects the request. */
   return Effect.fn("SessionAcpPermission.authorize")(function* (
@@ -54,6 +59,31 @@ export const make = Effect.gen(function* () {
       return true
     }
 
+    if (request.action === "websearch") {
+      yield* assert({
+        action: "websearch",
+        resources: [request.query],
+        save: ["*"],
+        metadata,
+      })
+      return true
+    }
+
+    if (request.action === "grep" || request.action === "glob") {
+      const paths = request.paths.length > 0 ? request.paths : ["."]
+      const targets = yield* Effect.forEach(paths, (file) =>
+        access.resolve({ path: file, base, kind: request.action === "glob" ? "directory" : undefined }),
+      )
+      yield* access.authorizeExternal(targets, context, metadata, { notifyOnInterrupt: true })
+      yield* assert({
+        action: request.action,
+        resources: [request.pattern],
+        save: ["*"],
+        metadata,
+      })
+      return true
+    }
+
     if (request.action === "shell") {
       const target = yield* access.resolve({ path: request.cwd ?? ".", base, kind: "directory" })
       const requests = yield* ShellPermissions.requests(access, {
@@ -76,8 +106,53 @@ export const make = Effect.gen(function* () {
       return true
     }
 
-    const targets = yield* Effect.forEach(request.paths, (path) =>
-      access.resolve({ path, base, kind: request.action === "edit" ? "file" : undefined }),
+    if (request.action === "read") {
+      const registered =
+        environment.local && Option.isSome(skills)
+          ? (yield* skills.value.list()).flatMap((skill) => {
+              if (Skill.isUri(skill.path) || !path.isAbsolute(skill.path)) return []
+              const directory = path.dirname(PathAlias.normalize(skill.path, cwd))
+              return [{ skill, directory }]
+            })
+          : []
+      const matchedSkills: Skill.Info[] = []
+      const regularPaths: string[] = []
+      for (const file of request.paths) {
+        const target = PathAlias.normalize(file, cwd)
+        const match = registered
+          .filter((entry) => FSUtil.contains(entry.directory, target, environment.path))
+          .toSorted((left, right) => right.directory.length - left.directory.length)[0]
+        if (!match) {
+          regularPaths.push(file)
+          continue
+        }
+        if (!matchedSkills.some((skill) => skill.id === match.skill.id)) matchedSkills.push(match.skill)
+      }
+      for (const skill of matchedSkills) {
+        if (Option.isNone(skills)) break
+        yield* assert({
+          action: "skill",
+          ...(yield* skills.value.approval(skill.id)),
+          metadata: { ...metadata, skill: skill.id },
+        })
+      }
+      if (regularPaths.length > 0) {
+        const targets = yield* Effect.forEach(regularPaths, (file) =>
+          access.resolve({ path: file, base, kind: undefined }),
+        )
+        yield* access.authorizeExternal(targets, context, metadata, { notifyOnInterrupt: true })
+        yield* assert({
+          action: "read",
+          resources: targets.map((target) => target.resource),
+          save: Array.dedupe(targets.map(FileAccess.always)),
+          metadata,
+        })
+      }
+      return true
+    }
+
+    const targets = yield* Effect.forEach(request.paths, (file) =>
+      access.resolve({ path: file, base, kind: request.action === "edit" ? "file" : undefined }),
     )
     yield* access.authorizeExternal(targets, context, metadata, { notifyOnInterrupt: true })
     yield* assert({

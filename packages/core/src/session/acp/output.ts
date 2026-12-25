@@ -31,6 +31,8 @@ export type ToolFailure = {
   readonly message: string
 }
 
+export type PermissionRejection = Extract<PermissionDenial, { readonly kind: "declined" | "corrected" }>
+
 export type AskDecision =
   | boolean
   | { readonly allowed: true }
@@ -203,9 +205,13 @@ export function formatPermissionDenialSummary(denials: readonly PermissionDenial
 }
 
 function failureFor(denial: PermissionDenial | undefined, message: string): ToolFailure {
-  if (denial?.kind === "blocked" || denial?.kind === "corrected" || denial?.kind === "unsupported")
+  if (
+    denial?.kind === "blocked" ||
+    denial?.kind === "corrected" ||
+    denial?.kind === "declined" ||
+    denial?.kind === "unsupported"
+  )
     return { type: "permission.rejected", message }
-  if (denial?.kind === "declined") return { type: "aborted", message }
   return { type: "tool.execution", message }
 }
 
@@ -246,6 +252,7 @@ export function output(
     complete?: Complete
     fail?: Fail
     permissionSignal?: AbortSignal
+    onPermissionRejection?: (denial: PermissionRejection) => void
   },
 ) {
   const permSignal = options?.permissionSignal ?? signal
@@ -602,7 +609,11 @@ export function output(
       if (typeof decision === "boolean") {
         if (!decision) return denied()
       } else if (!decision.allowed) {
-        if (decision.denial) denials.set(entry.id, decision.denial)
+        if (decision.denial) {
+          denials.set(entry.id, decision.denial)
+          if (decision.denial.kind === "declined" || decision.denial.kind === "corrected")
+            options?.onPermissionRejection?.(decision.denial)
+        }
         return denied()
       }
       const current = adapter.normalize(entry.update, cwd)

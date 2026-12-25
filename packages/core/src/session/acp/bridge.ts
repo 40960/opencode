@@ -435,9 +435,12 @@ function permissionErrorMessage(error: unknown): string | undefined {
 function toolCallErrorMessage(error: unknown): string {
   const permission = permissionErrorMessage(error)
   if (permission) return permission
-  if (isRecord(error) && error.cause !== undefined && error.cause !== error) {
-    const nested = toolCallErrorMessage(error.cause)
-    if (nested !== "Tool execution failed without returning an error message.") return nested
+  if (isRecord(error)) {
+    for (const nestedCause of [error.cause, error.error]) {
+      if (nestedCause === undefined || nestedCause === error) continue
+      const nested = toolCallErrorMessage(nestedCause)
+      if (nested !== "Tool execution failed without returning an error message.") return nested
+    }
   }
   if (error instanceof Error && error.message.trim()) return error.message
   return typeof error === "string" && error.trim() ? error : "Tool execution failed without returning an error message."

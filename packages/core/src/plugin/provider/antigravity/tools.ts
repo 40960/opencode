@@ -1,18 +1,18 @@
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk"
-import type { FileDiff } from "@opencode/schema/file-diff"
-import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
 import { fileDiff } from "../../../tool/plugin/file-diff.js"
 import { TodoTool } from "../../../tool/plugin/todo.js"
-import { PathAlias } from "../../../path-alias.js"
 import { AcpToolBridge } from "../../../session/acp/bridge.js"
 import {
+  extractDiffFiles,
   extractText,
   firstDefinedString,
   firstString,
   hasNonEmptyOutput,
   isRecord,
   parseTodos,
+  permissionForTool,
+  relativeFile,
   unmappedTool,
   unmappedTools,
   type NormalizedTool,
@@ -128,6 +128,12 @@ const namedTools: Readonly<Record<string, string>> = {
   edit: "edit",
   replace_file_content: "edit",
   multi_replace_file_content: "edit",
+  delete_file: "delete_file",
+  delete: "delete_file",
+  remove_file: "delete_file",
+  move_file: "move_file",
+  move: "move_file",
+  rename_file: "move_file",
   grep_search: "grep",
   grep: "grep",
   search_files: "grep",
@@ -146,6 +152,8 @@ const toolsByKind: Readonly<Record<string, string>> = {
   execute: "shell",
   read: "read",
   edit: "edit",
+  delete: "delete_file",
+  move: "move_file",
   search: "grep",
   fetch: "webfetch",
 }
@@ -210,6 +218,22 @@ function translateTool(update: ToolCallUpdate): { name: string; input: Record<st
         input: { command, ...(description ? { description } : {}), ...(workdir ? { workdir } : {}) },
       }
     }
+  }
+
+  if (mapped === "delete_file") {
+    const target = firstString(raw, "Path", "path", "filePath", "file_path", "TargetFile") ?? locationPath
+    if (target) return { name: "delete_file", input: { path: target } }
+  }
+
+  if (mapped === "move_file") {
+    const source =
+      firstString(raw, "Source", "source", "SourcePath", "source_path", "From", "from", "oldPath", "Path", "path") ??
+      update.locations?.[0]?.path ??
+      locationPath
+    const target =
+      firstString(raw, "Destination", "destination", "DestinationPath", "destination_path", "To", "to", "newPath", "TargetFile") ??
+      update.locations?.[1]?.path
+    if (source && target) return { name: "move_file", input: { source, target } }
   }
 
   if (mapped === "read") {
@@ -331,73 +355,13 @@ function mcpRejection(update: ToolCallUpdate) {
 
 /** What OpenCode's own tool would ask permission for to do the same work; undefined when nothing maps. */
 function permissionRequest(tool: ToolCallUpdate, translated: NormalizedTool, cwd?: string): ToolPermission | undefined {
-  if (tool.name?.toLowerCase() === "call_mcp_tool" || tool.name?.toLowerCase().startsWith("mcp_")) {
+  const lower = tool.name?.toLowerCase()
+  if (lower === "call_mcp_tool" || lower?.startsWith("mcp_")) {
     const target = bridgeTarget(tool)
     if (target && translated.name === target.tool) return { action: "bridge", server: target.server, tool: target.tool }
     return
   }
-  if (tool.kind === "execute") {
-    // A title is display text, never a command to check rules against.
-    const command = translated.input.command
-    const workdir = translated.input.workdir
-    const raw = isRecord(tool.rawInput) ? tool.rawInput : undefined
-    if (
-      translated.name !== "shell" ||
-      typeof command !== "string" ||
-      !command.trim() ||
-      command !== firstString(raw, "CommandLine", "command", "cmd")
-    )
-      return
-    return { action: "shell", command, cwd: typeof workdir === "string" ? workdir : undefined }
-  }
-  if (tool.kind === "fetch") {
-    const url = translated.input.url
-    return typeof url === "string" && translated.name === "webfetch" ? { action: "webfetch" as const, url } : undefined
-  }
-  if (tool.kind !== "read" && tool.kind !== "edit") return
-  if (tool.kind === "read" ? translated.name !== "read" : !["write", "edit"].includes(translated.name)) return
-  const paths = tool.locations?.length
-    ? tool.locations.map((location) => location.path)
-    : typeof translated.input.path === "string"
-      ? [translated.input.path]
-      : []
-  if (!paths.length) return
-  const resolveTarget = (file: string) => PathAlias.normalize(file, cwd ?? ".")
-  const targets = new Set(paths.map(resolveTarget))
-  const targetPath = translated.input.path
-  if (typeof targetPath !== "string" || !targets.has(resolveTarget(targetPath))) return
-  if (tool.content?.some((item) => item.type === "diff" && !targets.has(resolveTarget(item.path)))) return
-  if (tool.kind === "read") return { action: "read" as const, paths }
-  const files = extractDiffs(tool.content, cwd)
-  const input = translated.input
-  return {
-    action: "edit" as const,
-    paths,
-    files:
-      files.length > 0 || typeof input.oldString !== "string" || typeof input.newString !== "string"
-        ? files
-        : [fileDiff(relativeFile(targetPath, cwd), input.oldString, input.newString, "modified")],
-  }
-}
-
-function relativeFile(file: string, cwd?: string) {
-  if (!cwd || !path.isAbsolute(file)) return file
-  const relative = path.relative(cwd, file)
-  return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : file
-}
-
-function extractDiffs(content: ToolCallUpdate["content"], cwd?: string) {
-  if (!Array.isArray(content)) return []
-  const files: (typeof FileDiff.Info.Type)[] = []
-  for (const item of content) {
-    if (!isRecord(item) || item.type !== "diff") continue
-    if (typeof item.path !== "string" || typeof item.newText !== "string") continue
-    const oldText = typeof item.oldText === "string" ? item.oldText : undefined
-    files.push(
-      fileDiff(relativeFile(item.path, cwd), oldText ?? "", item.newText, oldText === undefined ? "added" : "modified"),
-    )
-  }
-  return files
+  return permissionForTool(tool, translated, cwd)
 }
 
 function extractRawText(raw: unknown) {
@@ -437,7 +401,7 @@ function formatResultBody(
     const todos = parseTodos(input.todos)
     if (todos) return { text: TodoTool.summarize(todos), metadata: { todos } }
   }
-  const files = update.status === "failed" ? [] : extractDiffs(update.content, cwd)
+  const files = update.status === "failed" ? [] : extractDiffFiles(update.content, cwd)
   if (files.length > 0) {
     const names = files.map((file) => file.file).join(", ")
     const text =

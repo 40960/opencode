@@ -114,11 +114,18 @@ function matchLast(
   options?: InternalEvaluateOptions,
 ): Permission.Rule | undefined {
   const ignoreCase = ignoresCase(action, resource, options)
+  // Direct spellings keep last-match-wins semantics before considering path aliases.
+  const direct = rules.findLast(
+    (rule) => matchesAction(rule, action) && Wildcard.match(resource, rule.resource, ignoreCase),
+  )
+  if (direct) return direct
+  const requestVariants = options?.resourceVariants?.(action, resource) ?? [resource]
   return rules.findLast((rule) => {
     if (!matchesAction(rule, action)) return false
-    if (Wildcard.match(resource, rule.resource, ignoreCase)) return true
-    const variants = options?.ruleVariants?.(action, rule.resource)
-    return variants?.some((variant) => Wildcard.match(resource, variant, ignoreCase)) === true
+    const patterns = [rule.resource, ...(options?.ruleVariants?.(action, rule.resource) ?? [])]
+    return requestVariants.some((request) =>
+      patterns.some((pattern) => Wildcard.match(request, pattern, ignoreCase)),
+    )
   })
 }
 
@@ -150,10 +157,8 @@ export function evaluate(policy: Policy, action: string, resource: string, optio
   const variants = options?.resourceVariants
   if (!variants) return evaluateRule(policy, action, resource, options) ?? { action, resource: "*", effect: "ask" }
   const requestVariants = [...new Set([resource, ...variants(action, resource)])]
-  const direct = requestVariants.map((variant) => evaluateRule(policy, action, variant, options))
   const withRuleAliases: InternalEvaluateOptions = { ...options, ruleVariants: variants }
-  const aliased = requestVariants.map((variant) => evaluateRule(policy, action, variant, withRuleAliases))
-  const matched = pickMatchedRule([...direct, ...aliased])
+  const matched = pickMatchedRule(requestVariants.map((variant) => evaluateRule(policy, action, variant, withRuleAliases)))
   return matched ?? { action, resource: "*", effect: "ask" }
 }
 

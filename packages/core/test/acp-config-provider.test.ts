@@ -197,6 +197,14 @@ describe("Config-driven ACP provider trust boundaries and availability", () => {
     expect(localResult.all).toEqual(["local-acp"])
     expect(localResult.localAcp?.id).toBe("local-acp")
     expect(localResult.localById?.id).toBe("local-acp")
+    const configuredTools = await localResult.localAcp!.loadTools()
+    expect(
+      configuredTools.normalize({ toolCallId: "read", kind: "read", locations: [{ path: "/repo/a.ts" }] }, "/repo").permission,
+    ).toEqual({ action: "read", paths: ["/repo/a.ts"] })
+    expect(
+      configuredTools.normalize({ toolCallId: "unknown", kind: "other", name: "custom_tool", rawInput: { path: "a" } })
+        .permission,
+    ).toBeUndefined()
     expect(localResult.disabledGet).toBeUndefined()
     expect(localResult.disabledById).toBeUndefined()
     expect(localResult.ownsDisabled).toBe(true)

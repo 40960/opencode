@@ -253,6 +253,19 @@ const causeMessage = (cause: Cause.Cause<string>) =>
 
 const stopReasons = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"])
 
+const finishForStopReason = (stopReason: string): "stop" | "length" | "content-filter" => {
+  if (stopReason === "max_tokens") return "length"
+  if (stopReason === "refusal") return "content-filter"
+  return "stop"
+}
+
+const stopReasonNotice = (stopReason: string) => {
+  if (stopReason === "max_turn_requests")
+    return "The ACP agent reached its per-turn request limit (max_turn_requests) before finishing. Send a follow-up message to continue."
+  if (!stopReasons.has(stopReason))
+    return `The ACP agent ended the turn with an unrecognized stop reason: ${JSON.stringify(stopReason)}.`
+}
+
 // Only a turn in progress produces these. Setup also sends config, command and mode updates,
 // so those are not evidence that the agent has started the prompt.
 const turnOutput = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"])
@@ -1122,6 +1135,8 @@ export const make = Effect.gen(function* () {
       readonly error: { readonly type: "unknown"; readonly message: string }
     }> = []
     const rejectedSteerIDs = new Set<SessionMessage.ID>()
+    let permissionCancelled = false
+    const permissionCorrections: string[] = []
     let steeredThisRunOuter = false
     let steeredSinceSegmentStartOuter = false
     const steeredIDsSinceLastRolloverOuter: string[] = []
@@ -1742,6 +1757,17 @@ export const make = Effect.gen(function* () {
                       noticePrefix: input.backend.noticePrefix,
                       cwd: input.cwd,
                       permissionSignal,
+                      onPermissionRejection: (denial) => {
+                        if (!permissionCancelled) {
+                          permissionCancelled = true
+                          void peer.cancel().catch(() => {})
+                        }
+                        if (denial.kind === "corrected") {
+                          const feedback = denial.feedback.trim()
+                          if (feedback && !permissionCorrections.includes(feedback))
+                            permissionCorrections.push(feedback)
+                        }
+                      },
                       fail: (id, _name, result, failure) =>
                         enqueue(segment.publisher.failTool(id, failure, result.metadata)),
                       complete: (id, name, result) => {
@@ -2370,7 +2396,7 @@ export const make = Effect.gen(function* () {
 
                 let scheduleSteer = () => {}
                 selectedOwner.client.requestPermission = (request) => {
-                  if (request.sessionId !== peer.sessionId) return cancelled()
+                  if (request.sessionId !== peer.sessionId || permissionCancelled) return cancelled()
                   const arrivedUnwrittenIDs = [...unwrittenSteerIDs]
                   const arrivedWrittenSeqs = snapshotWrittenUnclaimed()
                   let resolvePending!: () => void
@@ -3247,7 +3273,7 @@ export const make = Effect.gen(function* () {
                   selectedOwner.client.requestPermission = cancelled
                   selectedOwner.client.sessionUpdate = () => {}
                   signal.throwIfAborted()
-                  if (response.stopReason === "cancelled") {
+                  if (response.stopReason === "cancelled" && !permissionCancelled) {
                     peerCancelled = true
                     throw new AgentCancelledError()
                   }
@@ -3288,8 +3314,10 @@ export const make = Effect.gen(function* () {
                   )
                   if (!quota && !signal.aborted) {
                     currentSegment.output?.settleDeniedTools()
+                    const stopNotice = permissionCancelled ? undefined : stopReasonNotice(response.stopReason)
                     if (
-                      response.stopReason === "end_turn" &&
+                      (response.stopReason === "end_turn" ||
+                        (permissionCancelled && response.stopReason === "cancelled")) &&
                       !currentSegment.refused &&
                       currentSegment.output &&
                       !currentSegment.output.wroteText()
@@ -3297,10 +3325,11 @@ export const make = Effect.gen(function* () {
                       const denials = currentSegment.output.permissionDenials()
                       if (denials.length > 0) {
                         currentSegment.output.appendText(formatPermissionDenialSummary(denials))
-                      } else if (!currentSegment.output.hasTools()) {
+                      } else if (!stopNotice && !currentSegment.output.hasTools()) {
                         currentSegment.output.appendText("The ACP agent finished the turn without returning a response.")
                       }
                     }
+                    if (stopNotice) currentSegment.output?.appendText(stopNotice)
                   }
                   await drainWrites()
                   if (quota) {
@@ -3857,7 +3886,7 @@ export const make = Effect.gen(function* () {
             {
               sessionID: input.sessionID,
               assistantMessageID: currentSegment.assistantMessageID,
-              finish: response.stopReason === "end_turn" ? "stop" : "length",
+              finish: finishForStopReason(response.stopReason),
               rawFinish: response.stopReason,
               native: {
                 acpBackend: input.backend.id,
@@ -3943,7 +3972,11 @@ export const make = Effect.gen(function* () {
           if (completedOwner.activeTurns > 0) completedOwner.retireAfterTurn = true
           else yield* Effect.promise(() => remove(input.sessionID, completedOwner))
         }
-        return resolvedUnsentIDs && resolvedUnsentIDs.length > 0 ? { unsentSteer: resolvedUnsentIDs } : undefined
+        return {
+          ...(resolvedUnsentIDs && resolvedUnsentIDs.length > 0 ? { unsentSteer: resolvedUnsentIDs } : {}),
+          stopReason: response.stopReason,
+          ...(permissionCorrections.length > 0 ? { corrections: [...permissionCorrections] } : {}),
+        }
       }),
     )
   }, (effect, input) => withActive(input.sessionID, Effect.scoped(effect)))
