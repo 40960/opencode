@@ -480,7 +480,7 @@ describe("ACP history handoff", () => {
     ])
 
     // Aggregate inline media budget falls back to path for local files and rejects oversized inline files.
-    const bigBase64 = "A".repeat(13 * 1024 * 1024)
+    const bigBase64 = "A".repeat(15 * 1024 * 1024)
     const twoBigLocalPdfs: SessionMessage.Info = {
       type: "user",
       id: SessionMessage.ID.create(),
@@ -508,6 +508,119 @@ describe("ACP history handoff", () => {
     expect(() => content([], [twoBigInlinePdfs], model, true, { embeddedContext: true })).toThrow(
       "exceeds ACP inline size limit",
     )
+  })
+
+  test("fits a maximum-size 20 MiB attachment in the ACP inline base64 budget", () => {
+    const maxAttachmentBase64 = "A".repeat(Math.ceil((20 * 1024 * 1024) / 3) * 4)
+    const maxInlinePdf: SessionMessage.Info = {
+      type: "user",
+      id: SessionMessage.ID.create(),
+      time: { created: DateTime.makeUnsafe(1) },
+      text: "read the largest allowed pdf",
+      files: [
+        {
+          name: "max.pdf",
+          mime: "application/pdf",
+          data: maxAttachmentBase64,
+          source: { type: "inline" },
+        },
+      ],
+    }
+    const result = content([], [maxInlinePdf], model, true, { embeddedContext: true })
+    const block = result.blocks[1]
+    expect(block?.type).toBe("resource")
+    if (block?.type !== "resource" || !("blob" in block.resource)) throw new Error("expected resource blob block")
+    expect(block.resource.uri).toBe("attachment:///max.pdf")
+    expect(block.resource.mimeType).toBe("application/pdf")
+    expect(block.resource.blob).toBe(maxAttachmentBase64)
+
+    const overBudgetPdf: SessionMessage.Info = {
+      ...maxInlinePdf,
+      files: [
+        maxInlinePdf.files![0]!,
+        {
+          name: "overflow.pdf",
+          mime: "application/pdf",
+          data: "A".repeat(2 * 1024 * 1024),
+          source: { type: "inline" },
+        },
+      ],
+    }
+    expect(() => content([], [overBudgetPdf], model, true, { embeddedContext: true })).toThrow(
+      "exceeds ACP inline size limit",
+    )
+  })
+
+  test("normalizes MIME types for ACP media and embedded resource blocks", () => {
+    const mixedMime: SessionMessage.Info = {
+      type: "user",
+      id: SessionMessage.ID.create(),
+      time: { created: DateTime.makeUnsafe(1) },
+      text: "mixed case attachments",
+      files: [
+        {
+          name: "pic.png",
+          mime: " Image/PNG ",
+          data: Buffer.from("png").toString("base64"),
+          source: { type: "inline" },
+        },
+        {
+          name: "clip.mp3",
+          mime: " Audio/MPEG ",
+          data: Buffer.from("ID3").toString("base64"),
+          source: { type: "inline" },
+        },
+        {
+          name: "doc.pdf",
+          mime: " Application/PDF; name=doc.pdf ",
+          data: Buffer.from("%PDF-1.4").toString("base64"),
+          source: { type: "inline" },
+        },
+      ],
+    }
+    expect(content([], [mixedMime], model, true, { audio: true, embeddedContext: true }).blocks).toEqual([
+      { type: "text", text: "mixed case attachments" },
+      { type: "image", mimeType: "image/png", data: Buffer.from("png").toString("base64") },
+      { type: "audio", mimeType: "audio/mpeg", data: Buffer.from("ID3").toString("base64") },
+      {
+        type: "resource",
+        resource: {
+          uri: "attachment:///doc.pdf",
+          mimeType: "application/pdf",
+          blob: Buffer.from("%PDF-1.4").toString("base64"),
+        },
+      },
+    ])
+  })
+
+  test("restricts embedded attachment URIs to safe schemes and strips credentials", () => {
+    const resourceUri = (uri: string) => {
+      const message: SessionMessage.Info = {
+        type: "user",
+        id: SessionMessage.ID.create(),
+        time: { created: DateTime.makeUnsafe(1) },
+        text: "embedded pdf",
+        files: [
+          {
+            name: "doc.pdf",
+            mime: "application/pdf",
+            data: Buffer.from("%PDF-1.4").toString("base64"),
+            source: { type: "uri", uri },
+          },
+        ],
+      }
+      const block = content([], [message], model, true, { embeddedContext: true }).blocks[1]
+      if (block?.type !== "resource") throw new Error("expected resource block")
+      return block.resource.uri
+    }
+
+    expect(resourceUri("file:///tmp/doc.pdf")).toBe("file:///tmp/doc.pdf")
+    expect(resourceUri("HTTPS://user:secret@Example.com/a/../doc.pdf?download=1")).toBe(
+      "https://example.com/doc.pdf?download=1",
+    )
+    expect(resourceUri("http://user:secret@example.com/doc.pdf")).toBe("http://example.com/doc.pdf")
+    expect(resourceUri("javascript:alert(1)")).toBe("attachment:///doc.pdf")
+    expect(resourceUri("data:application/pdf;base64,AAAA")).toBe("attachment:///doc.pdf")
   })
 
   test("preserves oversized multi-byte Chinese compaction checkpoints within the UTF-8 byte budget", () => {

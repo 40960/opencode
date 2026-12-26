@@ -6,6 +6,7 @@ import type { Model } from "@opencode/schema/model"
 import type { FileAttachment } from "@opencode/schema/prompt"
 import type { SessionMessage } from "../message.js"
 import { toLLMMessages } from "../runner/to-llm-message.js"
+import { Mime } from "../../mime.js"
 import { ImageGenerateTool } from "../../tool/plugin/image-generate.js"
 import { VideoGenerateTool } from "../../tool/plugin/video-generate.js"
 import { backendOf, Checkpoint, type Mapping } from "./mapping.js"
@@ -96,8 +97,10 @@ const MAX_PART_CHARS = 1_500
 const MAX_TEXT_CHARS = 4_000
 const MAX_CHECKPOINT_CHARS = 16_000
 const MAX_ATTACHMENT_CHARS = 16_000
-// Keep total inline base64 attachments safely below the ACP SDK's 32 MiB JSON-RPC frame limit.
-const MAX_INLINE_MEDIA_BASE64_BYTES = 24 * 1024 * 1024
+// A single attachment can be 20 MiB raw (about 26.7 MiB base64), so keep the aggregate inline
+// budget below the ACP SDK's 32 MiB JSON-RPC frame limit with room for the rest of the prompt.
+const MAX_INLINE_MEDIA_BASE64_BYTES = 28 * 1024 * 1024
+const ATTACHMENT_URI_PROTOCOLS = new Set(["file:", "http:", "https:"])
 
 function isTextMedia(mime: string) {
   return mime.startsWith("text/") || mime === "application/json" || mime === "application/xml"
@@ -115,7 +118,14 @@ function attachmentLocation(file: FileAttachment) {
 }
 
 function attachmentUri(file: FileAttachment) {
-  if (file.source.type === "uri" && URL.parse(file.source.uri) !== null) return file.source.uri
+  if (file.source.type === "uri") {
+    const url = URL.parse(file.source.uri)
+    if (url && ATTACHMENT_URI_PROTOCOLS.has(url.protocol)) {
+      url.username = ""
+      url.password = ""
+      return url.href
+    }
+  }
   return `attachment:///${encodeURIComponent(file.name ?? "attachment")}`
 }
 
@@ -468,12 +478,12 @@ export function content(
     if (message.text !== "") text(message.text)
     for (const file of message.files ?? []) {
       const location = attachmentLocation(file)
-      const mime = file.mime.trim().toLowerCase()
+      const mime = Mime.essence(file.mime)
       const fitsInlineBudget = file.data.length > 0 && inlineMediaBytes + file.data.length <= MAX_INLINE_MEDIA_BASE64_BYTES
       if (image && mime.startsWith("image/") && file.data.length > 0) {
         if (fitsInlineBudget) {
           inlineMediaBytes += file.data.length
-          blocks.push({ type: "image", mimeType: file.mime, data: file.data })
+          blocks.push({ type: "image", mimeType: mime, data: file.data })
           continue
         }
         if (location) {
@@ -488,7 +498,7 @@ export function content(
       if (options?.audio && mime.startsWith("audio/") && file.data.length > 0) {
         if (fitsInlineBudget) {
           inlineMediaBytes += file.data.length
-          blocks.push({ type: "audio", mimeType: file.mime, data: file.data })
+          blocks.push({ type: "audio", mimeType: mime, data: file.data })
           continue
         }
         if (location) {
@@ -523,7 +533,7 @@ export function content(
             type: "resource",
             resource: {
               uri: attachmentUri(file),
-              mimeType: file.mime,
+              mimeType: mime,
               blob: file.data,
             },
           })
