@@ -89,7 +89,9 @@ function sameValue(key: string | undefined, left: unknown, right: unknown, cwd: 
     return PathAlias.same(left, right, cwd)
   if (Array.isArray(left) || Array.isArray(right)) {
     if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
-    const itemKey = key?.toLowerCase() === "locations" ? "path" : undefined
+    const lowerKey = key?.toLowerCase()
+    const itemKey =
+      lowerKey === "locations" ? "path" : lowerKey !== undefined && pathFields.has(lowerKey) ? lowerKey : undefined
     return left.every((value, index) => sameValue(itemKey, value, right[index], cwd))
   }
   if (isRecord(left) && isRecord(right)) {

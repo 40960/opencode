@@ -455,7 +455,7 @@ function editFilesFor(
   return [fileDiff(relativeFile(targetPath, cwd), inputOld, inputNew, "modified")]
 }
 
-type ActionFamily = "shell" | "read" | "edit" | "search" | "fetch"
+type ActionFamily = "shell" | "read" | "edit" | "delete" | "move" | "search" | "fetch"
 
 const NAME_FAMILIES: Readonly<Record<string, ActionFamily>> = {
   run_command: "shell",
@@ -475,12 +475,12 @@ const NAME_FAMILIES: Readonly<Record<string, ActionFamily>> = {
   multi_replace_file_content: "edit",
   patch: "edit",
   apply_patch: "edit",
-  delete_file: "edit",
-  delete: "edit",
-  remove_file: "edit",
-  move_file: "edit",
-  move: "edit",
-  rename_file: "edit",
+  delete_file: "delete",
+  delete: "delete",
+  remove_file: "delete",
+  move_file: "move",
+  move: "move",
+  rename_file: "move",
   grep: "search",
   grep_search: "search",
   search: "search",
@@ -506,9 +506,11 @@ function kindFamily(kind: ToolCallUpdate["kind"]): ActionFamily | undefined {
     case "read":
       return "read"
     case "edit":
-    case "delete":
-    case "move":
       return "edit"
+    case "delete":
+      return "delete"
+    case "move":
+      return "move"
     case "search":
       return "search"
     case "fetch":
@@ -690,15 +692,13 @@ export function permissionForTool(
     const patternValue = aliasString(raw, PATTERN_KEYS)
     if (!patternValue.ok) return
     const pattern =
-      action === "glob" && (lowerName === "list_dir" || lowerTranslated === "list")
-        ? "*"
-        : (patternValue.value ??
-          (typeof translated.input.pattern === "string"
-            ? translated.input.pattern
-            : typeof translated.input.query === "string"
-              ? translated.input.query
-              : undefined) ??
-          "*")
+      patternValue.value ??
+      (typeof translated.input.pattern === "string"
+        ? translated.input.pattern
+        : typeof translated.input.query === "string"
+          ? translated.input.query
+          : undefined) ??
+      "*"
     return { action, paths: selected, pattern }
   }
 
@@ -708,19 +708,19 @@ export function permissionForTool(
     return { action: "read", paths }
   }
 
+  if (family === "delete") {
+    const paths = singlePathCandidates(update, translated, cwd, PATH_KEYS)
+    if (!paths) return
+    return { action: "edit", paths, files: [] }
+  }
+
+  if (family === "move") {
+    const paths = movePathCandidates(update, translated, cwd)
+    if (!paths) return
+    return { action: "edit", paths, files: [] }
+  }
+
   if (family === "edit") {
-    const deleteNames = ["delete_file", "delete", "remove_file"]
-    const moveNames = ["move_file", "move", "rename_file"]
-    if (kind === "delete" || deleteNames.includes(lowerName ?? "") || deleteNames.includes(lowerTranslated)) {
-      const paths = singlePathCandidates(update, translated, cwd, PATH_KEYS)
-      if (!paths) return
-      return { action: "edit", paths, files: [] }
-    }
-    if (kind === "move" || moveNames.includes(lowerName ?? "") || moveNames.includes(lowerTranslated)) {
-      const paths = movePathCandidates(update, translated, cwd)
-      if (!paths) return
-      return { action: "edit", paths, files: [] }
-    }
     const paths = singlePathCandidates(update, translated, cwd, PATH_KEYS)
     if (!paths) return
     const targetPath =

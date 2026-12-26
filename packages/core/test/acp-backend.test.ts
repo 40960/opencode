@@ -2559,6 +2559,14 @@ describe("ACP permission denial surfacing", () => {
                 rawInput: { Query: "secret", paths: [project, outside], root: outside },
               })
               await ask({
+                toolCallId: "list-pattern-deny",
+                name: "list_dir",
+                kind: "search",
+                title: "List matching files",
+                status: "pending",
+                rawInput: { Path: project, Pattern: "secret*" },
+              })
+              await ask({
                 toolCallId: "web-search",
                 name: "search_web",
                 kind: "search",
@@ -2586,6 +2594,7 @@ describe("ACP permission denial surfacing", () => {
           { action: "external_directory", resource: "*", effect: "deny" },
           { action: "grep", resource: "*", effect: "allow" },
           { action: "glob", resource: "*", effect: "allow" },
+          { action: "glob", resource: "secret*", effect: "deny" },
           { action: "websearch", resource: "*", effect: "deny" },
         ],
       })
@@ -2607,15 +2616,18 @@ describe("ACP permission denial surfacing", () => {
         { outcome: { outcome: "selected", optionId: "allow" } },
         { outcome: { outcome: "selected", optionId: "reject" } },
         { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
       ])
       const messages = yield* sessions.context(session.id)
       const assistant = messages.find((message) => message.type === "assistant")!
       expect(assistant.error).toBeUndefined()
       const tools = assistant.content.filter((part) => part.type === "tool")
-      expect(tools.map((tool) => tool.state.status)).toEqual(["error", "completed", "error", "error"])
+      expect(tools.map((tool) => tool.state.status)).toEqual(["error", "completed", "error", "error", "error"])
       const arrayDenied = tools[2]!
       expect(arrayDenied.state.status === "error" ? arrayDenied.state.error.message : "").toContain("external_directory")
-      const webSearchDenied = tools[3]!
+      const listDenied = tools[3]!
+      expect(listDenied.state.status === "error" ? listDenied.state.error.message : "").toContain("Permission denied: glob")
+      const webSearchDenied = tools[4]!
       expect(webSearchDenied.state.status === "error" ? webSearchDenied.state.error.message : "").toContain("websearch")
     }),
   )
@@ -2719,6 +2731,214 @@ describe("ACP permission denial surfacing", () => {
         expect(denied.state.status === "error" ? denied.state.error.message : "").toContain(
           "[Denied by OpenCode permission policy: Permission denied: read]",
         )
+      }
+    }),
+  )
+
+  symlinkLive("resolves symlink plus dot-dot before canonical read deny rules and external directory checks", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const root = (yield* tmpdirScoped()).path
+      const allowed = path.join(root, "allowed")
+      const secretDir = path.join(root, "secretdir")
+      const secretSub = path.join(secretDir, "sub")
+      const link = path.join(allowed, "link")
+      yield* Effect.promise(async () => {
+        await mkdir(allowed, { recursive: true })
+        await mkdir(secretSub, { recursive: true })
+        await writeFile(path.join(secretDir, "secret.txt"), "secret")
+        await symlink(secretSub, link)
+      })
+      const canonicalSecretDir = yield* Effect.promise(() => realpath(secretDir))
+      const raw = `${allowed}/link/../secret.txt`
+      const responses: unknown[] = []
+      const options = [
+        { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+        { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+      ]
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Symlink DotDot ACP",
+        providerID: PROVIDER_ID,
+        command: ["symlink-dotdot-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "symlink_dotdot_session"
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              const call = {
+                toolCallId: "symlink-dotdot-read",
+                name: "read_file",
+                kind: "read" as const,
+                title: "Read",
+                status: "pending" as const,
+                locations: [{ path: raw }],
+                rawInput: { Path: raw },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+              responses.push(await client.requestPermission({ sessionId, toolCall: call, options }))
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, status: "completed" },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Symlink dotdot policy",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [
+          { action: "external_directory", resource: "*", effect: "allow" },
+          { action: "read", resource: "*", effect: "allow" },
+          { action: "read", resource: path.join(canonicalSecretDir, "*"), effect: "deny" },
+        ],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Symlink DotDot ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "read through symlink" })
+      yield* sessions.wait(session.id)
+      expect(responses).toEqual([{ outcome: { outcome: "selected", optionId: "reject" } }])
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      expect(assistant.error).toBeUndefined()
+      const tool = assistant.content.find((part) => part.type === "tool")!
+      expect(tool.state.status === "error" ? tool.state.error.message : "").toContain("Permission denied: read")
+    }),
+  )
+
+  symlinkLive("uses the real target of symlink plus dot-dot for search and glob external directory checks", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const root = (yield* tmpdirScoped()).path
+      const allowed = path.join(project, "allowed")
+      const secretDir = path.join(root, "secretdir")
+      const secretSub = path.join(secretDir, "sub")
+      const link = path.join(allowed, "link")
+      yield* Effect.promise(async () => {
+        await mkdir(allowed, { recursive: true })
+        await mkdir(secretSub, { recursive: true })
+        await writeFile(path.join(secretDir, "secret.txt"), "secret")
+        await symlink(secretSub, link)
+      })
+      const rawFile = `${allowed}/link/../secret.txt`
+      const rawDir = `${allowed}/link/..`
+      const responses: unknown[] = []
+      const options = [
+        { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+        { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+      ]
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Symlink Search External ACP",
+        providerID: PROVIDER_ID,
+        command: ["symlink-search-external-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "symlink_search_external_session"
+          const calls = [
+            {
+              toolCallId: "symlink-grep",
+              name: "grep_search",
+              kind: "search" as const,
+              title: "Grep",
+              status: "pending" as const,
+              rawInput: { Query: "secret", paths: [rawFile] },
+            },
+            {
+              toolCallId: "symlink-glob",
+              name: "find_by_name",
+              kind: "search" as const,
+              title: "Glob",
+              status: "pending" as const,
+              rawInput: { Pattern: "*", SearchDirectory: rawDir },
+            },
+          ]
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (_blocks, written) => {
+              written?.()
+              for (const call of calls) {
+                await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+                responses.push(await client.requestPermission({ sessionId, toolCall: call, options }))
+                await client.sessionUpdate({
+                  sessionId,
+                  update: { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, status: "completed" },
+                })
+              }
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Symlink dotdot external directory",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        permissions: [
+          { action: "external_directory", resource: "*", effect: "deny" },
+          { action: "grep", resource: "*", effect: "allow" },
+          { action: "glob", resource: "*", effect: "allow" },
+        ],
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Symlink Search External ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "search through symlink" })
+      yield* sessions.wait(session.id)
+      expect(responses).toEqual([
+        { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
+      ])
+      const messages = yield* sessions.context(session.id)
+      const assistant = messages.find((message) => message.type === "assistant")!
+      expect(assistant.error).toBeUndefined()
+      const tools = assistant.content.filter((part) => part.type === "tool")
+      for (const tool of tools) {
+        expect(tool.state.status === "error" ? tool.state.error.message : "").toContain("external_directory")
       }
     }),
   )

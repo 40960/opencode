@@ -3,6 +3,7 @@ export * as SessionAcpPermission from "./permission.js"
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Array, Effect, Option } from "effect"
+import { statSync } from "node:fs"
 import path from "node:path"
 import { Agent } from "../../agent.js"
 import { Environment } from "../../environment/index.js"
@@ -16,6 +17,14 @@ import { Skill } from "../../skill.js"
 import { fetchURL } from "../../tool/plugin/webfetch.js"
 import { SessionStore } from "../store.js"
 import type { ToolPermission } from "./tool.js"
+
+function isRegularFile(file: string) {
+  try {
+    return statSync(file).isFile()
+  } catch {
+    return false
+  }
+}
 
 /**
  * Evaluates ACP permission requests emitted by the agent using OpenCode's native permission policy
@@ -45,6 +54,10 @@ export const make = Effect.gen(function* () {
     const base = { absolute: AbsolutePath.make(cwd), environment }
     const assert = (input: Omit<Permission.AssertInput, "sessionID" | "agent" | "source">) =>
       permission.assert({ ...input, ...Permission.invocation(context) }, { notifyOnInterrupt: true })
+    const resolveInput = (file: string) => {
+      if (!path.isAbsolute(file) && /^[A-Za-z0-9_.-]+:/.test(file) && !file.startsWith("~")) return file
+      return PathAlias.normalize(file, cwd)
+    }
 
     if (request.action === "webfetch") {
       const url = yield* Effect.try({ try: () => fetchURL(request.url).href, catch: (error) => error })
@@ -72,7 +85,7 @@ export const make = Effect.gen(function* () {
     if (request.action === "grep" || request.action === "glob") {
       const paths = request.paths.length > 0 ? request.paths : ["."]
       const targets = yield* Effect.forEach(paths, (file) =>
-        access.resolve({ path: file, base, kind: request.action === "glob" ? "directory" : undefined }),
+        access.resolve({ path: resolveInput(file), base, kind: request.action === "glob" ? "directory" : undefined }),
       )
       yield* access.authorizeExternal(targets, context, metadata, { notifyOnInterrupt: true })
       yield* assert({
@@ -113,6 +126,7 @@ export const make = Effect.gen(function* () {
           ? (yield* skillService.list()).flatMap((skill) => {
               if (Skill.isUri(skill.path) || !path.isAbsolute(skill.path)) return []
               const definition = PathAlias.normalize(skill.path, cwd)
+              if (!isRegularFile(definition)) return []
               const basename = path.basename(definition)
               const isManifest = basename === "SKILL.md"
               // Only concrete skill definition files are eligible. Per-skill SKILL.md folders allow
@@ -150,7 +164,7 @@ export const make = Effect.gen(function* () {
       }
       if (regularPaths.length > 0) {
         const targets = yield* Effect.forEach(regularPaths, (file) =>
-          access.resolve({ path: file, base, kind: undefined }),
+          access.resolve({ path: resolveInput(file), base, kind: undefined }),
         )
         yield* access.authorizeExternal(targets, context, metadata, { notifyOnInterrupt: true })
         yield* assert({
@@ -164,7 +178,7 @@ export const make = Effect.gen(function* () {
     }
 
     const targets = yield* Effect.forEach(request.paths, (file) =>
-      access.resolve({ path: file, base, kind: request.action === "edit" ? "file" : undefined }),
+      access.resolve({ path: resolveInput(file), base, kind: request.action === "edit" ? "file" : undefined }),
     )
     yield* access.authorizeExternal(targets, context, metadata, { notifyOnInterrupt: true })
     yield* assert({

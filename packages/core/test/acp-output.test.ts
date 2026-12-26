@@ -3053,6 +3053,18 @@ describe("ACP output translation", () => {
       { toolCallId: "edit-fetch", kind: "edit", name: "fetch_url", rawInput: { Url: "https://opencode.ai", Path: "/repo/a" } },
       { toolCallId: "execute-write", kind: "execute", name: "write_file", rawInput: { CommandLine: "ls", Path: "/repo/a", Content: "x" } },
       { toolCallId: "read-write", kind: "read", name: "write_file", rawInput: { Path: "/repo/a" } },
+      {
+        toolCallId: "move-delete",
+        kind: "move",
+        name: "delete_file",
+        rawInput: { Path: "/allowed/a", Source: "/allowed/a", Destination: "/forbidden/b" },
+      },
+      {
+        toolCallId: "delete-move",
+        kind: "delete",
+        name: "move_file",
+        rawInput: { Path: "/allowed/a", Source: "/allowed/a", Destination: "/forbidden/b" },
+      },
     ]
     for (const call of conflicts) {
       expect(antigravityTools.normalize(call, "/repo").permission).toBeUndefined()
@@ -3092,6 +3104,12 @@ describe("ACP output translation", () => {
           "/repo",
         ).permission,
       ).toBeUndefined()
+      expect(
+        adapter.normalize(
+          { toolCallId: "list-pattern", kind: "search", name: "list_dir", rawInput: { Path: "/dir", Pattern: "secret*" } },
+          "/repo",
+        ).permission,
+      ).toEqual({ action: "glob", paths: ["/dir"], pattern: "secret*" })
     }
   })
 
@@ -3280,6 +3298,97 @@ describe("ACP output translation", () => {
         })
         finishAsk?.(true)
         expect(await pending).toEqual({ outcome: { outcome: "selected", optionId: "allow" } })
+      }
+    },
+  )
+
+  test.skipIf(process.platform === "win32")(
+    "compares path-array elements by canonical path while awaiting approval",
+    async () => {
+      await using temp = await tmpdir()
+      const real = path.join(temp.path, "private", "tmp")
+      const link = path.join(temp.path, "tmp")
+      await mkdir(real, { recursive: true })
+      await writeFile(path.join(real, "note.txt"), "hello")
+      await symlink(real, link)
+      const aliased = path.join(link, "note.txt")
+      const canonical = path.join(real, "note.txt")
+      let finishAsk: ((allowed: boolean) => void) | undefined
+      const asked = Promise.withResolvers<void>()
+      const turn = output(
+        standardTools,
+        () => {},
+        async () => {
+          asked.resolve()
+          return await new Promise<boolean>((resolve) => {
+            finishAsk = resolve
+          })
+        },
+        () => {},
+        new AbortController().signal,
+        { cwd: temp.path },
+      )
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "array-alias",
+        kind: "search",
+        name: "grep_search",
+        title: "Grep",
+        rawInput: { pattern: "needle", paths: [aliased] },
+        status: "pending",
+      })
+      const pending = turn.permission({
+        sessionId: "s",
+        toolCall: { toolCallId: "array-alias" },
+        options: [
+          { kind: "allow_once", name: "Allow", optionId: "allow" },
+          { kind: "reject_once", name: "Reject", optionId: "reject" },
+        ],
+      })
+      await asked.promise
+      turn.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "array-alias",
+        rawInput: { pattern: "needle", paths: [canonical] },
+        status: "pending",
+      })
+      finishAsk?.(true)
+      expect(await pending).toEqual({ outcome: { outcome: "selected", optionId: "allow" } })
+    },
+  )
+
+  test.skipIf(process.platform === "win32")(
+    "normalizes symlink plus dot-dot before checking aliased tool paths for conflicts",
+    async () => {
+      await using temp = await tmpdir()
+      const allowed = path.join(temp.path, "allowed")
+      const secretDir = path.join(temp.path, "secretdir")
+      const secretSub = path.join(secretDir, "sub")
+      const link = path.join(allowed, "link")
+      await mkdir(allowed, { recursive: true })
+      await mkdir(secretSub, { recursive: true })
+      await writeFile(path.join(secretDir, "secret.txt"), "secret")
+      await symlink(secretSub, link)
+      const raw = `${allowed}/link/../secret.txt`
+      const real = path.join(secretDir, "secret.txt")
+      for (const adapter of [antigravityTools, standardTools]) {
+        expect(
+          adapter.normalize(
+            { toolCallId: "same-real", kind: "read", name: "read_file", rawInput: { Path: raw, filePath: real } },
+            temp.path,
+          ).permission,
+        ).toEqual({ action: "read", paths: [raw] })
+        expect(
+          adapter.normalize(
+            {
+              toolCallId: "different-real",
+              kind: "read",
+              name: "read_file",
+              rawInput: { Path: raw, filePath: path.join(temp.path, "other.txt") },
+            },
+            temp.path,
+          ).permission,
+        ).toBeUndefined()
       }
     },
   )
