@@ -7,6 +7,7 @@ import { statSync } from "node:fs"
 import path from "node:path"
 import { Agent } from "../../agent.js"
 import { Environment } from "../../environment/index.js"
+import { EnvironmentPath } from "../../environment/path.js"
 import { FileAccess } from "../../file-access.js"
 import { PathAlias } from "../../path-alias.js"
 import { Permission } from "../../permission.js"
@@ -55,7 +56,10 @@ export const make = Effect.gen(function* () {
     const assert = (input: Omit<Permission.AssertInput, "sessionID" | "agent" | "source">) =>
       permission.assert({ ...input, ...Permission.invocation(context) }, { notifyOnInterrupt: true })
     const resolveInput = (file: string) => {
-      if (!path.isAbsolute(file) && /^[A-Za-z0-9_.-]+:/.test(file) && !file.startsWith("~")) return file
+      // Only valid rooted environment paths (local:/…, machine:/…, wrk_…:/…) are resolved by
+      // FileAccess. A local colon-named path such as `a:link/../secret.txt` must go through
+      // PathAlias so its symlink and `..` resolve before permission checks.
+      if (EnvironmentPath.parse(file)) return file
       return PathAlias.normalize(file, cwd)
     }
 

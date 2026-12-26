@@ -882,6 +882,15 @@ describe("ACP skill tool bridge", () => {
       const dirSkillParent = path.join(root, "dir-skill")
       const dirSkillManifest = path.join(dirSkillParent, "SKILL.md")
       const dirSkillSecret = path.join(dirSkillParent, "secret.txt")
+      const homeDotdotEscape = `~/allowed/escape-dir-link/../secret.txt`
+      const previousHome = process.env.OPENCODE_TEST_HOME
+      process.env.OPENCODE_TEST_HOME = skillRoot
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          if (previousHome === undefined) delete process.env.OPENCODE_TEST_HOME
+          else process.env.OPENCODE_TEST_HOME = previousHome
+        }),
+      )
       yield* Effect.promise(async () => {
         await mkdir(path.join(allowedDir, "references"), { recursive: true })
         await mkdir(deniedDir, { recursive: true })
@@ -958,6 +967,7 @@ describe("ACP skill tool bridge", () => {
               await requestRead("symlink-escape", escapeFile)
               await requestRead("broad-skill-secret", broadSecret)
               await requestRead("symlink-dotdot-escape", dotdotEscape)
+              await requestRead("home-dotdot-escape", homeDotdotEscape)
               await requestRead("dir-skill-secret", dirSkillSecret)
               await requestRead("denied-skill", deniedFile)
               await requestRead("ask-skill", askFile)
@@ -1086,6 +1096,7 @@ describe("ACP skill tool bridge", () => {
         { outcome: { outcome: "selected", optionId: "reject" } },
         { outcome: { outcome: "selected", optionId: "reject" } },
         { outcome: { outcome: "selected", optionId: "reject" } },
+        { outcome: { outcome: "selected", optionId: "reject" } },
         { outcome: { outcome: "selected", optionId: "allow" } },
       ])
       expect(asked).toEqual([{ action: "skill", resources: ["ask-skill"] }])
@@ -1105,13 +1116,14 @@ describe("ACP skill tool bridge", () => {
         "error",
         "error",
         "error",
+        "error",
         "completed",
       ])
-      for (const index of [3, 4, 5, 6, 7, 8]) {
+      for (const index of [3, 4, 5, 6, 7, 8, 9]) {
         const denied = tools[index]!
         expect(denied.state.status === "error" ? denied.state.error.message : "").toContain("external_directory")
       }
-      const deniedSkill = tools[9]!
+      const deniedSkill = tools[10]!
       expect(deniedSkill.state.status === "error" ? deniedSkill.state.error.message : "").toContain(
         "Permission denied: skill",
       )

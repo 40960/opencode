@@ -5,22 +5,31 @@ import path from "node:path"
 import { FSUtil } from "@opencode/util/fs-util"
 import { Global } from "@opencode/util/global"
 
-export function expandHome(input: string) {
-  if (input === "~") return Global.Path.home
-  const homePrefix = process.platform === "win32" ? /^~[\\/]/ : /^~\//
-  if (homePrefix.test(input)) return path.join(Global.Path.home, input.slice(2))
-  return input
+export function expandHome(input: string, home = Global.Path.home, rules: path.PlatformPath = path) {
+  if (input === "~") return home
+  const homePrefix = rules.sep === "\\" ? /^~[\\/]/ : /^~\//
+  if (!homePrefix.test(input)) return input
+  // Keep the trailing segments verbatim. Joining them lexically here would collapse `link/..`
+  // before the walker can resolve `link` as a symlink.
+  return `${home.replace(/[\\/]+$/, "")}${rules.sep}${input.slice(2)}`
 }
 
-function splitAbsolute(value: string) {
-  const root = path.parse(value).root
+export function splitPath(value: string, rules: path.PlatformPath = path) {
+  const normalized = rules.sep === "\\" ? value.replaceAll("/", "\\") : value
+  const root = rules.parse(normalized).root
   return {
     root,
-    parts: value
+    parts: normalized
       .slice(root.length)
-      .split(path.sep)
+      .split(rules.sep)
       .filter((part) => part.length > 0),
   }
+}
+
+export interface WalkOptions {
+  readonly rules?: path.PlatformPath
+  readonly home?: string
+  readonly realpath?: (value: string) => string
 }
 
 /**
@@ -28,11 +37,15 @@ function splitAbsolute(value: string) {
  * `..` to the real directory. A lexical `path.resolve` would collapse `link/..` before the
  * symlink is known and point at the wrong target.
  */
-function walk(input: string, cwd: string) {
-  const written = FSUtil.windowsPath(expandHome(input))
-  const absolute = path.isAbsolute(written)
-  const base = path.isAbsolute(cwd) ? cwd : path.resolve(cwd)
-  const start = splitAbsolute(absolute ? written : base)
+export function walkPath(input: string, cwd = ".", options?: WalkOptions) {
+  const rules = options?.rules ?? path
+  const home = options?.home ?? Global.Path.home
+  const platform = rules === path ? FSUtil.windowsPath : (value: string) => value
+  const real = options?.realpath ?? ((value: string) => platform(realpathSync(value)))
+  const written = platform(expandHome(input, home, rules))
+  const absolute = rules.isAbsolute(written)
+  const base = rules.isAbsolute(cwd) ? cwd : rules.resolve(cwd)
+  const start = splitPath(absolute ? written : base, rules)
   let current = start.root
   const tail: string[] = []
   const advance = (parts: readonly string[]) => {
@@ -43,7 +56,7 @@ function walk(input: string, cwd: string) {
           tail.pop()
           continue
         }
-        const parent = path.dirname(current)
+        const parent = rules.dirname(current)
         if (parent !== current) current = parent
         continue
       }
@@ -51,31 +64,25 @@ function walk(input: string, cwd: string) {
         tail.push(part)
         continue
       }
-      const next = path.join(current, part)
+      const next = rules.join(current, part)
       try {
-        current = FSUtil.windowsPath(realpathSync(next))
+        current = platform(real(next))
       } catch {
         tail.push(part)
       }
     }
   }
   advance(start.parts)
-  if (!absolute) {
-    advance(
-      written
-        .split(path.sep)
-        .filter((part) => part.length > 0),
-    )
-  }
-  return tail.length > 0 ? path.join(current, ...tail) : current
+  if (!absolute) advance(splitPath(written, rules).parts)
+  return tail.length > 0 ? rules.join(current, ...tail) : current
 }
 
 export function resolve(input: string, cwd = ".") {
-  return walk(input, cwd)
+  return walkPath(input, cwd)
 }
 
 export function normalize(input: string, cwd = ".") {
-  return walk(input, cwd)
+  return walkPath(input, cwd)
 }
 
 function comparable(value: string) {
