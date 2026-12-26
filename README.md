@@ -4,6 +4,7 @@
 > - [GitHub Releases](https://github.com/40960/opencode/releases) — prebuilt binaries for Linux (x64), macOS (arm64), and Windows (x64)
 > - [Antigravity ACP Guide](./services/site/src/docs/content/antigravity-acp.mdx) — setup, configuration, and OpenChamber integration
 > - [Release & Compatibility Table](./docs/antigravity-acp-releases.md) — fork version scheme, compatibility matrix & verification status
+> - [Contributing / PR Guide](./docs/contributing-acp.md) — target `acp-full-support-staging`, single-topic PRs, and merge flow
 
 <p align="center">
   <a href="https://opencode.ai">
