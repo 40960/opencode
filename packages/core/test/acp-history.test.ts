@@ -396,6 +396,118 @@ describe("ACP history handoff", () => {
       text: expect.stringContaining('{"type":"attachment","name":"paste.png","mime":"image/png"}'),
     })
     expect(next.blocks.slice(next.currentOffset)).toEqual([{ type: "text", text: "continue" }])
+
+    // When audio and embeddedContext capabilities are advertised, audio and binary files (like PDFs)
+    // are forwarded as standard ACP audio and embedded blob resource blocks.
+    const inlineAudio: SessionMessage.Info = {
+      type: "user",
+      id: SessionMessage.ID.create(),
+      time: { created: DateTime.makeUnsafe(1) },
+      text: "transcribe this",
+      files: [
+        {
+          name: "clip.mp3",
+          mime: "audio/mpeg",
+          data: Buffer.from("ID3").toString("base64"),
+          source: { type: "inline" },
+        },
+      ],
+    }
+    expect(() => content([], [inlineAudio], model, true, { embeddedContext: true })).toThrow(
+      "ACP agent cannot accept attachment clip.mp3",
+    )
+    expect(content([], [inlineAudio], model, true, { audio: true }).blocks).toEqual([
+      { type: "text", text: "transcribe this" },
+      { type: "audio", mimeType: "audio/mpeg", data: Buffer.from("ID3").toString("base64") },
+    ])
+
+    expect(content([], [inlinePdf], model, true, { embeddedContext: true }).blocks).toEqual([
+      { type: "text", text: "read inline pdf" },
+      {
+        type: "resource",
+        resource: {
+          uri: "attachment:///inline.pdf",
+          mimeType: "application/pdf",
+          blob: Buffer.from("%PDF-1.4").toString("base64"),
+        },
+      },
+    ])
+    expect(content([], [localPdf], model, true, { embeddedContext: true }).blocks).toEqual([
+      { type: "text", text: "read this pdf" },
+      {
+        type: "resource",
+        resource: {
+          uri: "file:///tmp/spec.pdf",
+          mimeType: "application/pdf",
+          blob: Buffer.from("%PDF-1.4").toString("base64"),
+        },
+      },
+    ])
+    // embeddedContext must not bypass image: false or audio: false (including mixed-case MIME types).
+    expect(() => content([], [pasted], model, false, { embeddedContext: true })).toThrow(
+      "ACP agent cannot accept attachment paste.png",
+    )
+    const upperImage: SessionMessage.Info = {
+      ...pasted,
+      files: [{ ...pasted.files![0]!, mime: "Image/PNG" }],
+    }
+    expect(() => content([], [upperImage], model, false, { embeddedContext: true })).toThrow(
+      "ACP agent cannot accept attachment paste.png",
+    )
+    const emptyAudio: SessionMessage.Info = {
+      ...inlineAudio,
+      files: [{ ...inlineAudio.files![0]!, data: "" }],
+    }
+    expect(() => content([], [emptyAudio], model, true, { audio: true })).toThrow(
+      "ACP agent cannot accept attachment clip.mp3",
+    )
+
+    // Invalid relative source URI falls back to attachment:/// URI.
+    const badUriPdf: SessionMessage.Info = {
+      ...inlinePdf,
+      files: [{ ...inlinePdf.files![0]!, source: { type: "uri", uri: "../relative/bad.pdf" } }],
+    }
+    expect(content([], [badUriPdf], model, true, { embeddedContext: true }).blocks).toEqual([
+      { type: "text", text: "read inline pdf" },
+      {
+        type: "resource",
+        resource: {
+          uri: "attachment:///inline.pdf",
+          mimeType: "application/pdf",
+          blob: Buffer.from("%PDF-1.4").toString("base64"),
+        },
+      },
+    ])
+
+    // Aggregate inline media budget falls back to path for local files and rejects oversized inline files.
+    const bigBase64 = "A".repeat(13 * 1024 * 1024)
+    const twoBigLocalPdfs: SessionMessage.Info = {
+      type: "user",
+      id: SessionMessage.ID.create(),
+      time: { created: DateTime.makeUnsafe(1) },
+      text: "two big pdfs",
+      files: [
+        { name: "a.pdf", mime: "application/pdf", data: bigBase64, source: { type: "uri", uri: "file:///tmp/a.pdf" } },
+        { name: "b.pdf", mime: "application/pdf", data: bigBase64, source: { type: "uri", uri: "file:///tmp/b.pdf" } },
+      ],
+    }
+    const budgeted = content([], [twoBigLocalPdfs], model, true, { embeddedContext: true })
+    expect(budgeted.blocks[1]).toEqual({
+      type: "resource",
+      resource: { uri: "file:///tmp/a.pdf", mimeType: "application/pdf", blob: bigBase64 },
+    })
+    expect(budgeted.blocks[2]).toEqual({ type: "text", text: "Attached file: /tmp/b.pdf" })
+
+    const twoBigInlinePdfs: SessionMessage.Info = {
+      ...twoBigLocalPdfs,
+      files: [
+        { name: "a.pdf", mime: "application/pdf", data: bigBase64, source: { type: "inline" } },
+        { name: "b.pdf", mime: "application/pdf", data: bigBase64, source: { type: "inline" } },
+      ],
+    }
+    expect(() => content([], [twoBigInlinePdfs], model, true, { embeddedContext: true })).toThrow(
+      "exceeds ACP inline size limit",
+    )
   })
 
   test("preserves oversized multi-byte Chinese compaction checkpoints within the UTF-8 byte budget", () => {

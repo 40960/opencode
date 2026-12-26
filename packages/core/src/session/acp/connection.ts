@@ -324,6 +324,8 @@ export async function connect(
       agentCapabilities: initialized.agentCapabilities,
       mcpServers: servers.map((server) => server.name),
       image: initialized.agentCapabilities?.promptCapabilities?.image === true,
+      audio: initialized.agentCapabilities?.promptCapabilities?.audio === true,
+      embeddedContext: initialized.agentCapabilities?.promptCapabilities?.embeddedContext === true,
       prompt: (prompt: Parameters<typeof connection.prompt>[0]["prompt"], written?: () => void) => {
         promptWritten.push(written)
         try {

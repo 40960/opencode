@@ -1426,6 +1426,8 @@ export const make = Effect.gen(function* () {
                 // history into it after an interrupted turn or cold resume.
                 const promptPrior = external ? [] : effectivePrior.slice(offset)
                 const prompt = content(promptPrior, input.current, input.model, peer.image, {
+                  audio: peer.audio === true,
+                  embeddedContext: peer.embeddedContext === true,
                   backendID: input.backend.id,
                   runtimeInstructions: runtimeHash !== priorRuntimeHash ? runtime : undefined,
                   instructions: sendInstructions,
@@ -2786,6 +2788,8 @@ export const make = Effect.gen(function* () {
                       let steerPrompt: ReturnType<typeof content>
                       try {
                         steerPrompt = content([], steered, input.model, peer.image, {
+                          audio: peer.audio === true,
+                          embeddedContext: peer.embeddedContext === true,
                           backendID: input.backend.id,
                           contextInstructions: steerSendContext,
                           agent: { id: input.agent, instructions: input.agentInstructions, system: input.agentSystem },
