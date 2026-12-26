@@ -7,7 +7,6 @@ import { statSync } from "node:fs"
 import path from "node:path"
 import { Agent } from "../../agent.js"
 import { Environment } from "../../environment/index.js"
-import { EnvironmentPath } from "../../environment/path.js"
 import { FileAccess } from "../../file-access.js"
 import { PathAlias } from "../../path-alias.js"
 import { Permission } from "../../permission.js"
@@ -55,13 +54,6 @@ export const make = Effect.gen(function* () {
     const base = { absolute: AbsolutePath.make(cwd), environment }
     const assert = (input: Omit<Permission.AssertInput, "sessionID" | "agent" | "source">) =>
       permission.assert({ ...input, ...Permission.invocation(context) }, { notifyOnInterrupt: true })
-    const resolveInput = (file: string) => {
-      // Only valid rooted environment paths (local:/…, machine:/…, wrk_…:/…) are resolved by
-      // FileAccess. A local colon-named path such as `a:link/../secret.txt` must go through
-      // PathAlias so its symlink and `..` resolve before permission checks.
-      if (EnvironmentPath.parse(file)) return file
-      return PathAlias.normalize(file, cwd)
-    }
 
     if (request.action === "webfetch") {
       const url = yield* Effect.try({ try: () => fetchURL(request.url).href, catch: (error) => error })
@@ -89,7 +81,7 @@ export const make = Effect.gen(function* () {
     if (request.action === "grep" || request.action === "glob") {
       const paths = request.paths.length > 0 ? request.paths : ["."]
       const targets = yield* Effect.forEach(paths, (file) =>
-        access.resolve({ path: resolveInput(file), base, kind: request.action === "glob" ? "directory" : undefined }),
+        access.resolve({ path: PathAlias.normalize(file, cwd), base, kind: request.action === "glob" ? "directory" : undefined }),
       )
       yield* access.authorizeExternal(targets, context, metadata, { notifyOnInterrupt: true })
       yield* assert({
@@ -168,7 +160,7 @@ export const make = Effect.gen(function* () {
       }
       if (regularPaths.length > 0) {
         const targets = yield* Effect.forEach(regularPaths, (file) =>
-          access.resolve({ path: resolveInput(file), base, kind: undefined }),
+          access.resolve({ path: PathAlias.normalize(file, cwd), base, kind: undefined }),
         )
         yield* access.authorizeExternal(targets, context, metadata, { notifyOnInterrupt: true })
         yield* assert({
@@ -182,7 +174,7 @@ export const make = Effect.gen(function* () {
     }
 
     const targets = yield* Effect.forEach(request.paths, (file) =>
-      access.resolve({ path: resolveInput(file), base, kind: request.action === "edit" ? "file" : undefined }),
+      access.resolve({ path: PathAlias.normalize(file, cwd), base, kind: request.action === "edit" ? "file" : undefined }),
     )
     yield* access.authorizeExternal(targets, context, metadata, { notifyOnInterrupt: true })
     yield* assert({

@@ -3098,4 +3098,151 @@ describe("ACP permission denial surfacing", () => {
     }),
   )
 
+  symlinkLive("normalizes xx: and local: relative paths under the working directory before symlink resolution", () =>
+    Effect.gen(function* () {
+      const { project, buildServer } = yield* makeTurnWorld
+      const root = (yield* tmpdirScoped()).path
+      const work = path.join(project, "work")
+      const secretDir = path.join(root, "secretdir")
+      const secretSub = path.join(secretDir, "sub")
+      yield* Effect.promise(async () => {
+        await mkdir(path.join(work, "xx:"), { recursive: true })
+        await mkdir(path.join(work, "local:"), { recursive: true })
+        await mkdir(secretSub, { recursive: true })
+        await writeFile(path.join(secretDir, "secret.txt"), "secret")
+        await symlink(secretSub, path.join(work, "xx:", "link"))
+        await symlink(secretSub, path.join(work, "local:", "link"))
+      })
+      const canonicalSecretDir = yield* Effect.promise(() => realpath(secretDir))
+      const responses: unknown[] = []
+      let connection = 0
+      const options = [
+        { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+        { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+      ]
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Colon Prefix Symlink ACP",
+        providerID: PROVIDER_ID,
+        command: ["colon-prefix-symlink-acp"],
+        loadTools: async () => antigravityTools,
+        resolve: () => ({}),
+        connect: async (_command, _cwd, client) => {
+          const sessionId = `colon_prefix_session_${++connection}`
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              const raw = text.includes("XX_COLON_CHECK")
+                ? "xx:/link/../secret.txt"
+                : "local:/link/../secret.txt"
+              const call = {
+                toolCallId: `read-${sessionId}`,
+                name: "read_file",
+                kind: "read" as const,
+                title: "Read",
+                status: "pending" as const,
+                locations: [{ path: raw }],
+                rawInput: { Path: raw },
+              }
+              await client.sessionUpdate({ sessionId, update: { sessionUpdate: "tool_call", ...call } })
+              responses.push(await client.requestPermission({ sessionId, toolCall: call, options }))
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "tool_call_update", toolCallId: call.toolCallId, status: "completed" },
+              })
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const runtime = yield* buildServer(scope, backend)
+      const sessions = Context.get(runtime, Session.Service)
+      const bootstrap = yield* sessions.create({
+        location: { directory: AbsolutePath.make(work) },
+        title: "Colon prefix permission setup",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(runtime, LocationServiceMap.Service).get(bootstrap.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Colon Prefix Symlink ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      const scenarios = [
+        {
+          title: "XX external deny",
+          prompt: "XX_COLON_CHECK external deny",
+          permissions: [
+            { action: "external_directory", resource: "*", effect: "deny" as const },
+            { action: "read", resource: "*", effect: "allow" as const },
+          ],
+          expected: "external_directory",
+        },
+        {
+          title: "XX read deny",
+          prompt: "XX_COLON_CHECK read deny",
+          permissions: [
+            { action: "external_directory", resource: "*", effect: "allow" as const },
+            { action: "read", resource: "*", effect: "allow" as const },
+            { action: "read", resource: path.join(canonicalSecretDir, "*"), effect: "deny" as const },
+          ],
+          expected: "Permission denied: read",
+        },
+        {
+          title: "Local external deny",
+          prompt: "LOCAL_COLON_CHECK external deny",
+          permissions: [
+            { action: "external_directory", resource: "*", effect: "deny" as const },
+            { action: "read", resource: "*", effect: "allow" as const },
+          ],
+          expected: "external_directory",
+        },
+        {
+          title: "Local read deny",
+          prompt: "LOCAL_COLON_CHECK read deny",
+          permissions: [
+            { action: "external_directory", resource: "*", effect: "allow" as const },
+            { action: "read", resource: "*", effect: "allow" as const },
+            { action: "read", resource: path.join(canonicalSecretDir, "*"), effect: "deny" as const },
+          ],
+          expected: "Permission denied: read",
+        },
+      ]
+      for (const scenario of scenarios) {
+        const target = yield* sessions.create({
+          location: { directory: AbsolutePath.make(work) },
+          title: scenario.title,
+          agent: Agent.ID.make("build"),
+          model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+          permissions: scenario.permissions,
+        })
+        yield* sessions.prompt({ sessionID: target.id, text: scenario.prompt })
+        yield* sessions.wait(target.id)
+        const messages = yield* sessions.context(target.id)
+        const assistant = messages.find((message) => message.type === "assistant")!
+        expect(assistant.error).toBeUndefined()
+        const tool = assistant.content.find((part) => part.type === "tool")!
+        expect(tool.state.status === "error" ? tool.state.error.message : "").toContain(scenario.expected)
+      }
+      expect(responses).toEqual(
+        Array.from({ length: 4 }, () => ({ outcome: { outcome: "selected", optionId: "reject" } })),
+      )
+    }),
+  )
+
 })
