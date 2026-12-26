@@ -116,7 +116,7 @@ const renderAcpSkills = (skills: ReadonlyArray<Skill.Info>, hasSkillBridge: bool
   }
   return [
     "Skills provide specialized instructions and workflows for specific tasks.",
-    "When a task matches a skill's description, load it with OpenCode's bridged skill tool using its `<id>` (or read its SKILL.md file at the listed `<path>` when present and the skill tool is unavailable).",
+    "When a task matches a skill's description, load it with OpenCode's bridged skill tool (`skill`) using its `<id>`. Do not use built-in file tools to read skill paths directly.",
     "A skill already included in the user's message as <skill_content> does not need to be loaded again.",
     "<available_skills>",
     ...available.flatMap((skill) => [
@@ -124,7 +124,6 @@ const renderAcpSkills = (skills: ReadonlyArray<Skill.Info>, hasSkillBridge: bool
       `    <id>${skill.id}</id>`,
       `    <name>${skill.name}</name>`,
       `    <description>${skill.description}</description>`,
-      ...(skill.path && !Skill.isUri(skill.path) ? [`    <path>${skill.path}</path>`] : []),
       "  </skill>",
     ]),
     "</available_skills>",
@@ -138,6 +137,13 @@ const MAX_STEPS_PROMPT =
 
 const CONTINUE_AFTER_OUTPUT_LIMIT =
   "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces."
+
+const ACP_CORRECTION_NOTICE = (corrections: readonly string[]) =>
+  [
+    "The user rejected a tool permission request with this feedback:",
+    ...corrections.map((feedback) => `- ${feedback}`),
+    "Follow the user's correction and do not retry the rejected tool call unchanged.",
+  ].join("\n")
 
 const AcpContextUsage = Schema.Struct({
   contextSize: Schema.Number,
@@ -205,6 +211,27 @@ const layer = Layer.effect(
     const signatures = yield* ThinkingSignature.Service
     // Title generation starts once input is visible and must not delay model execution.
     const titles = yield* FiberMap.make<SessionSchema.ID, void, never>()
+
+    const outputLimitExhausted = (sessionID: SessionSchema.ID) =>
+      db
+        .select({
+          type: SessionMessageTable.type,
+          finish: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.finish')`,
+        })
+        .from(SessionMessageTable)
+        .where(
+          and(
+            eq(SessionMessageTable.session_id, sessionID),
+            inArray(SessionMessageTable.type, ["user", "assistant"]),
+          ),
+        )
+        .orderBy(desc(SessionMessageTable.seq))
+        .limit(3)
+        .all()
+        .pipe(
+          Effect.orDie,
+          Effect.map((recent) => recent.length === 3 && recent.every((row) => row.type === "assistant" && row.finish === "length")),
+        )
 
     // Completes an assistant whose step never published a terminal, so its row cannot stay open.
     const settleAssistant = (
@@ -1257,6 +1284,25 @@ const layer = Layer.effect(
             let pendingRetry: RetryBoundary | undefined
             yield* Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
+                const publishContinuation = (text: string) =>
+                  Effect.gen(function* () {
+                    yield* bus.publish(SessionEvent.Synthetic, { sessionID, text })
+                    const latest = transcript(yield* store.context(sessionID, "local"))
+                    const continuation = latest.at(-1)
+                    if (!continuation)
+                      return yield* new StepFailedError({
+                        error: { type: "unknown", message: "ACP continuation input was not recorded" },
+                      })
+                    attempt = {
+                      ...attempt,
+                      input: {
+                        ...attempt.input,
+                        prior: latest.slice(0, -1),
+                        current: [continuation],
+                        carriedUnsent: false,
+                      },
+                    }
+                  })
                 while (true) {
                   const outcome = yield* restore(
                     acp
@@ -1275,45 +1321,68 @@ const layer = Layer.effect(
                       })
                       .pipe(Effect.provideService(Environment.CurrentWorkingDirectory, attempt.activeCwd)),
                   )
-                  if (outcome?.unsentSteer?.length) carriedInputIDs = outcome.unsentSteer
-                  if (outcome?.retry === undefined) break
-                  retries++
-                  retryStartSnapshot = outcome.startSnapshot
-                  pendingRetry = outcome.retryBoundary
-                  // A retry usually follows a plugin switching the active account. The failed peer is
-                  // retired, so resolve again to dispatch the same input on whatever is active now.
-                  if (outcome.retry > 0)
-                    yield* restore(Effect.sleep(Duration.millis(Math.min(outcome.retry, 900_000))))
-                  if (!(yield* restore(attempt.validateRetry()))) {
-                    yield* settleAssistant(
-                      sessionID,
-                      pendingRetry.assistantMessageID,
-                      attempt.input.backend.id,
-                      pendingRetry,
-                      { type: "aborted", message: "Retry cancelled because session configuration changed" },
-                    )
-                    pendingRetry = undefined
-                    break
+                  if (outcome && "unsentSteer" in outcome && outcome.unsentSteer?.length)
+                    carriedInputIDs = outcome.unsentSteer
+                  if (outcome && "retry" in outcome) {
+                    const retryDelay = outcome.retry ?? 0
+                    const retryBoundary = outcome.retryBoundary
+                    if (!retryBoundary) break
+                    retries++
+                    retryStartSnapshot = outcome.startSnapshot
+                    pendingRetry = retryBoundary
+                    // A retry usually follows a plugin switching the active account. The failed peer is
+                    // retired, so resolve again to dispatch the same input on whatever is active now.
+                    if (retryDelay > 0)
+                      yield* restore(Effect.sleep(Duration.millis(Math.min(retryDelay, 900_000))))
+                    if (!(yield* restore(attempt.validateRetry()))) {
+                      yield* settleAssistant(
+                        sessionID,
+                        retryBoundary.assistantMessageID,
+                        attempt.input.backend.id,
+                        retryBoundary,
+                        { type: "aborted", message: "Retry cancelled because session configuration changed" },
+                      )
+                      pendingRetry = undefined
+                      break
+                    }
+                    const accountEpoch = acp.accountEpoch(attempt.input.backend.providerID)
+                    const account = yield* restore(backends.account(attempt.input.backend))
+                    const nextAccount = account?.unavailable ? undefined : account
+                    attempt.attemptAccount.account = nextAccount
+                    attempt.attemptAccount.accountEpoch = accountEpoch
+                    attempt = {
+                      ...attempt,
+                      input: {
+                        ...attempt.input,
+                        account: nextAccount,
+                        accountEpoch,
+                        verifyAccount: !account?.unavailable
+                          ? makeVerifyAccount(attempt.input.backend, nextAccount)
+                          : undefined,
+                        unavailable: account?.unavailable
+                          ? `Selected ${attempt.input.backend.name} account is unavailable`
+                          : undefined,
+                      },
+                    }
+                    continue
                   }
-                  const accountEpoch = acp.accountEpoch(attempt.input.backend.providerID)
-                  const account = yield* restore(backends.account(attempt.input.backend))
-                  const nextAccount = account?.unavailable ? undefined : account
-                  attempt.attemptAccount.account = nextAccount
-                  attempt.attemptAccount.accountEpoch = accountEpoch
-                  attempt = {
-                    ...attempt,
-                    input: {
-                      ...attempt.input,
-                      account: nextAccount,
-                      accountEpoch,
-                      verifyAccount: !account?.unavailable
-                        ? makeVerifyAccount(attempt.input.backend, nextAccount)
-                        : undefined,
-                      unavailable: account?.unavailable
-                        ? `Selected ${attempt.input.backend.name} account is unavailable`
-                        : undefined,
-                    },
+                  pendingRetry = undefined
+                  if (outcome && "corrections" in outcome && outcome.corrections?.length) {
+                    yield* restore(publishContinuation(ACP_CORRECTION_NOTICE(outcome.corrections)))
+                    continue
                   }
+                  if (outcome && "stopReason" in outcome && outcome.stopReason === "max_tokens") {
+                    if (yield* restore(outputLimitExhausted(sessionID)))
+                      return yield* new StepFailedError({
+                        error: {
+                          type: "output-limit",
+                          message: "Response still truncated after two output token limit continuations",
+                        },
+                      })
+                    yield* restore(publishContinuation(CONTINUE_AFTER_OUTPUT_LIMIT))
+                    continue
+                  }
+                  break
                 }
               }),
             ).pipe(
@@ -1739,25 +1808,7 @@ const layer = Layer.effect(
           }),
           OutputLimit: Effect.fn("SessionRunner.continueOutputLimit")(function* (outcome) {
             // The current response is included. User input or any other finish breaks the streak.
-            const recent = yield* db
-              .select({
-                type: SessionMessageTable.type,
-                finish: sql<string | null>`json_extract(${SessionMessageTable.data}, '$.finish')`,
-              })
-              .from(SessionMessageTable)
-              .where(
-                and(
-                  eq(SessionMessageTable.session_id, sessionID),
-                  inArray(SessionMessageTable.type, ["user", "assistant"]),
-                ),
-              )
-              .orderBy(desc(SessionMessageTable.seq))
-              .limit(3)
-              .all()
-              .pipe(Effect.orDie)
-            const exhausted =
-              recent.length === 3 && recent.every((row) => row.type === "assistant" && row.finish === "length")
-            if (exhausted)
+            if (yield* outputLimitExhausted(sessionID))
               return yield* new StepFailedError({
                 error: {
                   type: "output-limit",

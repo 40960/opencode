@@ -1,3 +1,5 @@
+> **Fork PRs:** please target `acp-full-support-staging` — see the [Fork PR Guide](https://github.com/40960/opencode/blob/acp-full-support-staging/docs/contributing-acp.md) before opening.
+
 ### Issue for this PR
 
 Closes #

@@ -1920,7 +1920,14 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* ask({ toolCallId: "fetch-invalid", kind: "fetch", rawInput: { Url: "mailto:example@example.test" } })
       expect(reply(yield* settled())).toEndWith("permission:false")
       expect(yield* call(`${guardedRoot}/permission`)).toEqual([])
-      yield* ask({ toolCallId: "delete", kind: "delete", title: "Delete a.ts", locations: [{ path: "a.ts" }] })
+      // A genuinely unknown tool has no matching OpenCode permission and is rejected by default.
+      yield* ask({
+        toolCallId: "unsupported",
+        kind: "other",
+        name: "custom_unmapped_action",
+        title: "Custom unsupported tool",
+        rawInput: { path: "a.ts" },
+      })
       const unsupported = yield* settled()
       expect(reply(unsupported)).toEndWith("permission:false")
       const guardedAfterUnsupported = yield* call<SessionMessage.Info[]>(`${guardedRoot}/message?order=asc&limit=200`)

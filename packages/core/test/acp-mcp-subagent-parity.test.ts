@@ -313,14 +313,20 @@ describe("ACP MCP collision isolation and subagent permission parity", () => {
         expect(bridgeDeniedError).toBe(true)
         expect(deniedToolCalls).toBe(0)
 
-        // Silent end_turn still surfaces deduplicated summary for the rejected unsupported/spoofed MCP calls.
+        // Silent end_turn still surfaces deduplicated summary for the rejected unknown/untrusted MCP calls.
         const messages = yield* sessions.context(session.id)
         const assistant = messages.find((message) => message.type === "assistant")!
         const summary = assistant.content
           .filter((part) => part.type === "text")
           .map((part) => part.text)
           .join("\n")
-        expect(summary).toBe("An ACP tool call had no matching OpenCode permission and was rejected by default.")
+        expect(summary).toBe(
+          [
+            'Unknown or untrusted MCP tool "shared_echo" on server "opencode-deadbeef". Only tools from the active OpenCode bridge server are allowed.',
+            'Unknown or untrusted MCP tool "mcp_shared-stub_shared_echo". Only tools from the active OpenCode bridge server are allowed.',
+          ].join("\n"),
+        )
+        expect(summary).not.toContain("no matching OpenCode permission")
       }),
   )
 

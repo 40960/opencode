@@ -14,6 +14,8 @@ export interface EvaluateOptions {
   readonly caseInsensitive?: boolean
   /** Whether file paths on a paired machine ignore case by default, when known from its worker's hello. */
   readonly machineCaseInsensitive?: (machine: string) => boolean | undefined
+  /** Equivalent spellings for one resource, such as a symlinked path and its real path. */
+  readonly resourceVariants?: (action: string, resource: string) => readonly string[]
 }
 
 /** macOS and Windows volumes ignore case by default, so `.OPENCODE/x` opens `.opencode/x`; rules for file paths must match it too. */
@@ -101,21 +103,32 @@ export function fallback(base: Policy, secondary: Policy): Policy {
   return { _tag: "fallback", base, secondary }
 }
 
+interface InternalEvaluateOptions extends EvaluateOptions {
+  readonly ruleVariants?: (action: string, resource: string) => readonly string[]
+}
+
 function matchLast(
   rules: Permission.Ruleset,
   action: string,
   resource: string,
-  options?: EvaluateOptions,
+  options?: InternalEvaluateOptions,
 ): Permission.Rule | undefined {
   const ignoreCase = ignoresCase(action, resource, options)
-  return rules.findLast((rule) => matchesAction(rule, action) && Wildcard.match(resource, rule.resource, ignoreCase))
+  const requestVariants = options?.resourceVariants?.(action, resource) ?? [resource]
+  return rules.findLast((rule) => {
+    if (!matchesAction(rule, action)) return false
+    const patterns = [rule.resource, ...(options?.ruleVariants?.(action, rule.resource) ?? [])]
+    return requestVariants.some((request) =>
+      patterns.some((pattern) => Wildcard.match(request, pattern, ignoreCase)),
+    )
+  })
 }
 
 function evaluateRule(
   policy: Policy,
   action: string,
   resource: string,
-  options?: EvaluateOptions,
+  options?: InternalEvaluateOptions,
 ): Permission.Rule | undefined {
   switch (policy._tag) {
     case "rules":
@@ -125,13 +138,29 @@ function evaluateRule(
     case "fallback": {
       const primary = evaluateRule(policy.base, action, resource, options)
       if (primary !== undefined && primary.effect !== "ask") return primary
-      return evaluateRule(policy.secondary, action, resource, options) ?? primary
+      const secondaryOptions =
+        options?.ruleVariants || !options?.resourceVariants
+          ? options
+          : { ...options, ruleVariants: options.resourceVariants }
+      return evaluateRule(policy.secondary, action, resource, secondaryOptions) ?? primary
     }
   }
 }
 
+function pickMatchedRule(rules: ReadonlyArray<Permission.Rule | undefined>): Permission.Rule | undefined {
+  const matched = rules.filter((rule): rule is Permission.Rule => rule !== undefined)
+  return matched.find((rule) => rule.effect === "deny") ?? matched.find((rule) => rule.effect === "ask") ?? matched[0]
+}
+
 export function evaluate(policy: Policy, action: string, resource: string, options?: EvaluateOptions): Permission.Rule {
-  return evaluateRule(policy, action, resource, options) ?? { action, resource: "*", effect: "ask" }
+  const variants = options?.resourceVariants
+  if (!variants) return evaluateRule(policy, action, resource, options) ?? { action, resource: "*", effect: "ask" }
+  const requestVariants = [...new Set([resource, ...variants(action, resource)])]
+  const direct = requestVariants.map((variant) => evaluateRule(policy, action, variant, options))
+  const withRuleAliases: InternalEvaluateOptions = { ...options, ruleVariants: variants }
+  const aliased = requestVariants.map((variant) => evaluateRule(policy, action, variant, withRuleAliases))
+  const matched = pickMatchedRule([...direct, ...aliased])
+  return matched ?? { action, resource: "*", effect: "ask" }
 }
 
 /** Combines resource evaluations under the effect lattice (`deny > ask > allow`). */

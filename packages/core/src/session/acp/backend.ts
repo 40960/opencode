@@ -17,7 +17,7 @@ import { Integration } from "../../integration.js"
 import type { PermissionPolicy } from "../../permission/policy.js"
 import { antigravityBackend } from "../../plugin/provider/antigravity/backend.js"
 import { Provider } from "../../provider.js"
-import { unmappedTools, type ToolAdapter } from "./tool.js"
+import { standardTools, type ToolAdapter } from "./tool.js"
 
 export interface LaunchContext {
   readonly purpose?: "session" | "text"
@@ -165,8 +165,8 @@ function configuredDescriptor(
         ...(options?.cursor ? { cursor: options.cursor } : {}),
         ...(acp.env || options?.env ? { env: mergeEnv(options?.env) } : {}),
       }),
-    // Configured providers use fail-closed unmappedTools: harness-native actions are not mapped to OpenCode permission targets.
-    loadTools: async () => unmappedTools,
+    // Configured providers map standard ACP tool kinds to OpenCode permissions; unknown tools stay fail-closed.
+    loadTools: async () => standardTools,
     resolve: (available, model) => {
       const entry = available.find((item) => item.providerID === model.providerID && item.id === model.id)
       if (!entry) return undefined

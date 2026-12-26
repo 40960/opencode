@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test"
 import type { StreamEvent } from "@opencode/ai/effect"
-import { formatPermissionDenialSummary, output } from "../src/session/acp/output.js"
-import { unmappedTools } from "../src/session/acp/tool.js"
+import { Global } from "@opencode/util/global"
+import { mkdir, symlink, writeFile } from "node:fs/promises"
+import path from "node:path"
+import { formatPermissionDenialSummary, output, type AskDecision } from "../src/session/acp/output.js"
+import { standardTools, unmappedTools } from "../src/session/acp/tool.js"
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
+import { tmpdir } from "./fixture/tmpdir.js"
 
 const permissionRequest = (tool: ToolCallUpdate, cwd?: string) => antigravityTools.normalize(tool, cwd).permission
 const bridgeServer = "opencode-12345678"
@@ -1131,11 +1135,120 @@ describe("ACP output translation", () => {
     })
     expect(
       permissionRequest({ toolCallId: "delete", kind: "delete", locations: [{ path: "/repo/a" }] }),
+    ).toEqual({ action: "edit", paths: ["/repo/a"], files: [] })
+  })
+
+  test("maps delete, move, and search permissions through the shared builder with path aliases", () => {
+    expect(
+      permissionRequest({
+        toolCallId: "delete-file",
+        kind: "delete",
+        name: "delete_file",
+        rawInput: { Path: "/repo/old.ts" },
+      }),
+    ).toEqual({ action: "edit", paths: ["/repo/old.ts"], files: [] })
+    expect(
+      permissionRequest({
+        toolCallId: "move-file",
+        kind: "move",
+        name: "move_file",
+        rawInput: { Source: "~/from.ts", Destination: "~/to.ts" },
+      }),
+    ).toEqual({ action: "edit", paths: ["~/from.ts", "~/to.ts"], files: [] })
+    // A move must validate both source and target.
+    expect(
+      permissionRequest({
+        toolCallId: "move-missing",
+        kind: "move",
+        name: "move_file",
+        rawInput: { Source: "~/from.ts" },
+      }),
+    ).toBeUndefined()
+    expect(
+      permissionRequest({
+        toolCallId: "grep",
+        kind: "search",
+        name: "grep_search",
+        locations: [{ path: "/repo/packages" }],
+        rawInput: { Query: "permission", SearchPath: "/repo/packages" },
+      }),
+    ).toEqual({ action: "grep", paths: ["/repo/packages"], pattern: "permission" })
+    expect(
+      permissionRequest({
+        toolCallId: "glob",
+        kind: "search",
+        name: "find_by_name",
+        locations: [{ path: "/repo" }],
+        rawInput: { Pattern: "*.ts", SearchDirectory: "/repo" },
+      }),
+    ).toEqual({ action: "glob", paths: ["/repo"], pattern: "*.ts" })
+    expect(
+      permissionRequest({
+        toolCallId: "list",
+        kind: "search",
+        name: "list_dir",
+        rawInput: { DirectoryPath: "/repo" },
+      }),
+    ).toEqual({ action: "glob", paths: ["/repo"], pattern: "*" })
+    expect(
+      permissionRequest({
+        toolCallId: "web",
+        kind: "search",
+        name: "search_web",
+        rawInput: { query: "opencode acp" },
+      }),
+    ).toEqual({ action: "websearch", query: "opencode acp" })
+  })
+
+  test("maps standard ACP tool kinds to OpenCode permission requests and fails closed on unknown or contradictory calls", () => {
+    const permission = (tool: ToolCallUpdate, cwd?: string) => standardTools.normalize(tool, cwd).permission
+    expect(
+      permission({ toolCallId: "read", kind: "read", locations: [{ path: "/repo/a.ts" }] }, "/repo"),
+    ).toEqual({ action: "read", paths: ["/repo/a.ts"] })
+    expect(
+      permission(
+        {
+          toolCallId: "edit",
+          kind: "edit",
+          locations: [{ path: "/repo/a.ts" }],
+          rawInput: { path: "/repo/a.ts", oldString: "a", newString: "b" },
+        },
+        "/repo",
+      ),
+    ).toEqual({ action: "edit", paths: ["/repo/a.ts"], files: [expect.objectContaining({ file: "a.ts" })] })
+    expect(
+      permission({ toolCallId: "delete", kind: "delete", rawInput: { path: "/repo/a.ts" } }, "/repo"),
+    ).toEqual({ action: "edit", paths: ["/repo/a.ts"], files: [] })
+    expect(
+      permission(
+        {
+          toolCallId: "move",
+          kind: "move",
+          rawInput: { source: "/repo/a.ts", destination: "/repo/b.ts" },
+        },
+        "/repo",
+      ),
+    ).toEqual({ action: "edit", paths: ["/repo/a.ts", "/repo/b.ts"], files: [] })
+    expect(
+      permission({ toolCallId: "run", kind: "execute", rawInput: { command: "git status" } }),
+    ).toEqual({ action: "shell", command: "git status" })
+    expect(
+      permission({ toolCallId: "fetch", kind: "fetch", rawInput: { url: "https://opencode.ai/docs" } }),
+    ).toEqual({ action: "webfetch", url: "https://opencode.ai/docs" })
+    expect(
+      permission({ toolCallId: "search", kind: "search", rawInput: { pattern: "needle", path: "/repo" } }),
+    ).toEqual({ action: "grep", paths: ["/repo"], pattern: "needle" })
+    // Unknown actions, missing move targets, and contradictory kind/name pairs stay fail-closed.
+    expect(permission({ toolCallId: "unknown", kind: "other", name: "custom_tool", rawInput: { path: "/repo/a" } }))
+      .toBeUndefined()
+    expect(permission({ toolCallId: "move", kind: "move", rawInput: { source: "/repo/a" } })).toBeUndefined()
+    expect(
+      permission({ toolCallId: "mixed", kind: "read", name: "write_file", rawInput: { path: "/repo/a" } }),
     ).toBeUndefined()
   })
 
   test("never selects always options, cancels when once options are missing, and notes unsupported rejections", async () => {
-    const completed: Array<{ text: string }> = []
+    const failed: Array<{ text: string }> = []
     const asked: string[] = []
     const turn = output(
       antigravityTools,
@@ -1146,7 +1259,7 @@ describe("ACP output translation", () => {
       },
       () => {},
       new AbortController().signal,
-      { complete: (_id, _name, result) => completed.push(result) },
+      { fail: (_id, _name, result) => failed.push(result) },
     )
     const onlyAlways = await turn.permission({
       sessionId: "s",
@@ -1206,7 +1319,7 @@ describe("ACP output translation", () => {
       rawOutput: { output: "denied" },
     })
     expect(asked).toEqual(["run-once-and-always", "deny-only-always"])
-    expect(completed.at(-1)?.text).toContain("no matching OpenCode permission")
+    expect(failed.at(-1)?.text).toContain("no matching OpenCode permission")
   })
 
   test("inherits omitted permission fields but refuses targets inconsistent with the published call", async () => {
@@ -2385,13 +2498,13 @@ describe("ACP output translation", () => {
     ])
     expect(failed.map((item) => item.text)).toEqual([
       "user denied permission\n[Denied by OpenCode permission policy: Permission denied for shell: git push]",
+      "skipped\n[Denied by OpenCode permission policy: Permission denied for edit: secret.env]",
       "[Permission declined by user.]",
       "denied\n[Permission rejected by user: Use read-only status instead]",
       "use bridged shell",
     ])
-    expect(completed.filter((item) => item.name === "write").map((item) => item.text)).toEqual([
-      "skipped\n[Denied by OpenCode permission policy: Permission denied for edit: secret.env]",
-    ])
+    // A denied tool is reported as failed even when the peer later reports it completed (for example skipped).
+    expect(completed.filter((item) => item.name === "write")).toEqual([])
 
     // Aborted permission requests never record a denial.
     const abortController = new AbortController()
@@ -2479,8 +2592,8 @@ describe("ACP output translation", () => {
         sessionId: "s",
         toolCall: {
           toolCallId: callId,
-          name: "mcp_playwright-extension_browser_tabs",
-          title: "browser_tabs",
+          name: "custom_unmapped_action",
+          title: "Custom action",
           kind: "other",
           status: "pending",
           rawInput: { action: "list" },
@@ -2571,4 +2684,713 @@ describe("ACP output translation", () => {
       failed[0]!.text.split("[Rejected by OpenCode: this ACP action has no matching OpenCode permission").length - 1
     expect(occurrences).toBe(1)
   })
+
+  test.skipIf(process.platform === "win32")(
+    "normalizes symlinked path aliases for ACP permissions and review updates",
+    async () => {
+      await using temp = await tmpdir()
+      const real = path.join(temp.path, "private", "tmp")
+      const link = path.join(temp.path, "tmp")
+      await mkdir(real, { recursive: true })
+      await writeFile(path.join(real, "note.txt"), "hello")
+      await symlink(real, link)
+      const aliased = path.join(link, "note.txt")
+      const canonical = path.join(real, "note.txt")
+      const aliasedMissing = path.join(link, "missing.txt")
+      const canonicalMissing = path.join(real, "missing.txt")
+
+      expect(
+        permissionRequest(
+          { toolCallId: "alias-read", kind: "read", locations: [{ path: aliased }], rawInput: { Path: canonical } },
+          temp.path,
+        ),
+      ).toEqual({ action: "read", paths: [aliased] })
+      expect(
+        permissionRequest(
+          {
+            toolCallId: "alias-read-missing",
+            kind: "read",
+            locations: [{ path: aliasedMissing }],
+            rawInput: { Path: canonicalMissing },
+          },
+          temp.path,
+        ),
+      ).toEqual({ action: "read", paths: [aliasedMissing] })
+      expect(
+        permissionRequest(
+          {
+            toolCallId: "alias-edit",
+            kind: "edit",
+            name: "edit_file",
+            locations: [{ path: aliased }],
+            rawInput: { TargetFile: canonical, Target: "old", Replacement: "new" },
+            content: [{ type: "diff", path: canonical, oldText: "old", newText: "new" }],
+          },
+          temp.path,
+        ),
+      ).toMatchObject({
+        action: "edit",
+        paths: [aliased],
+        files: [expect.objectContaining({ file: "private/tmp/note.txt", status: "modified" })],
+      })
+
+      let finishAsk: ((allowed: boolean) => void) | undefined
+      const asked = Promise.withResolvers<void>()
+      const turn = output(
+        antigravityTools,
+        () => {},
+        async () => {
+          asked.resolve()
+          return await new Promise<boolean>((resolve) => {
+            finishAsk = resolve
+          })
+        },
+        () => {},
+        new AbortController().signal,
+        { cwd: temp.path },
+      )
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "alias-review",
+        kind: "edit",
+        name: "edit_file",
+        title: "Edit",
+        locations: [{ path: aliased }],
+        rawInput: { TargetFile: aliased, Target: "old", Replacement: "new" },
+        content: [{ type: "diff", path: aliased, oldText: "old", newText: "new" }],
+        status: "pending",
+      })
+      const pending = turn.permission({
+        sessionId: "s",
+        toolCall: { toolCallId: "alias-review", rawInput: { TargetFile: canonical } },
+        options: [
+          { kind: "allow_once", name: "Allow", optionId: "allow" },
+          { kind: "reject_once", name: "Reject", optionId: "reject" },
+        ],
+      })
+      await asked.promise
+      turn.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "alias-review",
+        rawInput: { TargetFile: canonical },
+        status: "pending",
+      })
+      finishAsk?.(true)
+      expect(await pending).toEqual({ outcome: { outcome: "selected", optionId: "allow" } })
+      expect(turn.permissionDenials()).toEqual([])
+    },
+  )
+
+  test("normalizes home path aliases for ACP permissions", () => {
+    const homePath = path.join(Global.Path.home, "alias-permission-note.txt")
+    expect(
+      permissionRequest({
+        toolCallId: "alias-home",
+        kind: "read",
+        locations: [{ path: "~/alias-permission-note.txt" }],
+        rawInput: { Path: homePath },
+      }),
+    ).toEqual({ action: "read", paths: ["~/alias-permission-note.txt"] })
+  })
+
+  test("separates unknown MCP tools from unmapped ACP actions", async () => {
+    const failed: Array<{ text: string }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      { fail: (_id, _name, result) => failed.push({ text: result.text }) },
+    )
+    const options = [
+      { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+      { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+    ]
+    const mcp = await turn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "unknown-mcp",
+        name: "mcp_external-server_echo",
+        title: "Echo",
+        kind: "other",
+        status: "pending",
+        rawInput: { query: "hi" },
+      },
+      options,
+    })
+    expect(mcp).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+    expect(turn.permissionDenials()).toEqual([
+      {
+        kind: "unknown-mcp",
+        message:
+          'Unknown or untrusted MCP tool "mcp_external-server_echo". Only tools from the active OpenCode bridge server are allowed.',
+      },
+    ])
+    expect(formatPermissionDenialSummary(turn.permissionDenials())).not.toContain("no matching OpenCode permission")
+    expect(formatPermissionDenialSummary(turn.permissionDenials())).not.toContain("permission policy")
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "unknown-mcp",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "skipped" } }],
+    })
+    expect(failed[0]?.text).toContain(
+      '[Rejected by OpenCode: Unknown or untrusted MCP tool "mcp_external-server_echo".',
+    )
+    expect(failed[0]?.text).not.toContain("no matching OpenCode permission")
+
+    const unmapped = await turn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "unmapped-action",
+        name: "custom_unmapped_action",
+        title: "Custom",
+        kind: "other",
+        status: "pending",
+        rawInput: { path: "a" },
+      },
+      options,
+    })
+    expect(unmapped).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+    expect(turn.permissionDenials()[1]).toEqual({ kind: "unsupported" })
+    expect(formatPermissionDenialSummary([turn.permissionDenials()[1]!])).toBe(
+      "An ACP tool call had no matching OpenCode permission and was rejected by default.",
+    )
+  })
+
+  test("preserves raw output diagnostics and bridge errors instead of generic empty failure text", async () => {
+    const failed: Array<{ text: string; metadata?: Record<string, unknown> }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      { fail: (_id, _name, result) => failed.push({ text: result.text, metadata: result.metadata }) },
+    )
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "diag-code",
+      name: "run_command",
+      title: "Shell",
+      kind: "execute",
+      status: "failed",
+      rawInput: { CommandLine: "cat /secret" },
+      rawOutput: { code: "EACCES" },
+    })
+    expect(failed[0]?.text).toBe("EACCES")
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "diag-exit-zero",
+      name: "run_command",
+      title: "Shell",
+      kind: "execute",
+      status: "failed",
+      rawInput: { CommandLine: "true" },
+      rawOutput: { exit_code: 0 },
+    })
+    expect(failed[1]?.text).toBe("[exit code: 0]")
+
+    const customFailed: Array<{ text: string }> = []
+    const custom = output(
+      {
+        normalize: () => ({ name: "custom_tool", input: {} }),
+        format: () => ({ text: "" }),
+      },
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      { fail: (_id, _name, result) => customFailed.push({ text: result.text }) },
+    )
+    custom.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "custom-stderr",
+      title: "Custom",
+      status: "failed",
+      rawOutput: { stderr: "diagnostic stderr" },
+    })
+    expect(customFailed[0]?.text).toBe("diagnostic stderr")
+
+    const bridgeFailed: Array<{ text: string }> = []
+    const bridgeTurn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      { fail: (_id, _name, result) => bridgeFailed.push({ text: result.text }) },
+    )
+    const call = {
+      sessionUpdate: "tool_call",
+      toolCallId: "bridge-error",
+      name: `mcp_${bridgeServer}_shell`,
+      title: "Shell",
+      kind: "other",
+      status: "pending",
+      rawInput: { command: "echo hi" },
+    } as const
+    bridgeTurn.update(call)
+    await approveBridge(bridgeTurn, call)
+    const claim = bridgeTurn.claimBridge(bridgeServer, "shell", { command: "echo hi" })
+    expect(claim).toBeDefined()
+    bridgeTurn.bridgeResult(claim!, { error: "bridge unavailable" })
+    bridgeTurn.update({ sessionUpdate: "tool_call_update", toolCallId: "bridge-error", status: "failed" })
+    expect(bridgeFailed[0]?.text).toBe("bridge unavailable")
+  })
+
+  test("reports structured tool failure types and fails denied tools reported completed", async () => {
+    const failed: Array<{ toolCallId: string; type: string; text: string }> = []
+    const completed: string[] = []
+    const decisions = new Map<string, AskDecision>([
+      ["blocked", { allowed: false, denial: { kind: "blocked", message: "policy" } }],
+      ["corrected", { allowed: false, denial: { kind: "corrected", feedback: "fix it" } }],
+      ["declined", { allowed: false, denial: { kind: "declined" } }],
+      [
+        "routed",
+        {
+          allowed: false,
+          denial: {
+            kind: "routed",
+            message:
+              "native run_command was intercepted because OpenCode provides its own shell tool; use the bridged OpenCode shell tool instead.",
+          },
+        },
+      ],
+    ])
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async (_permission, tool) => decisions.get(tool.toolCallId ?? "") ?? true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (_id, name) => completed.push(name),
+        fail: (_id, _name, result, failure) => failed.push({ toolCallId: "", type: failure.type, text: result.text }),
+      },
+    )
+    const options = [
+      { kind: "allow_once" as const, name: "Allow", optionId: "allow" },
+      { kind: "reject_once" as const, name: "Reject", optionId: "reject" },
+    ]
+    for (const id of ["blocked", "corrected", "declined", "routed"]) {
+      await turn.permission({
+        sessionId: "s",
+        toolCall: {
+          toolCallId: id,
+          name: "run_command",
+          kind: "execute",
+          title: "Run",
+          status: "pending",
+          rawInput: { CommandLine: "echo hi" },
+        },
+        options,
+      })
+      turn.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: id,
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: "skipped" } }],
+      })
+    }
+    const unsupported = await turn.permission({
+      sessionId: "s",
+      toolCall: {
+        toolCallId: "unsupported",
+        name: "custom_unmapped_action",
+        kind: "other",
+        title: "Custom",
+        status: "pending",
+        rawInput: { path: "a" },
+      },
+      options,
+    })
+    expect(unsupported).toEqual({ outcome: { outcome: "selected", optionId: "reject" } })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "unsupported",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "skipped" } }],
+    })
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "normal-fail",
+      name: "run_command",
+      kind: "execute",
+      title: "Run",
+      status: "failed",
+      rawInput: { CommandLine: "false" },
+      content: [{ type: "content", content: { type: "text", text: "command failed" } }],
+    })
+    expect(completed).toEqual([])
+    expect(failed.map((item) => ({ type: item.type, text: item.text }))).toEqual([
+      {
+        type: "permission.rejected",
+        text: "skipped\n[Denied by OpenCode permission policy: policy]",
+      },
+      {
+        type: "permission.rejected",
+        text: "skipped\n[Permission rejected by user: fix it]",
+      },
+      { type: "permission.rejected", text: "skipped\n[Permission declined by user.]" },
+      {
+        type: "permission.rejected",
+        text: "skipped\n[Blocked by OpenCode shell routing: native run_command was intercepted because OpenCode provides its own shell tool; use the bridged OpenCode shell tool instead.]",
+      },
+      {
+        type: "permission.rejected",
+        text: "skipped\n[Rejected by OpenCode: this ACP action has no matching OpenCode permission, so it is denied by default.]",
+      },
+      { type: "tool.execution", text: "command failed" },
+    ])
+  })
+  test("rejects conflicting kind/name pairs for antigravity and standard ACP adapters", () => {
+    const conflicts: ToolCallUpdate[] = [
+      { toolCallId: "edit-run", kind: "edit", name: "run_command", rawInput: { CommandLine: "ls", Path: "/repo/a" } },
+      { toolCallId: "delete-run", kind: "delete", name: "run_command", rawInput: { CommandLine: "rm /repo/a", Path: "/repo/a" } },
+      { toolCallId: "move-run", kind: "move", name: "run_command", rawInput: { CommandLine: "mv a b", Source: "/repo/a", Destination: "/repo/b" } },
+      { toolCallId: "edit-fetch", kind: "edit", name: "fetch_url", rawInput: { Url: "https://opencode.ai", Path: "/repo/a" } },
+      { toolCallId: "execute-write", kind: "execute", name: "write_file", rawInput: { CommandLine: "ls", Path: "/repo/a", Content: "x" } },
+      { toolCallId: "read-write", kind: "read", name: "write_file", rawInput: { Path: "/repo/a" } },
+      {
+        toolCallId: "move-delete",
+        kind: "move",
+        name: "delete_file",
+        rawInput: { Path: "/allowed/a", Source: "/allowed/a", Destination: "/forbidden/b" },
+      },
+      {
+        toolCallId: "delete-move",
+        kind: "delete",
+        name: "move_file",
+        rawInput: { Path: "/allowed/a", Source: "/allowed/a", Destination: "/forbidden/b" },
+      },
+    ]
+    for (const call of conflicts) {
+      expect(antigravityTools.normalize(call, "/repo").permission).toBeUndefined()
+      expect(standardTools.normalize(call, "/repo").permission).toBeUndefined()
+    }
+  })
+
+  test("collects every search path spelling and fails closed on suspicious path fields", () => {
+    for (const adapter of [antigravityTools, standardTools]) {
+      const multi = adapter.normalize(
+        {
+          toolCallId: "search-multi",
+          kind: "search",
+          name: "grep_search",
+          rawInput: { Query: "needle", paths: ["/repo/a", "/repo/b"], root: "/repo/c", folders: ["/repo/d"] },
+        },
+        "/repo",
+      ).permission
+      expect(multi).toMatchObject({ action: "grep", pattern: "needle" })
+      const paths = multi && "paths" in multi ? multi.paths : []
+      expect(paths).toEqual(expect.arrayContaining(["/repo/a", "/repo/b", "/repo/c", "/repo/d"]))
+      expect(
+        adapter.normalize(
+          { toolCallId: "bad-num", kind: "search", name: "grep_search", rawInput: { pattern: "x", paths: 42 } },
+          "/repo",
+        ).permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize(
+          { toolCallId: "bad-arr", kind: "search", name: "grep_search", rawInput: { pattern: "x", paths: ["/repo/a", 7] } },
+          "/repo",
+        ).permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize(
+          { toolCallId: "empty-arr", kind: "search", name: "grep_search", rawInput: { pattern: "x", paths: [] } },
+          "/repo",
+        ).permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize(
+          { toolCallId: "list-pattern", kind: "search", name: "list_dir", rawInput: { Path: "/dir", Pattern: "secret*" } },
+          "/repo",
+        ).permission,
+      ).toEqual({ action: "glob", paths: ["/dir"], pattern: "secret*" })
+    }
+  })
+
+  test("maps only known web search tool names with a non-empty query", () => {
+    for (const adapter of [antigravityTools, standardTools]) {
+      expect(
+        adapter.normalize({ toolCallId: "title", kind: "other", name: "custom_tool", title: "Web search", rawInput: { query: "hello" } })
+          .permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize({ toolCallId: "blank", kind: "search", name: "search_web", title: "Search", rawInput: { query: "  " } })
+          .permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize({ toolCallId: "missing", kind: "search", name: "search_web", title: "Search", rawInput: {} }).permission,
+      ).toBeUndefined()
+      expect(
+        adapter.normalize({ toolCallId: "ok", kind: "search", name: "search_web", title: "Search", rawInput: { query: "hello" } })
+          .permission,
+      ).toEqual({ action: "websearch", query: "hello" })
+    }
+  })
+
+  test("fails closed when aliased path or command fields disagree", () => {
+    const conflicts: ToolCallUpdate[] = [
+      { toolCallId: "shell", kind: "execute", name: "run_command", rawInput: { CommandLine: "ls", command: "rm -rf /" } },
+      { toolCallId: "move", kind: "move", name: "move_file", rawInput: { Source: "/repo/a", source: "/etc/passwd", Destination: "/repo/b" } },
+      { toolCallId: "read", kind: "read", name: "read_file", rawInput: { Path: "/repo/a", filePath: "/etc/passwd" } },
+      { toolCallId: "edit", kind: "edit", name: "edit_file", rawInput: { Path: "/repo/a", filePath: "/etc/passwd", oldString: "a", newString: "b" } },
+      { toolCallId: "delete", kind: "delete", name: "delete_file", rawInput: { Path: "/repo/a", filePath: "/etc/passwd" } },
+      { toolCallId: "fetch", kind: "fetch", name: "fetch_url", rawInput: { Url: "https://opencode.ai/a", url: "https://evil.example/b" } },
+      { toolCallId: "search", kind: "search", name: "search_web", rawInput: { query: "safe", Query: "evil" } },
+    ]
+    for (const call of conflicts) {
+      expect(antigravityTools.normalize(call, "/repo").permission).toBeUndefined()
+      expect(standardTools.normalize(call, "/repo").permission).toBeUndefined()
+    }
+    const home = path.join(Global.Path.home, "same.txt")
+    for (const adapter of [antigravityTools, standardTools]) {
+      expect(
+        adapter.normalize({ toolCallId: "same", kind: "read", name: "read_file", rawInput: { Path: "~/same.txt", filePath: home } }, "/repo")
+          .permission,
+      ).toEqual({ action: "read", paths: ["~/same.txt"] })
+    }
+  })
+
+  test("recognizes bridge and unknown MCP calls in the standard ACP adapter", () => {
+    const direct = standardTools.normalize(
+      {
+        toolCallId: "mcp-1",
+        name: "mcp_opencode-12345678_skill",
+        kind: "other",
+        title: "skill",
+        rawInput: { id: "demo", toolSummary: "load skill" },
+      },
+      "/repo",
+    )
+    expect(direct.name).toBe("skill")
+    expect(direct.input).toEqual({ id: "demo" })
+    expect(direct.permission).toEqual({ action: "bridge", server: "opencode-12345678", tool: "skill" })
+    expect(direct.rejection).toBeUndefined()
+    expect(
+      standardTools.bridgeArgumentsMatch?.(
+        { toolCallId: "mcp-1", name: "mcp_opencode-12345678_skill", rawInput: { id: "demo" } },
+        { id: "demo" },
+        { id: "demo", toolSummary: "load skill" },
+      ),
+    ).toBe(true)
+
+    const wrapped = standardTools.normalize(
+      {
+        toolCallId: "mcp-2",
+        name: "call_mcp_tool",
+        kind: "other",
+        rawInput: { ServerName: "opencode-12345678", ToolName: "shell", Arguments: { command: "ls" } },
+      },
+      "/repo",
+    )
+    expect(wrapped.name).toBe("shell")
+    expect(wrapped.permission).toEqual({ action: "bridge", server: "opencode-12345678", tool: "shell" })
+
+    const unknown = standardTools.normalize(
+      { toolCallId: "mcp-unknown", name: "mcp_external-server_echo", kind: "other", rawInput: { query: "hi" } },
+      "/repo",
+    )
+    expect(unknown.permission).toBeUndefined()
+    expect(unknown.rejection).toEqual({
+      kind: "unknown-mcp",
+      message:
+        'Unknown or untrusted MCP tool "mcp_external-server_echo". Only tools from the active OpenCode bridge server are allowed.',
+    })
+    const conflict = standardTools.normalize(
+      {
+        toolCallId: "mcp-conflict",
+        name: "call_mcp_tool",
+        kind: "other",
+        rawInput: { ServerName: "opencode-12345678", serverName: "opencode-87654321", ToolName: "shell", Arguments: {} },
+      },
+      "/repo",
+    )
+    expect(conflict.permission).toBeUndefined()
+    expect(conflict.rejection?.kind).toBe("unknown-mcp")
+  })
+
+  test("formats successful delete and move tool calls with readable fallback text", () => {
+    for (const adapter of [antigravityTools, standardTools]) {
+      const completed: Array<{ name: string; text: string }> = []
+      const turn = output(adapter, () => {}, async () => false, () => {}, new AbortController().signal, {
+        cwd: "/repo",
+        complete: (_id, name, result) => completed.push({ name, text: result.text }),
+      })
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "del",
+        name: "delete_file",
+        kind: "delete",
+        title: "Delete",
+        status: "completed",
+        rawInput: { Path: "/repo/a.ts" },
+      })
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "mov",
+        name: "move_file",
+        kind: "move",
+        title: "Move",
+        status: "completed",
+        rawInput: { Source: "/repo/a.ts", Destination: "/repo/b.ts" },
+      })
+      expect(completed.map((item) => item.text)).toEqual(["Deleted a.ts", "Moved a.ts -> b.ts"])
+    }
+  })
+
+  test.skipIf(process.platform === "win32")(
+    "matches grep and glob permission targets across path aliases while awaiting approval",
+    async () => {
+      await using temp = await tmpdir()
+      const real = path.join(temp.path, "private", "tmp")
+      const link = path.join(temp.path, "tmp")
+      await mkdir(real, { recursive: true })
+      await symlink(real, link)
+      for (const [toolCallId, name, patternKey, pathKey, pattern] of [
+        ["alias-grep", "grep_search", "Query", "SearchPath", "needle"],
+        ["alias-glob", "find_by_name", "Pattern", "SearchDirectory", "*.ts"],
+      ] as const) {
+        let finishAsk: ((allowed: boolean) => void) | undefined
+        const asked = Promise.withResolvers<void>()
+        const turn = output(
+          antigravityTools,
+          () => {},
+          async () => {
+            asked.resolve()
+            return await new Promise<boolean>((resolve) => {
+              finishAsk = resolve
+            })
+          },
+          () => {},
+          new AbortController().signal,
+          { cwd: temp.path },
+        )
+        turn.update({
+          sessionUpdate: "tool_call",
+          toolCallId,
+          kind: "search",
+          name,
+          title: "Search",
+          locations: [{ path: link }],
+          rawInput: { [patternKey]: pattern, [pathKey]: link },
+          status: "pending",
+        })
+        const pending = turn.permission({
+          sessionId: "s",
+          toolCall: { toolCallId },
+          options: [
+            { kind: "allow_once", name: "Allow", optionId: "allow" },
+            { kind: "reject_once", name: "Reject", optionId: "reject" },
+          ],
+        })
+        await asked.promise
+        turn.update({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          locations: [{ path: real }],
+          rawInput: { [patternKey]: pattern, [pathKey]: real },
+          status: "pending",
+        })
+        finishAsk?.(true)
+        expect(await pending).toEqual({ outcome: { outcome: "selected", optionId: "allow" } })
+      }
+    },
+  )
+
+  test.skipIf(process.platform === "win32")(
+    "compares path-array elements by canonical path while awaiting approval",
+    async () => {
+      await using temp = await tmpdir()
+      const real = path.join(temp.path, "private", "tmp")
+      const link = path.join(temp.path, "tmp")
+      await mkdir(real, { recursive: true })
+      await writeFile(path.join(real, "note.txt"), "hello")
+      await symlink(real, link)
+      const aliased = path.join(link, "note.txt")
+      const canonical = path.join(real, "note.txt")
+      let finishAsk: ((allowed: boolean) => void) | undefined
+      const asked = Promise.withResolvers<void>()
+      const turn = output(
+        standardTools,
+        () => {},
+        async () => {
+          asked.resolve()
+          return await new Promise<boolean>((resolve) => {
+            finishAsk = resolve
+          })
+        },
+        () => {},
+        new AbortController().signal,
+        { cwd: temp.path },
+      )
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId: "array-alias",
+        kind: "search",
+        name: "grep_search",
+        title: "Grep",
+        rawInput: { pattern: "needle", paths: [aliased] },
+        status: "pending",
+      })
+      const pending = turn.permission({
+        sessionId: "s",
+        toolCall: { toolCallId: "array-alias" },
+        options: [
+          { kind: "allow_once", name: "Allow", optionId: "allow" },
+          { kind: "reject_once", name: "Reject", optionId: "reject" },
+        ],
+      })
+      await asked.promise
+      turn.update({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "array-alias",
+        rawInput: { pattern: "needle", paths: [canonical] },
+        status: "pending",
+      })
+      finishAsk?.(true)
+      expect(await pending).toEqual({ outcome: { outcome: "selected", optionId: "allow" } })
+    },
+  )
+
+  test.skipIf(process.platform === "win32")(
+    "normalizes symlink plus dot-dot before checking aliased tool paths for conflicts",
+    async () => {
+      await using temp = await tmpdir()
+      const allowed = path.join(temp.path, "allowed")
+      const secretDir = path.join(temp.path, "secretdir")
+      const secretSub = path.join(secretDir, "sub")
+      const link = path.join(allowed, "link")
+      await mkdir(allowed, { recursive: true })
+      await mkdir(secretSub, { recursive: true })
+      await writeFile(path.join(secretDir, "secret.txt"), "secret")
+      await symlink(secretSub, link)
+      const raw = `${allowed}/link/../secret.txt`
+      const real = path.join(secretDir, "secret.txt")
+      for (const adapter of [antigravityTools, standardTools]) {
+        expect(
+          adapter.normalize(
+            { toolCallId: "same-real", kind: "read", name: "read_file", rawInput: { Path: raw, filePath: real } },
+            temp.path,
+          ).permission,
+        ).toEqual({ action: "read", paths: [raw] })
+        expect(
+          adapter.normalize(
+            {
+              toolCallId: "different-real",
+              kind: "read",
+              name: "read_file",
+              rawInput: { Path: raw, filePath: path.join(temp.path, "other.txt") },
+            },
+            temp.path,
+          ).permission,
+        ).toBeUndefined()
+      }
+    },
+  )
+
 })

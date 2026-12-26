@@ -1,18 +1,29 @@
 import type { ToolCallUpdate } from "@agentclientprotocol/sdk"
 import type { FileDiff } from "@opencode/schema/file-diff"
+import path from "node:path"
+import { isDeepStrictEqual } from "node:util"
+import { PathAlias } from "../../path-alias.js"
+import { fileDiff } from "../../tool/plugin/file-diff.js"
+import { AcpToolBridge } from "./bridge.js"
 import type { TodoTool } from "../../tool/plugin/todo.js"
 
 export type ToolPermission =
   | { action: "bridge"; server: string; tool: string }
   | { action: "shell"; command: string; cwd?: string }
   | { action: "webfetch"; url: string }
+  | { action: "websearch"; query: string }
   | { action: "read"; paths: string[] }
   | { action: "edit"; paths: string[]; files: FileDiff.Info[] }
+  | { action: "grep"; paths: string[]; pattern: string }
+  | { action: "glob"; paths: string[]; pattern: string }
+
+export type ToolRejection = { readonly kind: "unknown-mcp"; readonly message: string }
 
 export type NormalizedTool = {
   name: string
   input: Record<string, unknown>
   permission?: ToolPermission
+  rejection?: ToolRejection
 }
 
 export type ToolResult = { text: string; metadata?: Record<string, unknown> }
@@ -155,15 +166,590 @@ export function hasNonEmptyOutput(update: ToolCallUpdate) {
 
 export const unmappedTools: ToolAdapter = {
   normalize: unmappedTool,
-  format: (_name, update) => {
+  format: (name, update, input, cwd) => {
     const text = extractText(update.content)
     if (text?.trim()) return { text }
     if (!hasNonEmptyOutput(update)) {
       if (update.status === "failed") return { text: "" }
+      const fallback = fileActionFallback(name, input, cwd)
+      if (fallback) return { text: fallback }
       if (text !== undefined) return { text }
     }
     return {
       text: JSON.stringify({ title: update.title, output: update.rawOutput, content: update.content }),
     }
   },
+}
+
+const PATH_KEYS = [
+  "Path",
+  "path",
+  "filePath",
+  "FilePath",
+  "file_path",
+  "file",
+  "File",
+  "AbsolutePath",
+  "absolutePath",
+  "TargetFile",
+  "targetFile",
+  "target_file",
+] as const
+
+const SOURCE_KEYS = [
+  "Source",
+  "source",
+  "SourcePath",
+  "sourcePath",
+  "source_path",
+  "From",
+  "from",
+  "oldPath",
+  "old_path",
+  "OldPath",
+  "Path",
+  "path",
+] as const
+
+const DESTINATION_KEYS = [
+  "Destination",
+  "destination",
+  "DestinationPath",
+  "destinationPath",
+  "destination_path",
+  "To",
+  "to",
+  "newPath",
+  "new_path",
+  "NewPath",
+  "TargetFile",
+  "targetFile",
+  "target_file",
+] as const
+
+const KNOWN_PATH_KEYS = new Set(PATH_KEYS.map((key) => key.toLowerCase()))
+
+const PATTERN_KEYS = ["pattern", "Pattern", "query", "Query", "regex", "Regex", "q", "term"] as const
+const SHELL_COMMAND_KEYS = ["CommandLine", "command", "Command", "cmd", "cmdline", "cmdLine"] as const
+const SHELL_WORKDIR_KEYS = ["Cwd", "cwd", "workdir", "workingDirectory"] as const
+const URL_KEYS = ["Url", "url", "URI", "uri"] as const
+const WEBSEARCH_NAMES = new Set(["search_web", "web_search", "websearch"])
+const PATH_LIKE_KEY = /(?:path|paths|dir|dirs|directory|directories|folder|folders|root|roots)$/i
+const DIRECT_BRIDGE_NAME = /^mcp_(opencode-[0-9a-f]{8})_(.+)$/
+
+const localCanonical = (file: string, cwd?: string) => PathAlias.normalize(file, cwd ?? ".")
+
+type AliasValue = { readonly ok: true; readonly value?: string } | { readonly ok: false }
+
+function aliasString(
+  raw: Record<string, unknown> | undefined,
+  keys: readonly string[],
+  options?: { readonly path?: boolean; readonly cwd?: string },
+): AliasValue {
+  if (!raw) return { ok: true }
+  let value: string | undefined
+  let canonical: string | undefined
+  for (const key of keys) {
+    if (!Object.hasOwn(raw, key)) continue
+    const candidate = raw[key]
+    if (candidate === undefined || candidate === null) continue
+    if (typeof candidate !== "string") return { ok: false }
+    if (candidate.trim().length === 0) continue
+    const nextCanonical = options?.path ? localCanonical(candidate, options.cwd) : candidate
+    if (value === undefined) {
+      value = candidate
+      canonical = nextCanonical
+      continue
+    }
+    if (canonical !== nextCanonical) return { ok: false }
+  }
+  return { ok: true, ...(value === undefined ? {} : { value }) }
+}
+
+function isPathLikeKey(key: string) {
+  return KNOWN_PATH_KEYS.has(key.toLowerCase()) || PATH_LIKE_KEY.test(key)
+}
+
+function searchPathCandidates(
+  update: ToolCallUpdate,
+  translated: NormalizedTool,
+  cwd?: string,
+): string[] | undefined {
+  const raw = rawRecord(update)
+  const collected = [...locationPaths(update)]
+  let sawPathField = false
+  if (raw) {
+    for (const [key, candidate] of Object.entries(raw)) {
+      if (!isPathLikeKey(key)) continue
+      sawPathField = true
+      if (candidate === undefined) continue
+      if (typeof candidate === "string") {
+        if (candidate.trim().length === 0) return
+        collected.push(candidate)
+        continue
+      }
+      if (Array.isArray(candidate)) {
+        for (const item of candidate) {
+          if (typeof item !== "string" || item.trim().length === 0) return
+          collected.push(item)
+        }
+        continue
+      }
+      return
+    }
+  }
+  if (translated.input.path !== undefined && typeof translated.input.path !== "string") return
+  const translatedPath =
+    typeof translated.input.path === "string" && translated.input.path.trim().length > 0
+      ? translated.input.path
+      : undefined
+  if (translatedPath) collected.push(translatedPath)
+  if (collected.length === 0 && sawPathField) return
+  return uniqueCanonicalPaths(collected, cwd)
+}
+
+export function relativeFile(file: string, cwd?: string) {
+  if (!cwd || !path.isAbsolute(file)) return file
+  const relative = path.relative(cwd, file)
+  return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : file
+}
+
+export function extractDiffFiles(content: ToolCallUpdate["content"], cwd?: string) {
+  const files: FileDiff.Info[] = []
+  if (!Array.isArray(content)) return files
+  for (const item of content) {
+    if (!isRecord(item) || item.type !== "diff") continue
+    if (typeof item.path !== "string" || typeof item.newText !== "string") continue
+    const oldText = typeof item.oldText === "string" ? item.oldText : undefined
+    files.push(
+      fileDiff(
+        relativeFile(item.path, cwd),
+        oldText ?? "",
+        item.newText,
+        oldText === undefined ? "added" : "modified",
+      ),
+    )
+  }
+  return files
+}
+
+function rawRecord(update: ToolCallUpdate) {
+  return isRecord(update.rawInput) ? update.rawInput : undefined
+}
+
+function uniqueCanonicalPaths(paths: readonly string[], cwd?: string) {
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const item of paths) {
+    const canonical = localCanonical(item, cwd)
+    if (seen.has(canonical)) continue
+    seen.add(canonical)
+    result.push(item)
+  }
+  return result
+}
+
+function locationPaths(update: ToolCallUpdate) {
+  if (!Array.isArray(update.locations)) return []
+  return update.locations
+    .map((location) => location.path)
+    .filter((value): value is string => typeof value === "string" && value.length > 0)
+}
+
+function singlePathCandidates(
+  update: ToolCallUpdate,
+  translated: NormalizedTool,
+  cwd: string | undefined,
+  keys: readonly string[],
+) {
+  const locations = locationPaths(update)
+  const rawPath = aliasString(rawRecord(update), keys, { path: true, cwd })
+  if (!rawPath.ok) return
+  const translatedPath =
+    typeof translated.input.path === "string" && translated.input.path.length > 0
+      ? translated.input.path
+      : undefined
+  const paths = locations.length > 0 ? locations : translatedPath ?? rawPath.value
+  if (!paths) return
+  const selected = Array.isArray(paths) ? paths : [paths]
+  if (selected.length === 0) return
+  const targets = new Set(selected.map((item) => localCanonical(item, cwd)))
+  if (translatedPath && !targets.has(localCanonical(translatedPath, cwd))) return
+  if (rawPath.value && !targets.has(localCanonical(rawPath.value, cwd))) return
+  if (
+    update.content?.some(
+      (item) =>
+        isRecord(item) &&
+        item.type === "diff" &&
+        typeof item.path === "string" &&
+        !targets.has(localCanonical(item.path, cwd)),
+    )
+  )
+    return
+  return uniqueCanonicalPaths(selected, cwd)
+}
+
+function movePathCandidates(update: ToolCallUpdate, translated: NormalizedTool, cwd?: string) {
+  const raw = rawRecord(update)
+  const locations = locationPaths(update)
+  const sourceAlias = aliasString(raw, SOURCE_KEYS, { path: true, cwd })
+  if (!sourceAlias.ok) return
+  const destinationAlias = aliasString(raw, DESTINATION_KEYS, { path: true, cwd })
+  if (!destinationAlias.ok) return
+  const translatedSource =
+    typeof translated.input.source === "string"
+      ? translated.input.source
+      : typeof translated.input.from === "string"
+        ? translated.input.from
+        : undefined
+  const translatedDestination =
+    typeof translated.input.destination === "string"
+      ? translated.input.destination
+      : typeof translated.input.target === "string"
+        ? translated.input.target
+        : typeof translated.input.to === "string"
+          ? translated.input.to
+          : undefined
+  const source = sourceAlias.value ?? translatedSource ?? locations[0]
+  const destination = destinationAlias.value ?? translatedDestination ?? locations[1]
+  if (!source || !destination) return
+  const paths = uniqueCanonicalPaths([...locations, source, destination], cwd)
+  if (paths.length === 0) return
+  return paths
+}
+
+function editFilesFor(
+  update: ToolCallUpdate,
+  translated: NormalizedTool,
+  raw: Record<string, unknown> | undefined,
+  targetPath: string | undefined,
+  cwd?: string,
+) {
+  const files = extractDiffFiles(update.content, cwd)
+  if (files.length > 0) return files
+  const oldString = firstDefinedString(
+    raw,
+    "oldString",
+    "old_string",
+    "oldText",
+    "old_text",
+    "Target",
+    "TargetContent",
+    "targetContent",
+  )
+  const newString = firstDefinedString(
+    raw,
+    "newString",
+    "new_string",
+    "newText",
+    "new_text",
+    "Replacement",
+    "ReplacementContent",
+    "replacementContent",
+  )
+  const inputOld =
+    oldString ?? (typeof translated.input.oldString === "string" ? translated.input.oldString : undefined)
+  const inputNew =
+    newString ?? (typeof translated.input.newString === "string" ? translated.input.newString : undefined)
+  if (!targetPath || inputOld === undefined || inputNew === undefined) return []
+  return [fileDiff(relativeFile(targetPath, cwd), inputOld, inputNew, "modified")]
+}
+
+type ActionFamily = "shell" | "read" | "edit" | "delete" | "move" | "search" | "fetch"
+
+const NAME_FAMILIES: Readonly<Record<string, ActionFamily>> = {
+  run_command: "shell",
+  shell: "shell",
+  bash: "shell",
+  execute: "shell",
+  execute_command: "shell",
+  read: "read",
+  read_file: "read",
+  view_file: "read",
+  edit: "edit",
+  write: "edit",
+  edit_file: "edit",
+  write_file: "edit",
+  create_file: "edit",
+  replace_file_content: "edit",
+  multi_replace_file_content: "edit",
+  patch: "edit",
+  apply_patch: "edit",
+  delete_file: "delete",
+  delete: "delete",
+  remove_file: "delete",
+  move_file: "move",
+  move: "move",
+  rename_file: "move",
+  grep: "search",
+  grep_search: "search",
+  search: "search",
+  search_files: "search",
+  search_file: "search",
+  glob: "search",
+  find_by_name: "search",
+  list: "search",
+  list_dir: "search",
+  search_web: "search",
+  web_search: "search",
+  websearch: "search",
+  webfetch: "fetch",
+  fetch_url: "fetch",
+  read_url_content: "fetch",
+  fetch: "fetch",
+}
+
+function kindFamily(kind: ToolCallUpdate["kind"]): ActionFamily | undefined {
+  switch (kind) {
+    case "execute":
+      return "shell"
+    case "read":
+      return "read"
+    case "edit":
+      return "edit"
+    case "delete":
+      return "delete"
+    case "move":
+      return "move"
+    case "search":
+      return "search"
+    case "fetch":
+      return "fetch"
+    default:
+      return undefined
+  }
+}
+
+function nameFamily(name: string | null | undefined) {
+  if (!name) return undefined
+  return NAME_FAMILIES[name.toLowerCase()]
+}
+
+function isWebSearchName(name: string | null | undefined) {
+  return name !== undefined && name !== null && WEBSEARCH_NAMES.has(name.toLowerCase())
+}
+
+export function fileActionFallback(
+  name: string,
+  input: Record<string, unknown>,
+  cwd?: string,
+): string | undefined {
+  const lower = name.toLowerCase()
+  if (lower === "delete_file" || lower === "delete" || lower === "remove_file") {
+    const target = firstString(input, ...PATH_KEYS)
+    if (target) return `Deleted ${relativeFile(target, cwd)}`
+    return
+  }
+  if (lower === "move_file" || lower === "move" || lower === "rename_file") {
+    const source = firstString(input, ...SOURCE_KEYS)
+    const destination = firstString(input, ...DESTINATION_KEYS) ?? firstString(input, "target", "Target")
+    if (source && destination)
+      return `Moved ${relativeFile(source, cwd)} -> ${relativeFile(destination, cwd)}`
+  }
+  return
+}
+
+function withoutToolSummary(args: Record<string, unknown>) {
+  const { toolSummary, ...rest } = args
+  void toolSummary
+  return rest
+}
+
+function bridgeAlias(raw: Record<string, unknown>, keys: readonly string[]) {
+  const values = keys.filter((key) => Object.hasOwn(raw, key)).map((key) => raw[key])
+  if (values.some((value) => !isDeepStrictEqual(value, values[0]))) return { conflict: true as const }
+  return { value: values[0] }
+}
+
+export function bridgeTarget(update: ToolCallUpdate) {
+  if (!isRecord(update.rawInput)) return
+  const raw = update.rawInput
+  const direct = DIRECT_BRIDGE_NAME.exec(update.name ?? "")
+  if (direct) {
+    const [, server, tool] = direct
+    if (!AcpToolBridge.isServerName(server) || AcpToolBridge.isExcludedTool(tool)) return
+    return { server, tool, args: withoutToolSummary(raw) }
+  }
+  if (update.name?.toLowerCase() !== "call_mcp_tool") return
+  const server = bridgeAlias(raw, ["ServerName", "serverName", "server_name"])
+  const tool = bridgeAlias(raw, ["ToolName", "toolName", "tool_name"])
+  const args = bridgeAlias(raw, ["Arguments", "arguments"])
+  if (server.conflict || tool.conflict || args.conflict) return
+  if (typeof server.value !== "string" || !AcpToolBridge.isServerName(server.value)) return
+  if (typeof tool.value !== "string" || !tool.value || AcpToolBridge.isExcludedTool(tool.value)) return
+  const wrapped = args.value
+  if (wrapped !== undefined && !isRecord(wrapped)) return
+  return { server: server.value, tool: tool.value, args: wrapped ?? {} }
+}
+
+function mcpToolDescription(update: ToolCallUpdate) {
+  const name = update.name?.trim()
+  if (name && name.toLowerCase() !== "call_mcp_tool") return name
+  const raw = rawRecord(update)
+  const server = firstString(raw, "ServerName", "serverName", "server_name")
+  const tool = firstString(raw, "ToolName", "toolName", "tool_name")
+  if (server || tool) return [server, tool].filter((value): value is string => value !== undefined).join("/")
+  return name || update.title?.trim() || "MCP tool"
+}
+
+export function mcpRejection(update: ToolCallUpdate) {
+  const lower = update.name?.toLowerCase()
+  if (lower !== "call_mcp_tool" && !lower?.startsWith("mcp_")) return
+  return {
+    kind: "unknown-mcp" as const,
+    message: `Unknown or untrusted MCP tool "${mcpToolDescription(update)}". Only tools from the active OpenCode bridge server are allowed.`,
+  }
+}
+
+export function bridgePermissionRequest(
+  update: ToolCallUpdate,
+  translated: NormalizedTool,
+): ToolPermission | undefined {
+  const lower = update.name?.toLowerCase()
+  if (lower !== "call_mcp_tool" && !lower?.startsWith("mcp_")) return
+  const target = bridgeTarget(update)
+  if (target && translated.name === target.tool) return { action: "bridge", server: target.server, tool: target.tool }
+  return
+}
+
+export function bridgeArgumentsMatch(
+  update: ToolCallUpdate,
+  approved: Record<string, unknown>,
+  args: Record<string, unknown>,
+) {
+  if (!DIRECT_BRIDGE_NAME.test(update.name ?? "")) return false
+  return isDeepStrictEqual(approved, withoutToolSummary(args))
+}
+
+/**
+ * Builds the OpenCode permission request for an ACP tool call. Shared by the standard ACP adapter
+ * and provider-specific adapters so read/edit/delete/move/shell/search permissions cannot drift.
+ */
+export function permissionForTool(
+  update: ToolCallUpdate,
+  translated: NormalizedTool,
+  cwd?: string,
+): ToolPermission | undefined {
+  const raw = rawRecord(update)
+  const lowerName = update.name?.toLowerCase()
+  const lowerTranslated = translated.name.toLowerCase()
+  const kind = update.kind
+  const families = new Set<ActionFamily>()
+  const byKind = kindFamily(kind)
+  if (byKind) families.add(byKind)
+  const byName = nameFamily(lowerName)
+  if (byName) families.add(byName)
+  const byTranslated = nameFamily(lowerTranslated)
+  if (byTranslated) families.add(byTranslated)
+  if (families.size > 1) return
+  const family = byKind ?? byName ?? byTranslated
+  if (!family) return
+
+  if (family === "shell") {
+    const commandValue = aliasString(raw, SHELL_COMMAND_KEYS)
+    if (!commandValue.ok) return
+    const command = commandValue.value
+    if (!command || !command.trim()) return
+    if (lowerTranslated === "shell" && translated.input.command !== command) return
+    const workdirValue = aliasString(raw, SHELL_WORKDIR_KEYS, { path: true, cwd })
+    if (!workdirValue.ok) return
+    const workdir =
+      workdirValue.value ??
+      (typeof translated.input.workdir === "string" ? translated.input.workdir : undefined)
+    return { action: "shell", command, cwd: workdir }
+  }
+
+  if (family === "fetch") {
+    const urlValue = aliasString(raw, URL_KEYS)
+    if (!urlValue.ok) return
+    const translatedUrl = typeof translated.input.url === "string" ? translated.input.url : undefined
+    if (urlValue.value && translatedUrl && urlValue.value !== translatedUrl) return
+    const url = urlValue.value ?? translatedUrl
+    if (url) return { action: "webfetch", url }
+    return
+  }
+
+  if (family === "search") {
+    if (isWebSearchName(lowerName) || isWebSearchName(lowerTranslated)) {
+      const queryValue = aliasString(raw, ["query", "Query", "q", "term"])
+      if (!queryValue.ok) return
+      const translatedQuery =
+        typeof translated.input.query === "string"
+          ? translated.input.query
+          : typeof translated.input.pattern === "string"
+            ? translated.input.pattern
+            : undefined
+      if (queryValue.value && translatedQuery && queryValue.value !== translatedQuery) return
+      const query = queryValue.value ?? translatedQuery
+      if (!query || !query.trim()) return
+      return { action: "websearch", query }
+    }
+    const action: "grep" | "glob" =
+      globSearchName(lowerName) || globSearchName(lowerTranslated) ? "glob" : "grep"
+    const paths = searchPathCandidates(update, translated, cwd)
+    if (!paths) return
+    const selected = paths.length > 0 ? paths : ["."]
+    const patternValue = aliasString(raw, PATTERN_KEYS)
+    if (!patternValue.ok) return
+    const pattern =
+      patternValue.value ??
+      (typeof translated.input.pattern === "string"
+        ? translated.input.pattern
+        : typeof translated.input.query === "string"
+          ? translated.input.query
+          : undefined) ??
+      "*"
+    return { action, paths: selected, pattern }
+  }
+
+  if (family === "read") {
+    const paths = singlePathCandidates(update, translated, cwd, PATH_KEYS)
+    if (!paths) return
+    return { action: "read", paths }
+  }
+
+  if (family === "delete") {
+    const paths = singlePathCandidates(update, translated, cwd, PATH_KEYS)
+    if (!paths) return
+    return { action: "edit", paths, files: [] }
+  }
+
+  if (family === "move") {
+    const paths = movePathCandidates(update, translated, cwd)
+    if (!paths) return
+    return { action: "edit", paths, files: [] }
+  }
+
+  if (family === "edit") {
+    const paths = singlePathCandidates(update, translated, cwd, PATH_KEYS)
+    if (!paths) return
+    const targetPath =
+      typeof translated.input.path === "string" && translated.input.path.length > 0
+        ? translated.input.path
+        : paths[0]
+    return {
+      action: "edit",
+      paths,
+      files: editFilesFor(update, translated, raw, targetPath, cwd),
+    }
+  }
+}
+
+function globSearchName(name: string | undefined) {
+  if (!name) return false
+  return ["glob", "find_by_name", "list", "list_dir"].includes(name.toLowerCase())
+}
+
+export const standardTools: ToolAdapter = {
+  bridgeArgumentsMatch,
+  normalize(update, cwd) {
+    const target = bridgeTarget(update)
+    const translated = target ? { name: target.tool, input: target.args } : unmappedTool(update)
+    const permission = target
+      ? bridgePermissionRequest(update, translated)
+      : permissionForTool(update, translated, cwd)
+    const rejection = permission ? undefined : mcpRejection(update)
+    return { ...translated, permission, ...(rejection ? { rejection } : {}) }
+  },
+  format: (name, update, input, cwd) => unmappedTools.format(name, update, input, cwd),
 }

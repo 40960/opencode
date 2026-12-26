@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { fileURLToPath } from "node:url"
 import { ToolDefinition } from "@opencode/ai/effect"
 import { Effect } from "effect"
+import { Permission } from "../src/permission.js"
 import { PermissionPolicy } from "../src/permission/policy.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
@@ -819,5 +820,55 @@ describe("AcpToolBridge", () => {
     expect(boundWake?.byName.get("lookup")?.name).toBe("memory_wake")
     expect(boundRecall?.byName.get("lookup")?.name).toBe("memory_recall")
     expect(boundWake?.fingerprint).not.toBe(boundRecall?.fingerprint)
+  })
+
+
+  test("maps permission errors to readable MCP tool call failures", async () => {
+    const selection = await Effect.runPromise(AcpToolBridge.select(makeToolRegistry([{ id: "demo" }])))
+    if (!selection) throw new Error("Expected selection")
+    const bridge = await AcpToolBridge.start(selection)
+    if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http") throw new Error("Expected HTTP bridge")
+    const header = bridge.mcpServer.headers[0]
+    const errors = new Map<string, unknown>([
+      ["declined", new Permission.DeclinedError()],
+      ["cancelled", new Permission.CancelledError()],
+      [
+        "blocked",
+        new Permission.BlockedError({ rules: [], permission: "demo", resources: ["*"], reason: "Denied by policy" }),
+      ],
+      ["corrected", new Permission.CorrectedError({ feedback: "Use read only" })],
+      ["wrapped", new Error("wrapper", { cause: new Permission.DeclinedError() })],
+      ["plain", new Error("plain failure")],
+    ])
+    bridge.bind({
+      signal: new AbortController().signal,
+      execute: async (_name, args) => {
+        throw errors.get(String(args.kind))
+      },
+    })
+    try {
+      for (const [kind, expected] of [
+        ["declined", "Permission declined by user."],
+        ["cancelled", "Permission request cancelled because the location shut down."],
+        ["blocked", "Blocked by OpenCode permission policy: Denied by policy"],
+        ["corrected", "Permission rejected by user: Use read only"],
+        ["wrapped", "Permission declined by user."],
+        ["plain", "plain failure"],
+      ] as const) {
+        const response = await rpcJson(
+          bridge.mcpServer.url,
+          { [header.name]: header.value },
+          {
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "demo", arguments: { kind } },
+          },
+        )
+        expect(response.result).toEqual({ content: [{ type: "text", text: expected }], isError: true })
+      }
+    } finally {
+      await bridge.close()
+    }
   })
 })
