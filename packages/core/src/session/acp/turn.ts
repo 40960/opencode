@@ -6,7 +6,8 @@ import { Config } from "../../config.js"
 import { Money } from "@opencode/schema/money"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
-import { Tool } from "../../tool.js"
+import { Tool, normalizeImages } from "../../tool.js"
+import { Image } from "../../image.js"
 import { Cause, Clock, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
 import { TextBoundary } from "@opencode/util/text-boundary"
@@ -358,6 +359,7 @@ export const make = Effect.gen(function* () {
   const store = yield* SessionStore.Service
   const kv = yield* KV.Service
   const toolRegistry = yield* Effect.serviceOption(Tool.Service)
+  const image = yield* Effect.serviceOption(Image.Service)
   const agentRegistry = yield* Effect.serviceOption(Agent.Service)
   const configService = yield* Effect.serviceOption(Config.Service)
   const flagService = yield* Effect.serviceOption(Flag.Service)
@@ -1772,19 +1774,26 @@ export const make = Effect.gen(function* () {
                             permissionCorrections.push(feedback)
                         }
                       },
+                      // Native failed tools persist only an error, never content or files; keep media out of failures.
                       fail: (id, _name, result, failure) =>
                         enqueue(segment.publisher.failTool(id, failure, result.metadata)),
                       complete: (id, name, result) => {
-                        const content: [Tool.Content, ...Tool.Content[]] =
+                        const content: ReadonlyArray<Tool.Content> =
                           result.files && result.files.length > 0
                             ? result.text
                               ? [{ type: "text", text: result.text }, ...result.files]
-                              : [result.files[0], ...result.files.slice(1)]
+                              : [...result.files]
                             : [{ type: "text", text: result.text }]
+                        const normalized = Option.isSome(image)
+                          ? normalizeImages(image.value, content)
+                          : Effect.succeed(content)
                         enqueue(
-                          segment.publisher.toolExecution(id, name, {
-                            content,
-                            ...(result.metadata ? { metadata: result.metadata } : {}),
+                          Effect.gen(function* () {
+                            const normalizedContent = yield* normalized
+                            yield* segment.publisher.toolExecution(id, name, {
+                              content: normalizedContent,
+                              ...(result.metadata ? { metadata: result.metadata } : {}),
+                            })
                           }),
                         )
                       },

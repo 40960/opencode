@@ -192,6 +192,48 @@ export interface Snapshot {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Tool") {}
 
+type NormalizedImage = Tool.Content | "decode" | "size"
+
+/** Validates and resizes media images in tool content, replacing unusable ones with a short omission note. */
+export const normalizeImages = Effect.fnUntraced(function* (
+  image: Image.Interface,
+  content: ReadonlyArray<Tool.Content>,
+) {
+  const normalized = yield* Effect.forEach(content, (item): Effect.Effect<NormalizedImage> => {
+    if (item.type !== "file") return Effect.succeed(item)
+    const declared = Mime.essence(item.mime)
+    if (!declared.startsWith("image/")) return Effect.succeed(item)
+    const base64 = /^data:[^,]*;base64,(.*)$/s.exec(item.uri)?.[1]
+    if (base64 === undefined) return Effect.succeed(item)
+    if (!Mime.isValidBase64(base64)) return Effect.succeed("decode" as const)
+    const detected = Mime.detectMediaFromBase64(base64)
+    if (detected !== undefined && !detected.startsWith("image/")) return Effect.succeed("decode" as const)
+    const mime = detected ?? declared
+    const fallback = mime === item.mime ? item : { ...item, uri: `data:${mime};base64,${base64}`, mime }
+    const resource = item.name ?? `${mime} tool output`
+    return image.normalize(resource, { uri: resource, content: base64, encoding: "base64", mime }).pipe(
+      Effect.map((result) => ({
+        ...item,
+        uri: `data:${result.mime};base64,${result.content}`,
+        mime: result.mime,
+      })),
+      Effect.catchTag("Image.ResizerUnavailableError", () => Effect.succeed(fallback)),
+      Effect.catchTag("Image.DecodeError", () => Effect.succeed("decode" as const)),
+      Effect.catchTag("Image.SizeError", () => Effect.succeed("size" as const)),
+    )
+  })
+  const note = (reason: "decode" | "size", text: string) => {
+    const count = normalized.filter((item) => item === reason).length
+    if (count === 0) return []
+    return [{ type: "text" as const, text: `[${count} image${count === 1 ? "" : "s"} omitted: ${text}]` }]
+  }
+  return [
+    ...normalized.filter((item) => typeof item !== "string"),
+    ...note("decode", "could not be decoded."),
+    ...note("size", "could not be resized below the image size limit."),
+  ]
+})
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -204,43 +246,6 @@ const layer = Layer.effect(
     const handoff = yield* ServerHandoff.Service
     const repl = yield* CodeModeRepl.Service
     const database = Option.getOrUndefined(yield* Effect.serviceOption(Database.Service))
-
-    type NormalizedItem = Tool.Content | "decode" | "size"
-    const normalizeImages = Effect.fnUntraced(function* (content: ReadonlyArray<Tool.Content>) {
-      const normalized = yield* Effect.forEach(content, (item): Effect.Effect<NormalizedItem> => {
-        if (item.type !== "file") return Effect.succeed(item)
-        const declared = Mime.essence(item.mime)
-        if (!declared.startsWith("image/")) return Effect.succeed(item)
-        const base64 = /^data:[^,]*;base64,(.*)$/s.exec(item.uri)?.[1]
-        if (base64 === undefined) return Effect.succeed(item)
-        if (!Mime.isValidBase64(base64)) return Effect.succeed("decode" as const)
-        const detected = Mime.detectMediaFromBase64(base64)
-        if (detected !== undefined && !detected.startsWith("image/")) return Effect.succeed("decode" as const)
-        const mime = detected ?? declared
-        const fallback = mime === item.mime ? item : { ...item, uri: `data:${mime};base64,${base64}`, mime }
-        const resource = item.name ?? `${mime} tool output`
-        return image.normalize(resource, { uri: resource, content: base64, encoding: "base64", mime }).pipe(
-          Effect.map((result) => ({
-            ...item,
-            uri: `data:${result.mime};base64,${result.content}`,
-            mime: result.mime,
-          })),
-          Effect.catchTag("Image.ResizerUnavailableError", () => Effect.succeed(fallback)),
-          Effect.catchTag("Image.DecodeError", () => Effect.succeed("decode" as const)),
-          Effect.catchTag("Image.SizeError", () => Effect.succeed("size" as const)),
-        )
-      })
-      const note = (reason: "decode" | "size", text: string) => {
-        const count = normalized.filter((item) => item === reason).length
-        if (count === 0) return []
-        return [{ type: "text" as const, text: `[${count} image${count === 1 ? "" : "s"} omitted: ${text}]` }]
-      }
-      return [
-        ...normalized.filter((item) => typeof item !== "string"),
-        ...note("decode", "could not be decoded."),
-        ...note("size", "could not be resized below the image size limit."),
-      ]
-    })
 
     const toResult = <A, R>(effect: Effect.Effect<A, Tool.Error, R>) =>
       effect.pipe(
@@ -299,7 +304,7 @@ const layer = Layer.effect(
         },
       }
       yield* hooks.trigger("tool", "execute.after", afterEvent)
-      const afterContent = yield* normalizeImages(normalizeContent(afterEvent.result.content, afterEvent.result.output))
+      const afterContent = yield* normalizeImages(image, normalizeContent(afterEvent.result.content, afterEvent.result.output))
       return {
         ...(afterEvent.result.output === undefined ? {} : { output: afterEvent.result.output }),
         content: afterContent,

@@ -3,7 +3,9 @@ import type { FileDiff } from "@opencode/schema/file-diff"
 import type { Tool } from "@opencode/schema/tool"
 import path from "node:path"
 import { isDeepStrictEqual } from "node:util"
+import { Mime } from "../../mime.js"
 import { PathAlias } from "../../path-alias.js"
+import { ReadToolFileSystem } from "../../tool/read-filesystem.js"
 import { fileDiff } from "../../tool/plugin/file-diff.js"
 import { AcpToolBridge } from "./bridge.js"
 import type { TodoTool } from "../../tool/plugin/todo.js"
@@ -150,75 +152,180 @@ export function extractText(content: ToolCallUpdate["content"]) {
   return parts.length ? parts.join("\n") : undefined
 }
 
+const MAX_RESOURCE_NAME_LENGTH = 255
+const MAX_MEDIA_BYTES = ReadToolFileSystem.MAX_MEDIA_INGEST_BYTES
+const IMAGE_MIMES = new Set([...ReadToolFileSystem.MEDIA_MIMES].filter((mime) => mime.startsWith("image/")))
+
+function decodePercent(segment: string) {
+  return segment.replace(/(?:%[0-9a-f]{2})+/gi, (encoded) =>
+    new TextDecoder().decode(
+      Uint8Array.from(encoded.match(/%[0-9a-f]{2}/gi) ?? [], (escape) => Number.parseInt(escape.slice(1), 16)),
+    ),
+  )
+}
+
+function sanitizeResourceName(segment: string) {
+  const cleaned = decodePercent(segment)
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+    .replace(/[\\/]/g, "")
+    .trim()
+  return Array.from(cleaned).slice(0, MAX_RESOURCE_NAME_LENGTH).join("")
+}
+
 function resourceName(uri: unknown): string | undefined {
-  if (typeof uri !== "string" || uri.length === 0) return undefined
-  const parsed = URL.parse(uri)
-  const raw = parsed ? parsed.pathname : uri
-  const segment = raw.split("/").filter(Boolean).at(-1)
+  if (typeof uri !== "string") return undefined
+  const trimmed = uri.trim()
+  if (!trimmed || /^data:/i.test(trimmed)) return undefined
+  const parsed = URL.parse(trimmed)
+  if (parsed?.protocol === "data:") return undefined
+  const pathname = parsed?.pathname ?? trimmed.split(/[?#]/, 1)[0]
+  const segment = pathname.split(/[\\/]/).filter(Boolean).at(-1)
   if (!segment) return undefined
-  try {
-    return decodeURIComponent(segment)
-  } catch {
-    return segment
-  }
+  const name = sanitizeResourceName(segment)
+  if (!name || name === "." || name === "..") return undefined
+  return name
 }
 
-// Bare type/subtype only (excluding '#', ',', ';', and whitespace) so data: URIs cannot be corrupted.
-const MIME_TYPE_PATTERN = /^[a-z0-9][a-z0-9!$&^_.+-]*\/[a-z0-9][a-z0-9!$&^_.+-]*$/i
-// Linear validation pattern (matching schema/src/prompt.ts) to avoid regex backtracking on multi-MB blobs.
-const BASE64_PATTERN = /^[A-Za-z0-9+/]+={0,2}$/u
-
-function validMimeType(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value || !MIME_TYPE_PATTERN.test(value)) return undefined
-  return value
+function normalizeBase64(value: unknown): string | undefined {
+  if (typeof value !== "string" || !Mime.isValidBase64(value)) return undefined
+  const compact = value.replace(/\s+/g, "")
+  return compact + "=".repeat((4 - (compact.length % 4)) % 4)
 }
 
-function validBase64(value: unknown): string | undefined {
-  if (typeof value !== "string" || value.length === 0) return undefined
-  const compact = value.replace(/[\r\n\t ]+/g, "")
-  if (compact.length === 0 || compact.length % 4 !== 0 || !BASE64_PATTERN.test(compact)) return undefined
-  return compact
+function decodedBase64Bytes(base64: string) {
+  const padding = base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0
+  return (base64.length / 4) * 3 - padding
 }
 
-export function extractFiles(content: ToolCallUpdate["content"]): Tool.FileContent[] {
-  if (!Array.isArray(content)) return []
+type MediaKind = "image" | "audio" | "resource"
+
+function supportedMime(value: unknown, kind: MediaKind): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined
+  const mime = Mime.essence(value)
+  if (!mime) return undefined
+  if (kind === "image") return IMAGE_MIMES.has(mime) ? mime : undefined
+  if (kind === "audio") return Mime.audioVideo.has(mime) && mime.startsWith("audio/") ? mime : undefined
+  return ReadToolFileSystem.MEDIA_MIMES.has(mime) || Mime.audioVideo.has(mime) ? mime : undefined
+}
+
+function displayMime(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined
+  return Mime.essence(value)
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .slice(0, 120)
+}
+
+function omittedNote(label: MediaKind, reason: string) {
+  return `[${label} omitted: ${reason}]`
+}
+
+export type ExtractedMedia = {
+  readonly files: Tool.FileContent[]
+  readonly notes: string[]
+}
+
+export function extractMedia(content: ToolCallUpdate["content"]): ExtractedMedia {
+  if (!Array.isArray(content)) return { files: [], notes: [] }
   const files: Tool.FileContent[] = []
+  const notes: string[] = []
+  const addMedia = (label: MediaKind, mimeType: unknown, rawData: unknown, uri: unknown) => {
+    const declared = supportedMime(mimeType, label)
+    if (!declared) {
+      const mime = displayMime(mimeType)
+      notes.push(omittedNote(label, mime ? `unsupported media type "${mime}".` : "missing media type."))
+      return
+    }
+    const data = normalizeBase64(rawData)
+    if (!data) {
+      notes.push(omittedNote(label, "invalid base64 data."))
+      return
+    }
+    if (decodedBase64Bytes(data) > MAX_MEDIA_BYTES) {
+      notes.push(omittedNote(label, `exceeds the ${MAX_MEDIA_BYTES / (1024 * 1024)} MiB media limit.`))
+      return
+    }
+    let mime = declared
+    if (label === "image" || IMAGE_MIMES.has(declared)) {
+      const detected = Mime.detectMediaFromBase64(data)
+      if (!detected || !IMAGE_MIMES.has(detected)) {
+        notes.push(omittedNote(label, "could not be decoded."))
+        return
+      }
+      mime = detected
+    }
+    const name = label === "audio" ? undefined : resourceName(uri)
+    files.push({
+      type: "file",
+      uri: `data:${mime};base64,${data}`,
+      mime,
+      ...(name ? { name } : {}),
+    })
+  }
   for (const item of content) {
     if (!isRecord(item) || item.type !== "content" || !isRecord(item.content)) continue
     const block = item.content
     if (block.type === "image" || block.type === "audio") {
-      const data = validBase64(block.data)
-      const mime = validMimeType(block.mimeType)
-      if (!data || !mime) continue
-      const name = block.type === "image" ? resourceName(block.uri) : undefined
-      files.push({
-        type: "file",
-        uri: `data:${mime};base64,${data}`,
-        mime,
-        ...(name ? { name } : {}),
-      })
+      addMedia(block.type, block.mimeType, block.data, block.type === "image" ? block.uri : undefined)
       continue
     }
-    if (block.type === "resource" && isRecord(block.resource)) {
-      const resource = block.resource
-      if ("blob" in resource) {
-        const data = validBase64(resource.blob)
-        const mime =
-          resource.mimeType == null || resource.mimeType === ""
-            ? "application/octet-stream"
-            : validMimeType(resource.mimeType)
-        if (!data || !mime) continue
-        const name = resourceName(resource.uri)
-        files.push({
-          type: "file",
-          uri: `data:${mime};base64,${data}`,
-          mime,
-          ...(name ? { name } : {}),
-        })
-      }
+    if (block.type === "resource" && isRecord(block.resource) && "blob" in block.resource) {
+      addMedia("resource", block.resource.mimeType, block.resource.blob, block.resource.uri)
     }
   }
-  return files
+  return { files, notes }
+}
+
+export function extractFiles(content: ToolCallUpdate["content"]): Tool.FileContent[] {
+  return extractMedia(content).files
+}
+
+export function withMediaNotes(text: string, notes: readonly string[]) {
+  if (notes.length === 0) return text
+  return [text.trim() ? text : "", ...notes].filter(Boolean).join("\n")
+}
+
+function rawOutputText(update: ToolCallUpdate) {
+  if (update.rawOutput === undefined || update.rawOutput === null) return undefined
+  return typeof update.rawOutput === "string" ? update.rawOutput : JSON.stringify(update.rawOutput)
+}
+
+export function formatUnmappedResult(
+  name: string,
+  update: ToolCallUpdate,
+  input: Record<string, unknown>,
+  cwd: string | undefined,
+  media: ExtractedMedia,
+): ToolResult {
+  const text = extractText(update.content)
+  const files = media.files
+  const fileFields = files.length > 0 ? { files } : {}
+  if (update.status === "failed") {
+    if (text?.trim()) return { text }
+    if (files.length > 0 || media.notes.length > 0) {
+      const summary = files.map((file) => file.name ?? file.mime).join(", ")
+      if (files.length > 0) return { text: `Tool execution failed (returned media: ${summary}).` }
+      return { text: `Tool execution failed. ${media.notes.join(" ")}` }
+    }
+    if (!hasNonEmptyOutput(update)) return { text: "" }
+    return {
+      text: JSON.stringify({ title: update.title, output: update.rawOutput, content: update.content }),
+    }
+  }
+  if (text?.trim()) return { text: withMediaNotes(text, media.notes), ...fileFields }
+  if (files.length > 0) {
+    const rawText = rawOutputText(update)
+    if (rawText?.trim()) return { text: withMediaNotes(rawText, media.notes), ...fileFields }
+    return { text: media.notes.join("\n"), ...fileFields }
+  }
+  if (media.notes.length > 0) return { text: withMediaNotes(rawOutputText(update) ?? "", media.notes) }
+  if (!hasNonEmptyOutput(update)) {
+    const fallback = fileActionFallback(name, input, cwd)
+    if (fallback) return { text: fallback }
+    if (text !== undefined) return { text }
+  }
+  return {
+    text: JSON.stringify({ title: update.title, output: update.rawOutput, content: update.content }),
+  }
 }
 
 export function hasNonEmptyOutput(update: ToolCallUpdate) {
@@ -242,35 +349,7 @@ export function hasNonEmptyOutput(update: ToolCallUpdate) {
 
 export const unmappedTools: ToolAdapter = {
   normalize: unmappedTool,
-  format: (name, update, input, cwd) => {
-    const text = extractText(update.content)
-    const files = extractFiles(update.content)
-    const fileFields = files.length > 0 ? { files } : {}
-    if (text?.trim()) return { text, ...fileFields }
-    if (files.length > 0) {
-      const rawText =
-        update.rawOutput === undefined || update.rawOutput === null
-          ? undefined
-          : typeof update.rawOutput === "string"
-            ? update.rawOutput
-            : JSON.stringify(update.rawOutput)
-      if (rawText?.trim()) return { text: rawText, ...fileFields }
-      if (update.status === "failed") {
-        const summary = files.map((file) => file.name ?? file.mime).join(", ")
-        return { text: `Tool execution failed (returned media: ${summary}).`, ...fileFields }
-      }
-      return { text: text ?? "", ...fileFields }
-    }
-    if (!hasNonEmptyOutput(update)) {
-      if (update.status === "failed") return { text: "" }
-      const fallback = fileActionFallback(name, input, cwd)
-      if (fallback) return { text: fallback }
-      if (text !== undefined) return { text }
-    }
-    return {
-      text: JSON.stringify({ title: update.title, output: update.rawOutput, content: update.content }),
-    }
-  },
+  format: (name, update, input, cwd) => formatUnmappedResult(name, update, input, cwd, extractMedia(update.content)),
 }
 
 const PATH_KEYS = [

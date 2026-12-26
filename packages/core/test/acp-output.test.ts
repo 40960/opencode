@@ -3,8 +3,11 @@ import type { StreamEvent } from "@opencode/ai/effect"
 import { Global } from "@opencode/util/global"
 import { mkdir, symlink, writeFile } from "node:fs/promises"
 import path from "node:path"
+import { Effect, Layer } from "effect"
+import { Image } from "../src/image.js"
 import { formatPermissionDenialSummary, output, type AskDecision } from "../src/session/acp/output.js"
 import { standardTools, unmappedTools } from "../src/session/acp/tool.js"
+import { normalizeImages } from "../src/tool.js"
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
 import { antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
@@ -258,8 +261,8 @@ describe("ACP output translation", () => {
     expect(outputs[4]?.endsWith("…")).toBe(true)
   })
 
-  test("extracts image, audio, and embedded blob resources from ACP tool_call_update content", () => {
-    const completed: Array<{ text: string; files?: ReadonlyArray<unknown> }> = []
+  test("extracts supported image, audio, and blob resources with normalized MIME types", () => {
+    const completed: Array<{ text: string; files?: ReadonlyArray<Record<string, unknown>> }> = []
     const turn = output(
       antigravityTools,
       () => {},
@@ -267,14 +270,18 @@ describe("ACP output translation", () => {
       () => {},
       new AbortController().signal,
       {
-        complete: (_id, _name, result) => completed.push({ text: result.text, files: result.files }),
+        complete: (_id, _name, result) =>
+          completed.push(result.files ? { text: result.text, files: result.files } : { text: result.text }),
       },
     )
-    const pngBase64 = Buffer.from("png-bytes").toString("base64")
-    const pdfBase64 = Buffer.from("%PDF-1.4").toString("base64")
+    const pngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    const pdfBase64 = Buffer.from("%PDF-1.4\n").toString("base64")
+    const wavBase64 = Buffer.from("wav-bytes").toString("base64")
+    const webpBase64 = Buffer.from("RIFF\x00\x00\x00\x00WEBP", "latin1").toString("base64")
     turn.update({
       sessionUpdate: "tool_call",
-      toolCallId: "img-only",
+      toolCallId: "image",
       name: "call_mcp_tool",
       title: "Screenshot",
       kind: "other",
@@ -283,9 +290,24 @@ describe("ACP output translation", () => {
       content: [
         {
           type: "content",
-          content: { type: "image", mimeType: "image/png", data: pngBase64 },
+          content: {
+            type: "image",
+            mimeType: "IMAGE/PNG; charset=binary",
+            data: pngBase64.replace(/=+$/, ""),
+            uri: "file:///tmp/shot.png",
+          },
         },
       ],
+    })
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "audio",
+      name: "call_mcp_tool",
+      title: "Voice",
+      kind: "other",
+      status: "completed",
+      rawInput: { ServerName: "desktop", ToolName: "voice", Arguments: {} },
+      content: [{ type: "content", content: { type: "audio", mimeType: "Audio/WAV", data: wavBase64 } }],
     })
     turn.update({
       sessionUpdate: "tool_call",
@@ -301,64 +323,255 @@ describe("ACP output translation", () => {
           type: "content",
           content: {
             type: "resource",
-            resource: { uri: "file:///tmp/report.pdf", mimeType: "application/pdf", blob: pdfBase64 },
+            resource: { uri: "file:///tmp/report.pdf", mimeType: "Application/PDF", blob: pdfBase64 },
           },
         },
       ],
+    })
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "mislabeled-webp",
+      name: "call_mcp_tool",
+      title: "Image",
+      kind: "other",
+      status: "completed",
+      rawInput: { ServerName: "desktop", ToolName: "image", Arguments: {} },
+      content: [{ type: "content", content: { type: "image", mimeType: "image/png", data: webpBase64 } }],
     })
 
     expect(completed).toEqual([
       {
         text: "",
-        files: [{ type: "file", uri: `data:image/png;base64,${pngBase64}`, mime: "image/png" }],
+        files: [
+          {
+            type: "file",
+            uri: "data:image/png;base64," + pngBase64,
+            mime: "image/png",
+            name: "shot.png",
+          },
+        ],
+      },
+      {
+        text: "",
+        files: [{ type: "file", uri: "data:audio/wav;base64," + wavBase64, mime: "audio/wav" }],
       },
       {
         text: "Exported report",
         files: [
           {
             type: "file",
-            uri: `data:application/pdf;base64,${pdfBase64}`,
+            uri: "data:application/pdf;base64," + pdfBase64,
             mime: "application/pdf",
             name: "report.pdf",
           },
         ],
       },
+      {
+        text: "",
+        files: [{ type: "file", uri: "data:image/webp;base64," + webpBase64, mime: "image/webp" }],
+      },
     ])
+  })
 
-    // Mixed shell + image, default octet-stream MIME, invalid MIME/base64 rejection, and failed media-only summary.
-    const mixedCompleted: Array<{ text: string; files?: ReadonlyArray<unknown> }> = []
-    const failedCalls: Array<{ text: string; files?: ReadonlyArray<unknown> }> = []
-    const turn2 = output(
+  test("validates resource blobs declared as images using magic bytes", () => {
+    const completed: Array<{ text: string; files?: ReadonlyArray<Record<string, unknown>> }> = []
+    const turn = output(
       antigravityTools,
       () => {},
       async () => true,
       () => {},
       new AbortController().signal,
       {
-        complete: (_id, _name, result) => mixedCompleted.push({ text: result.text, files: result.files }),
-        fail: (_id, _name, result) => failedCalls.push({ text: result.text, files: result.files }),
+        complete: (_id, _name, result) =>
+          completed.push(result.files ? { text: result.text, files: result.files } : { text: result.text }),
       },
     )
-    turn2.update({
+    const htmlBase64 = Buffer.from("<html><body>not an image</body></html>").toString("base64")
+    const webpBase64 = Buffer.from("RIFF\x00\x00\x00\x00WEBP", "latin1").toString("base64")
+    const resourceCall = (id: string, uri: string, mimeType: string, blob: string) =>
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId: id,
+        name: "call_mcp_tool",
+        title: "Resource",
+        kind: "other",
+        status: "completed",
+        rawInput: { ServerName: "docs", ToolName: "resource", Arguments: {} },
+        content: [
+          {
+            type: "content",
+            content: {
+              type: "resource",
+              resource: { uri, mimeType, blob },
+            },
+          },
+        ],
+      })
+    resourceCall("fake-image", "file:///tmp/fake.png", "image/png", htmlBase64)
+    resourceCall("mislabeled-image", "file:///tmp/photo.png", "image/png", webpBase64)
+
+    expect(completed).toEqual([
+      { text: "[resource omitted: could not be decoded.]" },
+      {
+        text: "",
+        files: [
+          {
+            type: "file",
+            uri: "data:image/webp;base64," + webpBase64,
+            mime: "image/webp",
+            name: "photo.png",
+          },
+        ],
+      },
+    ])
+  })
+
+  test("omits unsupported or malformed media with concise notes instead of files or JSON base64", () => {
+    const completed: Array<{ text: string; hasFiles: boolean }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (_id, _name, result) => completed.push({ text: result.text, hasFiles: result.files !== undefined }),
+      },
+    )
+    const html = Buffer.from("<h1>secret</h1>").toString("base64")
+    const svg = Buffer.from("<svg>secret</svg>").toString("base64")
+    const zip = Buffer.from("PK\x03\x04secret").toString("base64")
+    const invalidImage = Buffer.from("not an image").toString("base64")
+    turn.update({
       sessionUpdate: "tool_call",
-      toolCallId: "shell-with-img",
-      name: "run_command",
-      title: "Shell",
-      kind: "execute",
+      toolCallId: "invalid-media",
+      name: "call_mcp_tool",
+      title: "Download",
+      kind: "other",
       status: "completed",
-      rawInput: { CommandLine: "capture.sh" },
+      rawInput: { ServerName: "desktop", ToolName: "download", Arguments: {} },
       content: [
-        { type: "content", content: { type: "text", text: "captured" } },
-        { type: "content", content: { type: "image", mimeType: "image/png", data: pngBase64 } },
-        { type: "content", content: { type: "image", mimeType: "image/png,evil", data: pngBase64 } },
-        { type: "content", content: { type: "image", mimeType: "image/png", data: "not!valid!base64" } },
+        { type: "content", content: { type: "image", mimeType: "text/html", data: html } },
+        { type: "content", content: { type: "image", mimeType: "image/svg+xml", data: svg } },
         {
           type: "content",
-          content: { type: "resource", resource: { uri: "file:///tmp/raw.bin", blob: pdfBase64 } },
+          content: {
+            type: "resource",
+            resource: { uri: "file:///tmp/archive.zip", mimeType: "application/zip", blob: zip },
+          },
+        },
+        { type: "content", content: { type: "image", mimeType: "image/png", data: "not!valid!base64" } },
+        { type: "content", content: { type: "image", mimeType: "image/png", data: invalidImage } },
+        {
+          type: "content",
+          content: { type: "resource", resource: { uri: "file:///tmp/raw.bin", blob: zip } },
         },
       ],
     })
-    turn2.update({
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "text-and-unsupported",
+      name: "call_mcp_tool",
+      title: "Done",
+      kind: "other",
+      status: "completed",
+      rawInput: { ServerName: "desktop", ToolName: "done", Arguments: {} },
+      content: [
+        { type: "content", content: { type: "text", text: "Done" } },
+        { type: "content", content: { type: "image", mimeType: "text/html", data: html } },
+      ],
+    })
+
+    expect(completed).toEqual([
+      {
+        text: [
+          '[image omitted: unsupported media type "text/html".]',
+          '[image omitted: unsupported media type "image/svg+xml".]',
+          '[resource omitted: unsupported media type "application/zip".]',
+          "[image omitted: invalid base64 data.]",
+          "[image omitted: could not be decoded.]",
+          "[resource omitted: missing media type.]",
+        ].join("\n"),
+        hasFiles: false,
+      },
+      {
+        text: 'Done\n[image omitted: unsupported media type "text/html".]',
+        hasFiles: false,
+      },
+    ])
+    for (const item of completed) {
+      expect(item.text).not.toContain(html)
+      expect(item.text).not.toContain(svg)
+      expect(item.text).not.toContain(zip)
+      expect(item.text).not.toContain(invalidImage)
+    }
+  })
+
+  test("enforces the 20 MiB media limit and validates large base64 linearly", () => {
+    const completed: Array<{ text: string; files?: ReadonlyArray<Record<string, unknown>> }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (_id, _name, result) =>
+          completed.push(result.files ? { text: result.text, files: result.files } : { text: result.text }),
+      },
+    )
+    const large = "A".repeat(8 * 1024 * 1024)
+    const oversized = "A".repeat(Math.ceil((20 * 1024 * 1024 + 1) / 3) * 4)
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "large-audio",
+      name: "call_mcp_tool",
+      title: "Large audio",
+      kind: "other",
+      status: "completed",
+      rawInput: { ServerName: "desktop", ToolName: "audio", Arguments: {} },
+      content: [{ type: "content", content: { type: "audio", mimeType: "audio/wav", data: large } }],
+    })
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "oversized-audio",
+      name: "call_mcp_tool",
+      title: "Oversized audio",
+      kind: "other",
+      status: "completed",
+      rawInput: { ServerName: "desktop", ToolName: "audio", Arguments: {} },
+      content: [{ type: "content", content: { type: "audio", mimeType: "audio/wav", data: oversized } }],
+    })
+
+    expect(completed).toEqual([
+      {
+        text: "",
+        files: [{ type: "file", uri: "data:audio/wav;base64," + large, mime: "audio/wav" }],
+      },
+      { text: "[audio omitted: exceeds the 20 MiB media limit.]" },
+    ])
+  })
+
+  test("does not persist media for failed tool results, matching native Tool.Error semantics", () => {
+    const completed: Array<{ text: string; files?: ReadonlyArray<Record<string, unknown>> }> = []
+    const failed: Array<{ text: string; files?: ReadonlyArray<Record<string, unknown>> }> = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (_id, _name, result) =>
+          completed.push(result.files ? { text: result.text, files: result.files } : { text: result.text }),
+        fail: (_id, _name, result) =>
+          failed.push(result.files ? { text: result.text, files: result.files } : { text: result.text }),
+      },
+    )
+    const pngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    const image = { type: "content" as const, content: { type: "image" as const, mimeType: "image/png", data: pngBase64 } }
+    turn.update({
       sessionUpdate: "tool_call",
       toolCallId: "failed-media",
       name: "call_mcp_tool",
@@ -366,57 +579,143 @@ describe("ACP output translation", () => {
       kind: "other",
       status: "failed",
       rawInput: { ServerName: "desktop", ToolName: "screenshot", Arguments: {} },
-      content: [{ type: "content", content: { type: "image", mimeType: "image/png", data: pngBase64 } }],
+      content: [image],
     })
-    expect(mixedCompleted).toEqual([
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "failed-text",
+      name: "run_command",
+      title: "Shell",
+      kind: "execute",
+      status: "failed",
+      rawInput: { CommandLine: "false" },
+      content: [{ type: "content", content: { type: "text", text: "command failed" } }, image],
+    })
+    turn.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "completed-media",
+      name: "call_mcp_tool",
+      title: "Screenshot",
+      kind: "other",
+      status: "completed",
+      rawInput: { ServerName: "desktop", ToolName: "screenshot", Arguments: {} },
+      content: [image],
+    })
+
+    expect(failed).toEqual([
+      { text: "Tool execution failed (returned media: image/png)." },
+      { text: "command failed" },
+    ])
+    expect(completed).toEqual([
       {
-        text: "captured",
-        files: [
-          { type: "file", uri: `data:image/png;base64,${pngBase64}`, mime: "image/png" },
-          {
-            type: "file",
-            uri: `data:application/octet-stream;base64,${pdfBase64}`,
-            mime: "application/octet-stream",
-            name: "raw.bin",
-          },
-        ],
+        text: "",
+        files: [{ type: "file", uri: "data:image/png;base64," + pngBase64, mime: "image/png" }],
       },
     ])
-    expect(failedCalls).toEqual([
+  })
+
+  test("normalizes forwarded image media through the shared image normalizer", async () => {
+    const pngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    const calls: Array<{ resource: string; mime: string }> = []
+    const resize = Layer.mock(Image.Service, {
+      normalize: (resource, content) => {
+        calls.push({ resource, mime: content.mime })
+        return Effect.succeed({ ...content, content: "cmVzaXplZA==", mime: "image/png" })
+      },
+    })
+    const normalized = await Effect.runPromise(
+      Effect.gen(function* () {
+        const image = yield* Image.Service
+        return yield* normalizeImages(image, [
+          {
+            type: "file",
+            uri: "data:image/png;base64," + pngBase64,
+            mime: "image/png",
+            name: "shot.png",
+          },
+        ])
+      }).pipe(Effect.provide(resize)),
+    )
+    expect(calls).toEqual([{ resource: "shot.png", mime: "image/png" }])
+    expect(normalized).toEqual([
       {
-        text: "Tool execution failed (returned media: image/png).",
-        files: [{ type: "file", uri: `data:image/png;base64,${pngBase64}`, mime: "image/png" }],
+        type: "file",
+        uri: "data:image/png;base64,cmVzaXplZA==",
+        mime: "image/png",
+        name: "shot.png",
       },
     ])
 
-    // Linear base64 validation handles multi-MB blobs without stack overflow, and rejects '#' / newline MIME values.
-    const largeBase64 = "A".repeat(8 * 1024 * 1024)
-    const largeCompleted: Array<{ files?: ReadonlyArray<{ uri: string; mime: string }> }> = []
-    const turn3 = output(
+    const failDecode = Layer.mock(Image.Service, {
+      normalize: (resource) => Effect.fail(new Image.DecodeError({ resource })),
+    })
+    const omitted = await Effect.runPromise(
+      Effect.gen(function* () {
+        const image = yield* Image.Service
+        return yield* normalizeImages(image, [
+          {
+            type: "file",
+            uri: "data:image/png;base64," + pngBase64,
+            mime: "image/png",
+            name: "corrupt.png",
+          },
+        ])
+      }).pipe(Effect.provide(failDecode)),
+    )
+    expect(omitted).toEqual([{ type: "text", text: "[1 image omitted: could not be decoded.]" }])
+  })
+
+  test("sanitizes resource names, ignores data URIs, and limits name length", () => {
+    const completed: Array<ReadonlyArray<Record<string, unknown>> | undefined> = []
+    const turn = output(
       antigravityTools,
       () => {},
       async () => true,
       () => {},
       new AbortController().signal,
-      { complete: (_id, _name, result) => largeCompleted.push({ files: result.files }) },
+      {
+        complete: (_id, _name, result) => completed.push(result.files),
+      },
     )
-    turn3.update({
-      sessionUpdate: "tool_call",
-      toolCallId: "large-and-unsafe",
-      name: "call_mcp_tool",
-      title: "Large",
-      kind: "other",
-      status: "completed",
-      rawInput: { ServerName: "desktop", ToolName: "screenshot", Arguments: {} },
-      content: [
-        { type: "content", content: { type: "image", mimeType: "image/png", data: largeBase64 } },
-        { type: "content", content: { type: "image", mimeType: "image/png#frag", data: pngBase64 } },
-        { type: "content", content: { type: "image", mimeType: "image/png\n", data: pngBase64 } },
-      ],
-    })
-    expect(largeCompleted[0]?.files).toHaveLength(1)
-    expect(largeCompleted[0]?.files?.[0]?.mime).toBe("image/png")
-    expect(largeCompleted[0]?.files?.[0]?.uri.length).toBe("data:image/png;base64,".length + largeBase64.length)
+    const pdfBase64 = Buffer.from("%PDF-1.4").toString("base64")
+    const resourceCall = (id: string, uri: string) =>
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId: id,
+        name: "call_mcp_tool",
+        title: "Resource",
+        kind: "other",
+        status: "completed",
+        rawInput: { ServerName: "docs", ToolName: "resource", Arguments: {} },
+        content: [
+          {
+            type: "content",
+            content: {
+              type: "resource",
+              resource: { uri, mimeType: "application/pdf", blob: pdfBase64 },
+            },
+          },
+        ],
+      })
+    resourceCall("data-uri", "data:application/pdf;base64," + pdfBase64)
+    resourceCall("encoded", "file:///tmp/my%20report.pdf")
+    resourceCall("controls", "file:///tmp/bad%00%0Aname.pdf")
+    resourceCall("malformed", "file:///tmp/%E0%A4%ZZevil%0Aname.pdf")
+    resourceCall("long", "file:///tmp/" + "a".repeat(300) + ".pdf")
+    resourceCall("dotdot", "file:///tmp/..")
+
+    expect(completed[0]).toEqual([
+      { type: "file", uri: "data:application/pdf;base64," + pdfBase64, mime: "application/pdf" },
+    ])
+    expect(completed[1]?.[0]?.name).toBe("my report.pdf")
+    expect(completed[2]?.[0]?.name).toBe("badname.pdf")
+    const malformedName = completed[3]?.[0]?.name
+    expect(typeof malformedName).toBe("string")
+    expect(String(malformedName)).not.toMatch(/[\u0000-\u001f]/)
+    expect(String(malformedName).endsWith("name.pdf")).toBe(true)
+    expect(String(completed[4]?.[0]?.name)).toHaveLength(255)
+    expect(completed[5]?.[0]?.name).toBeUndefined()
   })
   test("keeps metadata for a bridged render page", async () => {
     const completed: Array<{ metadata?: Record<string, unknown> }> = []
