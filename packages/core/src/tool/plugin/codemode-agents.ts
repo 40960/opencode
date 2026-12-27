@@ -829,6 +829,8 @@ export const Plugin = {
       const selected = yield* context.resolveModel(model === undefined ? parent : { ...parent, model }, {
         kind: "generate",
         agent,
+        // Stateless generation cannot load ACP backends, so implicit ACP models fall back to a native model.
+        nativeOnly: true,
       })
       const output = input.output
       const run = Effect.fnUntraced(function* (prompt: string) {

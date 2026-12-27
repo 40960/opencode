@@ -1194,6 +1194,10 @@ impl Transcript {
                     })
                     .flatten();
                 let quiet = self.flush_quiet(data.assistant_message_id.as_str());
+                if omit_usage {
+                    // A split ACP tool-batch step reports no usage; keep the footer's previous usage and cost.
+                    return Output { commits: quiet, ..Output::default() };
+                }
                 let total_tokens = total as u64;
                 let step_usage = (total.is_finite() && total_tokens > 0)
                     .then_some(StepUsage { tokens: total_tokens, cache_hit_percent: cache_hit });
@@ -1219,7 +1223,7 @@ impl Transcript {
                 });
                 Output {
                     commits: quiet,
-                    patch: (!omit_usage).then(|| Patch { usage: Some(usage), step_usage: true, ..Patch::default() }),
+                    patch: Some(Patch { usage: Some(usage), step_usage: true, ..Patch::default() }),
                     ..Output::default()
                 }
             }
@@ -2200,6 +2204,54 @@ mod tests {
         transcript.remember(&image);
         transcript.begin_replay();
         assert_eq!(texts(&transcript.replayed(&listed, true)), [(EntryKind::Tool, "shot".into())]);
+    }
+
+    /// A split ACP tool-batch step with `usageReported: false` keeps the footer's prior usage and cost.
+    #[test]
+    fn an_unreported_split_step_keeps_footer_usage_and_cost() {
+        let mut transcript = Transcript::new("ses_1", true, true, true, None);
+        transcript.hydrate(&[], true);
+        let tokens = |input: f64, output: f64| json!({ "input": input, "output": output, "reasoning": 0, "cache": { "read": 0, "write": 0 } });
+        let step = |finish: &str, cost: f64, tokens: Value, native: Option<Value>| {
+            let mut data = json!({
+                "assistantMessageID": "msg_a",
+                "finish": finish,
+                "cost": cost,
+                "tokens": tokens,
+            });
+            if let Some(native) = native {
+                data["native"] = native;
+            }
+            event("session.step.ended", data)
+        };
+        let usage = |tokens: Value| event("session.usage.updated", json!({ "cost": 0.1, "tokens": tokens }));
+
+        // A completed step reports its token usage and cost.
+        let first = transcript.event(&step("stop", 0.1, tokens(100.0, 20.0), None));
+        let first_usage = first.patch.unwrap().usage.unwrap().unwrap();
+        assert_eq!((first_usage.tokens, first_usage.cost), (120, Some(0.1)));
+
+        // Authoritative session usage follows.
+        let updated = transcript.event(&usage(tokens(100.0, 20.0)));
+        assert_eq!(
+            updated.patch.unwrap().usage.unwrap().unwrap(),
+            Usage { tokens: 120, percent: None, cache_hit_percent: None, cost: Some(0.1) }
+        );
+
+        // An intermediate split step reports no usage. It must not clear the last usage, add its cost again,
+        // or emit a patch that zeroes the footer.
+        let split =
+            transcript.event(&step("tool-calls", 0.1, tokens(0.0, 0.0), Some(json!({ "usageReported": false }))));
+        assert_eq!(split.patch, None);
+        assert_eq!(transcript.last_usage.map(|usage| usage.tokens), Some(120));
+        assert_eq!(transcript.fallback_cost, Some(0.1));
+
+        // The following session update keeps showing the step's tokens instead of zeroing them.
+        let after = transcript.event(&usage(tokens(100.0, 20.0)));
+        assert_eq!(
+            after.patch.unwrap().usage.unwrap().unwrap(),
+            Usage { tokens: 120, percent: None, cache_hit_percent: None, cost: Some(0.1) }
+        );
     }
 
     /// A streamed part is remembered as one local row holding its whole text, as each delta extends it.
