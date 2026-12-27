@@ -522,7 +522,7 @@ it.effect("includes the selected skill and rejects unknown skills before generat
       ),
     )
     const generate = (id: Skill.ID) =>
-      SessionGenerate.generate({ session, prompt: "Review this", skills: [{ id }], history: false }).pipe(
+      SessionGenerate.generate({ session, prompt: "Review this", skills: [{ id }] }).pipe(
         Effect.provideService(Instance.Service, instances),
       )
     yield* generate(id)
@@ -588,10 +588,7 @@ plainIt.effect("SessionGenerate uses native fallback when default is ACP, fails 
       settings: { baseURL: "https://native.example/v1", apiKey: "secret" },
     })
 
-    const runWithCatalog = (
-      entries: Model.Info[],
-      input: { history?: boolean; model?: Model.Ref },
-    ) =>
+    const runWithCatalog = (entries: Model.Info[], model?: Model.Ref) =>
       Effect.gen(function* () {
         const providers = new Map<Provider.ID, Provider.Info>([
           [agyID, Provider.Info.make({ ...Provider.Info.empty(agyID), activation: "enabled", package: "" })],
@@ -718,11 +715,20 @@ plainIt.effect("SessionGenerate uses native fallback when default is ACP, fails 
               title: "Unpinned ACP Generate",
               version: "test",
               agent: Agent.ID.make("build"),
+              ...(model
+                ? {
+                    model: {
+                      id: model.id,
+                      providerID: model.providerID,
+                      ...(model.variant === undefined ? {} : { variant: model.variant }),
+                    },
+                  }
+                : {}),
             })
             .run()
             .pipe(Effect.orDie)
           const session = (yield* store.get(sessionID))!
-          expect(session.model).toBeUndefined()
+          if (!model) expect(session.model).toBeUndefined()
           const instanceService = Layer.mock(Instance.Service, {
             provide: () => <A, E, R>(effect: Effect.Effect<A, E, R>) =>
               effect.pipe(
@@ -733,26 +739,23 @@ plainIt.effect("SessionGenerate uses native fallback when default is ACP, fails 
           return yield* SessionGenerate.generate({
             session,
             prompt: "Summarize",
-            ...input,
           }).pipe(Effect.provide(instanceService))
         }).pipe(Effect.provide(base))
       })
 
-    // 1. Default is ACP, native model is also available -> succeeds with native model (history: false & true).
-    const noHistory = yield* runWithCatalog([agyInfo, nativeInfo], { history: false })
-    expect(noHistory.text).toBe("Transient answer")
-    const withHistory = yield* runWithCatalog([agyInfo, nativeInfo], { history: true })
-    expect(withHistory.text).toBe("Transient answer")
+    // 1. Default is ACP, native model is also available -> succeeds with native model.
+    const result = yield* runWithCatalog([agyInfo, nativeInfo])
+    expect(result.text).toBe("Transient answer")
 
     // 2. Only ACP is available -> graceful ModelNotSelectedError (does not try to load ACP).
-    const acpOnlyError = yield* runWithCatalog([agyInfo], { history: false }).pipe(Effect.flip)
+    const acpOnlyError = yield* runWithCatalog([agyInfo]).pipe(Effect.flip)
     expect(acpOnlyError).toBeInstanceOf(SessionRunnerModel.ModelNotSelectedError)
 
-    // 3. Explicit ACP model requested -> preserves ModelConfigurationError rejection boundary.
-    const explicitAcpError = yield* runWithCatalog([agyInfo, nativeInfo], {
-      history: false,
-      model: Model.Ref.make({ providerID: agyID, id: agyInfo.id }),
-    }).pipe(Effect.flip)
+    // 3. Explicit ACP session model -> preserves ModelConfigurationError rejection boundary.
+    const explicitAcpError = yield* runWithCatalog(
+      [agyInfo, nativeInfo],
+      Model.Ref.make({ providerID: agyID, id: agyInfo.id }),
+    ).pipe(Effect.flip)
     expect(explicitAcpError).toBeInstanceOf(ModelResolver.ModelConfigurationError)
   }),
 )

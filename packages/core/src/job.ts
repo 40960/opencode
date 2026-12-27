@@ -1,6 +1,6 @@
 export * as Job from "./job.js"
 
-import { and, asc, eq, exists, isNull, or } from "drizzle-orm"
+import { asc, eq, or } from "drizzle-orm"
 import {
   Array,
   Cause,
@@ -25,7 +25,6 @@ import { JobList } from "./job/list.js"
 import { type Recovery, RecoverySchema } from "./job/recovery.js"
 import { JobTable } from "./job/sql.js"
 import { SessionMessage } from "./session/message.js"
-import { SessionInboxTable, SessionTable } from "./session/sql.js"
 import { SessionSchema } from "./session/schema.js"
 
 export type { Recovery }
@@ -101,11 +100,6 @@ type Active = {
   settling: boolean
   consumed: boolean
   reported: boolean
-  /** A wait already took this job's result, so its own notice is skipped. */
-  delivered: boolean
-  /** Waits holding this job back from delivering, so a notice does not race a result returned inline. */
-  collectors: number
-  released?: Deferred.Deferred<void>
   cancelledByCaller: boolean
   recovery?: Recovery
   cancel?: Effect.Effect<void>
@@ -132,11 +126,6 @@ type FinishResult = {
 type BackgroundResult = {
   info?: Info
   backgrounded?: Deferred.Deferred<Info>
-}
-
-type CollectResult = {
-  claimed: Array<Info>
-  released: Deferred.Deferred<void>[]
 }
 
 type RehydrateResult = { info: Info } | { info: Info; job: Active }
@@ -237,17 +226,7 @@ export interface Interface {
   readonly rehydrate: (input: RehydrateInput) => Effect.Effect<Info>
   /** Registers a listener for quiet or teardown cancellations; returns an unsubscribe effect. */
   readonly onSettled: (listener: (info: Info) => Effect.Effect<void>) => Effect.Effect<Effect.Effect<void>>
-  readonly completeBackground: (notificationID: SessionMessage.ID, wakeParent?: SessionSchema.ID) => Effect.Effect<void>
-  /**
-   * Holds back the notifications of `ids` while `until` runs, then claims the results of those that finished, so
-   * their notifications are skipped. An interrupted `until` claims nothing.
-   */
-  readonly collect: (ids: ReadonlyArray<string>, until: Effect.Effect<void>) => Effect.Effect<ReadonlyArray<Info>>
-  /**
-   * Claims a finished job's notification after any `collect` holding it lets go: false when `collect` already took
-   * its result.
-   */
-  readonly deliver: (id: string) => Effect.Effect<boolean>
+  readonly completeBackground: (notificationID: SessionMessage.ID) => Effect.Effect<void>
   /** Whether an explicit caller cancellation stopped this job (not shutdown teardown). */
   readonly isCancelled: (id: string) => Effect.Effect<boolean>
   readonly currentGeneration: (
@@ -546,8 +525,6 @@ export const make = Effect.gen(function* () {
           settling: false,
           consumed: false,
           reported: false,
-          delivered: false,
-          collectors: 0,
           cancelledByCaller: false,
           recovery: input.recovery,
           cancel: input.cancel,
@@ -931,40 +908,11 @@ export const make = Effect.gen(function* () {
     )
   })
 
-  const acknowledge = (notificationID: SessionMessage.ID, wakeParent?: SessionSchema.ID) => {
-    const remove = db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).run()
-    if (!wakeParent) return remove.pipe(Effect.orDie)
-
-    // Transfer the wake to the admitted row before losing the outbox. Promotion and
-    // inbox cancellation both consume the row, so neither can leave a stale wake.
-    const parent = db
-      .select({ id: SessionTable.id })
-      .from(SessionTable)
-      .where(and(eq(SessionTable.id, wakeParent), isNull(SessionTable.revert)))
-    return db
-      .transaction((tx) =>
-        tx
-          .update(SessionInboxTable)
-          .set({ wake_on_restart: true })
-          .where(
-            and(
-              eq(SessionInboxTable.id, notificationID),
-              eq(SessionInboxTable.session_id, wakeParent),
-              eq(SessionInboxTable.type, "synthetic"),
-              exists(parent),
-            ),
-          )
-          .run()
-          .pipe(Effect.andThen(remove)),
-      )
-      .pipe(Effect.orDie)
-  }
-
   const completeBackground: Interface["completeBackground"] = Effect.fn("Job.completeBackground")(
-    function* (notificationID, wakeParent) {
+    function* (notificationID) {
       yield* SynchronizedRef.updateEffect(state.jobs, (jobs) =>
         Effect.gen(function* () {
-          yield* acknowledge(notificationID, wakeParent)
+          yield* db.delete(JobTable).where(eq(JobTable.notification_id, notificationID)).run().pipe(Effect.orDie)
           const entry = [...jobs].find(([, job]) => job.info.notificationID === notificationID)
           if (!entry) return jobs
           yield* Deferred.succeed(entry[1].acknowledged, undefined)
@@ -980,75 +928,6 @@ export const make = Effect.gen(function* () {
       if (bus) yield* bus.publish(BackgroundSettled, {}, { global: true }).pipe(Effect.asVoid)
     },
   )
-
-  const collect: Interface["collect"] = Effect.fn("Job.collect")(function* (ids, until) {
-    return yield* Effect.uninterruptibleMask((restore) =>
-      Effect.gen(function* () {
-        const held = yield* SynchronizedRef.modifyEffect(
-          state.jobs,
-          Effect.fnUntraced(function* (jobs): Effect.fn.Return<
-            readonly [Map<string, Deferred.Deferred<void>>, Map<string, Active>]
-          > {
-            const held = new Map<string, Deferred.Deferred<void>>()
-            const next = new Map(jobs)
-            for (const id of new Set(ids)) {
-              const job = jobs.get(id)
-              if (!job) continue
-              const released = job.collectors > 0 && job.released ? job.released : yield* Deferred.make<void>()
-              held.set(id, released)
-              next.set(id, { ...job, collectors: job.collectors + 1, released })
-            }
-            return [held, next]
-          }),
-        )
-        const exit = yield* Effect.exit(restore(until))
-        const result = yield* SynchronizedRef.modify(
-          state.jobs,
-          (jobs): readonly [CollectResult, Map<string, Active>] => {
-            const next = new Map(jobs)
-            const released: Deferred.Deferred<void>[] = []
-            const claimed: Array<Info> = []
-            for (const [id, deferred] of held) {
-              const job = next.get(id)
-              if (!job || job.released !== deferred) {
-                released.push(deferred)
-                continue
-              }
-              if (job.collectors === 1) released.push(deferred)
-              const take = Exit.isSuccess(exit) && job.info.status !== "running" && !job.delivered
-              if (take) claimed.push(snapshot(job))
-              next.set(id, {
-                ...job,
-                collectors: job.collectors - 1,
-                delivered: job.delivered || take,
-              })
-            }
-            return [{ claimed, released }, next]
-          },
-        )
-        yield* Effect.forEach(result.released, (released) => Deferred.succeed(released, undefined), { discard: true })
-        if (Exit.isFailure(exit)) return yield* Effect.failCause(exit.cause)
-        return result.claimed
-      }),
-    )
-  })
-
-  const deliver: Interface["deliver"] = Effect.fn("Job.deliver")(function* (id) {
-    while (true) {
-      const claim = yield* SynchronizedRef.modify(
-        state.jobs,
-        (jobs): readonly [boolean | Deferred.Deferred<void>, Map<string, Active>] => {
-          const job = jobs.get(id)
-          if (!job) return [true, jobs]
-          if (job.collectors > 0 && job.released) return [job.released, jobs]
-          if (job.delivered) return [false, jobs]
-          return [true, new Map(jobs).set(id, { ...job, delivered: true })]
-        },
-      )
-      if (typeof claim === "boolean") return claim
-      yield* Deferred.await(claim)
-    }
-  })
 
   const currentGeneration: Interface["currentGeneration"] = Effect.fn("Job.currentGeneration")(function* (id) {
     const job = (yield* SynchronizedRef.get(state.jobs)).get(id)
@@ -1140,8 +1019,6 @@ export const make = Effect.gen(function* () {
     rehydrate,
     onSettled,
     completeBackground,
-    collect,
-    deliver,
     isCancelled,
     currentGeneration,
     prepareSubagentReport,

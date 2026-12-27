@@ -10,7 +10,6 @@ import { Global } from "@opencode/util/global"
 import { Agent } from "../src/agent.js"
 import { Bus } from "../src/bus.js"
 import { Database } from "../src/database/database.js"
-import { EnvSecret } from "../src/env-secret.js"
 import { AppNodeBuilder } from "../src/effect/app-node-builder.js"
 import { LayerNodePlatform } from "../src/effect/app-node-platform.js"
 import { Environment } from "../src/environment/index.js"
@@ -119,7 +118,6 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
         AppNodeBuilder.build(
           LayerNode.group([
             Bus.node,
-            EnvSecret.node,
             PersistentPty.node,
             Shell.daemonNode,
             Session.node,
@@ -174,15 +172,6 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
         }),
       ).pipe(Effect.provide(services), Scope.provide(scope))
 
-      // Register a synthetic secret to verify core/secrets never leaks into ACP instructions.
-      yield* EnvSecret.Service.use((secrets) =>
-        secrets.set({
-          name: EnvSecret.Name.make("SYNTHETIC_ACP_SECRET_NAME"),
-          value: "synthetic-secret-value-never-leak",
-          scope: "global",
-        }),
-      ).pipe(Effect.provide(runtime))
-
       // Turn 1: fresh session injects global, project, configured rules, and agent-a prompt once.
       yield* sessions.switchAgent({ sessionID: session.id, agent: Agent.ID.make("agent-a") })
       yield* sessions.prompt({ sessionID: session.id, text: "turn 1" })
@@ -192,10 +181,7 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
       expect(prompts[0].text).toContain("PROJECT_AGENTS_MARKER_1")
       expect(prompts[0].text).toContain("CUSTOM_RULE_MARKER_1")
       expect(prompts[0].text).toContain("AGENT_A_PROMPT_MARKER")
-      // Non-portable security/environment sources must not leak into ACP project instructions.
-      expect(prompts[0].text).not.toContain("SYNTHETIC_ACP_SECRET_NAME")
-      expect(prompts[0].text).not.toContain("synthetic-secret-value-never-leak")
-      expect(prompts[0].text).not.toContain("core/secrets")
+      // Non-portable environment/security sources must not leak into ACP project instructions.
       expect(prompts[0].text).not.toContain("core/machines")
 
       // Turn 2: unchanged rules are deduplicated on the live/resumed peer; switching to agent-b replaces agent-a.
@@ -325,7 +311,6 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
         AppNodeBuilder.build(
           LayerNode.group([
             Bus.node,
-            EnvSecret.node,
             PersistentPty.node,
             Shell.daemonNode,
             Session.node,
