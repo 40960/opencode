@@ -6,6 +6,7 @@ import type { Model } from "@opencode/schema/model"
 import type { FileAttachment } from "@opencode/schema/prompt"
 import type { SessionMessage } from "../message.js"
 import { toLLMMessages } from "../runner/to-llm-message.js"
+import { Mime } from "../../mime.js"
 import { ImageGenerateTool } from "../../tool/plugin/image-generate.js"
 import { VideoGenerateTool } from "../../tool/plugin/video-generate.js"
 import { backendOf, Checkpoint, type Mapping } from "./mapping.js"
@@ -96,6 +97,10 @@ const MAX_PART_CHARS = 1_500
 const MAX_TEXT_CHARS = 4_000
 const MAX_CHECKPOINT_CHARS = 16_000
 const MAX_ATTACHMENT_CHARS = 16_000
+// A single attachment can be 20 MiB raw (about 26.7 MiB base64), so keep the aggregate inline
+// budget below the ACP SDK's 32 MiB JSON-RPC frame limit with room for the rest of the prompt.
+const MAX_INLINE_MEDIA_BASE64_BYTES = 28 * 1024 * 1024
+const ATTACHMENT_URI_PROTOCOLS = new Set(["file:", "http:", "https:"])
 
 function isTextMedia(mime: string) {
   return mime.startsWith("text/") || mime === "application/json" || mime === "application/xml"
@@ -110,6 +115,18 @@ function attachmentLocation(file: FileAttachment) {
   } catch {
     return undefined
   }
+}
+
+function attachmentUri(file: FileAttachment) {
+  if (file.source.type === "uri") {
+    const url = URL.parse(file.source.uri)
+    if (url && ATTACHMENT_URI_PROTOCOLS.has(url.protocol)) {
+      url.username = ""
+      url.password = ""
+      return url.href
+    }
+  }
+  return `attachment:///${encodeURIComponent(file.name ?? "attachment")}`
 }
 
 function safeSlice(value: string, length: number) {
@@ -357,6 +374,8 @@ export function content(
   model: Model.Ref,
   image: boolean,
   options?: {
+    audio?: boolean
+    embeddedContext?: boolean
     backendID?: string
     maxHistoryBytes?: number
     runtimeInstructions?: string
@@ -436,6 +455,7 @@ export function content(
   if (!bareCommand && options?.agent !== undefined) text(agentContext(options.agent))
   // Per-turn agent context is framing, not the user's input, so it stays outside the current-input boundary.
   const currentOffset = blocks.length
+  let inlineMediaBytes = 0
   for (const message of current) {
     if (message.type === "skill") {
       if (message.text !== "") text(message.text)
@@ -458,20 +478,75 @@ export function content(
     if (message.text !== "") text(message.text)
     for (const file of message.files ?? []) {
       const location = attachmentLocation(file)
-      if (image && file.mime.startsWith("image/")) {
-        blocks.push({ type: "image", mimeType: file.mime, data: file.data })
-        continue
+      const mime = Mime.essence(file.mime)
+      const fitsInlineBudget = file.data.length > 0 && inlineMediaBytes + file.data.length <= MAX_INLINE_MEDIA_BASE64_BYTES
+      if (image && mime.startsWith("image/") && file.data.length > 0) {
+        if (fitsInlineBudget) {
+          inlineMediaBytes += file.data.length
+          blocks.push({ type: "image", mimeType: mime, data: file.data })
+          continue
+        }
+        if (location) {
+          text(`Attached file: ${location}`)
+          text(
+            `(${file.name ?? file.mime} [${file.mime}] exceeds ACP inline size limit; inspect the file at the path above if needed.)`,
+          )
+          continue
+        }
+        throw new Error(`ACP attachment ${file.name ?? file.mime} exceeds ACP inline size limit`)
       }
-      if (file.mime === "application/x-directory") {
+      if (options?.audio && mime.startsWith("audio/") && file.data.length > 0) {
+        if (fitsInlineBudget) {
+          inlineMediaBytes += file.data.length
+          blocks.push({ type: "audio", mimeType: mime, data: file.data })
+          continue
+        }
+        if (location) {
+          text(`Attached file: ${location}`)
+          text(
+            `(${file.name ?? file.mime} [${file.mime}] exceeds ACP inline size limit; inspect the file at the path above if needed.)`,
+          )
+          continue
+        }
+        throw new Error(`ACP attachment ${file.name ?? file.mime} exceeds ACP inline size limit`)
+      }
+      if (mime === "application/x-directory") {
         const decoded = file.data.length === 0 ? "" : Buffer.from(file.data, "base64").toString("utf8")
         const header = `Attached directory: ${location ?? file.name ?? (file.source.type === "uri" ? file.source.uri : "directory")}`
         text(decoded ? `${header}\n\n${trimText(decoded, MAX_ATTACHMENT_CHARS)}` : header)
         continue
       }
-      if (isTextMedia(file.mime)) {
+      if (isTextMedia(mime)) {
         const decoded = Buffer.from(file.data, "base64").toString("utf8")
         text(`Attached file: ${file.name ?? location ?? file.mime}\n\n${trimText(decoded, MAX_ATTACHMENT_CHARS)}`)
         continue
+      }
+      if (
+        options?.embeddedContext &&
+        file.data.length > 0 &&
+        !mime.startsWith("image/") &&
+        !mime.startsWith("audio/")
+      ) {
+        if (fitsInlineBudget) {
+          inlineMediaBytes += file.data.length
+          blocks.push({
+            type: "resource",
+            resource: {
+              uri: attachmentUri(file),
+              mimeType: mime,
+              blob: file.data,
+            },
+          })
+          continue
+        }
+        if (location) {
+          text(`Attached file: ${location}`)
+          text(
+            `(${file.name ?? file.mime} [${file.mime}] exceeds ACP inline size limit; inspect the file at the path above if needed.)`,
+          )
+          continue
+        }
+        throw new Error(`ACP attachment ${file.name ?? file.mime} exceeds ACP inline size limit`)
       }
       if (location) {
         text(`Attached file: ${location}`)

@@ -79,6 +79,8 @@ pub struct Open {
     seq: Seq,
     on_pick: OnPick,
     on_cancel: Option<OnCancel>,
+    /// Set to [`poll`] on open so `home::poll` avoids a static edge.
+    pub(crate) poll_fn: fn(&mut dyn ProjectsHost, &mut Tx) -> bool,
 }
 
 /// One folder's children (`PickerNode`).
@@ -155,14 +157,14 @@ fn install_open(host: &mut dyn ProjectsHost, open: Open, was_open: bool, return_
     if !was_open { host.on_overlay_opened(REMOTE_PICKER_OVERLAY_ID, return_focus); }
 }
 
-fn step_index(current: Option<usize>, len: usize, key: &Key, home_end: bool) -> Option<usize> {
+fn step_index(current: Option<usize>, len: usize, ev: &KeyEvent, home_end: bool, tx: &Tx) -> Option<usize> {
     if len == 0 { return None; }
-    Some(match key {
-        Key::Down => current.map_or(0, |i| (i + 1) % len),
-        Key::Up => current.map_or(len - 1, |i| (i + len - 1) % len),
-        Key::Home if home_end => 0,
-        Key::End if home_end => len - 1,
-        _ => return None,
+    Some(match opencode_ui::popover::nav_step_tx(ev, false, tx) {
+        Some(step) if step > 0 => current.map_or(0, |i| (i + 1) % len),
+        Some(_) => current.map_or(len - 1, |i| (i + len - 1) % len),
+        None if home_end && ev.key == Key::Home => 0,
+        None if home_end && ev.key == Key::End => len - 1,
+        None => return None,
     })
 }
 
@@ -220,7 +222,7 @@ fn open_dialog(
         // `[...projects.list(), ...sync.data.project]`: the server's projects in its own order, most
         // recently active first, then by id (`desc(time_active), asc(id)`, `sync.tsx:136-138`).
         let mut all: Vec<&Project> = h.projects().iter().collect();
-        all.sort_unstable_by(|a, b| b.active.cmp(&a.active).then_with(|| a.id.cmp(&b.id)));
+        all.sort_unstable_by(|a, b| crate::cmp_projects(a, b));
         let recent = all.into_iter()
             .filter(|p| p.id != "global" && !p.directory.is_empty() && seen.insert(clean_dir(&p.directory)))
             .take(10).cloned().collect();
@@ -257,6 +259,7 @@ fn open_dialog(
     install_open(host, Open {
         server: server.clone(), subtitle, conn, title, home: String::new(), location: None,
         tree: Tree::Locating { attempt }, input, suggest: Suggest::Closed, recent, git, seq, on_pick, on_cancel,
+        poll_fn: poll,
     }, was_open, return_focus);
     host.spawn_job(locate_job);
     true
@@ -330,7 +333,7 @@ pub fn open_preview(host: &mut dyn ProjectsHost) {
         title: opencode_i18n::t!("command.project.open").into(), subtitle: "Development server".into(),
         home: root.clone(), location: Some(root.clone()), tree: Tree::browsing(root.clone(), Node::Loaded(dirs)),
         recent, input: TextEdit::new(""), suggest: Suggest::Closed, git: BTreeSet::new(), seq: Seq::default(),
-        on_pick: Rc::new(|h, dir, _| h.set_draft_dir(dir)), on_cancel: None,
+        on_pick: Rc::new(|h, dir, _| h.set_draft_dir(dir)), on_cancel: None, poll_fn: poll,
     };
     open.sync_input(&root);
     install_open(host, open, was_open, None);
@@ -489,13 +492,17 @@ pub(crate) fn apply_listed(
     tx.instant();
 }
 
-/// `hay.to_lowercase().starts_with(prefix_lower)` for an already-lowercased `prefix_lower`: a
-/// zero-alloc ASCII byte prefix check when both are ASCII, the Unicode lowercase otherwise.
+/// `hay.to_lowercase().starts_with(prefix_lower)` for an already-lowercased `prefix_lower`:
+/// zero-alloc ASCII prefix check or streaming `char::to_lowercase` (allocating only for `'Σ'`).
 fn starts_with_fold(hay: &str, prefix_lower: &str) -> bool {
     if hay.is_ascii() && prefix_lower.is_ascii() {
         return hay.as_bytes().get(..prefix_lower.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix_lower.as_bytes()));
     }
-    hay.to_lowercase().starts_with(prefix_lower)
+    if hay.contains('Σ') {
+        return hay.to_lowercase().starts_with(prefix_lower);
+    }
+    let mut chars = hay.chars().flat_map(char::to_lowercase);
+    prefix_lower.chars().all(|c| chars.next() == Some(c))
 }
 
 /// The path field changed: its folder's matching folders are suggested.
@@ -535,9 +542,10 @@ pub fn key(host: &mut dyn ProjectsHost, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let action = {
         let Some(o) = host.remote_picker_mut().open_mut() else { return false };
         if o.input.is_composing() { return false; }
+        let is_nav = opencode_ui::popover::nav_step_tx(ev, false, tx).is_some();
         match (&mut o.suggest, &ev.key) {
-            (Suggest::Shown { items, active }, Key::Down | Key::Up) => {
-                if let Some(next) = step_index(*active, items.len(), &ev.key, false) {
+            (Suggest::Shown { items, active }, _) if is_nav => {
+                if let Some(next) = step_index(*active, items.len(), ev, false, tx) {
                     *active = Some(next);
                     tx.instant();
                 }
@@ -694,7 +702,7 @@ pub fn overlay_key(host: &mut dyn ProjectsHost, ev: &KeyEvent, tx: &mut Tx) -> b
                 o.suggest = Suggest::Closed;
                 return false;
             }
-            if let Some(next) = step_index(Some(*active), count, &ev.key, true) {
+            if let Some(next) = step_index(Some(*active), count, ev, true, tx) {
                 *active = next;
                 tx.instant();
                 tx.focus(format!("more-project-{next}"), true);

@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, Once, Weak};
 use opencode_kit::servers::ServerKey;
 use rune::{Tx, Waker};
 
-pub use actions::{Ask, Choice, Outcome, WaitState};
+pub use actions::{Ask, Choice, Outcome, WaitState, has_ready_wait};
 pub use events::{notify_event, notify_resync_request, notify_resync_session};
 pub use extensions::{
     EXT_CAP, clear_all_extensions, clear_extension, extension_notifications_allowed,
@@ -58,6 +58,8 @@ pub struct Note {
     pub title: &'static str,
     pub body: String,
     pub session: String,
+    /// Original asking child session when `session` collapsed to its parent/root tab.
+    pub route_session: Option<String>,
     /// What its buttons answer ([`actions`]): a permission's decisions or a question's answers.
     pub ask: Option<actions::Ask>,
     /// The window that posted it, which its buttons' answers go to.
@@ -132,6 +134,8 @@ pub struct Notifier {
     /// Registered `(id, waker)` keeping this window's weak entry in [`WAKERS`] alive for the
     /// lifetime of the window and unregistered on [`Drop`].
     waker: Option<(u64, Waker)>,
+    /// Currently armed keyed wait wake `(due, due_clock)` (`Cell` avoids dirtying `notifier_mut`).
+    wait_wake_armed: std::cell::Cell<Option<(rune::time::Instant, f64)>>,
 }
 
 impl Drop for Notifier {
@@ -139,13 +143,14 @@ impl Drop for Notifier {
         if let Some((id, _)) = self.waker.take() {
             let mut all = WAKERS.lock().unwrap_or_else(|e| e.into_inner());
             all.retain(|(entry_id, weak)| *entry_id != id && weak.strong_count() > 0);
+            drop(all);
+            if actions::has_queued_clicks() {
+                wake_all();
+            }
         }
     }
 }
 
-/// Clicks from any thread, for whichever window they're for ([`actions::take`]), paired with
-/// their retry [`WaitState`] so orphaned clicks keep their deadline across windows.
-pub(crate) static CLICKS: Mutex<Vec<actions::QueuedClick>> = Mutex::new(Vec::new());
 /// Live window wakers as weak references, pruned on [`Notifier::drop`] and during wakeups so
 /// closed windows never retain strong wakers or accumulate entries.
 static WAKERS: Mutex<Vec<(u64, WeakWaker)>> = Mutex::new(Vec::new());
@@ -154,7 +159,7 @@ static NEXT_WAKER_ID: AtomicU64 = AtomicU64::new(1);
 /// changed (Linux `rune_notify::on_permission_change` transitions or Windows identity adoption).
 static STATUS_EPOCH: AtomicU64 = AtomicU64::new(0);
 
-fn wake_all() {
+pub(crate) fn wake_all() {
     let live: Vec<Waker> = {
         let mut all = WAKERS.lock().unwrap_or_else(|e| e.into_inner());
         let mut live = Vec::with_capacity(all.len());
@@ -274,9 +279,14 @@ impl Notifier {
         matches!(self.state, SinkState::Ready(_))
     }
 
+    /// Whether this window has an armed timer waiting for an actionable click's request.
+    pub fn has_waiting_action(&self) -> bool {
+        self.wait_wake_armed.get().is_some()
+    }
+
     /// A click on a notification, from any thread: it waits for its window's poll.
     fn click(click: rune_notify::Click) {
-        CLICKS.lock().unwrap_or_else(|e| e.into_inner()).push(actions::QueuedClick::new(click));
+        actions::push_queued(actions::QueuedClick::new(click));
         wake_all();
     }
 
@@ -371,7 +381,7 @@ pub(crate) fn ensure_sink(host: &mut dyn NotificationsHost) {
 /// Keeps the window's notification sink in sync with `rune_notify::available()` without dirtying
 /// `host.notifier_mut()` on steady-state no-op polls.
 fn sync_sink(host: &mut dyn NotificationsHost, recheck_unavailable: bool) {
-    if !host.persists() {
+    if !host.persists() || host.is_headless() {
         return;
     }
     ensure_observer();
@@ -532,8 +542,8 @@ pub fn on_action(host: &mut dyn NotificationsHost, click: &rune_notify::Click, w
 pub fn poll(host: &mut dyn NotificationsHost, tx: &mut Tx) -> bool {
     sync_sink(host, false);
     let mut opened = false;
-    let mut waiting = false;
-    for mut queued in actions::take_queued(host) {
+    let mut earliest_due: Option<rune::time::Instant> = None;
+    for mut queued in actions::take_and_wake(host) {
         let click = &queued.click;
         if click.get("kind") == Some("plugin") {
             let plugin_id = click.get("plugin_id").unwrap_or("").to_owned();
@@ -576,32 +586,32 @@ pub fn poll(host: &mut dyn NotificationsHost, tx: &mut Tx) -> bool {
                 opened = true;
                 continue;
             }
-            actions::Outcome::Wait => {
-                CLICKS.lock().unwrap_or_else(|e| e.into_inner()).push(queued);
-                waiting = true;
+            actions::Outcome::Wait(due) => {
+                actions::push_queued(queued);
+                earliest_due = Some(earliest_due.map_or(due, |prev| prev.min(due)));
                 continue;
             }
             actions::Outcome::Open => {}
         }
-        let click = &queued.click;
-        let (session, from) = (click.get("session").unwrap_or(""), click.get("server").unwrap_or(""));
+        let session = queued.click.get("session").unwrap_or("").to_owned();
         if session.is_empty() {
             continue;
         }
-        if click.id.starts_with("run-") {
-            host.notifier_mut().force_remove_delivered(&click.id);
+        let from = queued.click.get("server").unwrap_or("").to_owned();
+        let own_base = host.own_server_base();
+        let server = click_server(own_base.as_deref(), &from);
+        let Some(queued) = actions::reroute_open(host, &server, &session, queued) else { continue };
+        if queued.click.id.starts_with("run-") {
+            host.notifier_mut().force_remove_delivered(&queued.click.id);
         }
         if host.is_live() {
-            host.activate_window(click.activation_token());
+            host.activate_window(queued.click.activation_token());
         }
-        let own_base = host.own_server_base();
-        let server = click_server(own_base.as_deref(), from);
-        host.open_session_from_notification(&server, session, tx);
+        let open_id = queued.click.get("route_session").filter(|rs| !rs.is_empty() && *rs != session && host.shows_session_on(&server, rs)).unwrap_or(session.as_str());
+        host.open_session_from_notification(&server, open_id, tx);
         opened = true;
     }
-    if waiting {
-        tx.wake_after(actions::POLL_INTERVAL);
-    }
+    actions::sync_wait_wake(&host.notifier().wait_wake_armed, earliest_due, tx);
     opened
 }
 
@@ -641,24 +651,14 @@ impl Sink for System {
     }
 
     fn post(&mut self, note: &Note, server: &str) {
-        let n = rune_notify::Notification::new(&note.id, note.title)
-            .body(&note.body)
-            .info("session", &note.session)
-            .info("server", server)
-            .info("window", &note.window);
-        // Only an ask decorates the builder, so move it in place instead of cloning it eagerly.
-        let n = match note.ask.as_ref() {
-            Some(ask) => actions::buttons(n, ask),
-            None => n,
-        };
+        let n = actions::build_notification(note, server);
         let posted = rune_notify::post(&n);
         #[cfg(target_arch = "wasm32")]
         if !posted && let Some((fallback, _)) = WEB_FALLBACK.get() {
-            let info = [
-                ("session", note.session.as_str()),
-                ("server", server),
-                ("window", note.window.as_str()),
-            ];
+            let mut info = vec![("session", note.session.as_str()), ("server", server), ("window", note.window.as_str())];
+            if let Some(rs) = note.route_session.as_deref().filter(|s| !s.is_empty() && *s != note.session) {
+                info.push(("route_session", rs));
+            }
             let _ = fallback(&note.id, note.title, &note.body, &info);
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -780,7 +780,7 @@ pub fn settle_identity(product: &win_install::Product, headless: bool) {
 /// activation (a few ms after the class is up) and starts as the app does, its first window
 /// answering the click. The app's own server ended with it, so its requests did too; a request
 /// the window no longer finds opens its session instead.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "windows")]
 pub fn take_activation(args: &[String], product: &win_install::Product) {
     if !args.iter().any(|a| a == "--toast-activated" || a.eq_ignore_ascii_case("-Embedding")) {
         return;
@@ -788,4 +788,9 @@ pub fn take_activation(args: &[String], product: &win_install::Product) {
     if let Some(click) = rune_notify::wait_activation(&product.toast_activator(), std::time::Duration::from_secs(5)) {
         Notifier::click(click);
     }
+}
+
+#[cfg(not(any(target_os = "windows", target_arch = "wasm32")))]
+pub fn take_activation(args: &[String], product: &win_install::Product) {
+    let _ = (args, product);
 }

@@ -5,6 +5,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use opencode_ui::virtual_key::with_u64_key;
 use rune::{Color, Direction, El, GrowthSpec, Span, col, row, text};
 use serde_json::Value;
 
@@ -28,6 +29,14 @@ pub(super) struct TreeLine {
     mark: GutterMark,
     text: String,
     segs: Vec<(u32, u32, Ink)>,
+}
+
+impl TreeLine {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.text
+            .capacity()
+            .saturating_add(self.segs.capacity().saturating_mul(std::mem::size_of::<(u32, u32, Ink)>()))
+    }
 }
 
 const DEPTH_COLS: usize = 2;
@@ -180,9 +189,9 @@ fn ink(p: &Pal, i: Ink) -> Color {
     }
 }
 
-pub(super) fn build_tree_lines<S: TimelineHost>(p: &Pal, lines: &Rc<[TreeLine]>, layout: LineLayout, assistive: bool) -> (El, f32) {
+pub(super) fn build_tree_lines<S: TimelineHost>(p: &Pal, lines: &Rc<[TreeLine]>, layout: LineLayout, a11y_label: Option<&'static str>) -> (El, f32) {
     let mut list = col().key("rows").dir(Direction::Ltr).w_full().min_w(layout.dialog_w).py(PAD_Y).selection_group(true);
-    if assistive { list = list.caret_browsing(true).tab_index(-1).no_focus_ring(); }
+    if let Some(label) = a11y_label { list = list.caret_browsing(true).tab_index(-1).no_focus_ring().label_static(label); }
     if lines.len() <= VIRTUAL_LINES {
         return (static_rows(p, lines, layout, list), layout.dialog_w);
 
@@ -205,7 +214,10 @@ pub(super) fn build_tree_lines<S: TimelineHost>(p: &Pal, lines: &Rc<[TreeLine]>,
 
 #[inline(never)]
 fn static_rows(p: &Pal, lines: &[TreeLine], layout: LineLayout, list: El) -> El {
-    lines.iter().enumerate().fold(list, |list, (idx, l)| list.child(tree_row(p, l, layout).key(format!("l-{idx}"))))
+    lines.iter().enumerate().fold(list, |list, (idx, l)| {
+        let item = tree_row(p, l, layout);
+        list.child(with_u64_key("l-", idx as u64, |k| item.key(k)))
+    })
 }
 
 #[inline(never)]

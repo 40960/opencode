@@ -1,11 +1,12 @@
 import { SubagentTool } from "@opencode/core/tool/plugin/subagent"
 import { describe, expect } from "bun:test"
 import path from "path"
-import { AI, AIError, StreamEvent } from "@opencode/ai/effect"
+import { AI, AIError, StreamEvent, SystemPart } from "@opencode/ai/effect"
 import type { LLMRequest } from "@opencode/ai/effect"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { TestLLM } from "@opencode/ai/testing"
 import { Agent } from "@opencode/core/agent"
+import { App } from "@opencode/core/app"
 import { Bus } from "@opencode/core/bus"
 import { CodeModeAgents } from "@opencode/core/codemode/agents"
 import { CodeModeRepl } from "@opencode/core/codemode/repl"
@@ -16,11 +17,13 @@ import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { Environment } from "@opencode/core/environment/index"
 import { FileAccess } from "@opencode/core/file-access"
 import { Flag } from "@opencode/core/flag"
+import { Identity } from "@opencode/core/identity"
 import { Job } from "@opencode/core/job"
 import { KV } from "@opencode/core/kv"
 import { Location } from "@opencode/core/location"
 import { LocationServiceMap } from "@opencode/core/location-service-map"
 import { Model } from "@opencode/core/model"
+import { ModelResolver } from "@opencode/core/model-resolver"
 import { Permission } from "@opencode/core/permission"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
@@ -28,7 +31,9 @@ import { PluginSupervisor } from "@opencode/core/plugin/supervisor"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { AcpBackend } from "@opencode/core/session/acp/backend"
 import { NotFoundError as SessionNotFoundError } from "@opencode/core/session/error"
+import { SessionContext } from "@opencode/core/session/context"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
@@ -45,6 +50,8 @@ import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, Queue, Ref, Result, Schema, Stream } from "effect"
 import { tempGlobalLayer } from "./fixture/global"
+import { noIdentities } from "./fixture/identity"
+import { location } from "./fixture/location"
 import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
@@ -83,6 +90,8 @@ const pluginSupervisor = (captured: Ref.Ref<CodeModeAgents.Implementation | unde
       Permission.node,
       PluginHooks.node,
       Session.node,
+      SessionContext.node,
+      LayerNodePlatform.aiClient,
       Skill.node,
       Bus.node,
       SessionStore.node,
@@ -126,6 +135,96 @@ const modelLayer = Layer.succeed(
   }),
 )
 
+// A real SessionRunnerModel with a mocked resolver: `fallback` defaults to ACP, `nativeFallback` is the native
+// model available to stateless llm() calls, and resolving an ACP model fails like the production resolver.
+const nativeOnlyModelLayer = (native: Model.Info | undefined) => {
+  const calls = { fallback: 0, nativeFallback: 0, resolved: [] as string[] }
+  const acpID = Provider.ID.antigravity
+  const acpInfo = Model.Info.make({
+    ...Model.Info.default(acpID, Model.ID.make("agy-1")),
+    package: "",
+  })
+  const layer = AppNodeBuilder.build(SessionRunnerModel.node, [
+    AcpBackend.node.replace(
+      Layer.mock(AcpBackend.Service, {
+        has: () => Effect.succeed(false),
+      }),
+    ),
+    Flag.node.replace(Flag.testLayer([], { overrides: "antigravity" })),
+    ModelResolver.node.replace(
+      Layer.mock(ModelResolver.Service, {
+        fallback: () =>
+          Effect.sync(() => {
+            calls.fallback++
+            return acpInfo
+          }),
+        nativeFallback: () =>
+          Effect.sync(() => {
+            calls.nativeFallback++
+            return native
+          }),
+        resolveModel: (selected: Model.Info) =>
+          Effect.gen(function* () {
+            calls.resolved.push(`${selected.providerID}/${selected.id}`)
+            if (selected.providerID === acpID)
+              return yield* new ModelResolver.ModelConfigurationError({
+                providerID: selected.providerID,
+                modelID: selected.id,
+                package: "",
+                detail: "ACP is only available for direct session turns",
+              })
+            return SessionRunnerModel.resolved(
+              languageModel({
+                id: selected.id,
+                provider: selected.providerID,
+                api: ChatCompletions.with({ baseURL: "https://api.openai.com/v1", metadataKey: "openai" }),
+              }),
+              {
+                capabilities: { tools: true, input: ["text"], output: ["text"] },
+                cost: [],
+                limit: { context: 200_000, output: 32_000 },
+              },
+            )
+          }),
+      }),
+    ),
+    Agent.node.replace(
+      Layer.mock(Agent.Service, {
+        select: () =>
+          Effect.succeed({
+            id: Agent.ID.make("build"),
+            info: undefined,
+          }),
+      }),
+    ),
+    PluginHooks.node.replace(
+      Layer.mock(PluginHooks.Service, {
+        trigger: ((_scope: string, _event: string, input: { model: Model.Ref }) =>
+          Effect.succeed({ model: input.model })) as never,
+      }),
+    ),
+    Location.node.replace(
+      Layer.succeed(
+        Location.Service,
+        Location.Service.of(location({ directory: AbsolutePath.make("/native-only-llm") })),
+      ),
+    ),
+    Identity.node.replace(noIdentities),
+    Provider.node.replace(
+      Layer.mock(Provider.Service, {
+        get: () => Effect.succeed(undefined),
+        available: () => Effect.succeed([]),
+      }),
+    ),
+    SessionStore.node.replace(
+      Layer.mock(SessionStore.Service, {
+        lastModel: () => Effect.succeed(undefined),
+      }),
+    ),
+  ])
+  return { layer, calls }
+}
+
 type Response = TestLLM.Response
 
 const script = (responses: Record<string, ReadonlyArray<Response>>) => {
@@ -135,7 +234,15 @@ const script = (responses: Record<string, ReadonlyArray<Response>>) => {
 }
 
 const harness = Effect.fnUntraced(function* (
-  options?: number | { readonly depth?: number; readonly join?: boolean; readonly fullCodemode?: boolean },
+  options?:
+    | number
+    | {
+        readonly depth?: number
+        readonly join?: boolean
+        readonly fullCodemode?: boolean
+        readonly parentModel?: Model.Ref | null
+        readonly modelLayer?: Layer.Layer<SessionRunnerModel.Service>
+      },
 ) {
   const opts = typeof options === "number" ? { depth: options } : (options ?? {})
   const dir = yield* tmpdirScoped()
@@ -152,7 +259,7 @@ const harness = Effect.fnUntraced(function* (
       }),
     ),
   )
-  const location = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
+  const sessionLocation = Location.Ref.make({ directory: AbsolutePath.make(dir.path) })
   const captured = yield* Ref.make<CodeModeAgents.Implementation | undefined>(undefined)
   const scope = yield* Effect.scope
   const global = yield* Layer.buildWithScope(tempGlobalLayer, scope)
@@ -167,12 +274,12 @@ const harness = Effect.fnUntraced(function* (
       offlineModels,
       PluginSupervisor.node.replace(pluginSupervisor(captured)),
       LayerNodePlatform.aiClient.replace(Layer.succeedContext(llmContext as Context.Context<AI.Service>)),
-      SessionRunnerModel.node.replace(modelLayer),
+      SessionRunnerModel.node.replace(opts.modelLayer ?? modelLayer),
     ]),
     scope,
   )
   const locations = Context.get(context, LocationServiceMap.Service)
-  yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(locations.get(location)))
+  yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(locations.get(sessionLocation)))
   yield* Agent.Service.use((agents) =>
     agents.transform((editor) => {
       editor.update(Agent.ID.make("build"), (agent) => {
@@ -187,13 +294,18 @@ const harness = Effect.fnUntraced(function* (
         agent.permissions.push({ action: "*", resource: "*", effect: "deny" })
       })
     }),
-  ).pipe(Effect.provide(locations.get(location)))
+  ).pipe(Effect.provide(locations.get(sessionLocation)))
   const sessions = Context.get(context, Session.Service)
   const jobs = Context.get(context, Job.Service)
   const execution = Context.get(context, SessionExecution.Service)
   const parent = yield* sessions.create({
-    location,
-    model: Model.Ref.make({ id: Model.ID.make("build"), providerID: Provider.ID.make("test") }),
+    location: sessionLocation,
+    ...(opts.parentModel === null
+      ? {}
+      : {
+          model:
+            opts.parentModel ?? Model.Ref.make({ id: Model.ID.make("build"), providerID: Provider.ID.make("test") }),
+        }),
   })
   const llm = Context.get(llmContext, TestLLM.Test)
   // Runs `code` as the parent's execute call and returns what the script returned, as the model reads it.
@@ -221,7 +333,7 @@ const harness = Effect.fnUntraced(function* (
   const store = Context.get(context, SessionStore.Service)
   const restart = Context.get(context, SessionRestart.Service)
   const implementation = yield* Ref.get(captured)
-  return { sessions, parent, llm, run, store, restart, implementation, jobs, execution, locations, location }
+  return { sessions, parent, llm, run, store, restart, implementation, jobs, execution, locations, location: sessionLocation }
 })
 
 const toolNames = (request: LLMRequest) => request.tools.map((tool) => tool.name)
@@ -723,11 +835,51 @@ describe("agent()", () => {
 })
 
 describe("llm()", () => {
+  e2e.live("keeps provider routing and usage without running session prompt hooks", () =>
+    Effect.gen(function* () {
+      const h = yield* harness()
+      const hooks = yield* PluginHooks.Service.pipe(Effect.provide(h.locations.get(h.location)))
+      yield* hooks.register("session", "generate", (event) =>
+        Effect.sync(() => {
+          event.system.push(SystemPart.make("Session instructions"))
+        }),
+      )
+      yield* hooks.register("session", "model.request", (event) =>
+        Effect.sync(() => {
+          if (event.kind === "generate") event.headers["x-test-provider"] = "routed"
+        }),
+      )
+      const result = yield* h.run(
+        `return [await llm("Save crashes.", { system: "Classify the issue." }), await llm("Say ok")]`,
+        { build: [TestLLM.textWithUsage("bug", "classification", 42), TestLLM.text("ok", "plain")] },
+      )
+      expect(JSON.parse(result)).toEqual(["bug", "ok"])
+      const calls = (yield* h.llm.requests()).filter((req) => req.http?.headers?.["x-test-provider"] === "routed")
+      expect(calls).toHaveLength(2)
+      expect(calls[0]?.system.map((part) => part.text)).toEqual(["Classify the issue."])
+      expect(calls[1]?.system).toEqual([])
+      const ids = calls.map((call) => call.http?.headers?.["x-opencode-session"])
+      expect(ids).not.toContain(h.parent.id)
+      expect(ids[0]).not.toBe(ids[1])
+      for (const call of calls) {
+        expect(call.messages).toHaveLength(1)
+        expect(call.tools).toEqual([])
+        expect(call.affinity).toBeUndefined()
+        expect(call.http?.headers?.["User-Agent"]).toBe(App.useragent(App.make()))
+        expect(call.http?.headers?.["x-opencode-project"]).toBe(h.parent.projectID)
+        expect(call.http?.headers?.["x-opencode-client"]).toBe("opencode")
+        expect(call.http?.headers?.["x-opencode-session-id"]).toBeUndefined()
+        expect(call.http?.headers?.["x-opencode-session"]).toStartWith("ses_")
+      }
+      expect((yield* h.sessions.get(h.parent.id)).tokens.input).toBe(42)
+    }),
+  )
+
   e2e.live("asks again with the schema problems until the answer fits, with no session history", () =>
     Effect.gen(function* () {
       const h = yield* harness()
       const result = yield* h.run(
-        `return await llm("Classify: the app crashes on save", { schema: { type: "object", properties: { kind: { enum: ["bug", "feature"] } }, required: ["kind"], additionalProperties: false } })`,
+        `return await llm("Classify: the app crashes on save", { system: "Classify the issue.", schema: { type: "object", properties: { kind: { enum: ["bug", "feature"] } }, required: ["kind"], additionalProperties: false } })`,
         {
           build: [
             TestLLM.toolCall("call-1", "respond", { kind: "crash" }),
@@ -738,6 +890,7 @@ describe("llm()", () => {
       expect(JSON.parse(result)).toEqual({ kind: "bug" })
       const calls = (yield* h.llm.requests()).filter((request) => toolNames(request).includes("respond"))
       expect(calls).toHaveLength(2)
+      for (const call of calls) expect(call.system.map((part) => part.text)).toEqual(["Classify the issue."])
       expect(calls[0]?.messages).toHaveLength(1)
       expect(text(calls[0]!)).not.toContain("Run the script")
       expect(text(calls[1]!)).toContain("did not match the required schema")
@@ -765,6 +918,53 @@ describe("llm()", () => {
       expect(calls).toHaveLength(2)
       expect(calls[0]?.toolChoice?.type).toBe("tool")
       expect(calls[1]?.toolChoice?.type).toBe("auto")
+    }),
+  )
+
+  const llmExecution = (h: Harness): Parameters<CodeModeAgents.Implementation["llm"]>[1] => ({
+    sessionID: h.parent.id,
+    agent: Agent.ID.make("build"),
+    messageID: SessionMessage.ID.make("msg_llm"),
+    id: CallID.make("call_llm"),
+    progress: () => Effect.void,
+    tool: noToolCalls,
+    signal: new AbortController().signal,
+  })
+
+  e2e.live("falls back to a native model when the default model is ACP", () =>
+    Effect.gen(function* () {
+      const native = Model.Info.make({
+        ...Model.Info.default(Provider.ID.make("native-llm"), Model.ID.make("native-1")),
+        package: "@opencode/ai/providers/openai-compatible",
+      })
+      const model = nativeOnlyModelLayer(native)
+      const h = yield* harness({ parentModel: null, modelLayer: model.layer })
+      const implementation = h.implementation
+      if (implementation === undefined) throw new Error("llm() is not registered")
+      yield* h.llm.push(TestLLM.text("native answer", "native-1"))
+      const result = yield* implementation.llm({ prompt: "Say ok" }, llmExecution(h))
+      expect(result).toBe("native answer")
+      expect(model.calls.fallback).toBe(0)
+      expect(model.calls.nativeFallback).toBe(1)
+      expect(model.calls.resolved).toEqual(["native-llm/native-1"])
+      const requests = yield* h.llm.requests()
+      expect(requests.map((request) => String(request.model.id))).toEqual(["native-1"])
+    }),
+  )
+
+  e2e.live("fails cleanly when only ACP models are available", () =>
+    Effect.gen(function* () {
+      const model = nativeOnlyModelLayer(undefined)
+      const h = yield* harness({ parentModel: null, modelLayer: model.layer })
+      const implementation = h.implementation
+      if (implementation === undefined) throw new Error("llm() is not registered")
+      const error = yield* implementation.llm({ prompt: "Say ok" }, llmExecution(h)).pipe(Effect.flip)
+      expect(error).toBeInstanceOf(CodeModeAgents.CallError)
+      expect((error as Error).message).toContain("No model is available for session")
+      expect(model.calls.fallback).toBe(0)
+      expect(model.calls.nativeFallback).toBe(1)
+      expect(model.calls.resolved).toEqual([])
+      expect(yield* h.llm.requests()).toEqual([])
     }),
   )
 })

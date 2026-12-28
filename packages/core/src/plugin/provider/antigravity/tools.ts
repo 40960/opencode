@@ -6,10 +6,12 @@ import {
   bridgePermissionRequest,
   bridgeTarget,
   extractDiffFiles,
+  extractMedia,
   extractText,
   fileActionFallback,
   firstDefinedString,
   firstString,
+  formatUnmappedResult,
   hasNonEmptyOutput,
   isRecord,
   mcpRejection,
@@ -17,10 +19,12 @@ import {
   permissionForTool,
   relativeFile,
   unmappedTool,
-  unmappedTools,
+  withMediaNotes,
+  type ExtractedMedia,
   type NormalizedTool,
   type ToolAdapter,
   type ToolPermission,
+  type ToolResult,
 } from "../../../session/acp/tool.js"
 
 function firstNumber(record: Record<string, unknown> | undefined, ...keys: string[]) {
@@ -323,27 +327,37 @@ function extractRawText(raw: unknown) {
   return firstString(raw, "output", "stdout", "stderr", "text", "content", "result", "message", "error", "code")
 }
 
+function withMedia(result: ToolResult, update: ToolCallUpdate, media: ExtractedMedia): ToolResult {
+  if (update.status === "failed" || (media.files.length === 0 && media.notes.length === 0)) return result
+  return {
+    ...result,
+    text: withMediaNotes(result.text, media.notes),
+    ...(media.files.length > 0 ? { files: result.files ?? media.files } : {}),
+  }
+}
+
 function formatResult(
   name: string,
   update: ToolCallUpdate,
   input: Record<string, unknown>,
   cwd?: string,
-): { text: string; metadata?: Record<string, unknown> } {
-  const result = formatResultBody(name, update, input, cwd)
+): ToolResult {
+  const body = formatResultBody(name, update, input, cwd, extractMedia(update.content))
   const title = passthroughTools.has(name) ? passthroughTitle(name, input) : undefined
-  if (!title) return result
-  return { ...result, metadata: { ...result.metadata, title } }
+  if (!title) return body
+  return { ...body, metadata: { ...body.metadata, title } }
 }
 
 function formatResultBody(
   name: string,
   update: ToolCallUpdate,
   input: Record<string, unknown>,
-  cwd?: string,
-): { text: string; metadata?: Record<string, unknown> } {
+  cwd: string | undefined,
+  media: ExtractedMedia,
+): ToolResult {
   if (name === TodoTool.name && update.status !== "failed") {
     const todos = parseTodos(input.todos)
-    if (todos) return { text: TodoTool.summarize(todos), metadata: { todos } }
+    if (todos) return withMedia({ text: TodoTool.summarize(todos), metadata: { todos } }, update, media)
   }
   const files = update.status === "failed" ? [] : extractDiffFiles(update.content, cwd)
   if (files.length > 0) {
@@ -354,7 +368,7 @@ function formatResultBody(
           ? `Created file successfully: ${names}`
           : `Wrote file successfully: ${names}`
         : `Edited ${names}`
-    return { text, metadata: { files } }
+    return withMedia({ text, metadata: { files } }, update, media)
   }
   if (name === "shell") {
     const raw = isRecord(update.rawOutput) ? update.rawOutput : undefined
@@ -368,13 +382,17 @@ function formatResultBody(
           ? `${outputText}\n[exit code: ${exitCode}]`
           : `[exit code: ${exitCode}]`
         : outputText
-    return {
-      text: formatted,
-      metadata: {
-        status: update.status === "failed" ? "failed" : "completed",
-        ...(exitCode !== undefined ? { exit: exitCode } : {}),
+    return withMedia(
+      {
+        text: formatted,
+        metadata: {
+          status: update.status === "failed" ? "failed" : "completed",
+          ...(exitCode !== undefined ? { exit: exitCode } : {}),
+        },
       },
-    }
+      update,
+      media,
+    )
   }
   if (
     update.status !== "failed" &&
@@ -384,62 +402,88 @@ function formatResultBody(
     typeof input.newString === "string"
   ) {
     const file = relativeFile(input.path, cwd)
-    return {
-      text: `Edited ${file}`,
-      metadata: { files: [fileDiff(file, input.oldString, input.newString, "modified")] },
-    }
+    return withMedia(
+      {
+        text: `Edited ${file}`,
+        metadata: { files: [fileDiff(file, input.oldString, input.newString, "modified")] },
+      },
+      update,
+      media,
+    )
   }
   const passthrough = passthroughTools.has(name)
   const contentText = extractText(update.content)
   const blankContent = contentText !== undefined && !contentText.trim()
   const readable = (blankContent ? undefined : contentText) ?? extractRawText(update.rawOutput)
   if (readable !== undefined && readable.trim()) {
-    return { text: readable }
+    return withMedia({ text: readable }, update, media)
   }
   if (update.status !== "failed" && (name === "edit" || name === "write") && typeof input.path === "string") {
     const file = relativeFile(input.path, cwd)
-    return { text: name === "write" ? `Wrote file successfully: ${file}` : `Edited ${file}` }
+    return withMedia({ text: name === "write" ? `Wrote file successfully: ${file}` : `Edited ${file}` }, update, media)
   }
   if (update.status !== "failed") {
     const fallback = fileActionFallback(name, input, cwd)
-    if (fallback) return { text: fallback }
+    if (fallback) return withMedia({ text: fallback }, update, media)
   }
   if (passthrough && !hasNonEmptyOutput(update)) {
     if (name === "invoke_subagent") {
       const role = typeof input.role === "string" && input.role.length > 0 ? input.role : undefined
       if (update.status === "failed") {
-        return {
+        return withMedia(
+          {
+            text: role
+              ? `Subagent "${role}" launch failed inside Antigravity without returning output.`
+              : "Subagent launch failed inside Antigravity without returning output.",
+          },
+          update,
+          media,
+        )
+      }
+      return withMedia(
+        {
           text: role
-            ? `Subagent "${role}" launch failed inside Antigravity without returning output.`
-            : "Subagent launch failed inside Antigravity without returning output.",
-        }
-      }
-      return {
-        text: role
-          ? `Subagent "${role}" started inside Antigravity. ACP v1 does not stream subagent activity.`
-          : "Subagent started inside Antigravity. ACP v1 does not stream subagent activity.",
-      }
+            ? `Subagent "${role}" started inside Antigravity. ACP v1 does not stream subagent activity.`
+            : "Subagent started inside Antigravity. ACP v1 does not stream subagent activity.",
+        },
+        update,
+        media,
+      )
     }
     const action = typeof input.action === "string" && input.action.length > 0 ? input.action : undefined
     if (update.status === "failed") {
-      return {
+      return withMedia(
+        {
+          text: action
+            ? `Antigravity ${name} (${action}) failed without returning output.`
+            : `Antigravity ${name} failed without returning output.`,
+        },
+        update,
+        media,
+      )
+    }
+    return withMedia(
+      {
         text: action
-          ? `Antigravity ${name} (${action}) failed without returning output.`
-          : `Antigravity ${name} failed without returning output.`,
-      }
-    }
-    return {
-      text: action
-        ? `Antigravity completed ${name} (${action}) without returning output over ACP v1.`
-        : `Antigravity completed ${name} without returning output over ACP v1.`,
-    }
+          ? `Antigravity completed ${name} (${action}) without returning output over ACP v1.`
+          : `Antigravity completed ${name} without returning output over ACP v1.`,
+      },
+      update,
+      media,
+    )
   }
   if (blankContent) {
     // Keep non-text blocks in the generic result without letting blank text mask structured output.
     const content = update.content?.filter((item) => item.type !== "content" || item.content.type !== "text")
-    return unmappedTools.format(name, { ...update, content: content?.length ? content : undefined }, input, cwd)
+    return formatUnmappedResult(
+      name,
+      { ...update, content: content?.length ? content : undefined },
+      input,
+      cwd,
+      media,
+    )
   }
-  return unmappedTools.format(name, update, input, cwd)
+  return formatUnmappedResult(name, update, input, cwd, media)
 }
 
 export const antigravityTools: ToolAdapter = {
