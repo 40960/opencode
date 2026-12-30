@@ -116,6 +116,10 @@ describe("AcpBackend provider ownership", () => {
     expect(routed).toEqual({ modelID: "explicit-wire-id", catalogModelID: Model.ID.make("explicit-model") })
   })
 
+  test("does not claim unverified per-turn native fork support", () => {
+    expect(antigravityBackend.perTurnFork).not.toBe(true)
+  })
+
   test("identifies Antigravity quota banners without rejecting normal text", () => {
     const positive = [
       "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h21m49s.\n",

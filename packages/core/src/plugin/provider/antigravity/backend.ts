@@ -244,7 +244,6 @@ export const antigravityBackend: AcpBackend.Descriptor = {
     const { antigravityTools } = await import("./tools.js")
     return antigravityTools
   },
-  perTurnFork: true,
   resolve(available, model, directory) {
     const routed = antigravityRoute(available, model)
     if (!routed) return

@@ -204,7 +204,7 @@ const makeFakeAcp = (options?: {
     name: "Test ACP",
     providerID: PROVIDER_ID,
     command: ["test-acp"],
-    perTurnFork: options?.perTurnFork ?? true,
+    perTurnFork: options?.perTurnFork === true,
     loadTools: async () => unmappedTools,
     resolve: () => ({}),
     resolveAccount: () => ({ key: "account-a", env: {} }),
@@ -452,9 +452,35 @@ describe("ACP context preservation, native fork, and revert", () => {
     }),
   )
 
-  it.live("uses native per-turn fork with the saved messageId and binds the child to the forked session", () =>
+  it.live("rebuilds a mid-history fork from retained history without an unverified per-turn native fork", () =>
     Effect.gen(function* () {
       const fake = makeFakeAcp()
+      const { one, sessions, session } = yield* setup(fake)
+      yield* sessions.prompt({ sessionID: session.id, text: "parent turn one" })
+      yield* sessions.wait(session.id)
+      yield* sessions.prompt({ sessionID: session.id, text: "parent turn two" })
+      yield* sessions.wait(session.id)
+      const secondUser = (yield* userMessages(sessions, session.id))[1]!
+
+      const child = yield* sessions.fork({ sessionID: session.id, before: secondUser.id })
+      yield* sessions.prompt({ sessionID: child.id, text: "child question" })
+      yield* sessions.wait(child.id)
+      expect(fake.forks).toEqual([])
+      expect(fake.connects.some((entry) => entry.fork)).toBe(false)
+      const childPrompt = fake.prompts.find((prompt) => prompt.text.includes("child question"))
+      expect(childPrompt?.sessionId).not.toBe("fork-1")
+      expect(childPrompt?.text).toContain("child question")
+      expect(childPrompt?.text).toContain("parent turn one")
+      expect(childPrompt?.text).not.toContain("parent turn two")
+      const kv = Context.get(one, KV.Service)
+      expect(yield* kv.get(mappingKey(child.id, PROVIDER_ID))).toMatchObject({ sessionId: childPrompt!.sessionId })
+      expect(yield* kv.get(mappingKey(session.id, PROVIDER_ID))).toMatchObject({ sessionId: "peer-1" })
+    }),
+  )
+
+  it.live("uses native per-turn fork only when the backend declares verified support", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeAcp({ perTurnFork: true })
       const { one, sessions, session } = yield* setup(fake)
       yield* sessions.prompt({ sessionID: session.id, text: "parent turn one" })
       yield* sessions.wait(session.id)
@@ -469,10 +495,8 @@ describe("ACP context preservation, native fork, and revert", () => {
       const childPrompt = fake.prompts.find((prompt) => prompt.sessionId === "fork-1")
       expect(childPrompt?.text).toContain("child question")
       expect(childPrompt?.text).not.toContain("parent turn one")
-      expect(childPrompt?.text).not.toContain("parent turn two")
       const kv = Context.get(one, KV.Service)
       expect(yield* kv.get(mappingKey(child.id, PROVIDER_ID))).toMatchObject({ sessionId: "fork-1" })
-      expect(yield* kv.get(mappingKey(session.id, PROVIDER_ID))).toMatchObject({ sessionId: "peer-1" })
     }),
   )
 
@@ -541,7 +565,7 @@ describe("ACP context preservation, native fork, and revert", () => {
     }),
   )
 
-  it.live("revert forks away from reverted turns using the surviving assistant messageId", () =>
+  it.live("revert rebuilds from retained history instead of trusting an unverified per-turn messageId fork", () =>
     Effect.gen(function* () {
       const fake = makeFakeAcp()
       const { sessions, session } = yield* setup(fake)
@@ -554,10 +578,11 @@ describe("ACP context preservation, native fork, and revert", () => {
 
       yield* sessions.prompt({ sessionID: session.id, text: "after revert" })
       yield* sessions.wait(session.id)
-      expect(fake.forks).toEqual([{ sessionId: "peer-1", messageId: "step-1" }])
+      expect(fake.forks).toEqual([])
       const last = fake.prompts.at(-1)!
-      expect(last.sessionId).toBe("fork-1")
+      expect(last.sessionId).toBe("peer-2")
       expect(last.text).toContain("after revert")
+      expect(last.text).toContain("keep this turn")
       expect(last.text).not.toContain("revert this turn")
       const assistant = (yield* sessions.context(session.id)).findLast((m) => m.type === "assistant")
       expect(assistant?.type === "assistant" ? assistant.error : undefined).toBeUndefined()

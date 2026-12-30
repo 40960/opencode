@@ -107,7 +107,7 @@ export const Checkpoint = Schema.Struct({
   accountKey: Schema.optionalKey(Schema.String),
   // Absent on checkpoints written before peers could mirror OpenCode's agent mode.
   agentMode: Schema.optionalKey(Schema.Boolean),
-  /** Agent-issued message id anchoring the completed turn for native per-turn fork. */
+  /** Agent-issued message id anchoring the completed turn when a verified backend supports per-turn fork. */
   messageId: Schema.optionalKey(Schema.String),
 })
 

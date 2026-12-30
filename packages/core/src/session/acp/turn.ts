@@ -190,6 +190,7 @@ type CheckpointValue = NonNullable<ReturnType<typeof checkpoint>>["value"]
 type NativeForkPlan = {
   readonly sourceSessionId: string
   readonly messageId?: string
+  readonly fullTip: boolean
   readonly legacy?: boolean
   readonly offset: number
   readonly anchorID: SessionMessage.ID
@@ -906,7 +907,8 @@ export const make = Effect.gen(function* () {
     }
     const invalidatedOwner = (candidate: NonNullable<typeof owner>) =>
       isOwnerInvalidated(candidate) || (offset > 0 && !isCheckpointValid())
-    const canFork = fork !== undefined && (fork.messageId === undefined || backend.perTurnFork === true)
+    const fullTipFork = fork !== undefined && (fork.fullTip || fork.messageId === undefined)
+    const canFork = fork !== undefined && (fullTipFork || backend.perTurnFork === true)
     if (fork && canFork) {
       if (owner) {
         await remove(sessionID, owner)
@@ -916,7 +918,10 @@ export const make = Effect.gen(function* () {
         const opened = await open({
           sessionId: fork.sourceSessionId,
           ...(fork.legacy === undefined ? {} : { legacy: fork.legacy }),
-          fork: fork.messageId ? { messageId: fork.messageId, perTurn: backend.perTurnFork === true } : {},
+          fork:
+            fork.messageId && !fullTipFork
+              ? { messageId: fork.messageId, perTurn: backend.perTurnFork === true }
+              : {},
         })
         try {
           if (isOwnerInvalidated(opened)) throw new Error("ACP forked session was invalidated during setup")
@@ -1315,38 +1320,34 @@ export const make = Effect.gen(function* () {
             }
           }
         }
+        let fullTip = false
+        if (allowed && fromFork) {
+          const parentID = currentSession!.fork!.sessionID
+          const parent = yield* store.get(parentID).pipe(Effect.orElseSucceed(() => undefined))
+          const parentMapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(mappingKey(parentID, input.backend.id)))
+          const parentMessages = transcript(
+            yield* store.context(parentID, "local").pipe(Effect.orElseSucceed(() => [] as const)),
+          )
+          const lastParent = parentMessages.at(-1)
+          fullTip =
+            parent !== undefined &&
+            parent.revert === undefined &&
+            Option.isSome(parentMapping) &&
+            parentMapping.value.sessionId === anchorValue.sessionId &&
+            parentMapping.value.cursor === anchorValue.cursor &&
+            (parentMapping.value.accountKey ?? undefined) === input.account?.key &&
+            anchorIndex === input.prior.length - 1 &&
+            lastParent?.type === "assistant" &&
+            lastParent.id === anchorValue.cursor
+        }
         if (allowed && !anchorMessageId) {
-          if (revertNeedsFork) {
-            allowed = false
-          } else {
-            const parentID = currentSession?.fork?.sessionID
-            const parent = parentID
-              ? yield* store.get(parentID).pipe(Effect.orElseSucceed(() => undefined))
-              : undefined
-            const parentMapping = parentID
-              ? Schema.decodeUnknownOption(Mapping)(yield* kv.get(mappingKey(parentID, input.backend.id)))
-              : undefined
-            const parentMessages = parentID
-              ? transcript(yield* store.context(parentID, "local").pipe(Effect.orElseSucceed(() => [] as const)))
-              : []
-            const lastParent = parentMessages.at(-1)
-            allowed =
-              parent !== undefined &&
-              parent.revert === undefined &&
-              parentMapping !== undefined &&
-              Option.isSome(parentMapping) &&
-              parentMapping.value.sessionId === anchorValue.sessionId &&
-              parentMapping.value.cursor === anchorValue.cursor &&
-              (parentMapping.value.accountKey ?? undefined) === input.account?.key &&
-              anchorIndex === input.prior.length - 1 &&
-              lastParent?.type === "assistant" &&
-              lastParent.id === anchorValue.cursor
-          }
+          allowed = !revertNeedsFork && fullTip
         }
         if (allowed && sourceSessionId) {
           forkPlan = {
             sourceSessionId,
             ...(anchorMessageId ? { messageId: anchorMessageId } : {}),
+            fullTip: fromFork && fullTip,
             legacy: anchorValue.legacy,
             offset: anchorIndex + 1,
             anchorID: anchor.id,

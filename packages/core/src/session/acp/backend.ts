@@ -84,7 +84,11 @@ export interface Descriptor {
     run: (profile: { command: Descriptor["command"]; cwd: string; env?: NodeJS.ProcessEnv }) => Promise<string>,
   ) => Promise<string>
   readonly flag?: Flag.Key
-  /** Whether session/fork accepts a per-turn messageId; other backends fork only at the source tip. */
+  /**
+   * Whether session/fork genuinely excludes turns after a messageId and has been verified against
+   * the real agent. Leave unset for agents (including agy 1.6.6) that ignore the fork point and
+   * copy the full source session.
+   */
   readonly perTurnFork?: boolean
   /** Deterministic identity of the managed launch profile for this context, when the backend uses one. */
   readonly launchKey?: (context: LaunchContext) => string
