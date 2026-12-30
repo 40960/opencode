@@ -205,6 +205,21 @@ describe("AcpBackend provider ownership", () => {
         new Error('Example: "⚠ Individual quota reached. Resets in 1h."'),
       ),
     ).toBeUndefined()
+    expect(
+      detectQuotaInError(
+        antigravityBackend,
+        new Error("The documentation quotes an example: ⚠ Usage limit reached. Resets in 45m."),
+      ),
+    ).toBeUndefined()
+    expect(
+      detectQuotaInError(
+        antigravityBackend,
+        new Error("ACP setup failed: ⚠ Usage limit reached. Resets in 45m."),
+      ),
+    ).toEqual({
+      message: "⚠ Usage limit reached. Resets in 45m.",
+      retryAfterMs: 2_700_000,
+    })
   })
 
   test("parses Antigravity quota reset durations into retryAfterMs", () => {

@@ -3,6 +3,8 @@ import type { AcpBackend } from "./backend.js"
 const MAX_ERROR_DEPTH = 6
 const MAX_ERROR_STRING = 64 * 1024
 const MAX_BANNER_CANDIDATE = 1024
+const PREFIXED_ERROR_HEADER =
+  /^(?:ACP agent exited \([^)\r\n]+\)|ACP setup failed|ACP session listing failed|Cannot start ACP agent|Antigravity [^:\r\n]+ failed|(?:JSON-)?RPC (?:error|failed|request failed)|session\/[a-z_]+ failed):\s+$/
 
 type BannerDetector = Pick<AcpBackend.Descriptor, "detectQuotaBanner"> &
   Partial<Pick<AcpBackend.Descriptor, "noticePrefix">>
@@ -21,7 +23,7 @@ function detectBannerLines(
     if (!start.startsWith(marker) && options?.allowPrefixed) {
       let markerIndex = start.indexOf(marker)
       while (markerIndex > 0) {
-        if (/:\s+$/.test(start.slice(0, markerIndex))) {
+        if (PREFIXED_ERROR_HEADER.test(start.slice(0, markerIndex))) {
           start = start.slice(markerIndex)
           break
         }
