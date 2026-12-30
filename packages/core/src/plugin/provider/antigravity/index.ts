@@ -128,28 +128,12 @@ export async function probeContextLimits(
         if (onAbort) probeSignal.removeEventListener("abort", onAbort)
       }
       if (staleBefore > 0) {
+        // A notification from the previous model can arrive in any order relative to this
+        // model's own notification, and usage_update carries no model id. Never attribute an
+        // observation while an older model is still missing one; drain until quiet and stay
+        // conservative instead of ever writing a value onto the wrong model.
         const after = usage.seq()
-        const observedDuring = after - before
-        if (observedDuring > 0) {
-          staleModels = Math.max(0, staleModels - observedDuring)
-          if (staleModels === 0) {
-            const updated = await usage.wait(after, modelMs, probeSignal)
-            if (signal.aborted) throw signal.reason
-            if (deadline.aborted) break
-            if (updated) {
-              const limit = usage.current()
-              if (limit !== undefined) limits[model.id] = limit
-            } else {
-              const observed = await drainQuiet(usage.seq())
-              if (!observed) staleModels += 1
-            }
-          } else {
-            await drainQuiet(after)
-          }
-        } else {
-          const observed = await drainQuiet(after)
-          if (observed) staleModels = Math.max(0, staleModels - 1)
-        }
+        await drainQuiet(after)
         continue
       }
       const updated = await usage.wait(before, modelMs, probeSignal)

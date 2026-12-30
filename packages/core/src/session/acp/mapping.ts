@@ -143,9 +143,13 @@ export const pendingKey = (sessionID: string) => `${mappingPrefix(sessionID)}$pe
 // Out-of-transcript continuation marker; preferred over the message checkpoint while valid.
 export const resumeKey = (sessionID: string, backend: string) => `${mappingPrefix(sessionID)}$resume:${backend}`
 
-// Set when a revert commits, so the next ACP turn forks away from reverted turns instead of
-// resuming a session that still contains them. Cleared once handled by the ACP runtime.
+// Set when a revert commits, so every ACP backend resets its own native session before resuming.
+// The shared marker stays set until a subsequent revert rewrites it; each backend records its own
+// acknowledgement so handling one backend never makes another backend's old mapping look safe.
 export const revertKey = (sessionID: string) => `${mappingPrefix(sessionID)}$revert`
+export const revertHandledKey = (sessionID: string, backend: string) =>
+  `${mappingPrefix(sessionID)}$revert-handled:${backend}`
+export const revertHandledPrefix = (sessionID: string) => `${mappingPrefix(sessionID)}$revert-handled:`
 
 // Tracks wire-confirmed plugin context state for an external ACP session independently of local recovery cursors.
 export const externalContextKey = (sessionID: string, backend: string) =>

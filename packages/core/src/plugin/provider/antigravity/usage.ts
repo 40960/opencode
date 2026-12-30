@@ -362,6 +362,11 @@ export function runAntigravityUsageCommand(options: RunUsageOptions): Promise<st
 
 const COOLDOWN_SCOPE = "account" as const
 const COOLDOWN_REASON = "provider.quota"
+const cooldownEpochs = new Map<string, number>()
+const cooldownEpoch = (credentialID: string) => cooldownEpochs.get(credentialID) ?? 0
+const bumpCooldownEpoch = (credentialID: string) => {
+  cooldownEpochs.set(credentialID, cooldownEpoch(credentialID) + 1)
+}
 
 export function recordAntigravityQuotaCooldown(
   kv: KV.Interface,
@@ -373,10 +378,11 @@ export function recordAntigravityQuotaCooldown(
   },
 ) {
   const retryAfterMs = input.retryAfterMs
-  if (!input.credentialID || retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs <= 0)
+  const credentialID = input.credentialID
+  if (!credentialID || retryAfterMs === undefined || !Number.isFinite(retryAfterMs) || retryAfterMs <= 0)
     return Effect.void
   const now = input.now ?? Date.now()
-  const key = cooldownKey(input.credentialID)
+  const key = cooldownKey(credentialID)
   return Effect.gen(function* () {
     const raw = yield* kv.get(key)
     const decoded = Schema.decodeUnknownOption(StoredCooldown)(raw)
@@ -388,11 +394,12 @@ export function recordAntigravityQuotaCooldown(
       scope: COOLDOWN_SCOPE,
     }
     yield* kv.set(key, next)
+    bumpCooldownEpoch(credentialID)
   })
 }
 
 export function clearAntigravityQuotaCooldown(kv: KV.Interface, credentialID: string) {
-  return kv.remove(cooldownKey(credentialID))
+  return kv.remove(cooldownKey(credentialID)).pipe(Effect.tap(() => Effect.sync(() => bumpCooldownEpoch(credentialID))))
 }
 
 export function readAntigravityQuotaCooldown(
@@ -444,6 +451,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/An
 
 interface CachedAccount {
   readonly at: number
+  readonly generation: string
   readonly groups: UsageLimits.AntigravityGroup[]
   readonly error?: string
 }
@@ -452,6 +460,7 @@ interface ParsedAccount {
   readonly groups: UsageLimits.AntigravityGroup[]
   readonly fetchedAt: number
   readonly error?: string
+  readonly stale?: boolean
 }
 
 export const layer = (options?: Options) =>
@@ -468,10 +477,11 @@ export const layer = (options?: Options) =>
       const baseEnv = options?.baseEnv ?? process.env
       const now = options?.now ?? Date.now
       const cache = new Map<string, CachedAccount>()
-      const inflight = new Map<string, Promise<ParsedAccount>>()
+      const inflight = new Map<string, { readonly generation: string; readonly promise: Promise<ParsedAccount> }>()
       const generations = new Map<string, number>()
       let globalGeneration = 0
-      const generationOf = (credentialID: string) => `${globalGeneration}:${generations.get(credentialID) ?? 0}`
+      const generationOf = (credentialID: string) =>
+        `${globalGeneration}:${generations.get(credentialID) ?? 0}:${cooldownEpoch(credentialID)}`
       const invalidateAccount = (credentialID?: string) => {
         if (credentialID === undefined) {
           globalGeneration += 1
@@ -502,9 +512,15 @@ export const layer = (options?: Options) =>
       ) =>
         Effect.gen(function* () {
           const current = now()
+          const generation = generationOf(credentialID)
           if (!refresh) {
             const cached = cache.get(credentialID)
-            if (cached && current - cached.at < cacheTtlMs && (minFetchedAt === undefined || cached.at >= minFetchedAt)) {
+            if (
+              cached &&
+              cached.generation === generation &&
+              current - cached.at < cacheTtlMs &&
+              (minFetchedAt === undefined || cached.at >= minFetchedAt)
+            ) {
               return {
                 groups: cached.groups,
                 fetchedAt: cached.at,
@@ -513,8 +529,10 @@ export const layer = (options?: Options) =>
             }
           }
           const existing = inflight.get(credentialID)
-          if (existing) return yield* Effect.promise(() => existing)
-          const generation = generationOf(credentialID)
+          if (existing && existing.generation === generation) {
+            const result = yield* Effect.promise(() => existing.promise)
+            return generationOf(credentialID) === generation ? result : { ...result, stale: true }
+          }
           const promise = (async (): Promise<ParsedAccount> => {
             try {
               const raw = await runAntigravityUsageCommand({
@@ -532,19 +550,21 @@ export const layer = (options?: Options) =>
               return { groups: [], fetchedAt: now(), error: message }
             }
           })()
-          inflight.set(credentialID, promise)
+          inflight.set(credentialID, { generation, promise })
           try {
             const result = yield* Effect.promise(() => promise)
-            if (generationOf(credentialID) === generation) {
+            const stale = generationOf(credentialID) !== generation
+            if (!stale) {
               cache.set(credentialID, {
                 at: result.fetchedAt,
+                generation,
                 groups: result.groups,
                 ...(result.error === undefined ? {} : { error: result.error }),
               })
             }
-            return result
+            return stale ? { ...result, stale: true } : result
           } finally {
-            if (inflight.get(credentialID) === promise) inflight.delete(credentialID)
+            if (inflight.get(credentialID)?.promise === promise) inflight.delete(credentialID)
           }
         })
 
@@ -590,6 +610,28 @@ export const layer = (options?: Options) =>
               }
               const env = account.env ? { ...baseEnv, ...account.env } : baseEnv
               const result = yield* query(credential.id, env, refresh, cooldown?.since)
+              if (result.stale) {
+                const currentCooldown = yield* readAntigravityQuotaCooldown(kv, credential.id, now())
+                return {
+                  credentialID: credential.id,
+                  ...(label === undefined ? {} : { label }),
+                  active: activeID === credential.id,
+                  status: currentCooldown ? ("cooling" as const) : ("error" as const),
+                  groups: result.groups,
+                  fetchedAt: result.fetchedAt,
+                  ...(currentCooldown
+                    ? {
+                        cooldown: {
+                          since: currentCooldown.since,
+                          until: currentCooldown.until,
+                          reason: currentCooldown.reason,
+                          scope: currentCooldown.scope,
+                        },
+                        resetAt: currentCooldown.until,
+                      }
+                    : { error: "Antigravity usage query was invalidated by a quota update" }),
+                }
+              }
               const queryError = result.error
               if (queryError) {
                 return {

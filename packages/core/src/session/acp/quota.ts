@@ -8,18 +8,18 @@ type BannerDetector = Pick<AcpBackend.Descriptor, "detectQuotaBanner"> &
   Partial<Pick<AcpBackend.Descriptor, "noticePrefix">>
 
 function detectBannerLines(detect: (text: string) => AcpBackend.QuotaBanner | undefined, raw: string, prefix?: string) {
-  const direct = detect(raw)
-  if (direct) return direct
-  const marker = prefix?.[0] ?? "⚠"
-  let index = raw.indexOf(marker)
-  while (index >= 0) {
-    const lines = raw.slice(index).split(/\r\n|\r|\n|\u2028|\u2029/)
-    let candidate = ""
-    let best: AcpBackend.QuotaBanner | undefined
-    for (const line of lines) {
-      const next = candidate === "" ? line : `${candidate}\n${line}`
-      if (next.trim().length > MAX_BANNER_CANDIDATE) break
-      candidate = next
+  const marker = prefix ?? "⚠"
+  const lines = raw.split(/\r\n|\r|\n|\u2028|\u2029/)
+  for (let index = 0; index < lines.length; index++) {
+    // A banner must open its own line (allowing indentation/BOM), never start mid-sentence.
+    const start = lines[index]!.replace(/^[ \t]*\uFEFF?/, "")
+    if (!start.startsWith(marker)) continue
+    let candidate = start
+    let best = detect(candidate)
+    for (let next = index + 1; next < lines.length; next++) {
+      const extended = `${candidate}\n${lines[next]}`
+      if (extended.trim().length > MAX_BANNER_CANDIDATE) break
+      candidate = extended
       const found = detect(candidate)
       if (found) {
         best = found
@@ -28,15 +28,6 @@ function detectBannerLines(detect: (text: string) => AcpBackend.QuotaBanner | un
       if (best) break
     }
     if (best) return best
-    index = raw.indexOf(marker, index + 1)
-  }
-  for (const line of raw.split(/[\r\n\u2028\u2029]+/)) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    const at = trimmed.indexOf(marker)
-    const candidate = at > 0 ? trimmed.slice(at) : trimmed
-    const found = detect(candidate)
-    if (found) return found
   }
   return undefined
 }

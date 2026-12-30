@@ -217,14 +217,14 @@ describe("ACP discovery context-limit probing", () => {
     expect(limits).toEqual({})
   })
 
-  test("attributes the next model's own update after draining a stale cross-model notification", async () => {
+  test("a late previous-model update cannot overwrite the next model's fresh value", async () => {
     const usage = makeUsageProbe()
     usage.emit(1_048_576)
     const agent = {
       select: async (id: string) => {
         if (id === "model-b") {
-          usage.emit(100)
-          setTimeout(() => usage.emit(222), 5)
+          usage.emit(200)
+          setTimeout(() => usage.emit(100), 0)
         }
       },
       close: async () => {},
@@ -237,9 +237,9 @@ describe("ACP discovery context-limit probing", () => {
       ],
       usage.probe,
       new AbortController().signal,
-      { initialMs: 5, modelMs: 20, timeoutMs: 300 },
+      { initialMs: 5, modelMs: 15, timeoutMs: 300 },
     )
-    expect(limits).toEqual({ b: 222 })
+    expect(limits).toEqual({})
   })
 
   test("records distinct limits for multiple models and stops writing when the total deadline expires", async () => {

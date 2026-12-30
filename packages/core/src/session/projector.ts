@@ -27,6 +27,7 @@ import {
   externalTargetKey,
   legacyMappingKey,
   mappingPrefix,
+  revertHandledPrefix,
   revertKey,
   withoutExternalMetadata,
 } from "./acp/mapping.js"
@@ -1475,7 +1476,20 @@ function projectSession(
         yield* SessionBlob.releaseFrom(db, event.data.sessionID, boundary.seq)
         yield* repl.releaseFrom(db, event.data.sessionID, boundary.seq)
         // The ACP session may still contain the turns just removed from OpenCode history.
-        // Record that a native fork/revert boundary must be resolved before resuming it.
+        // Record that every ACP backend must resolve a native fork/revert boundary before resuming,
+        // and clear older per-backend acknowledgements so another backend cannot reuse a stale one.
+        const handledPrefix = revertHandledPrefix(event.data.sessionID)
+        const handledEnd = prefixEnd(handledPrefix)
+        yield* db
+          .delete(KVTable)
+          .where(
+            and(
+              gte(KVTable.key, handledPrefix),
+              handledEnd === undefined ? undefined : lt(KVTable.key, handledEnd),
+            ),
+          )
+          .run()
+          .pipe(Effect.orDie)
         yield* db
           .insert(KVTable)
           .values({ key: revertKey(event.data.sessionID), value: true })

@@ -5,23 +5,38 @@ import { connectAntigravity } from "../src/plugin/provider/antigravity/connectio
 import { tmpdir } from "./fixture/tmpdir.js"
 
 const script = `import readline from "node:readline"
-let model = "model-a"
-let thought = "medium"
+const initialModel = process.env.FAKE_AGY_MODEL ?? "model-a"
+let model = initialModel
+const modelDefaults = {
+  "model-a": "medium",
+  "model-b": "medium",
+  "gemini-4-neon": "high",
+  "fresh-reset-model": "medium",
+}
+let thought = process.env.FAKE_AGY_THOUGHT ?? modelDefaults[model] ?? "medium"
 const models = [
   { value: "model-a", name: "Model A" },
   { value: "model-b", name: "Model B" },
+  { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+  { value: "fresh-reset-model", name: "Fresh Reset Model" },
+  { value: "plain", name: "Plain" },
 ]
 const thoughtValues = ["low", "medium", "high", "max"]
+const thoughtChoices = (id) => (id === "plain" ? [] : thoughtValues)
 const configOptions = () => [
   { id: "model", name: "Model", category: "model", type: "select", currentValue: model, options: models },
-  {
-    id: "thought_level",
-    name: "Thinking Level",
-    category: "thought_level",
-    type: "select",
-    currentValue: thought,
-    options: thoughtValues.map((value) => ({ value, name: value })),
-  },
+  ...(thoughtChoices(model).length === 0
+    ? []
+    : [
+        {
+          id: "thought_level",
+          name: "Thinking Level",
+          category: "thought_level",
+          type: "select",
+          currentValue: thought,
+          options: thoughtChoices(model).map((value) => ({ value, name: value })),
+        },
+      ]),
   {
     id: "mode",
     name: "Mode",
@@ -48,11 +63,18 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     })
   } else if (request.method === "session/new") {
     send({ id: request.id, result: { sessionId: "effort-session", configOptions: configOptions() } })
+  } else if (request.method === "session/resume") {
+    send({ id: request.id, result: { configOptions: configOptions() } })
   } else if (request.method === "session/set_config_option") {
     if (request.params.configId === "model") {
       model = request.params.value
+      if (model === "plain") {
+        thought = ""
+      } else if (!thoughtChoices(model).includes(thought)) {
+        thought = modelDefaults[model] ?? "medium"
+      }
     } else if (request.params.configId === "thought_level") {
-      if (!thoughtValues.includes(request.params.value)) {
+      if (!thoughtChoices(model).includes(request.params.value)) {
         send({
           id: request.id,
           error: { code: -32602, message: "Thinking level not offered" },
@@ -68,8 +90,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
 }
 `
 
-test("selecting the default effort resets a retained explicit thought level", async () => {
-  await using tmp = await tmpdir("opencode-agy-default-effort-")
+const setup = async (extraEnv: NodeJS.ProcessEnv = {}) => {
+  const tmp = await tmpdir("opencode-agy-default-effort-")
   const agent = path.join(tmp.path, "agent.mjs")
   await fs.writeFile(agent, script)
   const home = path.join(tmp.path, "home")
@@ -83,6 +105,7 @@ test("selecting the default effort resets a retained explicit thought level", as
     XDG_CACHE_HOME: path.join(home, ".cache"),
     XDG_STATE_HOME: path.join(home, ".local", "state"),
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true",
+    ...extraEnv,
   }
   const controller = new AbortController()
   const client = {
@@ -90,32 +113,74 @@ test("selecting the default effort resets a retained explicit thought level", as
     sessionUpdate: async () => {},
     createElicitation: async () => ({ action: "cancel" as const }),
   }
-  const peer = await connectAntigravity(
-    [process.execPath, agent],
-    tmp.path,
-    client,
-    controller.signal,
-    undefined,
-    [],
-    env,
-  )
-  const thoughtValue = async () => {
-    const state = await peer.setConfig("mode", "default")
-    const thought = state.configOptions.find((entry) => entry.category === "thought_level")
-    return thought?.type === "select" ? thought.currentValue : undefined
-  }
-  try {
-    expect(await thoughtValue()).toBe("medium")
-    await peer.select("model-a", "max")
-    expect(await thoughtValue()).toBe("max")
-    await peer.select("model-a")
-    expect(await thoughtValue()).toBe("medium")
-    await peer.select("model-a", "high")
-    expect(await thoughtValue()).toBe("high")
-    await peer.select("model-a")
-    expect(await thoughtValue()).toBe("medium")
-  } finally {
+  const connect = (resume?: { sessionId: string }) =>
+    connectAntigravity([process.execPath, agent], tmp.path, client, controller.signal, resume, [], env)
+  const close = async (peer: Awaited<ReturnType<typeof connect>>) => {
     await peer.close()
     controller.abort()
+  }
+  return { tmp, connect, close }
+}
+
+const thoughtValue = async (peer: Awaited<ReturnType<Awaited<ReturnType<typeof setup>>["connect"]>>) => {
+  const state = await peer.setConfig("mode", "default")
+  const thought = state.configOptions.find((entry) => entry.category === "thought_level")
+  return thought?.type === "select" ? thought.currentValue : undefined
+}
+
+test("selecting the default effort resets a retained explicit thought level", async () => {
+  const { tmp, connect, close } = await setup()
+  try {
+    const peer = await connect()
+    try {
+      expect(await thoughtValue(peer)).toBe("medium")
+      await peer.select("model-a", "max")
+      expect(await thoughtValue(peer)).toBe("max")
+      await peer.select("model-a")
+      expect(await thoughtValue(peer)).toBe("medium")
+      await peer.select("model-a", "high")
+      expect(await thoughtValue(peer)).toBe("high")
+      await peer.select("model-a")
+      expect(await thoughtValue(peer)).toBe("medium")
+    } finally {
+      await close(peer)
+    }
+  } finally {
+    await tmp[Symbol.asyncDispose]()
+  }
+})
+
+test("cold resume with a lingering max resets to the known model default", async () => {
+  const { tmp, connect, close } = await setup({ FAKE_AGY_MODEL: "gemini-4-neon", FAKE_AGY_THOUGHT: "max" })
+  try {
+    const peer = await connect({ sessionId: "resumed-neon" })
+    try {
+      expect(await thoughtValue(peer)).toBe("max")
+      await peer.select("gemini-4-neon")
+      expect(await thoughtValue(peer)).toBe("high")
+    } finally {
+      await close(peer)
+    }
+  } finally {
+    await tmp[Symbol.asyncDispose]()
+  }
+})
+
+test("cold resume resets through a thoughtless model when no default is known", async () => {
+  const { tmp, connect, close } = await setup({
+    FAKE_AGY_MODEL: "fresh-reset-model",
+    FAKE_AGY_THOUGHT: "max",
+  })
+  try {
+    const peer = await connect({ sessionId: "resumed-new-model" })
+    try {
+      expect(await thoughtValue(peer)).toBe("max")
+      await peer.select("fresh-reset-model")
+      expect(await thoughtValue(peer)).toBe("medium")
+    } finally {
+      await close(peer)
+    }
+  } finally {
+    await tmp[Symbol.asyncDispose]()
   }
 })

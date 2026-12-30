@@ -84,7 +84,7 @@ const makeWorld = Effect.gen(function* () {
   const llm = yield* Layer.build(TestLLM.layer({ fallback: TestLLM.text("Done", "done") }))
   const project = (yield* tmpdirScoped()).path
   const spawns: ChildProcess.Command[] = []
-  const server = (scope: Scope.Scope, backend: Descriptor) =>
+  const server = (scope: Scope.Scope, backend: Descriptor | Descriptor[]) =>
     Layer.buildWithScope(
       AppNodeBuilder.build(
         LayerNode.group([
@@ -108,7 +108,7 @@ const makeWorld = Effect.gen(function* () {
           Environment.node.replace(recordingEnvironmentLayer(spawns)),
           Permission.node.replace(permissionLayer()),
           Watcher.node.replace(Watcher.configured({ enabled: false })),
-          AcpBackend.node.replace(AcpBackend.layer([backend])),
+          AcpBackend.node.replace(AcpBackend.layer(Array.isArray(backend) ? backend : [backend])),
           offlineModels,
         ],
       ),
@@ -677,6 +677,128 @@ describe("ACP context preservation, native fork, and revert", () => {
         status: "completed",
         summary: "## Objective\n- summary only A",
       })
+    }),
+  )
+
+  it.live("a revert stays invalid across every ACP backend until each backend resets its native session", () =>
+    Effect.gen(function* () {
+      const providerB = Provider.ID.make("test-acp-b")
+      const modelB = Model.ID.make("fake-acp-b")
+      const history = new Map<string, string[]>()
+      const promptsA: Array<{ sessionId: string; text: string }> = []
+      let step = 0
+      const fakeA = makeFakeAcp({
+        onPrompt: async ({ sessionId, text, written, client }) => {
+          written?.()
+          promptsA.push({ sessionId, text })
+          const next = [...(history.get(sessionId) ?? []), text]
+          history.set(sessionId, next)
+          if (text.includes("revert me on A")) throw new Error("A failed after dispatch")
+          await client.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: `a-step-${++step}`,
+              content: { type: "text", text: `A history: ${next.join(" | ")}` },
+            },
+          } as never)
+          return { stopReason: "end_turn" as const }
+        },
+      })
+      const promptsB: string[] = []
+      const backendB: Descriptor = {
+        id: providerB,
+        name: "Test ACP B",
+        providerID: providerB,
+        command: ["test-acp-b"],
+        perTurnFork: true,
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: "account-b", env: {} }),
+        noticePrefix: "⚠",
+        detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
+        connect: async (_command, _cwd, _client, _signal, resume) => {
+          const sessionId = resume?.sessionId ?? `b-peer-${promptsB.length + 1}`
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              promptsB.push(blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n"))
+              throw new Error("B failed after dispatch")
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const { project, server } = yield* makeWorld
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, [fakeA.backend, backendB])
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Cross-backend revert",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) => {
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Test ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          })
+          editor.add({
+            info: { id: providerB, name: "Test ACP B", activation: "enabled", package: "" },
+            models: [Model.Info.default(providerB, modelB)],
+          })
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "keep this turn" })
+      yield* sessions.wait(session.id)
+      yield* sessions.prompt({ sessionID: session.id, text: "revert me on A" })
+      yield* sessions.wait(session.id)
+      const secondUser = (yield* userMessages(sessions, session.id))[1]!
+      yield* sessions.revert.stage({ sessionID: session.id, messageID: secondUser.id, files: false })
+      yield* sessions
+        .switchModel({
+          sessionID: session.id,
+          model: Model.Ref.make({ providerID: providerB, id: modelB }),
+        })
+        .pipe(Effect.orDie)
+      yield* sessions.prompt({ sessionID: session.id, text: "run on B after revert" })
+      yield* sessions.wait(session.id)
+      expect(promptsB).toHaveLength(1)
+      yield* sessions
+        .switchModel({
+          sessionID: session.id,
+          model: Model.Ref.make({ providerID: PROVIDER_ID, id: MODEL_ID }),
+        })
+        .pipe(Effect.orDie)
+      yield* sessions.prompt({ sessionID: session.id, text: "after revert back on A" })
+      yield* sessions.wait(session.id)
+
+      const lastA = promptsA.at(-1)!
+      expect(lastA.text).toContain("after revert back on A")
+      expect(lastA.text).not.toContain("revert me on A")
+      expect(lastA.sessionId).not.toBe(promptsA[0]!.sessionId)
+      expect((history.get(promptsA[0]!.sessionId) ?? []).join(" ")).not.toContain("after revert back on A")
+      const assistant = (yield* sessions.context(session.id)).findLast((message) => message.type === "assistant")
+      const text =
+        assistant?.type === "assistant"
+          ? assistant.content
+              .filter((part) => part.type === "text")
+              .map((part) => part.text)
+              .join("")
+          : ""
+      expect(text).toContain("after revert back on A")
+      expect(text).not.toContain("revert me on A")
     }),
   )
 })

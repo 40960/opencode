@@ -28,6 +28,21 @@ export const antigravityNativeMode = (agent: Agent.ID, _policy?: PermissionPolic
 const MIN_STEER_VERSION = [1, 5, 29] as const
 const MIN_DEFAULT_EFFORT_VERSION = [1, 5, 31] as const
 const LEGACY_DEFAULT_EFFORT_ORDER = ["medium", "low", "none", "xhigh", "max", "high"] as const
+// Defaults observed from agy acp 1.6.6 fresh sessions and reset through a thoughtless model.
+const KNOWN_DEFAULT_THOUGHTS: Readonly<Record<string, string>> = {
+  "gemini-4-neon": "high",
+  "gemini-4-carbon": "medium",
+  "gemini-helium": "medium",
+  "gemini-4-hydrogen": "medium",
+  "claude-opus-5-5": "medium",
+  "claude-sonnet-5-5": "medium",
+}
+const learnedDefaultThoughts = new Map<string, string>()
+function knownDefaultThought(modelID: string) {
+  if (modelID in KNOWN_DEFAULT_THOUGHTS) return KNOWN_DEFAULT_THOUGHTS[modelID]
+  if (modelID.startsWith("claude-")) return "medium"
+  return undefined
+}
 
 function versionAtLeast(version: string | undefined, min: readonly [number, number, number]) {
   if (!version) return false
@@ -153,11 +168,26 @@ export async function connectAntigravity(
     const models = hasNative ? nativeChoices : legacyChoices
     const defaultThoughts = new Map<string, string>()
     const thoughtlessModels = new Set<string>()
-    let explicitThought = false
+    let explicitThought = resume !== undefined
     if (!legacy && option?.type === "select") {
-      if (thoughtOption?.type === "select") defaultThoughts.set(option.currentValue, thoughtOption.currentValue)
-      else thoughtlessModels.add(option.currentValue)
+      if (thoughtOption?.type === "select") {
+        const offered = choices(thoughtOption).map((level) => level.value)
+        const known = knownDefaultThought(option.currentValue)
+        if (known && offered.includes(known)) {
+          defaultThoughts.set(option.currentValue, known)
+          learnedDefaultThoughts.set(option.currentValue, known)
+        } else if (!resume && !forking && offered.includes(thoughtOption.currentValue)) {
+          defaultThoughts.set(option.currentValue, thoughtOption.currentValue)
+          learnedDefaultThoughts.set(option.currentValue, thoughtOption.currentValue)
+        }
+      } else {
+        thoughtlessModels.add(option.currentValue)
+      }
     }
+    const findThought = (response: Awaited<ReturnType<typeof peer.setConfig>>) =>
+      response.configOptions.find(
+        (entry) => entry.category === "thought_level" || entry.id === thoughtOption?.id,
+      )
     if (!resume && !models.length) throw new Error("ACP agent returned no selectable models")
     if (resume && !legacy && !hasNative && !forking)
       throw new Error("ACP restored session did not advertise a model selector")
@@ -251,13 +281,16 @@ export async function connectAntigravity(
           selectedEffort ??= EFFORTS.find((entry) => `${alias.id}-${entry}` === modelID)
           modelID = alias.id
         }
-        const selected = await peer.setConfig(option.id, modelID)
-        const model = selected.configOptions.find((entry) => entry.id === option.id)
-        if (model?.type !== "select" || model.currentValue !== modelID)
-          throw new Error(`agy acp did not select model ${modelID}`)
-        const thought = selected.configOptions.find(
-          (entry) => entry.category === "thought_level" || entry.id === thoughtOption?.id,
-        )
+        const chooseModel = async (id: string) => {
+          const response = await peer.setConfig(option.id, id)
+          const selectedModel = response.configOptions.find((entry) => entry.id === option.id)
+          if (selectedModel?.type !== "select" || selectedModel.currentValue !== id)
+            throw new Error(`agy acp did not select model ${id}`)
+          return response
+        }
+        const selected = await chooseModel(modelID)
+        let selectedModelID = modelID
+        let thought = findThought(selected)
         if (selectedEffort === undefined) {
           const wasExplicit = explicitThought
           explicitThought = false
@@ -265,54 +298,88 @@ export async function connectAntigravity(
             thoughtlessModels.add(modelID)
             return
           }
-          const offered = choices(thought).map((level) => level.value)
+          const priorThoughtValue = thought.currentValue
+          let offered = choices(thought).map((level) => level.value)
           let wanted: string | undefined
           const defaultChoice = choices(thought).find(
             (level) => level.value.toLowerCase() === "default" || level.name.toLowerCase() === "default",
           )
           if (defaultChoice) wanted = defaultChoice.value
-          else wanted = defaultThoughts.get(modelID)
-          if (wanted === undefined && !wasExplicit) {
-            wanted = thought.currentValue
-            defaultThoughts.set(modelID, wanted)
+          else {
+            const known =
+              defaultThoughts.get(modelID) ??
+              learnedDefaultThoughts.get(modelID) ??
+              knownDefaultThought(modelID)
+            if (known && offered.includes(known)) wanted = known
           }
           if (wanted === undefined) {
-            const clearModel = [...thoughtlessModels].find(
+            let clearModel = [...thoughtlessModels].find(
               (candidate) => candidate !== modelID && nativeChoices.some((choice) => choice.id === candidate),
             )
-            if (clearModel) {
-              const cleared = await peer.setConfig(option.id, clearModel)
-              const clearedThought = cleared.configOptions.find(
-                (entry) => entry.category === "thought_level" || entry.id === thoughtOption?.id,
-              )
-              if (clearedThought?.type !== "select") {
-                const reselected = await peer.setConfig(option.id, modelID)
-                const confirmed = reselected.configOptions.find((entry) => entry.id === option.id)
-                if (confirmed?.type !== "select" || confirmed.currentValue !== modelID)
-                  throw new Error(`agy acp did not select model ${modelID}`)
-                const resetThought = reselected.configOptions.find(
-                  (entry) => entry.category === "thought_level" || entry.id === thoughtOption?.id,
-                )
-                if (resetThought?.type === "select") wanted = resetThought.currentValue
+            if (clearModel === undefined) {
+              for (const candidate of nativeChoices) {
+                if (candidate.id === modelID) continue
+                try {
+                  const trial = await chooseModel(candidate.id)
+                  selectedModelID = candidate.id
+                  if (findThought(trial)?.type !== "select") {
+                    thoughtlessModels.add(candidate.id)
+                    clearModel = candidate.id
+                    break
+                  }
+                } catch {
+                  // Unselectable candidates cannot provide the thought reset.
+                }
               }
             }
+            if (clearModel !== undefined) {
+              const cleared = await chooseModel(clearModel)
+              selectedModelID = clearModel
+              if (findThought(cleared)?.type === "select") {
+                thoughtlessModels.delete(clearModel)
+              } else {
+                const reselected = await chooseModel(modelID)
+                selectedModelID = modelID
+                const resetThought = findThought(reselected)
+                if (resetThought?.type === "select") {
+                  thought = resetThought
+                  if (!wasExplicit || resetThought.currentValue !== priorThoughtValue) {
+                    wanted = resetThought.currentValue
+                    defaultThoughts.set(modelID, wanted)
+                    learnedDefaultThoughts.set(modelID, wanted)
+                  }
+                }
+              }
+            }
+            if (selectedModelID !== modelID) {
+              const reselected = await chooseModel(modelID)
+              selectedModelID = modelID
+              const resetThought = findThought(reselected)
+              if (resetThought?.type === "select") thought = resetThought
+            }
+          }
+          offered = choices(thought).map((level) => level.value)
+          if (wanted === undefined || !offered.includes(wanted)) {
+            wanted =
+              LEGACY_DEFAULT_EFFORT_ORDER.find((level) => offered.includes(level) && level !== priorThoughtValue) ??
+              LEGACY_DEFAULT_EFFORT_ORDER.find((level) => offered.includes(level))
           }
           if (wanted === undefined || !offered.includes(wanted)) {
-            wanted = LEGACY_DEFAULT_EFFORT_ORDER.find((level) => offered.includes(level)) ?? thought.currentValue
+            if (offered.length === 1) wanted = offered[0]
+            else throw new Error(`agy acp does not advertise a default thinking level for model ${modelID}`)
           }
-          if (!offered.includes(wanted)) return
-          defaultThoughts.set(modelID, wanted)
           explicitThought = false
+          if (!thought || thought.type !== "select") return
           if (thought.currentValue === wanted) return
-          const selectedLevel = await peer.setConfig(thought.id, wanted)
-          const current = selectedLevel.configOptions.find((entry) => entry.id === thought.id)
+          const thoughtID = thought.id
+          const selectedLevel = await peer.setConfig(thoughtID, wanted)
+          const current = selectedLevel.configOptions.find((entry) => entry.id === thoughtID)
           if (current?.type !== "select" || current.currentValue !== wanted)
             throw new Error(`agy acp did not reset thinking level ${wanted} for model ${modelID}`)
           return
         }
         if (thought?.type !== "select")
           throw new Error(`agy acp does not offer a thinking level selector for model ${modelID}`)
-        if (!explicitThought && !defaultThoughts.has(modelID)) defaultThoughts.set(modelID, thought.currentValue)
         if (!choices(thought).some((level) => level.value === selectedEffort))
           throw new Error(`agy acp does not offer thinking level ${selectedEffort} for model ${modelID}`)
         const selectedLevel = await peer.setConfig(thought.id, selectedEffort)

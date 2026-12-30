@@ -326,6 +326,17 @@ describe("AcpBackend provider ownership", () => {
           reply: "The quota for this month is 50%.\n⚠ Rate limit handling in ACP",
           expected: "The quota for this month is 50%.",
         },
+        {
+          reply:
+            'The sample "⚠ Individual quota reached. Resets in 1h." is just an example, not a provider error.',
+          expected:
+            'The sample "⚠ Individual quota reached. Resets in 1h." is just an example, not a provider error.',
+        },
+        {
+          reply:
+            'Example banner:\n  "⚠ Individual quota reached. Resets in 1h."\nThis is only an example, not a provider error.',
+          expected: "Example banner:",
+        },
       ]
 
       for (const entry of cases) {
@@ -371,6 +382,17 @@ describe("AcpBackend provider ownership", () => {
         prompt: "Answer from the prompt",
       })
       expect(ordinary).toBe("The quota is 5%.\n⚠ Rate limit handling in ACP")
+
+      const quoted =
+        'Example:\n  "⚠ Individual quota reached. Resets in 1h."\nThis quote explains the UI banner.'
+      expect(
+        yield* generateText({
+          backend: fakeBackend(quoted),
+          cwd: "/tmp",
+          modelID: "test-model",
+          prompt: "Answer from the prompt",
+        }),
+      ).toBe(quoted)
     }),
   )
 

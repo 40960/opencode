@@ -1608,16 +1608,60 @@ const layer = Layer.effect(
       meta: { readonly sessionID: SessionSchema.ID; readonly agent: Agent.ID },
     ) {
       let current = input
-      const baseline = yield* context.select(meta.sessionID).pipe(Effect.orElseSucceed(() => undefined))
-      const baselinePolicy = baseline
-        ? Permission.Policy.fromRules(baseline.agent.info.permissions, baseline.session.permissions ?? [])
-        : undefined
       const modelKey = (model: SessionSchema.Info["model"] | undefined) =>
         model === undefined ? "" : `${model.providerID}/${model.id}/${model.variant ?? ""}`
+      const capture = (backend: AcpBackend.Descriptor) =>
+        Effect.gen(function* () {
+          const session = yield* store.get(meta.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+          const selection = yield* context.select(meta.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+          const policy = selection
+            ? Permission.Policy.fromRules(selection.agent.info.permissions, selection.session.permissions ?? [])
+            : undefined
+          const activeCwd = yield* cwd.current(meta.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+          const account = yield* backends.account(backend).pipe(Effect.orElseSucceed(() => undefined))
+          return {
+            session,
+            selection,
+            policy,
+            cwd: activeCwd?.absolute,
+            accountKey: account?.key,
+            accountUnavailable: account?.unavailable === true,
+            accountEpoch: acp.accountEpoch(backend.providerID),
+          }
+        })
+      type Snapshot = Effect.Success<ReturnType<typeof capture>>
+      const selectionMatches = (a: Snapshot, b: Snapshot) =>
+        a.selection !== undefined &&
+        b.selection !== undefined &&
+        a.policy !== undefined &&
+        b.policy !== undefined &&
+        a.selection.agent.id === b.selection.agent.id &&
+        a.selection.agent.info.system === b.selection.agent.info.system &&
+        isDeepStrictEqual(a.policy, b.policy) &&
+        isDeepStrictEqual(
+          a.selection.tools.definitions.map((definition) => definition.name),
+          b.selection.tools.definitions.map((definition) => definition.name),
+        )
+      const sameNonModelConfig = (a: Snapshot, b: Snapshot) =>
+        a.session !== undefined &&
+        b.session !== undefined &&
+        b.session.revert === undefined &&
+        a.session.agent === b.session.agent &&
+        a.session.location.directory === b.session.location.directory &&
+        isDeepStrictEqual(a.session.permissions, b.session.permissions) &&
+        a.cwd === b.cwd &&
+        selectionMatches(a, b)
+      const sameAllConfig = (a: Snapshot, b: Snapshot) =>
+        sameNonModelConfig(a, b) &&
+        modelKey(a.session?.model) === modelKey(b.session?.model) &&
+        isDeepStrictEqual(a.session?.revert, b.session?.revert) &&
+        a.accountKey === b.accountKey &&
+        a.accountUnavailable === b.accountUnavailable &&
+        a.accountEpoch === b.accountEpoch
       for (let attempt = 1; ; attempt++) {
         const result = yield* acp.compact(current)
         if (result.status !== "failed" || result.error.type !== "provider.quota" || attempt > 2) return result
-        const before = yield* store.get(meta.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+        const before = yield* capture(current.backend)
         const event = yield* hooks.trigger("session", "retry", {
           sessionID: meta.sessionID,
           agent: meta.agent,
@@ -1627,39 +1671,58 @@ const layer = Layer.effect(
           decision: { retry: false },
         })
         if (!event.decision.retry) return result
+        const afterHook = yield* capture(current.backend)
+        if (!sameNonModelConfig(before, afterHook)) return result
         const delay =
           Number.isFinite(event.decision.delay) && event.decision.delay >= 0 ? Math.ceil(event.decision.delay) : 0
         if (delay > 0) yield* Effect.sleep(Duration.millis(Math.min(delay, 900_000)))
-        const after = yield* store.get(meta.sessionID).pipe(Effect.orElseSucceed(() => undefined))
-        const latest = yield* context.select(meta.sessionID).pipe(Effect.orElseSucceed(() => undefined))
-        const latestPolicy = latest
-          ? Permission.Policy.fromRules(latest.agent.info.permissions, latest.session.permissions ?? [])
-          : undefined
-        const configChanged =
-          before === undefined ||
-          after === undefined ||
-          after.revert !== undefined ||
-          before.agent !== after.agent ||
-          before.location.directory !== after.location.directory ||
-          !isDeepStrictEqual(before.permissions, after.permissions) ||
-          baseline === undefined ||
-          baselinePolicy === undefined ||
-          latest === undefined ||
-          latestPolicy === undefined ||
-          baseline.agent.id !== latest.agent.id ||
-          baseline.agent.info.system !== latest.agent.info.system ||
-          !isDeepStrictEqual(baselinePolicy, latestPolicy) ||
-          !isDeepStrictEqual(
-            baseline.tools.definitions.map((definition) => definition.name),
-            latest.tools.definitions.map((definition) => definition.name),
-          )
-        if (configChanged) return result
-        if (modelKey(before.model) !== modelKey(after.model)) {
-          const model = latest.session.model ?? latest.model
-          if (!model) return result
+        const final = yield* capture(current.backend)
+        if (!sameAllConfig(afterHook, final)) return result
+        if (modelKey(before.session?.model) !== modelKey(final.session?.model)) {
+          const latest = final.selection
+          const model = latest?.session.model ?? latest?.model
+          if (!latest || !model) return result
           const backend = yield* acpBackend(model)
-          if (!backend) return result
-          const externalCheck = yield* checkExternalRoute(after, model, backend)
+          if (!backend) {
+            const externalCheck = yield* checkExternalRoute(final.session!, model, undefined)
+            if (externalCheck.isExternal) return result
+            const resolved = yield* context.resolveModel(latest.session, {
+              kind: "compaction",
+              agent: latest.agent.id,
+            })
+            const preview = yield* SessionHistory.preview(db, meta.sessionID, latest.instructions, resolved)
+            const known = new Set(current.history.map((message) => message.id))
+            const messages = preview.messages.filter((message) => known.has(message.id))
+            const contextLoaded = {
+              session: latest.session,
+              agent: latest.agent,
+              tools: latest.tools,
+              model: resolved,
+              initial: preview.initial,
+              messages,
+            }
+            const nativeResult =
+              input.reason === "manual"
+                ? yield* compaction.compact({
+                    reason: "manual",
+                    inputID: input.inputID ?? SessionMessage.ID.create(),
+                    context: contextLoaded,
+                  })
+                : yield* compaction.compact({ reason: "auto", context: contextLoaded })
+            if (nativeResult.status === "completed") {
+              if (input.reason === "manual") mediaLimits.clearSession(meta.sessionID)
+              return { status: "completed" as const }
+            }
+            if (nativeResult.status === "failed") {
+              return { status: "failed" as const, error: nativeResult.error, recoverable: false as const }
+            }
+            return {
+              status: "failed" as const,
+              error: { type: "compaction.failed" as const, message: "Compaction was skipped" },
+              recoverable: false as const,
+            }
+          }
+          const externalCheck = yield* checkExternalRoute(final.session!, model, backend)
           if (externalCheck.isExternal && externalCheck.error) {
             current = {
               ...current,
@@ -1673,7 +1736,7 @@ const layer = Layer.effect(
           const launchContext = yield* acp.resolveLaunchContext({
             sessionID: meta.sessionID,
             agent: latest.agent.id,
-            toolPolicy: latestPolicy,
+            toolPolicy: final.policy!,
             model: target.model,
             backendID: backend.id,
             messages: current.history,
@@ -1690,7 +1753,7 @@ const layer = Layer.effect(
             cwd: target.cwd,
             unavailable: target.unavailable,
             agent: latest.agent.id,
-            toolPolicy: latestPolicy,
+            toolPolicy: final.policy!,
             launchContext,
           }
           continue

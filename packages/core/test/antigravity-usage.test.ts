@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { writeFileSync } from "node:fs"
+import { watch, writeFileSync } from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
 import { Effect, Fiber, Layer, Stream } from "effect"
@@ -22,6 +22,33 @@ import { tmpdirScoped } from "./fixture/tmpdir.js"
 const it = testEffect(Layer.empty)
 
 const integrationID = Integration.ID.make(Provider.ID.antigravity)
+
+const waitForFile = async (file: string) => {
+  const exists = () => fs.stat(file).then(() => true, () => false)
+  if (await exists()) return
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    const watcher = watch(path.dirname(file), async (_event, name) => {
+      if (settled || name !== path.basename(file)) return
+      if (!(await exists())) return
+      settled = true
+      watcher.close()
+      resolve()
+    })
+    watcher.on("error", (error) => {
+      if (settled) return
+      settled = true
+      watcher.close()
+      reject(error)
+    })
+    void exists().then((present) => {
+      if (!present || settled) return
+      settled = true
+      watcher.close()
+      resolve()
+    })
+  })
+}
 
 const parsedUsage = {
   response: "ignored summary with alice@example.com",
@@ -405,7 +432,7 @@ describe("Antigravity usage service", () => {
     }),
   )
 
-  it.live("invalidates in-flight usage queries so stale results cannot overwrite the refreshed cache", () =>
+  it.live("stale in-flight usage results never overwrite the refreshed cache or clear a newer cooldown", () =>
     Effect.gen(function* () {
       const root = (yield* tmpdirScoped()).path
       const dir = yield* Effect.promise(() =>
@@ -413,34 +440,65 @@ describe("Antigravity usage service", () => {
           command: { data: { groups: [{ name: "Gemini Models", buckets: [{ id: "w", remaining_fraction: 0.7 }] }] } },
         }),
       )
-      yield* Effect.promise(() => fs.writeFile(path.join(dir, "sleep"), "0.15"))
       yield* withUsage(
         {
           root,
           accounts: [{ id: "cred_a", value: external(dir) }],
           activeID: "cred_a",
         },
-        (usage) =>
+        (usage, kv) =>
           Effect.gen(function* () {
-            const first = yield* Effect.forkChild(usage.get())
-            for (let index = 0; index < 100; index++) {
-              const count = yield* Effect.promise(() => fs.readFile(path.join(dir, "count"), "utf8").catch(() => ""))
-              if (count === "1") break
-              yield* Effect.sleep("5 millis")
-            }
-            yield* Effect.promise(() => fs.writeFile(
-              path.join(dir, "response.json"),
-              JSON.stringify({
-                command: { data: { groups: [{ name: "Gemini Models", buckets: [{ id: "w", remaining_fraction: 0.2 }] }] } },
-              }),
-            ))
-            yield* Effect.promise(() => fs.rm(path.join(dir, "sleep")))
-            yield* usage.invalidate("cred_a")
-            const refreshed = yield* usage.get()
-            expect(refreshed.accounts[0]?.groups[0]?.buckets[0]?.remainingPercent).toBe(20)
-            yield* Fiber.join(first)
-            const cached = yield* usage.get()
-            expect(cached.accounts[0]?.groups[0]?.buckets[0]?.remainingPercent).toBe(20)
+            const started = path.join(dir, "started")
+            const release = path.join(dir, "release")
+            const oldResponse = JSON.stringify({
+              command: { data: { groups: [{ name: "Gemini Models", buckets: [{ id: "w", remaining_fraction: 0.7 }] }] } },
+            })
+            const newResponse = JSON.stringify({
+              command: { data: { groups: [{ name: "Gemini Models", buckets: [{ id: "w", remaining_fraction: 0 }] }] } },
+            })
+            yield* Effect.promise(async () => {
+              await fs.writeFile(path.join(dir, "old.json"), oldResponse)
+              await fs.writeFile(path.join(dir, "new.json"), newResponse)
+              await fs.writeFile(
+                path.join(root, "fake-agy"),
+                `#!/bin/sh
+dir="$HOME"
+if [ -f "$dir/new-mode" ]; then
+  cat "$dir/new.json"
+  exit 0
+fi
+: > "$dir/started"
+while [ ! -f "$dir/release" ]; do
+  sleep 0.01
+done
+cat "$dir/old.json"
+`,
+                { mode: 0o755 },
+              )
+            })
+            const releaseFirst = () => Effect.promise(() => fs.writeFile(release, "1").catch(() => {}))
+            yield* Effect.gen(function* () {
+              const first = yield* Effect.forkChild(usage.get())
+              yield* Effect.promise(() => waitForFile(started))
+              yield* recordAntigravityQuotaCooldown(kv, {
+                credentialID: "cred_a",
+                retryAfterMs: 60_000,
+                now: Date.now(),
+              })
+              yield* Effect.promise(() => fs.writeFile(path.join(dir, "new-mode"), "1"))
+              const refreshed = yield* usage.get()
+              expect(refreshed.accounts[0]).toMatchObject({ status: "cooling" })
+              expect(refreshed.accounts[0]?.groups[0]?.buckets[0]?.remainingPercent).toBe(0)
+              yield* releaseFirst()
+              const firstResult = yield* Fiber.join(first)
+              expect(firstResult.accounts[0]?.groups[0]?.buckets[0]?.remainingPercent).toBe(70)
+              expect(firstResult.accounts[0]?.status).toBe("cooling")
+              expect(firstResult.accounts[0]?.cooldown).toMatchObject({ reason: "provider.quota" })
+              expect(yield* readAntigravityQuotaCooldown(kv, "cred_a", Date.now())).toBeDefined()
+              const cached = yield* usage.get()
+              expect(cached.accounts[0]?.groups[0]?.buckets[0]?.remainingPercent).toBe(0)
+              expect(cached.accounts[0]?.status).toBe("cooling")
+            }).pipe(Effect.ensuring(releaseFirst()))
           }),
       )
     }),

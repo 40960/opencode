@@ -74,6 +74,7 @@ import {
   restorePendingSteer,
   resumeKey,
   ResumeCheckpoint,
+  revertHandledKey,
   revertKey,
   type AcpFileRange,
   type RetryBoundary,
@@ -1225,7 +1226,9 @@ export const make = Effect.gen(function* () {
       workspaceID,
       allowCwdChange,
     )
-    const revertPending = (yield* kv.get(revertMarkerKey)) !== undefined
+    const revertPending =
+      (yield* kv.get(revertMarkerKey)) !== undefined &&
+      (yield* kv.get(revertHandledKey(input.sessionID, input.backend.id))) === undefined
     const toolBatchSplitEnabled = Option.isSome(flagService)
       ? yield* flagService.value.enabled("acp_tool_batch_split")
       : true
@@ -1655,7 +1658,7 @@ export const make = Effect.gen(function* () {
                             targetKey: selectedOwner.targetKey,
                           })
                           yield* kv.remove(key)
-                          yield* kv.remove(revertMarkerKey)
+                          yield* kv.set(revertHandledKey(input.sessionID, input.backend.id), true)
                         }),
                       ),
                     )
@@ -1666,7 +1669,7 @@ export const make = Effect.gen(function* () {
                         Effect.gen(function* () {
                           yield* kv.remove(key)
                           yield* kv.remove(recoveryBaseKey)
-                          yield* kv.remove(revertMarkerKey)
+                          yield* kv.set(revertHandledKey(input.sessionID, input.backend.id), true)
                         }),
                       ),
                     )
@@ -4702,7 +4705,9 @@ export const make = Effect.gen(function* () {
       : undefined
     const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
     const isExternalSession = currentSession?.metadata?.acpExternal !== undefined || externalBindingRaw !== undefined
-    const revertPending = (yield* kv.get(revertKey(input.sessionID))) !== undefined
+    const revertPending =
+      (yield* kv.get(revertKey(input.sessionID))) !== undefined &&
+      (yield* kv.get(revertHandledKey(input.sessionID, input.backend.id))) === undefined
     const workspaceID = currentSession?.location.workspaceID ?? self.workspaceID
     const allowCwdChange = !isExternalSession
     const recovery = acceptMigratedCheckpoint(
@@ -4746,6 +4751,7 @@ export const make = Effect.gen(function* () {
     let compactionUsage: Awaited<ReturnType<Peer["prompt"]>>["usage"]
     let compactionOwner: SessionOwner | undefined
     let compactionPrompt: Promise<Awaited<ReturnType<Peer["prompt"]>>> | undefined
+    let compactionSummary = ""
 
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -4806,7 +4812,7 @@ export const make = Effect.gen(function* () {
                     Effect.all([
                       kv.remove(key),
                       kv.remove(recoveryBaseKey),
-                      kv.remove(revertKey(input.sessionID)),
+                      kv.set(revertHandledKey(input.sessionID, input.backend.id), true),
                     ]),
                   )
                 }
@@ -4821,12 +4827,12 @@ export const make = Effect.gen(function* () {
                 let stopListening: (() => void) | undefined
                 try {
                   const peer = owner.peer
-                  let summary = ""
+                  compactionSummary = ""
                   let publishedLength = 0
                   const publishSummary = (final: boolean) => {
-                    if (publishedLength >= summary.length) return
-                    if (detectQuotaBannerInText(input.backend, summary)) return
-                    let text = summary.slice(publishedLength)
+                    if (publishedLength >= compactionSummary.length) return
+                    if (detectQuotaBannerInText(input.backend, compactionSummary)) return
+                    let text = compactionSummary.slice(publishedLength)
                     const marker = input.backend.noticePrefix?.[0]
                     if (!final && marker && input.backend.quotaBannerCandidate) {
                       let keepFrom = text.length
@@ -4855,7 +4861,7 @@ export const make = Effect.gen(function* () {
                     if (signal.aborted || sessionId !== peer.sessionId) return
                     if (update.sessionUpdate !== "agent_message_chunk") return
                     if (update.content.type !== "text" || !update.content.text) return
-                    summary += update.content.text
+                    compactionSummary += update.content.text
                     publishSummary(false)
                   }
                   stopListening = cancelOnAbort(peer, signal)
@@ -4889,7 +4895,7 @@ export const make = Effect.gen(function* () {
                   compactionPrompt = undefined
                   compactionUsage = response.usage
                   signal.throwIfAborted()
-                  const quota = detectQuotaBannerInText(input.backend, summary)
+                  const quota = detectQuotaBannerInText(input.backend, compactionSummary)
                   if (quota)
                     throw new QuotaError(
                       typeof quota === "string" ? quota : quota.message,
@@ -4899,10 +4905,10 @@ export const make = Effect.gen(function* () {
                     throw new Error(`ACP compaction did not complete (${response.stopReason})`)
                   await writes.drain()
                   signal.throwIfAborted()
-                  if (!summary.trim()) throw new Error("ACP compaction returned an empty summary")
+                  if (!compactionSummary.trim()) throw new Error("ACP compaction returned an empty summary")
                   publishSummary(true)
                   await writes.drain()
-                  return { text: summary.trim(), response }
+                  return { text: compactionSummary.trim(), response }
                 } finally {
                   stopListening?.()
                   owner.client.sessionUpdate = () => {}
@@ -4917,7 +4923,9 @@ export const make = Effect.gen(function* () {
             },
             catch: (cause) => {
               if (cause instanceof QuotaError) return cause
-              const detected = detectQuotaInError(input.backend, cause)
+              const detected =
+                detectQuotaInError(input.backend, cause) ??
+                detectQuotaBannerInText(input.backend, compactionSummary)
               if (detected) {
                 const quota = quotaErrorText(detected)
                 return new QuotaError(quota.message, quota.retryAfterMs)
