@@ -614,10 +614,22 @@ export function Autocomplete(props: {
     props.input().cursorOffset = measureEditText(newText, { widthMethod: renderer.widthMethod })
   }
 
+  const [acpCommandResult] = createResource(
+    () => (store.visible === "command" && props.sessionID ? props.sessionID : undefined),
+    async (sessionID) => {
+      const commands = await client.api.experimental.session.commands({ sessionID }).catch(() => [])
+      return { sessionID, commands }
+    },
+  )
+
   const commands = createMemo((): AutocompleteOption[] => {
-    const results: AutocompleteOption[] = keymapCommands().flatMap((command) => {
+    const commandNames = new Set<string>()
+    const keymapList = keymapCommands()
+    const results: AutocompleteOption[] = keymapList.flatMap((command) => {
       const slash = command.slash
       if (!slash) return []
+      commandNames.add(slash.name)
+      for (const alias of slash.aliases ?? []) commandNames.add(alias)
       return [
         {
           display: `/${slash.name}`,
@@ -627,7 +639,6 @@ export function Autocomplete(props: {
         },
       ]
     })
-    const commandNames = new Set<string>()
 
     for (const serverCommand of data.location.command.list(location.current) ?? []) {
       commandNames.add(serverCommand.name)
@@ -637,6 +648,20 @@ export function Autocomplete(props: {
         queueable: true,
         onSelect: () => insertSlash(serverCommand.name),
       })
+    }
+
+    const acp = acpCommandResult()
+    if (store.visible === "command" && acp && acp.sessionID === props.sessionID) {
+      for (const command of acp.commands) {
+        if (commandNames.has(command.name)) continue
+        commandNames.add(command.name)
+        results.push({
+          display: "/" + command.name,
+          description: command.description ? `${command.description} · ACP` : "ACP",
+          queueable: true,
+          onSelect: () => insertSlash(command.name),
+        })
+      }
     }
 
     results.sort((a, b) => a.display.localeCompare(b.display))

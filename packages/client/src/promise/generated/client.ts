@@ -103,6 +103,8 @@ import type {
   ExperimentalSessionWaitOutput,
   ExperimentalSessionContextUsageInput,
   ExperimentalSessionContextUsageOutput,
+  ExperimentalSessionCommandsInput,
+  ExperimentalSessionCommandsOutput,
   ExperimentalSessionContextRawInput,
   ExperimentalSessionContextRawOutput,
   ExperimentalSessionAssetInput,
@@ -1260,6 +1262,17 @@ export function make(options: ClientOptions) {
               method: "GET",
               path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/context/usage`,
               query: { topItems: input["topItems"], includeText: input["includeText"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 500],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        commands: (input: ExperimentalSessionCommandsInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalSessionCommandsOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/commands`,
               successStatus: 200,
               declaredStatuses: [400, 401, 404, 500],
               empty: false,

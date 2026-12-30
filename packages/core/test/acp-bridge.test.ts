@@ -260,8 +260,10 @@ describe("AcpToolBridge", () => {
     expect(AcpToolBridge.isExcludedTool("execute")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("question")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("subagent")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("generate_image")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("generate_video")).toBe(true)
+    expect(AcpToolBridge.isExcludedTool("generate_image")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("generate_video")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("image_generate")).toBe(false)
+    expect(AcpToolBridge.isExcludedTool("video_generate")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("opencode_session_search")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("opencode_session_read")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("opencode_session_rename")).toBe(false)
@@ -279,6 +281,60 @@ describe("AcpToolBridge", () => {
     expect(AcpToolBridge.isExcludedTool("openchamber_workflow")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("github_list_issues")).toBe(false)
     expect(AcpToolBridge.isExcludedTool("linear_create_issue")).toBe(false)
+  })
+
+  test("bridges OpenCode image and video generators only when registered and allowed", async () => {
+    const all = makeToolRegistry([
+      { id: "shell" },
+      { id: "generate_image", description: "Generate an image." },
+      { id: "generate_video", description: "Generate a video." },
+    ])
+    const selected = await Effect.runPromise(AcpToolBridge.select(all))
+    expect(selected?.definitions.map((item) => item.name)).toEqual(["shell", "generate_image", "generate_video"])
+    const denied = await Effect.runPromise(
+      AcpToolBridge.select(
+        all,
+        PermissionPolicy.fromRules([{ action: "generate_image", resource: "*", effect: "deny" }]),
+      ),
+    )
+    expect(denied?.definitions.map((item) => item.name)).toEqual(["shell", "generate_video"])
+
+    const bridge = await AcpToolBridge.start(selected!)
+    try {
+      if (!("url" in bridge.mcpServer) || bridge.mcpServer.type !== "http") throw new Error("Expected HTTP MCP server")
+      const header = bridge.mcpServer.headers[0]
+      const listed = await rpcJson(
+        bridge.mcpServer.url,
+        { [header.name]: header.value },
+        { jsonrpc: "2.0", id: 1, method: "tools/list" },
+      )
+      expect(listed.result?.tools?.map((tool) => tool.name)).toEqual(["shell", "generate_image", "generate_video"])
+      const calls: unknown[] = []
+      bridge.bind({
+        signal: new AbortController().signal,
+        execute: async (name, args) => {
+          calls.push({ name, args })
+          return { content: [{ type: "text", text: "generated" }] }
+        },
+      })
+      const called = await rpcJson(
+        bridge.mcpServer.url,
+        { [header.name]: header.value },
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "generate_image", arguments: { prompt: "a cat", aspect: "1:1" } },
+        },
+      )
+      expect(called.result?.content).toEqual([{ type: "text", text: "generated" }])
+      expect(calls).toEqual([{ name: "generate_image", args: { prompt: "a cat", aspect: "1:1" } }])
+    } finally {
+      await bridge.close()
+    }
+    // When no image/video model is available the tools are not registered, so nothing is offered.
+    const withoutMedia = await Effect.runPromise(AcpToolBridge.select(makeToolRegistry([{ id: "shell" }])))
+    expect(withoutMedia?.definitions.map((item) => item.name)).toEqual(["shell"])
   })
 
   test("describes the available subagents and fingerprints their list", async () => {

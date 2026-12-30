@@ -11,6 +11,7 @@ import { State } from "./state.js"
 
 export const Info = Command.Info
 export type Info = Command.Info
+export type AdvertisedCommand = Command.AdvertisedCommand
 export { Event } from "@opencode/schema/command"
 
 export interface Invocation {

@@ -71,6 +71,19 @@ describe("Antigravity managed ACP agent", () => {
     expect(explore.content).not.toContain("generate_image")
     expect(explore.content).not.toContain("manage_task")
 
+    // An image model bridged by OpenCode replaces agy's same-named native tool instead of duplicating it.
+    const imageBridged = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([]),
+      bridgeTools: new Set(["generate_image"]),
+    })
+    expect(imageBridged.tools).not.toContain("generate_image")
+    expect(imageBridged.tools).toContain("read_file")
+    const imageDenied = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([{ action: "generate_image", resource: "*", effect: "deny" }]),
+      bridgeTools: new Set(["generate_image"]),
+    })
+    expect(imageDenied.tools).not.toContain("generate_image")
+
     const noBridge = managedAgentSpec({ toolPolicy: PermissionPolicy.fromRules([]) })
     expect(noBridge.tools).toContain("run_command")
     expect(noBridge.tools).toContain("invoke_subagent")

@@ -301,7 +301,6 @@ export const AntigravityPlugin = define({
           variants: model.variants,
           limit: {
             context: effectiveContextLimit(
-              model.id,
               verifiedLimits.get(model.id)?.size ?? probedLimits.get(model.id) ?? 0,
             ),
             output: DEFAULT_OUTPUT_LIMIT,

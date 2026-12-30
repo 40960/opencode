@@ -8,6 +8,7 @@ import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
+import { Command } from "@opencode/core/command"
 import { Credential } from "@opencode/core/credential"
 import { Database } from "@opencode/core/database/database"
 import { Environment } from "@opencode/core/environment/index"
@@ -27,6 +28,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { AcpBackend, type Peer } from "@opencode/core/session/acp/backend"
 import { connect } from "@opencode/core/session/acp/connection"
+import { getAdvertisedCommands } from "@opencode/core/session/acp/commands"
 import { Mapping, mappingKey, pendingKey, unsentSteerKey } from "@opencode/core/session/acp/mapping"
 import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionInbox } from "@opencode/core/session/inbox"
@@ -2192,7 +2194,7 @@ rl.on("line", (line) => {
     }),
   )
 
-  it.live("declines ambiguous mid-turn file reverts for overlapping A1 tools and unattributed steers while allowing U1 and files:false reverts", () =>
+  it.live("attributes overlapping A1 tools and untagged steered edits to the right mid-turn file reverts", () =>
     Effect.gen(function* () {
       // Subcase A: A1 tool starts before U2 and writes fileA after U2, then A2 writes fileB.
       const oP1 = yield* Deferred.make<FakePromptCall>()
@@ -2249,6 +2251,8 @@ rl.on("line", (line) => {
                 content: { type: "text", text: "A2 edit" },
               } as never,
             })
+            // Wait for the rollover boundary snapshot before A2 writes fileB.
+            yield* waitTick(40)
             yield* Effect.promise(() => fs.writeFile(fileB, "a2-edit"))
             p2.resolve({ stopReason: "end_turn" })
             yield* sessions.wait(session.id)
@@ -2257,18 +2261,16 @@ rl.on("line", (line) => {
             const u1 = msgs[0]!
             const u2 = msgs[2]!
 
-            // Reverting files at U2 MUST be explicitly declined instead of erasing A1's edit!
-            const failed = yield* sessions.revert.stage({ sessionID: session.id, messageID: u2.id, files: true }).pipe(
-              Effect.flip,
-            )
-            expect(failed._tag).toBe("Snapshot.Error")
+            // Reverting files at U2 restores A2's edit and keeps A1's overlapping tool edit.
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: u2.id, files: true })
+            expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("a1-after-u2")
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("orig-b")
+            yield* sessions.revert.clear(session.id)
+            yield* sessions.wait(session.id)
             expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("a1-after-u2")
             expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("a2-edit")
 
-            // Transcript-only revert (files: false) at U2 is allowed, and U1 file revert restores both!
-            yield* sessions.revert.stage({ sessionID: session.id, messageID: u2.id, files: false })
-            yield* sessions.revert.clear(session.id)
-            yield* sessions.wait(session.id)
+            // Full U1 file revert restores both files to the pre-turn state.
             yield* sessions.revert.stage({ sessionID: session.id, messageID: u1.id, files: true })
             expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("orig-a")
             expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("orig-b")
@@ -2286,7 +2288,7 @@ rl.on("line", (line) => {
         },
       )
 
-      // Subcase B: Untagged P2 edits a file with no A2 -> U2 file revert is declined, U1 file revert restores it.
+      // Subcase B: Untagged P2 edits a file with no A2 -> U2 reverts only its own change; U1 restores all.
       const uP1 = yield* Deferred.make<FakePromptCall>()
       const uP2 = yield* Deferred.make<FakePromptCall>()
       let uPeer: FakePeerRecord | undefined
@@ -2321,10 +2323,24 @@ rl.on("line", (line) => {
             const u1 = msgs[0]!
             const u2 = msgs[2]!
 
-            const failed = yield* sessions.revert.stage({ sessionID: session.id, messageID: u2.id, files: true }).pipe(
-              Effect.flip,
-            )
-            expect(failed._tag).toBe("Snapshot.Error")
+            // The steered turn's own file changes are attributed to U2 even without a separate A2 row.
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: u2.id, files: true })
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("orig-b")
+            yield* sessions.revert.clear(session.id)
+            yield* sessions.wait(session.id)
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("p2-untagged-edit")
+
+            // The steered range follows forked message IDs so the child session can revert it too.
+            const forked = yield* sessions.fork({ sessionID: session.id })
+            const forkedMsgs = (yield* store.context(forked.id, "local")).filter((m) => m.type !== "idle")
+            const forkedU2 = forkedMsgs[2]!
+            expect(forkedU2.id).not.toBe(u2.id)
+            yield* sessions.revert.stage({ sessionID: forked.id, messageID: forkedU2.id, files: true })
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("orig-b")
+            yield* sessions.revert.clear(forked.id)
+            yield* sessions.wait(forked.id)
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("p2-untagged-edit")
+
             yield* sessions.revert.stage({ sessionID: session.id, messageID: u1.id, files: true })
             expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("orig-b")
           }),
@@ -3351,9 +3367,9 @@ rl.on("line", (line) => {
     }),
   )
 
-  it.live("preserves compound file-revert ambiguity, attributes late P1 refusal to A1 without poisoning A2, avoids quiet-P2 occupancy double-counting, and recaptures snapshot after permission wait", () =>
+  it.live("attributes compound steered file edits, attributes late P1 refusal to A1 without poisoning A2, avoids quiet-P2 occupancy double-counting, and recaptures snapshot after permission wait", () =>
     Effect.gen(function* () {
-      // Subcase A: compound overlapping A1 tool + untagged U3 -> BOTH U2 and U3 file reverts decline!
+      // Subcase A: compound overlapping A1 tool + untagged U3 -> each steered turn restores only its own files.
       const cP1 = yield* Deferred.make<FakePromptCall>()
       const cP2 = yield* Deferred.make<FakePromptCall>()
       const cP3 = yield* Deferred.make<FakePromptCall>()
@@ -3429,16 +3445,22 @@ rl.on("line", (line) => {
             const u2 = msgs[2]!
             const u3 = msgs[4]!
 
-            // BOTH U3 and U2 file reverts MUST decline without modifying disk!
-            const errU3 = yield* sessions.revert
-              .stage({ sessionID: session.id, messageID: u3.id, files: true })
-              .pipe(Effect.flip)
-            expect(errU3._tag).toBe("Snapshot.Error")
-            const errU2 = yield* sessions.revert
-              .stage({ sessionID: session.id, messageID: u2.id, files: true })
-              .pipe(Effect.flip)
-            expect(errU2._tag).toBe("Snapshot.Error")
+            // U3 reverts only its own untagged change and preserves A1/A2 edits.
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: u3.id, files: true })
             expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("a1-edit")
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("a2-edit")
+            expect(yield* Effect.promise(() => fs.readFile(fileC, "utf8"))).toBe("base-c")
+            yield* sessions.revert.clear(session.id)
+            yield* sessions.wait(session.id)
+            expect(yield* Effect.promise(() => fs.readFile(fileC, "utf8"))).toBe("u3-untagged-edit")
+
+            // U2 restores A2 and the later U3 edits while keeping A1's overlapping tool edit.
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: u2.id, files: true })
+            expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("a1-edit")
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("base-b")
+            expect(yield* Effect.promise(() => fs.readFile(fileC, "utf8"))).toBe("base-c")
+            yield* sessions.revert.clear(session.id)
+            yield* sessions.wait(session.id)
             expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("a2-edit")
             expect(yield* Effect.promise(() => fs.readFile(fileC, "utf8"))).toBe("u3-untagged-edit")
 
@@ -5716,6 +5738,412 @@ rl.on("line", (line) => {
               return
             }
             call.notifyWritten()
+            call.resolve({ stopReason: "end_turn" })
+          },
+        },
+      )
+    }),
+    { timeout: 15_000 },
+  )
+
+  it.live("restores sequential tool writes per steered turn across rollover boundaries", () =>
+    Effect.gen(function* () {
+      const p1Started = yield* Deferred.make<FakePromptCall>()
+      const p2Received = yield* Deferred.make<FakePromptCall>()
+      let peerRef: FakePeerRecord | undefined
+      yield* withFakeAcp(
+        ({ dir }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const fileA = path.join(dir, "seq-a.txt")
+            const fileB = path.join(dir, "seq-b.txt")
+            const fileC = path.join(dir, "seq-c.txt")
+            yield* Effect.promise(async () => {
+              await fs.writeFile(fileA, "orig-a")
+              await fs.writeFile(fileB, "orig-b")
+              await fs.writeFile(fileC, "orig-c")
+            })
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Sequential steered tools",
+              model: acpModel,
+            })
+            const toolCall = (id: string, file: string) =>
+              peerRef!.client.sessionUpdate({
+                sessionId: peerRef!.sessionId,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: id,
+                  title: `edit ${path.basename(file)}`,
+                  kind: "edit",
+                  status: "in_progress",
+                  locations: [{ path: file }],
+                  rawInput: { Path: file },
+                },
+              })
+            const toolDone = (id: string) =>
+              peerRef!.client.sessionUpdate({
+                sessionId: peerRef!.sessionId,
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: id,
+                  status: "completed",
+                  rawOutput: { output: "done" },
+                },
+              })
+            const waitAssistants = (count: number) =>
+              Effect.gen(function* () {
+                for (let attempt = 0; attempt < 100; attempt += 1) {
+                  const current = (yield* store.context(session.id, "local")).filter((m) => m.type === "assistant")
+                  if (current.length >= count) return
+                  yield* waitTick(20)
+                }
+              })
+
+            yield* sessions.prompt({ sessionID: session.id, text: "Seq P1" })
+            const p1 = yield* Deferred.await(p1Started)
+            toolCall("seq_t1", fileA)
+            yield* Effect.promise(() => fs.writeFile(fileA, "tool-one"))
+            toolDone("seq_t1")
+            yield* waitTick(40)
+            yield* sessions.prompt({ sessionID: session.id, text: "Seq U2", delivery: "steer" })
+            const p2 = yield* Deferred.await(p2Received)
+            p1.resolve({ stopReason: "end_turn" })
+            peerRef!.client.sessionUpdate({
+              sessionId: peerRef!.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "seq-step-2",
+                content: { type: "text", text: "A2 tools" },
+              } as never,
+            })
+            yield* waitAssistants(2)
+            toolCall("seq_t2", fileB)
+            yield* Effect.promise(() => fs.writeFile(fileB, "tool-two"))
+            toolDone("seq_t2")
+            toolCall("seq_t3", fileC)
+            yield* Effect.promise(() => fs.writeFile(fileC, "tool-three"))
+            toolDone("seq_t3")
+            p2.resolve({ stopReason: "end_turn" })
+            yield* sessions.wait(session.id)
+
+            const msgs = (yield* store.context(session.id, "local")).filter((m) => m.type !== "idle")
+            expect(msgs.map((m) => m.type)).toEqual(["user", "assistant", "user", "assistant"])
+            const u1 = msgs[0]!
+            const u2 = msgs[2]!
+
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: u2.id, files: true })
+            expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("tool-one")
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("orig-b")
+            expect(yield* Effect.promise(() => fs.readFile(fileC, "utf8"))).toBe("orig-c")
+            yield* sessions.revert.clear(session.id)
+            yield* sessions.wait(session.id)
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("tool-two")
+            expect(yield* Effect.promise(() => fs.readFile(fileC, "utf8"))).toBe("tool-three")
+
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: u1.id, files: true })
+            expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("orig-a")
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("orig-b")
+            expect(yield* Effect.promise(() => fs.readFile(fileC, "utf8"))).toBe("orig-c")
+          }),
+        {
+          git: true,
+          onConnect: (peer) => {
+            peerRef = peer
+          },
+          onCall: (_peer, call) => {
+            call.notifyWritten()
+            if (call.text.includes("Seq U2")) Effect.runSync(Deferred.succeed(p2Received, call))
+            else if (call.text.includes("Seq P1")) Effect.runSync(Deferred.succeed(p1Started, call))
+          },
+        },
+      )
+    }),
+    { timeout: 15_000 },
+  )
+
+  it.live("attributes repeated file writes across multiple steer boundaries to the right turns", () =>
+    Effect.gen(function* () {
+      const p1Started = yield* Deferred.make<FakePromptCall>()
+      const p2Received = yield* Deferred.make<FakePromptCall>()
+      const p3Received = yield* Deferred.make<FakePromptCall>()
+      let peerRef: FakePeerRecord | undefined
+      yield* withFakeAcp(
+        ({ dir }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const fileA = path.join(dir, "cross-a.txt")
+            const fileB = path.join(dir, "cross-b.txt")
+            yield* Effect.promise(async () => {
+              await fs.writeFile(fileA, "orig-a")
+              await fs.writeFile(fileB, "orig-b")
+            })
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Cross steer files",
+              model: acpModel,
+            })
+            const tool = async (id: string, file: string, text: string) => {
+              peerRef!.client.sessionUpdate({
+                sessionId: peerRef!.sessionId,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: id,
+                  title: `edit ${path.basename(file)}`,
+                  kind: "edit",
+                  status: "in_progress",
+                  locations: [{ path: file }],
+                  rawInput: { Path: file },
+                },
+              })
+              await fs.writeFile(file, text)
+              peerRef!.client.sessionUpdate({
+                sessionId: peerRef!.sessionId,
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: id,
+                  status: "completed",
+                  rawOutput: { output: "done" },
+                },
+              })
+            }
+            const waitAssistants = (count: number) =>
+              Effect.gen(function* () {
+                for (let attempt = 0; attempt < 100; attempt += 1) {
+                  const current = (yield* store.context(session.id, "local")).filter((m) => m.type === "assistant")
+                  if (current.length >= count) return
+                  yield* waitTick(20)
+                }
+              })
+
+            yield* sessions.prompt({ sessionID: session.id, text: "Cross P1" })
+            const p1 = yield* Deferred.await(p1Started)
+            yield* Effect.promise(() => tool("cross_t1", fileA, "a1"))
+            yield* waitTick(40)
+            yield* sessions.prompt({ sessionID: session.id, text: "Cross U2", delivery: "steer" })
+            const p2 = yield* Deferred.await(p2Received)
+            p1.resolve({ stopReason: "end_turn" })
+            peerRef!.client.sessionUpdate({
+              sessionId: peerRef!.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "cross-step-2",
+                content: { type: "text", text: "A2" },
+              } as never,
+            })
+            yield* waitAssistants(2)
+            yield* Effect.promise(() => tool("cross_t2", fileA, "a2"))
+            yield* waitTick(40)
+            yield* Effect.promise(() => tool("cross_t3", fileB, "b2"))
+            yield* waitTick(40)
+            yield* sessions.prompt({ sessionID: session.id, text: "Cross U3", delivery: "steer" })
+            const p3 = yield* Deferred.await(p3Received)
+            p2.resolve({ stopReason: "end_turn" })
+            peerRef!.client.sessionUpdate({
+              sessionId: peerRef!.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "cross-step-3",
+                content: { type: "text", text: "A3" },
+              } as never,
+            })
+            yield* waitAssistants(3)
+            yield* Effect.promise(() => tool("cross_t4", fileB, "b3"))
+            yield* waitTick(40)
+            p3.resolve({ stopReason: "end_turn" })
+            yield* sessions.wait(session.id)
+
+            const msgs = (yield* store.context(session.id, "local")).filter((m) => m.type !== "idle")
+            expect(msgs.map((m) => m.type)).toEqual(["user", "assistant", "user", "assistant", "user", "assistant"])
+            const u1 = msgs[0]!
+            const u2 = msgs[2]!
+            const u3 = msgs[4]!
+
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: u3.id, files: true })
+            expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("a2")
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("b2")
+            yield* sessions.revert.clear(session.id)
+            yield* sessions.wait(session.id)
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("b3")
+
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: u2.id, files: true })
+            expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("a1")
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("orig-b")
+            yield* sessions.revert.clear(session.id)
+            yield* sessions.wait(session.id)
+            expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("a2")
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("b3")
+
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: u1.id, files: true })
+            expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("orig-a")
+            expect(yield* Effect.promise(() => fs.readFile(fileB, "utf8"))).toBe("orig-b")
+          }),
+        {
+          git: true,
+          onConnect: (peer) => {
+            peerRef = peer
+          },
+          onCall: (_peer, call) => {
+            call.notifyWritten()
+            if (call.text.includes("Cross U3")) Effect.runSync(Deferred.succeed(p3Received, call))
+            else if (call.text.includes("Cross U2")) Effect.runSync(Deferred.succeed(p2Received, call))
+            else if (call.text.includes("Cross P1")) Effect.runSync(Deferred.succeed(p1Started, call))
+          },
+        },
+      )
+    }),
+    { timeout: 15_000 },
+  )
+
+  it.live("tracks advertised ACP commands per session, routes session.command raw slash fallback, and keeps local commands first", () =>
+    Effect.gen(function* () {
+      yield* withFakeAcp(
+        ({ dir, fake }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const instances = yield* Instance.Service
+            const first = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Command session one",
+              model: acpModel,
+            })
+            const second = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Command session two",
+              model: acpModel,
+            })
+            const localCalls: string[] = []
+            yield* instances.provide(first)(
+              Effect.gen(function* () {
+                const commands = yield* Command.Service
+                yield* commands.transform((editor) => {
+                  editor.add({
+                    name: "usage",
+                    description: "Local usage command",
+                    execute: (input) =>
+                      Effect.sync(() => {
+                        localCalls.push(input.prompt.text)
+                      }),
+                  })
+                })
+              }),
+            )
+
+            yield* sessions.prompt({ sessionID: first.id, text: "commands one" })
+            yield* sessions.wait(first.id)
+            expect(yield* sessions.acpCommands(first.id)).toEqual([
+              {
+                name: "grill-me",
+                description: "Interview me",
+                input: { hint: "goal text" },
+                _meta: { source: "agy" },
+              },
+              { name: "usage", description: "Show usage" },
+              { name: "compact", description: "Compact session" },
+            ])
+            expect(yield* sessions.acpCommands(second.id)).toEqual([])
+
+            yield* sessions.prompt({ sessionID: second.id, text: "commands two" })
+            yield* sessions.wait(second.id)
+            expect(yield* sessions.acpCommands(second.id)).toEqual([{ name: "other", description: "Other command" }])
+            expect((yield* sessions.acpCommands(first.id)).map((item) => item.name)).toEqual([
+              "grill-me",
+              "usage",
+              "compact",
+            ])
+
+            // Local OpenCode command wins over an ACP command with the same name.
+            yield* sessions.command({ sessionID: first.id, command: "usage", text: "local args" })
+            expect(localCalls).toEqual(["local args"])
+            expect((yield* store.context(first.id, "local")).filter((m) => m.type === "user")).toHaveLength(1)
+
+            // ACP-only commands fall back to a raw slash prompt without interpreting it locally.
+            yield* sessions.command({ sessionID: first.id, command: "grill-me", text: 'ship it "now"' })
+            yield* sessions.wait(first.id)
+            const user = (yield* store.context(first.id, "local")).filter((m) => m.type === "user").at(-1)
+            expect(user?.type === "user" ? user.text : "").toBe('/grill-me ship it "now"')
+            expect(localCalls).toEqual(["local args"])
+
+            // A later update replaces the list and removes commands that are no longer advertised.
+            yield* sessions.prompt({ sessionID: first.id, text: "commands update" })
+            yield* sessions.wait(first.id)
+            expect(yield* sessions.acpCommands(first.id)).toEqual([
+              { name: "usage", description: "Updated usage", input: { hint: "scope" } },
+              { name: "teamwork", description: "Team work" },
+            ])
+
+            // An empty list removes all advertised commands.
+            yield* sessions.prompt({ sessionID: first.id, text: "commands clear" })
+            yield* sessions.wait(first.id)
+            expect(yield* sessions.acpCommands(first.id)).toEqual([])
+
+            // Re-advertise and close the session: the registry entry is cleared on close.
+            yield* sessions.prompt({ sessionID: first.id, text: "commands one" })
+            yield* sessions.wait(first.id)
+            expect((yield* sessions.acpCommands(first.id)).length).toBeGreaterThan(0)
+            yield* sessions.remove(first.id)
+            for (let attempt = 0; attempt < 20 && getAdvertisedCommands(first.id).length > 0; attempt++) {
+              yield* waitTick(20)
+            }
+            expect(getAdvertisedCommands(first.id)).toEqual([])
+            expect(fake.peers.length).toBeGreaterThanOrEqual(2)
+          }),
+        {
+          onCall: (record, call) => {
+            call.notifyWritten()
+            if (call.text.includes("commands one")) {
+              record.client.sessionUpdate({
+                sessionId: record.sessionId,
+                update: {
+                  sessionUpdate: "available_commands_update",
+                  availableCommands: [
+                    {
+                      name: "grill-me",
+                      description: "Interview me",
+                      input: { hint: "goal text" },
+                      _meta: { source: "agy" },
+                    },
+                    { name: "usage", description: "Show usage" },
+                    { name: "compact", description: "Compact session" },
+                  ],
+                } as never,
+              })
+            } else if (call.text.includes("commands two")) {
+              record.client.sessionUpdate({
+                sessionId: record.sessionId,
+                update: {
+                  sessionUpdate: "available_commands_update",
+                  availableCommands: [{ name: "other", description: "Other command" }],
+                } as never,
+              })
+            } else if (call.text.includes("commands update")) {
+              record.client.sessionUpdate({
+                sessionId: record.sessionId,
+                update: {
+                  sessionUpdate: "available_commands_update",
+                  availableCommands: [
+                    { name: "usage", description: "Updated usage", input: { hint: "scope" } },
+                    { name: "teamwork", description: "Team work" },
+                  ],
+                } as never,
+              })
+            } else if (call.text.includes("commands clear")) {
+              record.client.sessionUpdate({
+                sessionId: record.sessionId,
+                update: { sessionUpdate: "available_commands_update", availableCommands: [] },
+              } as never)
+            }
+            record.client.sessionUpdate({
+              sessionId: record.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "cmd-reply",
+                content: { type: "text", text: "ok" },
+              } as never,
+            })
             call.resolve({ stopReason: "end_turn" })
           },
         },

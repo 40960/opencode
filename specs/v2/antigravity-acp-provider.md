@@ -109,12 +109,12 @@ The plugin skips registration where opencode cannot start local processes
   as best-effort defaults (`antigravity:probed-limits`) and refreshed on subsequent discoveries,
   while limits observed during real turns (`antigravity:context-limit:<modelID>`) remain
   authoritative per model and are never overwritten by discovery probing or concurrent projects.
-  Models start at 0 if the agent reports no usage update for them. Because `agy acp` reports the
-  underlying model's physical window (for example 1M) rather than Antigravity's active
-  compaction ceiling, published `limit.context` values are capped to known effective ceilings
-  (512K for Gemini 4 and Orchestrator models, 840K for Claude 5.5) while keeping raw observed
-  sizes in storage so explicit `opencode.json` overrides still win. The provider publishes no
-  prices. Published capabilities reflect negotiated prompts: `tools: true`, text always,
+  Models start at 0 if the agent reports no usage update for them. Published `limit.context`
+  uses the exact `usage_update.size` reported by the agent (from a real turn when available,
+  otherwise from the discovery probe); there is no model-name prefix cap table, so new model
+  families and `agy` versions follow the reported value without an OpenCode update. Explicit
+  `opencode.json` `providers.antigravity.models.<id>.limit.context` overrides still win over
+  reported values. The provider publishes no prices. Published capabilities reflect negotiated prompts: `tools: true`, text always,
   `image` and `audio` when advertised, and `pdf`/`video` when embedded resource prompts are
   advertised. Output limit uses OpenCode's conventional default (32,000 tokens) because agy
   exposes no per-model output ceiling. Capability fields are persisted with the cached catalog;
@@ -143,8 +143,7 @@ The plugin skips registration where opencode cannot start local processes
   re-route an API-overridden ACP provider back to ACP, though it may still disable models (hiding
   the backend from external discovery/listing/opening when no ACP-routable model remains) or add
   explicit API-packaged models. Explicit `opencode.json` model overrides (such as
-  `providers.antigravity.models.<id>.limit.context`) still apply and win over discovered or capped
-  limits.
+  `providers.antigravity.models.<id>.limit.context`) still apply and win over discovered limits.
 - The shared ACP connection supports agents with a fixed model and no model selector.
   Antigravity's legacy model list and model-selection requirements live in its adapter.
 - Antigravity turns never enter opencode's LLM tool loop and are never wrapped as an
@@ -253,6 +252,23 @@ tool calls while an interactive ACP prompt is active.
   tool guidance changes. If an advertised slash command can be sent without
   other framing, OpenCode sends it as entered and saves the update for the next
   ordinary prompt.
+- OpenCode's own `generate_image` and `generate_video` tools are bridged like other eligible
+  tools when configured media models and the session permission policy make them available,
+  and are omitted when no model is configured or the corresponding action is denied. When the
+  bridge exposes `generate_image`, managed Antigravity sessions drop agy's same-named native
+  tool from the managed agent definition so the model sees one capability governed by
+  OpenCode's model selection and permissions; if OpenCode does not expose it and policy allows
+  it, agy's native tool remains.
+- Advertised ACP slash commands are tracked per active session from
+  `available_commands_update` notifications (name, description, input hint and `_meta`),
+  replaced or cleared on later updates, and removed when the peer closes or the session is
+  deleted. `GET /api/experimental/session/:sessionID/commands` exposes the current list
+  read-only to clients; the TUI slash autocomplete merges it with local commands while local
+  OpenCode commands keep priority on name collisions. `session.command` executes local
+  commands normally and forwards an advertised ACP-only command's arguments verbatim as the
+  raw `/<name>` prompt through normal prompt admission (permissions, delivery, files, skills),
+  never as a local shell action. ACP command advertisements are live-connection state and are
+  not persisted across process restarts until the agent announces them again.
 - The bridge also offers OpenCode's `shell`, always as a direct tool with
   `background` and `timeout`, and `subagent` whenever the session has not
   reached `experimental.subagent_depth` (default `2`). Subagents can inherit the
@@ -496,8 +512,19 @@ busy session.
   ACP session after that turn using its persisted messageId, and rebinds the session to
   the new fork; if the boundary cannot be mapped safely or native fork is unavailable,
   OpenCode clears the stale mapping and rebuilds from the surviving bounded history so
-  reverted turns are never carried into the next session. File snapshot recovery
-  semantics are unchanged, and mid-turn steer file-overlap safety is unchanged.
+  reverted turns are never carried into the next session. File snapshot recovery uses the
+  per-segment and steered-turn file ownership rules above; forked sessions remap steered
+  command IDs and boundary markers to the copied message IDs.
+- Mid-turn steer file recovery attributes each assistant segment from its own start/end
+  snapshots. If a steer is written while pre-steer tools are active, the rollover boundary
+  after those tools settle remains a clean attribution point and its files stay with the
+  pre-steer turn; only post-steer work accepted onto the old segment while it is still busy
+  marks that boundary ambiguous and declines a file revert there with the existing clear
+  `Snapshot.Error` guidance. When a steered turn produces no separate assistant segment, its
+  files are tracked from the clean pre-write snapshot to the turn-end snapshot keyed by the
+  steered message ID (remapped on fork), so reverting that message restores its own files
+  without disturbing earlier or later turns. Failed steered turns still keep the conservative
+  ambiguity guard.
 - Externally attached sessions keep fail-closed strict binding semantics: OpenCode
   does not replace an external binding with a forked session, and a fork child of an
   external parent only uses native fork when the parent binding's backend, cwd,
@@ -559,10 +586,9 @@ database, so an opencode restart can restore the same ACP session.
 - Usage is recorded only from what the agent reports. When `usage_update` reports the
   current context occupancy (`used`) and window (`size`), the raw `size` is persisted in
   plugin storage (`antigravity:context-limit:<modelID>`), the published `limit.context`
-  is updated using `effectiveContextLimit` (applying the 512K Gemini 4 / Orchestrator and
-  840K Claude 5.5 ceilings unless overridden in `opencode.json`), and cumulative multi-step
-  turn prompt tokens are scaled to `used` (preserving cache hit ratio) so context meters
-  reflect real occupancy. When
+  is updated to that reported value (no model-name prefix ceiling; explicit `opencode.json`
+  overrides still win), and cumulative multi-step turn prompt tokens are scaled to `used`
+  (preserving cache hit ratio) so context meters reflect real occupancy. When
   the agent reports nothing, counters are 0 and `usageReported: false`; cost is 0
   because opencode has no billing data. `usage_update` names neither a model nor a
   request, so a turn records one only after its `session/prompt` frame was written and
@@ -587,6 +613,12 @@ database, so an opencode restart can restore the same ACP session.
   Compaction has a 15 minute total cap; interactive turns have
   no wall-clock cap (bounded by user cancellation and child-process exit).
 - Deleting a session removes its KV mapping and closes its live peer.
+- Closing an active peer calls ACP `session/close` first when the agent advertises
+  `sessionCapabilities.close`, bounded to a short timeout, best-effort, idempotent and safe under
+  concurrent calls. Success, timeout, an advertised error, or an unsupported agent all proceed to
+  the existing stdio teardown and process-group termination, preserving the original close/idle
+  eviction/reset behavior and avoiding orphan processes. Discovery, title and restricted text
+  profile peers use the same close path.
 
 ## Prompt diagnostics
 
@@ -669,10 +701,10 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   advertised, otherwise passing their path so the agent can inspect them on demand.
 - Prices are unknown (no prices are published). Context windows are unknown (0) until
   the agent reports `usage_update.size`, after which the raw observed window is persisted
-  in plugin storage so restarts keep it until updated again, while published `limit.context`
-  applies known effective compaction ceilings (512K for Gemini 4 / Orchestrator, 840K for
-  Claude 5.5) and explicit `opencode.json` `providers.antigravity.models.<id>.limit.context`
-  overrides still win. In release builds, `antigravity` defaults to off unless explicitly
+  in plugin storage so restarts keep it until updated again, and published `limit.context`
+  uses that reported value directly (no model-name prefix ceiling table). Explicit
+  `opencode.json` `providers.antigravity.models.<id>.limit.context` overrides still win.
+  In release builds, `antigravity` defaults to off unless explicitly
   enabled via `OPENCODE_FLAGS` or `experimental.antigravity`; `acp_generate_text`,
   `acp_external_sessions`, `acp_mid_turn_steer`, and `acp_tool_batch_split` follow
   `antigravity` by default, with explicit overrides still winning.
@@ -886,9 +918,14 @@ tool terminal updates, concurrent session isolation, session deletion, missing m
 and ordinary provider turns. The same HTTP test switches from Antigravity to a
 fixed-model fixture and back. Both peers deliberately report the same remote session
 ID; their checkpoint cursors and restored state remain separate.
+`packages/core/test/acp-close.test.ts` covers graceful `session/close` before teardown, timeouts,
+close errors, unsupported agents, and idempotent concurrent closes;
 `packages/core/test/acp-history.test.ts` covers bounded handoff and legacy checkpoints,
 `packages/core/test/acp-output.test.ts` covers tool output formatting and empty-output failure fallbacks,
 `packages/core/test/acp-mid-turn-steer.test.ts` covers mid-turn steering eligibility and rollover,
+steered-turn file attribution/revert granularity, and advertised ACP command tracking/fallback,
+`packages/core/test/acp-bridge.test.ts` covers bridge filtering including image/video generation tools,
+`packages/core/test/acp-discovery.test.ts` covers reported context limits without model-name caps,
 `packages/core/test/acp-tool-batch-split.test.ts` covers tool-batch assistant message splitting and file ownership,
 `packages/core/test/acp-shutdown-recovery.test.ts` covers shutdown claim preservation and recovery,
 and `packages/core/test/acp-context-preservation.test.ts` covers failed/cancelled turn continuity,

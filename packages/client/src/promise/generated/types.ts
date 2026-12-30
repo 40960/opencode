@@ -190,6 +190,8 @@ export type SessionContextUsageBucketID =
 
 export type SessionContextUsageItemRefKind = "system" | "tools" | "instruction" | "message" | "part" | "compaction"
 
+export type CommandAdvertisedInput = { hint: string; _meta?: { [x: string]: JsonValue } }
+
 export type SessionContextUsageRawSlot = "system" | "tools" | "messages"
 
 export type SessionContextUsageRawRole = "system" | "tools" | "user" | "assistant" | "tool"
@@ -891,6 +893,13 @@ export type SessionContextUsageItemRef = {
   index?: number
   name?: string
   toolName?: string
+}
+
+export type CommandAdvertisedCommand = {
+  name: string
+  description: string
+  input?: CommandAdvertisedInput
+  _meta?: { [x: string]: JsonValue }
 }
 
 export type SessionAssetInfo = {
@@ -4713,6 +4722,10 @@ export type ExperimentalSessionContextUsageInput = {
 }
 
 export type ExperimentalSessionContextUsageOutput = { data: SessionContextUsageInfo }["data"]
+
+export type ExperimentalSessionCommandsInput = { readonly sessionID: string }
+
+export type ExperimentalSessionCommandsOutput = { data: Array<CommandAdvertisedCommand> }["data"]
 
 export type ExperimentalSessionContextRawInput = {
   readonly sessionID: string

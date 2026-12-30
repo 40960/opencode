@@ -426,6 +426,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       break
     case "session/prompt": {
       const input = request.params.prompt.map((part: { text?: string }) => part.text).join("\n")
+      const commandFile = join(controls, ".acp-fixture-commands")
+      const commandBody = await Bun.file(commandFile)
+        .text()
+        .catch(() => "")
+      if (commandBody.trim()) {
+        update({ sessionUpdate: "available_commands_update", availableCommands: JSON.parse(commandBody) })
+        await Bun.write(commandFile, "")
+      }
       if (input.startsWith("text generation probe\n")) {
         const app = join(process.env.HOME ?? "", ".gemini", "antigravity-cli")
         const cli = process.argv.find((arg) => arg.startsWith("--cli_dir_name="))?.split("=")[1] ?? ""

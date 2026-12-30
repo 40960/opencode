@@ -1345,6 +1345,18 @@ declare module "opencode:plugin" {
     durationMs?: number | null
   }
 
+  export type CommandAdvertisedCommand = {
+    name: string
+    description: string
+    input?: CommandAdvertisedInput
+    _meta?: Record<string, unknown>
+  }
+
+  export type CommandAdvertisedInput = {
+    hint: string
+    _meta?: Record<string, unknown>
+  }
+
   export type CommandInfo = {
     name: string
     description?: string
@@ -5526,6 +5538,9 @@ declare module "opencode:plugin" {
           limit?: number
           cursor?: string
         }) => Promise<SessionAssetListResponse>
+        commands: (input: {
+          sessionID: string
+        }) => Promise<CommandAdvertisedCommand[]>
         contextRaw: (input: {
           sessionID: string
           includePrompt?: boolean

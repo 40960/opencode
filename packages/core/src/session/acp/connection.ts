@@ -21,6 +21,7 @@ export interface ListSessionsResult {
 }
 
 const CLOSE_TIMEOUT_MS = 2_000
+const SESSION_CLOSE_TIMEOUT_MS = 2_000
 const MAX_FILTERED_LIST_PAGES = 5
 
 export const supported = true
@@ -279,15 +280,52 @@ export async function connect(
   env?: NodeJS.ProcessEnv,
   sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
 ) {
-  const { connection, rpc, stop, close, reaped, promptWritten, pendingPermissions, permissionDrained, stderr } =
-    await openProcess(command, cwd, client, signal, env)
+  const {
+    connection,
+    rpc,
+    stop,
+    close: closeProcess,
+    reaped,
+    promptWritten,
+    pendingPermissions,
+    permissionDrained,
+    stderr,
+  } = await openProcess(command, cwd, client, signal, env)
   const interrupt = () => stop()
   signal.addEventListener("abort", interrupt, { once: true })
+  let sessionIdForClose: string | undefined
+  let supportsSessionClose = false
+  let closing: Promise<void> | undefined
+  // ACP session/close lets the agent stop its own background work and persist state before
+  // stdio teardown. Keep it bounded and best-effort: unsupported, failing, or hung close
+  // requests must never delay or prevent killing the process group.
+  const close = () =>
+    (closing ??= (async () => {
+      const target = sessionIdForClose
+      if (target !== undefined && supportsSessionClose) {
+        let timer: ReturnType<typeof setTimeout> | undefined
+        try {
+          await Promise.race([
+            rpc(connection.closeSession({ sessionId: target })),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, SESSION_CLOSE_TIMEOUT_MS)
+              timer.unref?.()
+            }),
+          ])
+        } catch {
+          // Close remains best-effort; process teardown continues below.
+        } finally {
+          clearTimeout(timer)
+        }
+      }
+      await closeProcess()
+    })())
   try {
     const initialized = await rpc(
       connection.initialize({ protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } }),
     )
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent does not support ACP protocol version 1")
+    supportsSessionClose = initialized.agentCapabilities?.sessionCapabilities?.close != null
     const meta = sessionMeta?.(initialized)
     const mcpCaps = initialized.agentCapabilities?.mcpCapabilities
     const servers = (mcpServers ?? []).filter((server) => {
@@ -347,6 +385,7 @@ export async function connect(
       session = await rpc(connection.newSession({ cwd, mcpServers: servers, ...(meta ? { _meta: meta } : {}) }))
       sessionId = session.sessionId
     }
+    sessionIdForClose = sessionId
     signal.throwIfAborted()
     return {
       close,

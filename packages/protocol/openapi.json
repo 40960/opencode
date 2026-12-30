@@ -3552,6 +3552,87 @@
         "summary": "Get session context usage"
       }
     },
+    "/api/experimental/session/{sessionID}/commands": {
+      "get": {
+        "tags": ["session"],
+        "operationId": "experimental.session.commands",
+        "parameters": [
+          {
+            "name": "sessionID",
+            "in": "path",
+            "schema": {
+              "$ref": "#/components/schemas/Session.ID"
+            },
+            "required": true
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Command.AdvertisedCommand"
+                      }
+                    }
+                  },
+                  "required": ["data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "SessionNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "UnknownError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnknownErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Experimental: may change without compatibility guarantees. List commands advertised by the session's active ACP agent peer. These commands are read-only hints for the client slash menu; sending one goes through the normal prompt path.",
+        "summary": "List ACP session commands"
+      }
+    },
     "/api/experimental/session/{sessionID}/context/raw": {
       "get": {
         "tags": ["session"],
@@ -21733,6 +21814,38 @@
           }
         },
         "required": ["_tag", "blobID", "message"],
+        "additionalProperties": false
+      },
+      "Command.AdvertisedCommand": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "input": {
+            "$ref": "#/components/schemas/Command.AdvertisedInput"
+          },
+          "_meta": {
+            "type": "object"
+          }
+        },
+        "required": ["name", "description"],
+        "additionalProperties": false
+      },
+      "Command.AdvertisedInput": {
+        "type": "object",
+        "properties": {
+          "hint": {
+            "type": "string"
+          },
+          "_meta": {
+            "type": "object"
+          }
+        },
+        "required": ["hint"],
         "additionalProperties": false
       },
       "Command.Info": {

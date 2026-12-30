@@ -55,6 +55,7 @@ import { SessionInbox } from "./session/inbox.js"
 import { InstructionState } from "./session/instruction-state.js"
 import { SessionGenerate } from "./session/generate.js"
 import { SessionCommand } from "./session/command.js"
+import { getAdvertisedCommands } from "./session/acp/commands.js"
 import { SessionSide } from "./session/side.js"
 import {
   SessionMove,
@@ -72,7 +73,7 @@ import { FSUtil } from "@opencode/util/fs-util"
 import type { EventLog } from "@opencode/schema/event-log"
 import type { FileDiff } from "@opencode/schema/file-diff"
 import { Job } from "./job.js"
-import type { Command } from "./command.js"
+import { Command } from "./command.js"
 import { Environment } from "./environment/index.js"
 import { Environments } from "./environments.js"
 import { SessionCwd } from "./session/cwd.js"
@@ -266,6 +267,10 @@ export interface Interface {
     void,
     NotFoundError | Command.NotFoundError | Command.ExecutionError | FileSystem.DirectoryNotFoundError
   >
+  /** ACP commands currently advertised by the session's live peer, if any. */
+  readonly acpCommands: (
+    sessionID: SessionSchema.ID,
+  ) => Effect.Effect<readonly Command.AdvertisedCommand[], NotFoundError>
   readonly shell: (
     input: Parameters<Session.Handle["shell"]>[0] & { sessionID: SessionSchema.ID },
   ) => ReturnType<Session.Handle["shell"]>
@@ -600,7 +605,34 @@ const layer = Layer.effect(
         const session = yield* result.get(input.sessionID)
         return yield* SessionCommand.execute({ ...input, session }).pipe(
           Effect.provideService(Instance.Service, instances),
+          Effect.catchTag("Command.NotFoundError", (error) =>
+            Effect.gen(function* () {
+              if (!getAdvertisedCommands(input.sessionID).some((item) => item.name === input.command))
+                return yield* Effect.fail(error)
+              yield* sessions.operations
+                .prompt(input.sessionID, {
+                  text: input.text ? `/${input.command} ${input.text}` : `/${input.command}`,
+                  ...(input.files === undefined ? {} : { files: input.files }),
+                  ...(input.agents === undefined ? {} : { agents: input.agents }),
+                  ...(input.skills === undefined ? {} : { skills: input.skills }),
+                  ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
+                })
+                .pipe(
+                  Effect.mapError(
+                    (cause) =>
+                      new Command.ExecutionError({
+                        command: input.command,
+                        message: cause instanceof Error ? cause.message : String(cause),
+                      }),
+                  ),
+                )
+            }),
+          ),
         )
+      }),
+      acpCommands: Effect.fn("Session.acpCommands")(function* (sessionID) {
+        yield* result.get(sessionID)
+        return getAdvertisedCommands(sessionID)
       }),
       shell: (input) => sessions.operations.shell(input.sessionID, input),
       skill: (input) => sessions.operations.skill(input.sessionID, input),

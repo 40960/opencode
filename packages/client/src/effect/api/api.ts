@@ -19,6 +19,7 @@ import type { Form } from "@opencode/schema/form"
 import type { DateTime } from "effect"
 import type { Skill } from "@opencode/schema/skill"
 import type { SessionContextUsage } from "@opencode/schema/session-context-usage"
+import type { Command } from "@opencode/schema/command"
 import type { SessionAsset } from "@opencode/schema/session-asset"
 import type { InstructionEntry } from "@opencode/schema/instruction-entry"
 import type { Schema } from "effect"
@@ -36,7 +37,6 @@ import type { Mcp } from "@opencode/schema/mcp"
 import type { PtyTicket } from "@opencode/schema/pty-ticket"
 import type { PermissionSaved } from "@opencode/schema/permission-saved"
 import type { FileSystem } from "@opencode/schema/filesystem"
-import type { Command } from "@opencode/schema/command"
 import type { OpenCodeEvent } from "@opencode/protocol/groups/event"
 import type { Pty } from "@opencode/schema/pty"
 import type { BlobStore } from "@opencode/schema/blob-store"
@@ -629,6 +629,12 @@ export type ExperimentalSessionContextUsageOutput = SessionContextUsage.Info
 export type ExperimentalSessionContextUsageOperation<E = never> = (
   input: ExperimentalSessionContextUsageInput,
 ) => Effect.Effect<ExperimentalSessionContextUsageOutput, E>
+
+export type ExperimentalSessionCommandsInput = { readonly sessionID: Session.ID }
+export type ExperimentalSessionCommandsOutput = ReadonlyArray<Command.AdvertisedCommand>
+export type ExperimentalSessionCommandsOperation<E = never> = (
+  input: ExperimentalSessionCommandsInput,
+) => Effect.Effect<ExperimentalSessionCommandsOutput, E>
 
 export type ExperimentalSessionContextRawInput = {
   readonly sessionID: Session.ID
@@ -1542,6 +1548,7 @@ export interface ExperimentalSessionApi<E = never> {
   readonly skill: ExperimentalSessionSkillOperation<E>
   readonly wait: ExperimentalSessionWaitOperation<E>
   readonly contextUsage: ExperimentalSessionContextUsageOperation<E>
+  readonly commands: ExperimentalSessionCommandsOperation<E>
   readonly contextRaw: ExperimentalSessionContextRawOperation<E>
   readonly asset: ExperimentalSessionAssetOperation<E>
   readonly instructions: {

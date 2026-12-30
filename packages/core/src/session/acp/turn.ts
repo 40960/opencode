@@ -35,6 +35,12 @@ import { SessionStore } from "../store.js"
 import { SubagentDepth } from "../subagent-depth.js"
 import type { AcpBackend, Peer } from "./backend.js"
 import { orderedWrites } from "./writes.js"
+import {
+  clearAdvertisedCommands,
+  normalizeAdvertisedCommands,
+  setAdvertisedCommands,
+} from "./commands.js"
+import type { AdvertisedCommand } from "../../command.js"
 import { canonicalPath } from "#acp-connection"
 import {
   checkpoint,
@@ -424,6 +430,7 @@ export const make = Effect.gen(function* () {
     launchKey?: string
     launch?: Record<string, unknown>
     commands: () => ReadonlySet<string> | undefined
+    advertisedCommands: () => readonly AdvertisedCommand[] | undefined
     closed: boolean
     closing?: Promise<void>
     retiring?: boolean
@@ -540,7 +547,10 @@ export const make = Effect.gen(function* () {
     clearTimeout(owner.idle)
     owner.idle = undefined
     owner.closing ??= Promise.allSettled([owner.peer.close(), owner.bridge?.close()]).then(() => {
-      if (sessions.get(id) === owner) sessions.delete(id)
+      if (sessions.get(id) === owner) {
+        clearAdvertisedCommands(id)
+        sessions.delete(id)
+      }
     })
     await owner.closing
   }
@@ -717,7 +727,9 @@ export const make = Effect.gen(function* () {
       const instructions = bridge && AcpToolBridge.routingInstructions(bridge.toolNames, { bridgeName: bridge.name })
       const systemPromptMeta = backend.systemPromptMeta
       let metadataSent = false
-      let advertisedCommands: { sessionId: string; names: ReadonlySet<string> } | undefined
+      let advertisedCommands:
+        | { sessionId: string; commands: readonly AdvertisedCommand[]; names: ReadonlySet<string> }
+        | undefined
       let peer: Peer
       try {
         peer = await backend.connect(
@@ -727,11 +739,15 @@ export const make = Effect.gen(function* () {
             requestPermission: (request) => client.requestPermission(request),
             createElicitation: (request) => client.createElicitation?.(request) ?? cancelElicitation(),
             sessionUpdate: (event) => {
-              if (event.update.sessionUpdate === "available_commands_update" && (!peer || peer.sessionId === event.sessionId))
+              if (event.update.sessionUpdate === "available_commands_update" && (!peer || peer.sessionId === event.sessionId)) {
+                const commands = normalizeAdvertisedCommands(event.update.availableCommands)
                 advertisedCommands = {
                   sessionId: event.sessionId,
-                  names: new Set(event.update.availableCommands.map((command) => command.name)),
+                  commands,
+                  names: new Set(commands.map((command) => command.name)),
                 }
+                if (peer && sessions.get(sessionID)?.peer === peer) setAdvertisedCommands(sessionID, commands)
+              }
               return client.sessionUpdate(event)
             },
           },
@@ -783,11 +799,14 @@ export const make = Effect.gen(function* () {
           : { launchKey: launchKey ?? peer.launch?.key }),
         ...(launch === undefined ? {} : { launch }),
         commands: () => advertisedCommands?.sessionId === peer.sessionId ? advertisedCommands.names : undefined,
+        advertisedCommands: () =>
+          advertisedCommands?.sessionId === peer.sessionId ? advertisedCommands.commands : undefined,
         closed: false,
         activeTurns: 0,
         openedAtInvalidationSeq,
       }
       sessions.set(sessionID, entry)
+      if (advertisedCommands?.sessionId === peer.sessionId) setAdvertisedCommands(sessionID, advertisedCommands.commands)
       launched = true
       void peer.closed
         .then(() => {
@@ -1429,6 +1448,7 @@ export const make = Effect.gen(function* () {
     let steeredThisRunOuter = false
     let steeredSinceSegmentStartOuter = false
     const steeredIDsSinceLastRolloverOuter: string[] = []
+    const steerStartSnapshots = new Map<string, Snapshot.ID>()
     const unsentKey = unsentSteerKey(input.sessionID)
     const currentInputIDsList = input.current.map((message) => message.id)
     const expectedEntries: ExpectedEntry[] = [
@@ -1987,6 +2007,9 @@ export const make = Effect.gen(function* () {
                 let preSteerMessageId: string | undefined
                 let sawPreSteerTool = false
                 let segmentOverlappedSteer = false
+                // True when post-steer work was accepted onto the pre-steer segment before it could
+                // roll over (for example a new tool started while an older tool was still running).
+                let steerBoundaryDirty = false
                 const unwrittenSteerIDs: SessionMessage.ID[] = []
                 let orderReconcilable = true
                 const steeredIDsSinceLastRollover: SessionMessage.ID[] = []
@@ -2234,7 +2257,9 @@ export const make = Effect.gen(function* () {
                     const hasActiveWork =
                       currentSegment.output?.hasUnsettledTools() === true ||
                       currentSegment.activeBridgeCalls.size > 0
-                    sawPreSteerTool = hasActiveWork
+                    // A completed pre-steer tool also marks this segment as tool-bearing, so a
+                    // post-steer chunk or new tool rolls over instead of merging into A1.
+                    sawPreSteerTool = hasActiveWork || currentSegment.output?.hasTools() === true
                     if (hasActiveWork) segmentOverlappedSteer = true
                   }
                 }
@@ -2364,13 +2389,17 @@ export const make = Effect.gen(function* () {
                   const activeUnwrittenIDs =
                     arrivedUnwrittenIDs.length > 0 ? arrivedUnwrittenIDs : [...unwrittenSteerIDs]
                   if (activeUnwrittenIDs.length > 0) orderReconcilable = false
-                  const ambiguousBoundary = segmentOverlappedSteer
+                  // A pre-steer tool finishing after the steer does not make the rollover boundary unsafe:
+                  // its files complete before this boundary. Only post-steer work accepted before rollover
+                  // makes the old and new turns' files inseparable.
+                  const ambiguousBoundary = segmentOverlappedSteer && steerBoundaryDirty
                   const nextRunStartID: SessionMessage.ID | undefined = ambiguousBoundary
                     ? initialAssistantMessageID
                     : activeUnwrittenIDs[0]
                   const boundaryOverride = ambiguousBoundary ? undefined : (snapshotOverride ?? segmentPreSteerSnapshot)
                   segmentPreSteerSnapshot = undefined
                   segmentOverlappedSteer = false
+                  steerBoundaryDirty = false
                   prev.output?.end()
                   await drainWrites()
                   const clearDispatchingIDs = [...steeredIDsSinceLastRollover]
@@ -2696,6 +2725,17 @@ export const make = Effect.gen(function* () {
                 ) => {
                   if (signal.aborted) return
                   const kind = update.sessionUpdate
+                  if (
+                    steeredSinceSegmentStart &&
+                    kind !== "usage_update" &&
+                    segmentBusy(currentSegment) &&
+                    (kind === "agent_message_chunk" || kind === "agent_thought_chunk") &&
+                    hasMeaningfulChunkText(update)
+                  ) {
+                    const msgId = updateMessageId(update)
+                    if (msgId === undefined || preSteerMessageId === undefined || msgId !== preSteerMessageId)
+                      steerBoundaryDirty = true
+                  }
                   if (kind === "usage_update") {
                     // ACP attaches no model or request to usage_update, so a setup or resume
                     // notification that trails the prompt write cannot be told apart from this
@@ -2714,12 +2754,22 @@ export const make = Effect.gen(function* () {
                   let target = currentSegment
                   if (kind === "tool_call" || kind === "tool_call_update") {
                     const existing = toolOwner.get(update.toolCallId)
+                    if (
+                      existing === undefined &&
+                      steeredSinceSegmentStart &&
+                      segmentBusy(currentSegment) &&
+                      kind === "tool_call"
+                    )
+                      steerBoundaryDirty = true
                     if (existing) target = existing
                     else toolOwner.set(update.toolCallId, target)
                     const unsettled = update.status !== "completed" && update.status !== "failed"
                     if (steeredSinceSegmentStart && target === currentSegment && unsettled) {
                       sawPreSteerTool = true
                       segmentOverlappedSteer = true
+                      // A pre-steer tool that starts after the snapshot was captured can write
+                      // before rollover; use the rollover boundary after it settles instead.
+                      segmentPreSteerSnapshot = undefined
                     }
                   }
                   const msgId = updateMessageId(update)
@@ -2884,9 +2934,11 @@ export const make = Effect.gen(function* () {
                           matchedOwner = currentSegment
                         }
                         const id = Tool.CallID.make(matchedClaim ?? `acp_bridge_${crypto.randomUUID()}`)
+                        const busyBeforeBridge = segmentBusy(matchedOwner)
                         matchedOwner.activeBridgeCalls.add(id)
                         matchedOwner.hadBridgeTool = true
                         if (steeredSinceSegmentStart && matchedOwner === currentSegment) {
+                          if (busyBeforeBridge) steerBoundaryDirty = true
                           sawPreSteerTool = true
                           segmentOverlappedSteer = true
                         }
@@ -3360,8 +3412,15 @@ export const make = Effect.gen(function* () {
                               currentTextBlocks: steerPrompt.blocks.filter((part) => part.type === "text").length,
                             })
                           }
+                          const overlapsActiveWork =
+                            currentSegment.output?.hasUnsettledTools() === true ||
+                            currentSegment.activeBridgeCalls.size > 0
+                          if (overlapsActiveWork) segmentOverlappedSteer = true
                           if (!segmentOverlappedSteer && candidateSnapshot && candidateSnapshotOwner === currentSegment) {
                             segmentPreSteerSnapshot ??= candidateSnapshot
+                            for (const id of steeredIDs) {
+                              if (!steerStartSnapshots.has(id)) steerStartSnapshots.set(id, candidateSnapshot)
+                            }
                           }
                           for (const message of steered) {
                             expectedEntries.push({ id: message.id, hash: fingerprint([message]) })
@@ -3375,12 +3434,6 @@ export const make = Effect.gen(function* () {
                           for (const id of steeredIDs) dispatchedSteerIDs.push(id)
                           steeredThisRun = true
                           steeredThisRunOuter = true
-                          if (
-                            currentSegment.output?.hasUnsettledTools() === true ||
-                            currentSegment.activeBridgeCalls.size > 0
-                          ) {
-                            segmentOverlappedSteer = true
-                          }
                           for (const id of steeredIDs) trackUnwritten(id)
                           const written = Promise.withResolvers<void>()
                           const nextSeq = ++rpcSeq
@@ -3419,7 +3472,11 @@ export const make = Effect.gen(function* () {
                               confirmSteerContext()
                               for (const id of steeredIDs) confirmedSteerIDs.add(id)
                               if (!record.written) {
+                                // A response before the wire write confirms is an ambiguous
+                                // attribution boundary: keep file ownership conservative.
                                 segmentOverlappedSteer = true
+                                steerBoundaryDirty = true
+                                for (const id of steeredIDs) steerStartSnapshots.delete(id)
                                 releaseUnwritten()
                                 void runSerialized(armOnce)
                               }
@@ -4089,14 +4146,25 @@ export const make = Effect.gen(function* () {
             ])
           }
         })
-        const combineFileBoundary = (unattributed: readonly string[]) => {
-          const hasUnattributed = unattributed.length > 0
+        const combineFileBoundary = (unattributed: readonly string[], endSnapshot?: Snapshot.ID) => {
+          const unresolved: string[] = []
+          const steers: Array<{ messageID: string; start: Snapshot.ID; snapshot: Snapshot.ID }> = []
+          for (const id of unattributed) {
+            const start = steerStartSnapshots.get(id)
+            if (start !== undefined && endSnapshot !== undefined) {
+              if (start !== endSnapshot) steers.push({ messageID: id, start, snapshot: endSnapshot })
+            } else {
+              unresolved.push(id)
+            }
+          }
+          const hasUnattributed = unresolved.length > 0
           const runStartID = currentSegment.ambiguousRunStartMessageID
-          if (!hasUnattributed && !runStartID) return undefined
+          if (!hasUnattributed && steers.length === 0 && !runStartID) return undefined
           return {
             ambiguous: true as const,
             ...(runStartID ? { runStartMessageID: runStartID } : {}),
-            ...(hasUnattributed ? { unattributedSteers: [...unattributed] } : {}),
+            ...(hasUnattributed ? { unattributedSteers: unresolved } : {}),
+            ...(steers.length > 0 ? { steers } : {}),
           }
         }
         const failureFileBoundary = combineFileBoundary(
@@ -4342,6 +4410,7 @@ export const make = Effect.gen(function* () {
             : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
         const fileBoundary = combineFileBoundary(
           didSteer && finalSteeredWithoutRollover ? unattributedSteers : [],
+          end,
         )
         const publishFinalRefusal = () =>
           Effect.gen(function* () {

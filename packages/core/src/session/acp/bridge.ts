@@ -38,10 +38,6 @@ const EXCLUDED_TOOL_NAMES = new Set([
   "task",
   "cancel",
   "classify",
-  "image_generate",
-  "generate_image",
-  "video_generate",
-  "generate_video",
 ])
 
 // Safe server-level OpenCode tools allowed through the `opencode_` prefix filter.

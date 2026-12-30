@@ -279,7 +279,7 @@ test("switches providers through the session API and preserves ACP context", () 
           output: ["text"],
         },
       })
-      expect(neon?.limit).toEqual({ context: 512000, output: 32000 })
+      expect(neon?.limit).toEqual({ context: 524288, output: 32000 })
       expect(antigravityModels.find((model) => model.id === "new-model")).toMatchObject({
         modelID: "new-model",
         variants: [{ id: "low" }, { id: "high" }],
@@ -2374,7 +2374,7 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(
         refreshedModels.find((model) => model.providerID === "antigravity" && model.id === "gemini-4-neon")?.limit,
       ).toEqual({
-        context: 512000,
+        context: 1048576,
         output: 32000,
       })
       const pluginStorage = storage(kv, "opencode.provider.antigravity")
@@ -2804,6 +2804,42 @@ test("switches providers through the session API and preserves ACP context", () 
         yield* Effect.promise(() => fs.unlink(blockedPID))
       }
       yield* Effect.promise(() => fs.unlink(blockedRPC))
+
+      const commandFile = path.join(tmp.path, ".acp-fixture-commands")
+      yield* Effect.promise(() =>
+        Bun.write(
+          commandFile,
+          JSON.stringify([
+            {
+              name: "grill-me",
+              description: "Interview me",
+              input: { hint: "topic" },
+              _meta: { source: "agy" },
+            },
+            { name: "usage", description: "ACP usage command" },
+          ]),
+        ),
+      )
+      const commandSession = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP advertised commands",
+        model: { providerID: "antigravity", id: "gemini-one" },
+      })
+      yield* call(`/api/session/${commandSession.id}/prompt`, { text: "publish advertised commands" })
+      yield* call(`/api/experimental/session/${commandSession.id}/wait`, {})
+      const advertised = yield* call<
+        Array<{ name: string; description: string; input?: { hint?: string }; _meta?: Record<string, unknown> }>
+      >(`/api/experimental/session/${commandSession.id}/commands`)
+      expect(advertised).toEqual([
+        { name: "grill-me", description: "Interview me", input: { hint: "topic" }, _meta: { source: "agy" } },
+        { name: "usage", description: "ACP usage command" },
+      ])
+      yield* call(`/api/session/${commandSession.id}/command`, { name: "grill-me", text: 'ship "now"' })
+      yield* call(`/api/experimental/session/${commandSession.id}/wait`, {})
+      const commandMessages = yield* call<SessionMessage.Info[]>(`/api/session/${commandSession.id}/message?order=asc`)
+      const lastCommandUser = commandMessages.filter((message) => message.type === "user").at(-1)
+      expect(lastCommandUser?.type === "user" ? lastCommandUser.text : "").toBe('/grill-me ship "now"')
+      yield* Effect.promise(() => fs.unlink(commandFile).catch(() => undefined))
 
       const deleted = yield* Effect.promise(() =>
         server.fetch(new URL(root, "http://opencode.local"), { method: "DELETE" }),

@@ -8,6 +8,7 @@ import { SessionStats } from "@opencode/schema/session-stats"
 import { TokenUsage } from "@opencode/schema/token-usage"
 import { Money } from "@opencode/schema/money"
 import { InstructionEntry } from "@opencode/schema/instruction-entry"
+import { Command } from "@opencode/schema/command"
 import { Project } from "@opencode/schema/project"
 import { DateTimeUtcFromMillis, NonNegativeInt, optional, PositiveInt } from "@opencode/schema/schema"
 import { Event } from "@opencode/schema/event"
@@ -653,6 +654,20 @@ export const makeSessionGroup = <I extends HttpApiMiddleware.AnyId, S, FormI ext
           summary: "Get session context usage",
           description:
             "Experimental: may change without compatibility guarantees. Compute per-step provider-delta context occupancy and bucket breakdown for a session's active epoch.",
+        }),
+      ),
+    )
+    .add(
+      HttpApiEndpoint.get("session.commands", "/api/experimental/session/:sessionID/commands", {
+        params: { sessionID: Session.ID },
+        success: Schema.Struct({ data: Schema.Array(Command.AdvertisedCommand) }),
+        error: [SessionNotFoundError, UnknownError],
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "experimental.session.commands",
+          summary: "List ACP session commands",
+          description:
+            "Experimental: may change without compatibility guarantees. List commands advertised by the session's active ACP agent peer. These commands are read-only hints for the client slash menu; sending one goes through the normal prompt path.",
         }),
       ),
     )

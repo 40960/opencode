@@ -635,6 +635,15 @@ pub fn experimental_session_context_usage(
     call
 }
 
+/// `GET /api/experimental/session/:sessionID/commands` (`commands`)
+pub fn experimental_session_commands(
+    input: &ExperimentalSessionCommandsInput,
+) -> Call<ExperimentalSessionCommandsOutput> {
+    let mut call = Call::new("GET", String::new(), Reply::Data, 200, &[400, 401, 404, 500]);
+    call.path = format!("/api/experimental/session/{}/commands", call.param(&input.session_id));
+    call
+}
+
 /// `GET /api/experimental/session/:sessionID/context/raw` (`contextRaw`)
 pub fn experimental_session_context_raw(
     input: &ExperimentalSessionContextRawInput,
@@ -2993,6 +3002,12 @@ pub fn probe(name: &str, input: &serde_json::Value) -> Option<Result<Call<serde_
                 session_id: field(input, "sessionID")?,
                 top_items: field(input, "topItems")?,
                 include_text: field(input, "includeText")?,
+            })
+            .cast())
+        })()),
+        "experimental.session.commands" => Some((|| {
+            Ok(experimental_session_commands(&ExperimentalSessionCommandsInput {
+                session_id: field(input, "sessionID")?,
             })
             .cast())
         })()),

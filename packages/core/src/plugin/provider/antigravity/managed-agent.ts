@@ -80,6 +80,9 @@ function selectTools(options: ManagedAgentOptions): string[] {
   const hasBridgeTool = (name: string) => options.bridgeTools?.has(name) === true
   return ANTIGRAVITY_NATIVE_TOOLS.filter((tool) => {
     if (tool === "run_command" && (hasBridgeTool("shell") || hasBridgeTool("execute"))) return false
+    // When OpenCode's image tool is bridged, let the model call it once with OpenCode's model and
+    // permission checks instead of keeping agy's same-named native tool beside it.
+    if (tool === "generate_image" && (hasBridgeTool("generate_image") || hasBridgeTool("image_generate"))) return false
     if (
       (tool === "invoke_subagent" || tool === "define_subagent" || tool === "manage_subagents") &&
       (hasBridgeTool("subagent") || options.subagentLimitReached === true)

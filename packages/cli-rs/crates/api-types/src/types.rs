@@ -3383,6 +3383,32 @@ pub struct SessionContextUsageInfo {
 /// Output of `Client::experimental_session_context_usage`.
 pub type ExperimentalSessionContextUsageOutput = SessionContextUsageInfo;
 
+/// Input of `Client::experimental_session_commands`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionCommandsInput {
+    pub session_id: SessionID,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CommandAdvertisedInput {
+    pub hint: String,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<IndexMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CommandAdvertisedCommand {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<CommandAdvertisedInput>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<IndexMap<String, serde_json::Value>>,
+}
+
+/// Output of `Client::experimental_session_commands`.
+pub type ExperimentalSessionCommandsOutput = Vec<CommandAdvertisedCommand>;
+
 /// Input of `Client::experimental_session_context_raw`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExperimentalSessionContextRawInput {

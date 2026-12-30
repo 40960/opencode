@@ -329,10 +329,41 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
                       (id): id is SessionMessage.ID => id !== undefined,
                     )
                   : undefined
+                const rawRanges = Array.isArray((boundary as { readonly steers?: unknown }).steers)
+                  ? ((boundary as { readonly steers: unknown[] }).steers)
+                  : undefined
+                const remappedRanges = rawRanges
+                  ? (
+                      yield* Effect.forEach(rawRanges, (rawRange) =>
+                        Effect.gen(function* () {
+                          if (!rawRange || typeof rawRange !== "object") return undefined
+                          const range = rawRange as {
+                            readonly messageID?: unknown
+                            readonly start?: unknown
+                            readonly snapshot?: unknown
+                          }
+                          const messageID = yield* remapID(range.messageID)
+                          if (
+                            messageID === undefined ||
+                            typeof range.start !== "string" ||
+                            typeof range.snapshot !== "string"
+                          )
+                            return undefined
+                          return {
+                            ...(range as Record<string, unknown>),
+                            messageID,
+                            start: range.start,
+                            snapshot: range.snapshot,
+                          }
+                        }),
+                      )
+                    ).filter((range): range is NonNullable<typeof range> => range !== undefined)
+                  : undefined
                 return {
                   ...boundary,
                   ...(remappedStart !== undefined ? { runStartMessageID: remappedStart } : {}),
                   ...(remappedSteers !== undefined ? { unattributedSteers: remappedSteers } : {}),
+                  ...(remappedRanges !== undefined ? { steers: remappedRanges } : {}),
                 }
               })
             if (hasNativeBoundary && nextNativeBase && rawNative) {

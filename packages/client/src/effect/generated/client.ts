@@ -109,6 +109,8 @@ import type {
   ExperimentalSessionWaitOutput,
   ExperimentalSessionContextUsageInput,
   ExperimentalSessionContextUsageOutput,
+  ExperimentalSessionCommandsInput,
+  ExperimentalSessionCommandsOutput,
   ExperimentalSessionContextRawInput,
   ExperimentalSessionContextRawOutput,
   ExperimentalSessionAssetInput,
@@ -978,6 +980,15 @@ const EndpointExperimentalSessionContextUsage =
       ),
     )
 
+const EndpointExperimentalSessionCommands =
+  (raw: RawClient["server.session"]) => (input: ExperimentalSessionCommandsInput) =>
+    preserveEffect<ExperimentalSessionCommandsOutput>()(
+      raw["session.commands"]({ params: { sessionID: input["sessionID"] } }).pipe(
+        Effect.mapError(mapClientError),
+        Effect.map((value) => value.data),
+      ),
+    )
+
 const EndpointExperimentalSessionContextRaw =
   (raw: RawClient["server.session"]) => (input: ExperimentalSessionContextRawInput) =>
     preserveEffect<ExperimentalSessionContextRawOutput>()(
@@ -1058,6 +1069,7 @@ const adaptGroupExperimentalSession = (raw: RawClient["server.session"]) => ({
   skill: EndpointExperimentalSessionSkill(raw),
   wait: EndpointExperimentalSessionWait(raw),
   contextUsage: EndpointExperimentalSessionContextUsage(raw),
+  commands: EndpointExperimentalSessionCommands(raw),
   contextRaw: EndpointExperimentalSessionContextRaw(raw),
   asset: EndpointExperimentalSessionAsset(raw),
   instructions: {
