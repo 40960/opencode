@@ -76,7 +76,12 @@ export async function probeContextLimits(
   models: readonly { readonly id: string; readonly modelID: string }[],
   usage: UsageProbe,
   signal: AbortSignal,
-  options?: { readonly initialMs?: number; readonly modelMs?: number; readonly timeoutMs?: number },
+  options?: {
+    readonly initialMs?: number
+    readonly modelMs?: number
+    readonly timeoutMs?: number
+    readonly onSelectError?: (model: { readonly id: string; readonly modelID: string }) => void
+  },
 ) {
   const limits: Record<string, number> = {}
   const modelMs = options?.modelMs ?? MODEL_USAGE_MS
@@ -124,7 +129,10 @@ export async function probeContextLimits(
       } catch {
         if (signal.aborted) throw signal.reason
         if (deadline.aborted) break
-        continue
+        // A failed select may still emit a delayed notification. Stop this connection
+        // instead of attributing that notification to the next model.
+        options?.onSelectError?.(model)
+        break
       } finally {
         if (onAbort) probeSignal.removeEventListener("abort", onAbort)
       }
@@ -159,72 +167,104 @@ export async function probeContextLimits(
 }
 
 async function discover(directory: string, signal: AbortSignal, env?: NodeJS.ProcessEnv) {
-  let observedLimit: number | undefined
-  let usageSeq = 0
-  let notifyUsage: (() => void) | undefined
-  const usage: UsageProbe = {
-    current: () => observedLimit,
-    seq: () => usageSeq,
-    wait: (afterSeq, ms, waitSignal) => {
-      if (usageSeq > afterSeq) return Promise.resolve(true)
-      if (waitSignal.aborted) return Promise.resolve(false)
-      return new Promise<boolean>((resolve) => {
-        let seen = false
-        const notify = () => finish(true)
-        const finish = (updated: boolean) => {
-          if (seen) return
-          seen = true
-          clearTimeout(timer)
-          waitSignal.removeEventListener("abort", onAbort)
-          if (notifyUsage === notify) notifyUsage = undefined
-          resolve(updated)
-        }
-        const onAbort = () => finish(false)
-        notifyUsage = notify
-        waitSignal.addEventListener("abort", onAbort, { once: true })
-        const timer = setTimeout(() => finish(false), ms)
-      })
-    },
-  }
-  const agent = await connectAntigravity(
-    antigravityCommand,
-    directory,
-    {
-      requestPermission: () => ({ outcome: { outcome: "cancelled" } }),
-      createElicitation: async () => ({ action: "cancel" }),
-      sessionUpdate: ({ update }) => {
-        if (update.sessionUpdate !== "usage_update") return
-        if (!Number.isFinite(update.size) || update.size <= 0) return
-        observedLimit = Math.floor(update.size)
-        usageSeq++
-        notifyUsage?.()
+  const probeConnection = async (inputModels?: readonly ReturnType<typeof catalogFromSource>[number][]) => {
+    let observedLimit: number | undefined
+    let usageSeq = 0
+    let notifyUsage: (() => void) | undefined
+    const usage: UsageProbe = {
+      current: () => observedLimit,
+      seq: () => usageSeq,
+      wait: (afterSeq, ms, waitSignal) => {
+        if (usageSeq > afterSeq) return Promise.resolve(true)
+        if (waitSignal.aborted) return Promise.resolve(false)
+        return new Promise<boolean>((resolve) => {
+          let seen = false
+          const notify = () => finish(true)
+          const finish = (updated: boolean) => {
+            if (seen) return
+            seen = true
+            clearTimeout(timer)
+            waitSignal.removeEventListener("abort", onAbort)
+            if (notifyUsage === notify) notifyUsage = undefined
+            resolve(updated)
+          }
+          const onAbort = () => finish(false)
+          notifyUsage = notify
+          waitSignal.addEventListener("abort", onAbort, { once: true })
+          const timer = setTimeout(() => finish(false), ms)
+        })
       },
-    },
-    AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
-    undefined,
-    undefined,
-    env,
-  )
-  try {
-    const models = catalogFromSource(agent.catalog)
-    const limits = await probeContextLimits(
-      {
-        select: (id) => agent.select(id, undefined, { probe: true }),
-        close: () => agent.close(),
-      },
-      models,
-      usage,
-      signal,
-    )
-    return {
-      models,
-      image: agent.image === true,
-      audio: agent.audio === true,
-      embeddedContext: agent.embeddedContext === true,
-      limits,
     }
-  } finally {
-    await agent.close()
+    const agent = await connectAntigravity(
+      antigravityCommand,
+      directory,
+      {
+        requestPermission: () => ({ outcome: { outcome: "cancelled" } }),
+        createElicitation: async () => ({ action: "cancel" }),
+        sessionUpdate: ({ update }) => {
+          if (update.sessionUpdate !== "usage_update") return
+          if (!Number.isFinite(update.size) || update.size <= 0) return
+          observedLimit = Math.floor(update.size)
+          usageSeq++
+          notifyUsage?.()
+        },
+      },
+      AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+      undefined,
+      undefined,
+      env,
+    )
+    try {
+      const models = inputModels ?? catalogFromSource(agent.catalog)
+      let failedID: string | undefined
+      const limits = await probeContextLimits(
+        {
+          select: (id) => agent.select(id, undefined, { probe: true }),
+          close: () => agent.close(),
+        },
+        models,
+        usage,
+        signal,
+        {
+          onSelectError: (model) => {
+            failedID = model.id
+          },
+        },
+      )
+      return {
+        models,
+        limits,
+        failedID,
+        image: agent.image === true,
+        audio: agent.audio === true,
+        embeddedContext: agent.embeddedContext === true,
+      }
+    } finally {
+      await agent.close()
+    }
+  }
+
+  const first = await probeConnection()
+  const limits = { ...first.limits }
+  const failedIndex = first.failedID
+    ? first.models.findIndex((model) => model.id === first.failedID)
+    : first.models.length
+  let cursor = failedIndex + 1
+  while (first.failedID && cursor > 0 && cursor < first.models.length) {
+    const batch = first.models.slice(cursor)
+    const next = await probeConnection(batch)
+    Object.assign(limits, next.limits)
+    if (!next.failedID) break
+    const nextFailed = batch.findIndex((model) => model.id === next.failedID)
+    if (nextFailed < 0) break
+    cursor += nextFailed + 1
+  }
+  return {
+    models: first.models,
+    image: first.image,
+    audio: first.audio,
+    embeddedContext: first.embeddedContext,
+    limits,
   }
 }
 

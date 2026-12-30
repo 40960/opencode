@@ -294,6 +294,35 @@ describe("ACP discovery context-limit probing", () => {
     expect(limits).toEqual({})
   })
 
+  test("stops probing after a failed select so its late update cannot be attributed to the next model", async () => {
+    const usage = makeUsageProbe()
+    usage.emit(1_048_576)
+    const selected: string[] = []
+    const agent = {
+      select: async (id: string) => {
+        selected.push(id)
+        if (id === "model-a") {
+          setTimeout(() => usage.emit(100), 5)
+          throw new Error("model is unavailable")
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15))
+      },
+      close: async () => {},
+    }
+    const limits = await probeContextLimits(
+      agent,
+      [
+        { id: "a", modelID: "model-a" },
+        { id: "b", modelID: "model-b" },
+      ],
+      usage.probe,
+      new AbortController().signal,
+      { initialMs: 5, modelMs: 20, timeoutMs: 300 },
+    )
+    expect(limits).toEqual({})
+    expect(selected).toEqual(["model-a"])
+  })
+
   test("records distinct limits for multiple models and stops writing when the total deadline expires", async () => {
     const usage = makeUsageProbe()
     usage.emit(1_000)
