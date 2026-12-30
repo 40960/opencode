@@ -102,13 +102,62 @@ const leadStart =
 const guidanceStart =
   /^(?:(?:please|switch|select|wait|contact|to|or|for|upgrade|resets?|reply|try|use|choose))/i
 const partialGuidance = /^(?:please|switch|select|wait|contact|to|or|for|upgrade|resets?\s+in?)/i
+const leadWordPrefixes = [
+  "third-party",
+  "allocation",
+  "individual",
+  "team",
+  "enterprise",
+  "workspace",
+  "daily",
+  "weekly",
+  "monthly",
+  "model",
+  "quota",
+  "usage",
+  "you've",
+  "you’ve",
+  "you're",
+  "you’re",
+  "you",
+  "your",
+  "rolling",
+] as const
+const guidanceWordPrefixes = [
+  "please",
+  "switch",
+  "select",
+  "wait",
+  "contact",
+  "to",
+  "or",
+  "for",
+  "upgrade",
+  "resets",
+  "reset",
+  "reply",
+  "try",
+  "use",
+  "choose",
+] as const
+const numericHourPrefix = /^\d+(?:-(?:h(?:o(?:u(?:r)?)?)?)?)?$/i
+
+function startsWithPartialWord(text: string, words: readonly string[]) {
+  const first = text.trimStart().split(/\s+/, 1)[0]?.toLowerCase() ?? ""
+  if (!first) return true
+  return words.some((word) => word.startsWith(first))
+}
 
 function couldStartLead(text: string) {
-  return leadStart.test(text)
+  return leadStart.test(text) || numericHourPrefix.test(text.trimStart().split(/\s+/, 1)[0] ?? "") || startsWithPartialWord(text, leadWordPrefixes)
 }
 
 function couldStartGuidance(text: string) {
-  return guidanceStart.test(text) || partialGuidance.test(text)
+  return (
+    guidanceStart.test(text) ||
+    partialGuidance.test(text) ||
+    startsWithPartialWord(text, guidanceWordPrefixes)
+  )
 }
 
 /**
@@ -195,6 +244,7 @@ export const antigravityBackend: AcpBackend.Descriptor = {
     const { antigravityTools } = await import("./tools.js")
     return antigravityTools
   },
+  perTurnFork: true,
   resolve(available, model, directory) {
     const routed = antigravityRoute(available, model)
     if (!routed) return

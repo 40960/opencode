@@ -150,6 +150,45 @@ describe("ACP output translation", () => {
         .join(""),
     ).toBe("Here is a warning: ⚠ Note: this is not a quota banner.")
 
+    const split = create()
+    split.turn.update(chunk("⚠ Ind"))
+    split.turn.update(chunk("ividual quota reached. Resets in 1h."))
+    expect(split.turn.end(antigravityQuotaBanner)).toEqual({
+      message: "⚠ Individual quota reached. Resets in 1h.",
+      retryAfterMs: 3_600_000,
+    })
+    expect(
+      split.events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join(""),
+    ).toBe("")
+
+    const charSplit = create()
+    const splitBanner = "⚠ Individual quota reached. Resets in 1h."
+    for (const character of splitBanner) charSplit.turn.update(chunk(character))
+    expect(charSplit.turn.end(antigravityQuotaBanner)).toEqual({
+      message: splitBanner,
+      retryAfterMs: 3_600_000,
+    })
+    expect(
+      charSplit.events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join(""),
+    ).toBe("")
+
+    const splitWarning = create()
+    splitWarning.turn.update(chunk("Here is a warning: ⚠ Ind"))
+    splitWarning.turn.update(chunk("ividual note."))
+    expect(splitWarning.turn.end(antigravityQuotaBanner)).toBeUndefined()
+    expect(
+      splitWarning.events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join(""),
+    ).toBe("Here is a warning: ⚠ Individual note.")
+
     const toolWarning = create()
     toolWarning.turn.update({ sessionUpdate: "tool_call", toolCallId: "2", title: "Read", status: "completed" })
     toolWarning.turn.update(chunk("⚠ Rate limit handling in ACP"))

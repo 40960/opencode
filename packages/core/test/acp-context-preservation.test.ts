@@ -145,6 +145,7 @@ type FakeAcp = {
 
 const makeFakeAcp = (options?: {
   readonly rejectFork?: boolean
+  readonly perTurnFork?: boolean
   readonly onPrompt?: FakeAcp["onPrompt"]
   readonly onCancel?: FakeAcp["onCancel"]
   readonly detectQuotaBanner?: Descriptor["detectQuotaBanner"]
@@ -203,6 +204,7 @@ const makeFakeAcp = (options?: {
     name: "Test ACP",
     providerID: PROVIDER_ID,
     command: ["test-acp"],
+    perTurnFork: options?.perTurnFork ?? true,
     loadTools: async () => unmappedTools,
     resolve: () => ({}),
     resolveAccount: () => ({ key: "account-a", env: {} }),
@@ -562,6 +564,29 @@ describe("ACP context preservation, native fork, and revert", () => {
     }),
   )
 
+  it.live("revert on a generic fork-capable backend without per-turn fork safely rebuilds from history", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeAcp({ perTurnFork: false })
+      const { sessions, session } = yield* setup(fake)
+      yield* sessions.prompt({ sessionID: session.id, text: "keep this turn" })
+      yield* sessions.wait(session.id)
+      yield* sessions.prompt({ sessionID: session.id, text: "revert this turn" })
+      yield* sessions.wait(session.id)
+      const secondUser = (yield* userMessages(sessions, session.id))[1]!
+      yield* sessions.revert.stage({ sessionID: session.id, messageID: secondUser.id, files: false })
+
+      yield* sessions.prompt({ sessionID: session.id, text: "after revert" })
+      yield* sessions.wait(session.id)
+      expect(fake.forks).toEqual([])
+      expect(fake.connects.some((entry) => entry.fork)).toBe(false)
+      const last = fake.prompts.at(-1)!
+      expect(last.sessionId).toBe("peer-2")
+      expect(last.text).toContain("after revert")
+      expect(last.text).toContain("keep this turn")
+      expect(last.text).not.toContain("revert this turn")
+    }),
+  )
+
   it.live("revert without a saved messageId safely rebuilds without carrying reverted turns", () =>
     Effect.gen(function* () {
       const fake = makeFakeAcp({
@@ -595,6 +620,65 @@ describe("ACP context preservation, native fork, and revert", () => {
       expect(last.text).not.toContain("revert this turn")
     }),
   )
+
+  it.live("compaction after reverting a sent-then-failed turn rebuilds without reusing the reverted native history", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeAcp({
+        onPrompt: async ({ sessionId, text, written, client }) => {
+          written?.()
+          if (text.includes("Output only the summary.")) {
+            const summary =
+              text.includes("remember A") && !text.includes("secret B")
+                ? "## Objective\n- summary only A"
+                : "## Objective\n- summary leaked secret B"
+            await client.sessionUpdate({
+              sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: `summary-${++fake.nextMessage}`,
+                content: { type: "text", text: summary },
+              },
+            } as never)
+            return { stopReason: "end_turn" as const }
+          }
+          if (text.includes("secret B")) {
+            throw new Error("provider failed after dispatch")
+          }
+          await client.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: `step-${++fake.nextMessage}`,
+              content: { type: "text", text: `reply:${text}` },
+            },
+          } as never)
+          return { stopReason: "end_turn" as const }
+        },
+      })
+      const { sessions, session } = yield* setup(fake)
+      yield* sessions.prompt({ sessionID: session.id, text: "remember A" })
+      yield* sessions.wait(session.id)
+      yield* sessions.prompt({ sessionID: session.id, text: "secret B" })
+      yield* sessions.wait(session.id)
+      const failedAssistant = (yield* sessions.context(session.id)).findLast((message) => message.type === "assistant")
+      expect(failedAssistant?.type === "assistant" ? failedAssistant.error : undefined).toBeDefined()
+      const secondUser = (yield* userMessages(sessions, session.id))[1]!
+      yield* sessions.revert.stage({ sessionID: session.id, messageID: secondUser.id, files: false })
+      yield* sessions.compact({ sessionID: session.id })
+      yield* sessions.wait(session.id)
+
+      const compactionPrompt = fake.prompts.findLast((prompt) => prompt.text.includes("Output only the summary."))
+      expect(compactionPrompt?.text).toContain("remember A")
+      expect(compactionPrompt?.text).not.toContain("secret B")
+      const messages = yield* sessions.context(session.id)
+      const compaction = messages.findLast((message) => message.type === "compaction")
+      expect(compaction).toMatchObject({
+        type: "compaction",
+        status: "completed",
+        summary: "## Objective\n- summary only A",
+      })
+    }),
+  )
 })
 
 describe("ACP connection session/fork capability", () => {
@@ -626,7 +710,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       process.cwd(),
       client,
       AbortSignal.timeout(10_000),
-      { sessionId: "source-session", fork: { messageId: "step-7" } },
+      { sessionId: "source-session", fork: { messageId: "step-7", perTurn: true } },
       [],
       { ...process.env, FAKE_FORK_SUPPORTED: supported ? "1" : "0", FAKE_FORK_RECORD: recordPath },
     )
@@ -646,6 +730,46 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       } finally {
         await peer.close()
       }
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("per-turn messageId without an explicit per-turn capability rejects before session/fork", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "acp-fork-"))
+    try {
+      const record = path.join(dir, "fork.json")
+      const client = {
+        requestPermission: async () => ({ outcome: { outcome: "cancelled" as const } }),
+        sessionUpdate: async () => {},
+      }
+      await expect(
+        connect(
+          [process.execPath, "-e", `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+readline.createInterface({ input: process.stdin }).on("line", (line) => {
+  const request = JSON.parse(line);
+  if (request.method === "initialize") {
+    send({ id: request.id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { fork: {} } } } });
+  } else if (request.method === "session/fork") {
+    fs.writeFileSync(process.env.FAKE_FORK_RECORD, JSON.stringify(request.params));
+    send({ id: request.id, result: { sessionId: "forked-session" } });
+  } else if (request.id !== undefined) {
+    send({ id: request.id, error: { code: -32601, message: "unsupported" } });
+  }
+});
+`],
+          process.cwd(),
+          client,
+          AbortSignal.timeout(10_000),
+          { sessionId: "source-session", fork: { messageId: "step-7" } },
+          [],
+          { ...process.env, FAKE_FORK_RECORD: record },
+        ),
+      ).rejects.toThrow(/per-turn/)
+      await expect(fs.readFile(record, "utf8")).rejects.toMatchObject({ code: "ENOENT" })
     } finally {
       await fs.rm(dir, { recursive: true, force: true })
     }

@@ -533,7 +533,7 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
       return Effect.gen(function* () {
         const current = yield* adapter.getCompaction()
         const failed = SessionMessage.CompactionFailed.make({
-          id: current?.id ?? event.data.inputID ?? SessionMessage.ID.fromEvent(event.id),
+          id: current?.id ?? SessionMessage.ID.fromEvent(event.id),
           type: "compaction",
           status: "failed",
           metadata: current?.metadata ?? event.metadata,
@@ -543,7 +543,7 @@ export function update(adapter: Adapter, event: SessionEvent.DurableEvent): Effe
           tokens: event.data.tokens,
           time: current?.time ?? { created },
         })
-        if (current?.status === "running") return yield* adapter.updateCompaction(failed)
+        if (current) return yield* adapter.updateCompaction(failed)
         yield* adapter.appendMessage(failed)
       })
     case "session.created":

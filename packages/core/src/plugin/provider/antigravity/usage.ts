@@ -469,12 +469,26 @@ export const layer = (options?: Options) =>
       const now = options?.now ?? Date.now
       const cache = new Map<string, CachedAccount>()
       const inflight = new Map<string, Promise<ParsedAccount>>()
+      const generations = new Map<string, number>()
+      let globalGeneration = 0
+      const generationOf = (credentialID: string) => `${globalGeneration}:${generations.get(credentialID) ?? 0}`
+      const invalidateAccount = (credentialID?: string) => {
+        if (credentialID === undefined) {
+          globalGeneration += 1
+          cache.clear()
+          inflight.clear()
+          return
+        }
+        generations.set(credentialID, (generations.get(credentialID) ?? 0) + 1)
+        cache.delete(credentialID)
+        inflight.delete(credentialID)
+      }
 
       yield* bus.subscribe([Credential.Event.Updated, Credential.Event.Switched]).pipe(
         Stream.filter((event) => event.data.integrationID === INTEGRATION_ID),
         Stream.runForEach(() =>
           Effect.sync(() => {
-            cache.clear()
+            invalidateAccount()
           }),
         ),
         Effect.forkScoped,
@@ -500,6 +514,7 @@ export const layer = (options?: Options) =>
           }
           const existing = inflight.get(credentialID)
           if (existing) return yield* Effect.promise(() => existing)
+          const generation = generationOf(credentialID)
           const promise = (async (): Promise<ParsedAccount> => {
             try {
               const raw = await runAntigravityUsageCommand({
@@ -520,11 +535,13 @@ export const layer = (options?: Options) =>
           inflight.set(credentialID, promise)
           try {
             const result = yield* Effect.promise(() => promise)
-            cache.set(credentialID, {
-              at: result.fetchedAt,
-              groups: result.groups,
-              ...(result.error === undefined ? {} : { error: result.error }),
-            })
+            if (generationOf(credentialID) === generation) {
+              cache.set(credentialID, {
+                at: result.fetchedAt,
+                groups: result.groups,
+                ...(result.error === undefined ? {} : { error: result.error }),
+              })
+            }
             return result
           } finally {
             if (inflight.get(credentialID) === promise) inflight.delete(credentialID)
@@ -597,6 +614,28 @@ export const layer = (options?: Options) =>
                 }
               }
               const buckets = result.groups.flatMap((group) => group.buckets)
+              if (buckets.length === 0) {
+                return {
+                  credentialID: credential.id,
+                  ...(label === undefined ? {} : { label }),
+                  active: activeID === credential.id,
+                  status: "error" as const,
+                  groups: [],
+                  fetchedAt: result.fetchedAt,
+                  error: "Antigravity usage output contained no usage limits",
+                  ...(cooldown
+                    ? {
+                        cooldown: {
+                          since: cooldown.since,
+                          until: cooldown.until,
+                          reason: cooldown.reason,
+                          scope: cooldown.scope,
+                        },
+                        resetAt: cooldown.until,
+                      }
+                    : {}),
+                }
+              }
               const hasAvailable = buckets.some((bucket) => bucket.remainingPercent > 0)
               if (hasAvailable && cooldown) {
                 yield* clearAntigravityQuotaCooldown(kv, credential.id)
@@ -646,14 +685,10 @@ export const layer = (options?: Options) =>
               ...(input.reason === undefined ? {} : { reason: input.reason }),
               now: input.now ?? now(),
             })
-            if (input.credentialID !== undefined) cache.delete(input.credentialID)
+            if (input.credentialID !== undefined) invalidateAccount(input.credentialID)
           }),
         clearCooldown: (credentialID) => clearAntigravityQuotaCooldown(kv, credentialID),
-        invalidate: (credentialID) =>
-          Effect.sync(() => {
-            if (credentialID === undefined) cache.clear()
-            else cache.delete(credentialID)
-          }),
+        invalidate: (credentialID) => Effect.sync(() => invalidateAccount(credentialID)),
       })
     }),
   )

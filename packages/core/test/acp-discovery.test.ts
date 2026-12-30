@@ -195,6 +195,53 @@ describe("ACP discovery context-limit probing", () => {
     expect(limits).toEqual({ a: 200_000, c: 400_000 })
   })
 
+  test("does not attribute a delayed previous model update to the next selected model", async () => {
+    const usage = makeUsageProbe()
+    usage.emit(1_048_576)
+    const agent = {
+      select: async (id: string) => {
+        if (id === "model-b") usage.emit(100)
+      },
+      close: async () => {},
+    }
+    const limits = await probeContextLimits(
+      agent,
+      [
+        { id: "a", modelID: "model-a" },
+        { id: "b", modelID: "model-b" },
+      ],
+      usage.probe,
+      new AbortController().signal,
+      { initialMs: 5, modelMs: 10, timeoutMs: 200 },
+    )
+    expect(limits).toEqual({})
+  })
+
+  test("attributes the next model's own update after draining a stale cross-model notification", async () => {
+    const usage = makeUsageProbe()
+    usage.emit(1_048_576)
+    const agent = {
+      select: async (id: string) => {
+        if (id === "model-b") {
+          usage.emit(100)
+          setTimeout(() => usage.emit(222), 5)
+        }
+      },
+      close: async () => {},
+    }
+    const limits = await probeContextLimits(
+      agent,
+      [
+        { id: "a", modelID: "model-a" },
+        { id: "b", modelID: "model-b" },
+      ],
+      usage.probe,
+      new AbortController().signal,
+      { initialMs: 5, modelMs: 20, timeoutMs: 300 },
+    )
+    expect(limits).toEqual({ b: 222 })
+  })
+
   test("records distinct limits for multiple models and stops writing when the total deadline expires", async () => {
     const usage = makeUsageProbe()
     usage.emit(1_000)

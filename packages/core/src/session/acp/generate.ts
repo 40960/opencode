@@ -1,7 +1,7 @@
 import type { Client } from "@agentclientprotocol/sdk"
 import { Effect } from "effect"
 import type { AcpBackend } from "./backend.js"
-import { detectQuotaInError, quotaErrorText } from "./quota.js"
+import { detectQuotaBannerInText, detectQuotaInError, quotaErrorText } from "./quota.js"
 
 export interface Target {
   backend: AcpBackend.Descriptor
@@ -134,7 +134,7 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
       )
       active.throwIfAborted()
       stage = "response"
-      const quota = input.backend.detectQuotaBanner?.(outputText)
+      const quota = detectQuotaBannerInText(input.backend, outputText)
       if (quota) {
         throw new QuotaError(
           typeof quota === "string" ? quota : quota.message,

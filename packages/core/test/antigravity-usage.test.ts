@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { writeFileSync } from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { Effect, Layer, Stream } from "effect"
+import { Effect, Fiber, Layer, Stream } from "effect"
 import { AntigravityUsage } from "../src/plugin/provider/antigravity/usage.js"
 import {
   parseAntigravityUsageOutput,
@@ -126,14 +126,15 @@ printf '%s' "$count" > "$count_file"
 if [ -f "$dir/hang" ]; then
   exec sleep 30
 fi
-if [ -f "$dir/sleep" ]; then
-  sleep "$(cat "$dir/sleep")"
-fi
 if [ -f "$dir/fail" ]; then
   echo "stderr alice@example.com /home/alice/secret" >&2
   exit 2
 fi
-cat "$dir/response.json"
+response=$(cat "$dir/response.json")
+if [ -f "$dir/sleep" ]; then
+  sleep "$(cat "$dir/sleep")"
+fi
+printf '%s' "$response"
 `
 
 const writeAccount = async (root: string, response: unknown) => {
@@ -376,6 +377,72 @@ describe("Antigravity usage service", () => {
             }),
         )
       expect(Date.now() - started).toBeLessThan(5_000)
+    }),
+  )
+
+  it.live("marks valid JSON with no parseable usage as an error instead of available", () =>
+    Effect.gen(function* () {
+      const root = (yield* tmpdirScoped()).path
+      const dir = yield* Effect.promise(() =>
+        writeAccount(path.join(root, "a"), { command: { data: {} } }),
+      )
+      yield* withUsage(
+        {
+          root,
+          accounts: [{ id: "cred_a", value: external(dir) }],
+          activeID: "cred_a",
+        },
+        (usage) =>
+          Effect.gen(function* () {
+            const result = yield* usage.get()
+            expect(result.accounts[0]).toMatchObject({
+              status: "error",
+              groups: [],
+              error: "Antigravity usage output contained no usage limits",
+            })
+          }),
+      )
+    }),
+  )
+
+  it.live("invalidates in-flight usage queries so stale results cannot overwrite the refreshed cache", () =>
+    Effect.gen(function* () {
+      const root = (yield* tmpdirScoped()).path
+      const dir = yield* Effect.promise(() =>
+        writeAccount(path.join(root, "a"), {
+          command: { data: { groups: [{ name: "Gemini Models", buckets: [{ id: "w", remaining_fraction: 0.7 }] }] } },
+        }),
+      )
+      yield* Effect.promise(() => fs.writeFile(path.join(dir, "sleep"), "0.15"))
+      yield* withUsage(
+        {
+          root,
+          accounts: [{ id: "cred_a", value: external(dir) }],
+          activeID: "cred_a",
+        },
+        (usage) =>
+          Effect.gen(function* () {
+            const first = yield* Effect.forkChild(usage.get())
+            for (let index = 0; index < 100; index++) {
+              const count = yield* Effect.promise(() => fs.readFile(path.join(dir, "count"), "utf8").catch(() => ""))
+              if (count === "1") break
+              yield* Effect.sleep("5 millis")
+            }
+            yield* Effect.promise(() => fs.writeFile(
+              path.join(dir, "response.json"),
+              JSON.stringify({
+                command: { data: { groups: [{ name: "Gemini Models", buckets: [{ id: "w", remaining_fraction: 0.2 }] }] } },
+              }),
+            ))
+            yield* Effect.promise(() => fs.rm(path.join(dir, "sleep")))
+            yield* usage.invalidate("cred_a")
+            const refreshed = yield* usage.get()
+            expect(refreshed.accounts[0]?.groups[0]?.buckets[0]?.remainingPercent).toBe(20)
+            yield* Fiber.join(first)
+            const cached = yield* usage.get()
+            expect(cached.accounts[0]?.groups[0]?.buckets[0]?.remainingPercent).toBe(20)
+          }),
+      )
     }),
   )
 

@@ -2,30 +2,64 @@ import type { AcpBackend } from "./backend.js"
 
 const MAX_ERROR_DEPTH = 6
 const MAX_ERROR_STRING = 64 * 1024
+const MAX_BANNER_CANDIDATE = 1024
+
+type BannerDetector = Pick<AcpBackend.Descriptor, "detectQuotaBanner"> &
+  Partial<Pick<AcpBackend.Descriptor, "noticePrefix">>
+
+function detectBannerLines(detect: (text: string) => AcpBackend.QuotaBanner | undefined, raw: string, prefix?: string) {
+  const direct = detect(raw)
+  if (direct) return direct
+  const marker = prefix?.[0] ?? "⚠"
+  let index = raw.indexOf(marker)
+  while (index >= 0) {
+    const lines = raw.slice(index).split(/\r\n|\r|\n|\u2028|\u2029/)
+    let candidate = ""
+    let best: AcpBackend.QuotaBanner | undefined
+    for (const line of lines) {
+      const next = candidate === "" ? line : `${candidate}\n${line}`
+      if (next.trim().length > MAX_BANNER_CANDIDATE) break
+      candidate = next
+      const found = detect(candidate)
+      if (found) {
+        best = found
+        continue
+      }
+      if (best) break
+    }
+    if (best) return best
+    index = raw.indexOf(marker, index + 1)
+  }
+  for (const line of raw.split(/[\r\n\u2028\u2029]+/)) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    const at = trimmed.indexOf(marker)
+    const candidate = at > 0 ? trimmed.slice(at) : trimmed
+    const found = detect(candidate)
+    if (found) return found
+  }
+  return undefined
+}
+
+/** Finds a complete quota banner at any line boundary of a longer text, ignoring ordinary prose. */
+export function detectQuotaBannerInText(backend: BannerDetector, text: string): AcpBackend.QuotaBanner | undefined {
+  const detect = backend.detectQuotaBanner
+  if (!detect || !text.trim() || text.length > MAX_ERROR_STRING) return undefined
+  return detectBannerLines(detect, text, backend.noticePrefix)
+}
 
 /**
  * Finds a provider quota banner inside an ACP JSON-RPC error, Error message, or structured data value.
  * Only complete banners recognized by the backend match; ordinary text mentioning quotas does not.
  */
-export function detectQuotaInError(
-  backend: Pick<AcpBackend.Descriptor, "detectQuotaBanner">,
-  cause: unknown,
-): AcpBackend.QuotaBanner | undefined {
+export function detectQuotaInError(backend: BannerDetector, cause: unknown): AcpBackend.QuotaBanner | undefined {
   const detect = backend.detectQuotaBanner
   if (!detect) return undefined
   const seen = new Set<unknown>()
   const checkText = (raw: string, depth: number): AcpBackend.QuotaBanner | undefined => {
     if (!raw.trim() || raw.length > MAX_ERROR_STRING) return undefined
-    const direct = detect(raw)
-    if (direct) return direct
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
-      const marker = trimmed.indexOf("⚠")
-      const candidate = marker > 0 ? trimmed.slice(marker) : trimmed
-      const found = detect(candidate)
-      if (found) return found
-    }
+    const found = detectBannerLines(detect, raw, backend.noticePrefix)
+    if (found) return found
     const first = raw.indexOf("{")
     const last = raw.lastIndexOf("}")
     if (first >= 0 && last > first) {

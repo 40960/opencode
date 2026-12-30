@@ -98,7 +98,7 @@ import { SubagentTool } from "../../tool/plugin/subagent.js"
 import { McpInstructions } from "../../mcp/instructions.js"
 import { generateTitle } from "./title.js"
 import { workspaceMcpServerNames } from "./workspace-mcp.js"
-import { detectQuotaInError, quotaErrorText } from "./quota.js"
+import { detectQuotaBannerInText, detectQuotaInError, quotaErrorText } from "./quota.js"
 import { recordAntigravityQuotaCooldown } from "../../plugin/provider/antigravity/usage.js"
 
 export { generateTitle } from "./title.js"
@@ -715,7 +715,7 @@ export const make = Effect.gen(function* () {
     const open = async (resume?: {
       sessionId: string
       legacy?: boolean
-      fork?: { readonly messageId?: string }
+      fork?: { readonly messageId?: string; readonly perTurn?: boolean }
     }) => {
       setupSignal.throwIfAborted()
       if (accountChanged()) throw accountChangedError()
@@ -731,7 +731,14 @@ export const make = Effect.gen(function* () {
         | { sessionId: string; commands: readonly AdvertisedCommand[]; names: ReadonlySet<string> }
         | undefined
       let peer: Peer
+      let connectTimeout: ReturnType<typeof setTimeout> | undefined
       try {
+        connectTimeout = setTimeout(() => {
+          const timeout = new Error("ACP setup timed out")
+          timeout.name = "TimeoutError"
+          setupAbort.abort(timeout)
+        }, SETUP_MS)
+        connectTimeout.unref?.()
         peer = await backend.connect(
           backend.command,
           cwd,
@@ -751,7 +758,7 @@ export const make = Effect.gen(function* () {
               return client.sessionUpdate(event)
             },
           },
-          AbortSignal.any([setupSignal, AbortSignal.timeout(SETUP_MS)]),
+          setupSignal,
           resume,
           bridge ? [bridge.mcpServer] : undefined,
           account?.env,
@@ -768,6 +775,8 @@ export const make = Effect.gen(function* () {
       } catch (error) {
         await bridge?.close()
         throw error
+      } finally {
+        clearTimeout(connectTimeout)
       }
       if (setupSignal.aborted || accountChanged()) {
         await Promise.allSettled([peer.close(), bridge?.close()])
@@ -896,7 +905,8 @@ export const make = Effect.gen(function* () {
     }
     const invalidatedOwner = (candidate: NonNullable<typeof owner>) =>
       isOwnerInvalidated(candidate) || (offset > 0 && !isCheckpointValid())
-    if (fork) {
+    const canFork = fork !== undefined && (fork.messageId === undefined || backend.perTurnFork === true)
+    if (fork && canFork) {
       if (owner) {
         await remove(sessionID, owner)
         owner = undefined
@@ -905,7 +915,7 @@ export const make = Effect.gen(function* () {
         const opened = await open({
           sessionId: fork.sourceSessionId,
           ...(fork.legacy === undefined ? {} : { legacy: fork.legacy }),
-          fork: fork.messageId ? { messageId: fork.messageId } : {},
+          fork: fork.messageId ? { messageId: fork.messageId, perTurn: backend.perTurnFork === true } : {},
         })
         try {
           if (isOwnerInvalidated(opened)) throw new Error("ACP forked session was invalidated during setup")
@@ -1220,7 +1230,6 @@ export const make = Effect.gen(function* () {
       ? yield* flagService.value.enabled("acp_tool_batch_split")
       : true
     const revertNeedsFork = revertPending && !isExternalSession
-    if (revertPending && isExternalSession) yield* kv.remove(revertMarkerKey)
     let savedForRun = revertNeedsFork ? undefined : (recovery ?? savedCheckpoint)
     let forkPlan: NativeForkPlan | undefined
     const needsFork =
@@ -1551,9 +1560,14 @@ export const make = Effect.gen(function* () {
               // no wall-clock cap; user cancellation and child-process exit remain the terminal bounds.
               const signal = AbortSignal.any([interrupt, writes.signal])
               let releaseExternalTarget: (() => void) | undefined
+              let cleanupQuota: AcpBackend.QuotaBanner | undefined
               task = (async () => {
                 if (input.unavailable) throw new Error(input.unavailable)
                 if (input.account?.unavailable) throw new Error(`Selected ${input.backend.name} account is unavailable`)
+                if (revertPending && isExternalSession)
+                  throw new Error(
+                    `External ${input.backend.name} session cannot continue after reverted messages because the native session still contains them`,
+                  )
                 const startEpoch = input.accountEpoch ?? accountEpoch(input.backend.providerID)
                 const verifyAccount = input.verifyAccount ? () => runEffect(input.verifyAccount!()) : undefined
                 const external = resolveExternal({
@@ -3803,8 +3817,12 @@ export const make = Effect.gen(function* () {
                       if (record.refused) currentSegment.refused = true
                     }
                   }
+                  let lateQuota: AcpBackend.QuotaBanner | undefined
                   for (const segment of openSegments) {
-                    if (segment.hasLateOutput) segment.output?.end()
+                    if (segment.hasLateOutput) {
+                      const late = segment.output?.end(input.backend.detectQuotaBanner)
+                      if (late && !lateQuota) lateQuota = late
+                    }
                     if (segment !== currentSegment && segment.deferredClose && !segment.usageFinalized) {
                       const deferred = segment.deferredClose
                       enqueue(
@@ -3818,7 +3836,7 @@ export const make = Effect.gen(function* () {
                       )
                     }
                   }
-                  const quota = currentSegment.output?.end(input.backend.detectQuotaBanner)
+                  const quota = currentSegment.output?.end(input.backend.detectQuotaBanner) ?? lateQuota
                   if (!quota && !signal.aborted) {
                     currentSegment.output?.settleDeniedTools()
                     const stopNotice = permissionCancelled ? undefined : stopReasonNotice(response.stopReason)
@@ -3905,7 +3923,10 @@ export const make = Effect.gen(function* () {
                     await drainWrites().catch(() => {})
                   }
                   for (const segment of openSegments) {
-                    if (!segment.ended) segment.output?.end()
+                    if (!segment.ended) {
+                      const cleanup = segment.output?.end(input.backend.detectQuotaBanner)
+                      if (cleanup && !cleanupQuota) cleanupQuota = cleanup
+                    }
                     if (segment !== currentSegment && segment.deferredClose && !segment.usageFinalized) {
                       const deferred = segment.deferredClose
                       enqueue(
@@ -3933,6 +3954,16 @@ export const make = Effect.gen(function* () {
               })().finally(() => releaseExternalTarget?.())
               return task.catch((cause) => {
                 writes.signal.throwIfAborted()
+                if (
+                  cleanupQuota &&
+                  !signal.aborted &&
+                  !(cause instanceof QuotaError) &&
+                  !(cause instanceof AgentCancelledError)
+                )
+                  throw new QuotaError(
+                    typeof cleanupQuota === "string" ? cleanupQuota : cleanupQuota.message,
+                    typeof cleanupQuota === "string" ? undefined : cleanupQuota.retryAfterMs,
+                  )
                 throw cause
               })
             },
@@ -4671,6 +4702,7 @@ export const make = Effect.gen(function* () {
       : undefined
     const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
     const isExternalSession = currentSession?.metadata?.acpExternal !== undefined || externalBindingRaw !== undefined
+    const revertPending = (yield* kv.get(revertKey(input.sessionID))) !== undefined
     const workspaceID = currentSession?.location.workspaceID ?? self.workspaceID
     const allowCwdChange = !isExternalSession
     const recovery = acceptMigratedCheckpoint(
@@ -4703,6 +4735,7 @@ export const make = Effect.gen(function* () {
         workspaceID,
         allowCwdChange,
       )
+    const savedForCompact = revertPending && !isExternalSession ? undefined : saved
     const context = yield* Effect.context<never>()
     const runEffect = Effect.runPromiseWith(context)
     const writes = orderedWrites()
@@ -4730,6 +4763,10 @@ export const make = Effect.gen(function* () {
               task = (async () => {
                 if (input.unavailable) throw new Error(input.unavailable)
                 if (input.account?.unavailable) throw new Error(`Selected ${input.backend.name} account is unavailable`)
+                if (revertPending && isExternalSession)
+                  throw new Error(
+                    `External ${input.backend.name} session cannot continue after reverted messages because the native session still contains them`,
+                  )
                 const startEpoch = input.accountEpoch ?? accountEpoch(input.backend.providerID)
                 const verifyAccount = input.verifyAccount ? () => runEffect(input.verifyAccount!()) : undefined
                 const external = resolveExternal({
@@ -4741,7 +4778,7 @@ export const make = Effect.gen(function* () {
                   cwd: input.cwd,
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   account: input.account,
-                  saved,
+                  saved: savedForCompact,
                 })
                 releaseExternalTarget = external
                   ? acquireExternalTarget(external, input.backend.name, input.sessionID)
@@ -4756,7 +4793,7 @@ export const make = Effect.gen(function* () {
                   account: input.account,
                   expectedEpoch: startEpoch,
                   verifyAccount,
-                  saved,
+                  saved: savedForCompact,
                   external,
                   signal,
                   agent: input.agent,
@@ -4764,6 +4801,15 @@ export const make = Effect.gen(function* () {
                   launchContext: input.launchContext,
                 })
                 compactionOwner = owner
+                if (revertPending) {
+                  await runEffect(
+                    Effect.all([
+                      kv.remove(key),
+                      kv.remove(recoveryBaseKey),
+                      kv.remove(revertKey(input.sessionID)),
+                    ]),
+                  )
+                }
                 if (launched && owner.launch) {
                   const log = managedAgentLaunchLog({
                     sessionID: traceID(input.sessionID),
@@ -4776,6 +4822,33 @@ export const make = Effect.gen(function* () {
                 try {
                   const peer = owner.peer
                   let summary = ""
+                  let publishedLength = 0
+                  const publishSummary = (final: boolean) => {
+                    if (publishedLength >= summary.length) return
+                    if (detectQuotaBannerInText(input.backend, summary)) return
+                    let text = summary.slice(publishedLength)
+                    const marker = input.backend.noticePrefix?.[0]
+                    if (!final && marker && input.backend.quotaBannerCandidate) {
+                      let keepFrom = text.length
+                      let index = text.indexOf(marker)
+                      while (index >= 0) {
+                        if (input.backend.quotaBannerCandidate(text.slice(index))) {
+                          keepFrom = index
+                          break
+                        }
+                        index = text.indexOf(marker, index + 1)
+                      }
+                      text = text.slice(0, keepFrom)
+                    }
+                    if (!text) return
+                    publishedLength += text.length
+                    enqueue(
+                      bus.publish(SessionEvent.Compaction.Delta, {
+                        sessionID: input.sessionID,
+                        text,
+                      }),
+                    )
+                  }
                   owner.client.requestPermission = cancelled
                   owner.client.createElicitation = cancelElicitation
                   owner.client.sessionUpdate = ({ sessionId, update }) => {
@@ -4783,12 +4856,7 @@ export const make = Effect.gen(function* () {
                     if (update.sessionUpdate !== "agent_message_chunk") return
                     if (update.content.type !== "text" || !update.content.text) return
                     summary += update.content.text
-                    enqueue(
-                      bus.publish(SessionEvent.Compaction.Delta, {
-                        sessionID: input.sessionID,
-                        text: update.content.text,
-                      }),
-                    )
+                    publishSummary(false)
                   }
                   stopListening = cancelOnAbort(peer, signal)
                   signal.throwIfAborted()
@@ -4821,7 +4889,7 @@ export const make = Effect.gen(function* () {
                   compactionPrompt = undefined
                   compactionUsage = response.usage
                   signal.throwIfAborted()
-                  const quota = input.backend.detectQuotaBanner?.(summary)
+                  const quota = detectQuotaBannerInText(input.backend, summary)
                   if (quota)
                     throw new QuotaError(
                       typeof quota === "string" ? quota : quota.message,
@@ -4832,6 +4900,8 @@ export const make = Effect.gen(function* () {
                   await writes.drain()
                   signal.throwIfAborted()
                   if (!summary.trim()) throw new Error("ACP compaction returned an empty summary")
+                  publishSummary(true)
+                  await writes.drain()
                   return { text: summary.trim(), response }
                 } finally {
                   stopListening?.()

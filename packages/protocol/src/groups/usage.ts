@@ -32,7 +32,7 @@ export const UsageGroup = HttpApiGroup.make("server.usage")
           identifier: "experimental.usage.limits",
           summary: "Get usage limits",
           description:
-            "Return the OpenCode Go allowance and Console budgets of the OpenCode Console workspace the location is signed in to, or null when it isn't signed in.",
+            "Return the OpenCode Go allowance and Console budgets of the OpenCode Console workspace the location is signed in to, or null when it isn't signed in. Experimental: may change without compatibility guarantees.",
         }),
       ),
   )
@@ -48,7 +48,7 @@ export const UsageGroup = HttpApiGroup.make("server.usage")
           identifier: "experimental.usage.antigravity",
           summary: "Get Antigravity account usage",
           description:
-            "Return each stored Google Antigravity account's remaining quota windows, active flag, cooldown state, and per-account query errors.",
+            "Return each stored Google Antigravity account's remaining quota windows, active flag, cooldown state, and per-account query errors. Experimental: may change without compatibility guarantees.",
         }),
       ),
   )

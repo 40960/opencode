@@ -84,6 +84,8 @@ export interface Descriptor {
     run: (profile: { command: Descriptor["command"]; cwd: string; env?: NodeJS.ProcessEnv }) => Promise<string>,
   ) => Promise<string>
   readonly flag?: Flag.Key
+  /** Whether session/fork accepts a per-turn messageId; other backends fork only at the source tip. */
+  readonly perTurnFork?: boolean
   /** Deterministic identity of the managed launch profile for this context, when the backend uses one. */
   readonly launchKey?: (context: LaunchContext) => string
   readonly connect: (...args: [...Parameters<typeof connect>, context?: LaunchContext]) => Promise<Peer>

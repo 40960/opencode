@@ -4892,4 +4892,552 @@ describe("ACP provider retry", () => {
       expect(text.filter((value) => value === "same account finished")).toHaveLength(1)
     }),
   )
+
+  it.live("recognizes split quota banners and consumes buffered banners when the RPC fails", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      const seen: Array<{ type: string; message?: string; retryAfterMs?: number }> = []
+      let connects = 0
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Quota ACP",
+        providerID: PROVIDER_ID,
+        command: ["quota-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: "a" }),
+        noticePrefix: "⚠",
+        detectQuotaBanner: antigravityQuotaBanner,
+        quotaBannerCandidate: antigravityQuotaBannerCandidate,
+        connect: async (_command, _cwd, client) => {
+          const sessionId = `peer-banner-${++connects}`
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              if (text.includes("split quota")) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "⚠ Ind" },
+                  },
+                } as never)
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "ividual quota reached. Resets in 1h." },
+                  },
+                } as never)
+                return { stopReason: "end_turn" as const }
+              }
+              if (text.includes("rpc error after banner")) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "⚠ Usage limit reached. Resets in 30m." },
+                  },
+                } as never)
+                throw new Error("session/prompt failed")
+              }
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "plain reply" },
+                },
+              } as never)
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const createSession = (title: string) =>
+        sessions.create({
+          location: { directory: AbsolutePath.make(project) },
+          title,
+          agent: Agent.ID.make("build"),
+          model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        })
+      const splitSession = yield* createSession("Split banner")
+      const errorSession = yield* createSession("Error banner")
+      const services = Context.get(one, LocationServiceMap.Service).get(splitSession.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            seen.push({
+              type: event.error.type,
+              message: event.error.message,
+              ...(event.error.retryAfterMs === undefined ? {} : { retryAfterMs: event.error.retryAfterMs }),
+            })
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: splitSession.id, text: "split quota" })
+      yield* sessions.wait(splitSession.id)
+      const splitAssistant = (yield* sessions.context(splitSession.id)).findLast((message) => message.type === "assistant")
+      expect(splitAssistant).toMatchObject({
+        type: "assistant",
+        error: {
+          type: "provider.quota",
+          message: "⚠ Individual quota reached. Resets in 1h.",
+          retryAfterMs: 3_600_000,
+        },
+      })
+      expect(
+        splitAssistant?.type === "assistant"
+          ? splitAssistant.content
+              .filter((part) => part.type === "text")
+              .map((part) => part.text)
+              .join("")
+          : "",
+      ).toBe("")
+
+      yield* sessions.prompt({ sessionID: errorSession.id, text: "rpc error after banner" })
+      yield* sessions.wait(errorSession.id)
+      const errorAssistant = (yield* sessions.context(errorSession.id)).findLast((message) => message.type === "assistant")
+      expect(errorAssistant).toMatchObject({
+        type: "assistant",
+        error: {
+          type: "provider.quota",
+          message: "⚠ Usage limit reached. Resets in 30m.",
+          retryAfterMs: 1_800_000,
+        },
+      })
+      expect(
+        errorAssistant?.type === "assistant"
+          ? errorAssistant.content
+              .filter((part) => part.type === "text")
+              .map((part) => part.text)
+              .join("")
+          : "",
+      ).not.toContain("Usage limit reached")
+      expect(seen).toEqual([
+        {
+          type: "provider.quota",
+          message: "⚠ Individual quota reached. Resets in 1h.",
+          retryAfterMs: 3_600_000,
+        },
+        {
+          type: "provider.quota",
+          message: "⚠ Usage limit reached. Resets in 30m.",
+          retryAfterMs: 1_800_000,
+        },
+      ])
+    }),
+  )
+
+  it.live("recognizes a prefixed quota banner in a compaction summary without saving partial text", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Quota ACP",
+        providerID: PROVIDER_ID,
+        command: ["quota-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: "a" }),
+        noticePrefix: "⚠",
+        detectQuotaBanner: antigravityQuotaBanner,
+        quotaBannerCandidate: antigravityQuotaBannerCandidate,
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "peer-prefixed-compaction"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              if (text.includes("Output only the summary.")) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: {
+                      type: "text",
+                      text: "## Objective\n- legitimate summary prefix\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits.\nResets in 6h.\n",
+                    },
+                  },
+                } as never)
+                return { stopReason: "end_turn" as const }
+              }
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "seed answer" },
+                },
+              } as never)
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Prefixed compaction quota",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+
+      yield* sessions.prompt({ sessionID: session.id, text: "seed conversation" })
+      yield* sessions.wait(session.id)
+      yield* sessions.compact({ sessionID: session.id })
+      yield* sessions.wait(session.id)
+
+      const messages = yield* sessions.context(session.id)
+      const compaction = messages.findLast((message) => message.type === "compaction")
+      expect(compaction).toMatchObject({
+        type: "compaction",
+        status: "failed",
+        error: {
+          type: "provider.quota",
+          retryAfterMs: 21_600_000,
+        },
+      })
+      expect(JSON.stringify(messages)).not.toContain("legitimate summary prefix")
+    }),
+  )
+
+  it.live("retries compaction on a model switched by the retry hook", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      const selections: string[] = []
+      const summaryModels: string[] = []
+      const seen: Array<{ type: string; retryAfterMs?: number; attempt: number }> = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Quota ACP",
+        providerID: PROVIDER_ID,
+        command: ["quota-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: (_available, model) => ({ modelID: String(model.id) }),
+        resolveAccount: () => ({ key: "a" }),
+        noticePrefix: "⚠",
+        detectQuotaBanner: antigravityQuotaBanner,
+        quotaBannerCandidate: antigravityQuotaBannerCandidate,
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "peer-model-switch"
+          let selected = ""
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            select: async (id) => {
+              selected = id
+              selections.push(id)
+            },
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              if (text.includes("Output only the summary.")) {
+                summaryModels.push(selected)
+                if (selected === String(MODEL_ID)) {
+                  await client.sessionUpdate({
+                    sessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: "⚠ quota reached. Resets in 2h." },
+                    },
+                  } as never)
+                } else {
+                  await client.sessionUpdate({
+                    sessionId,
+                    update: {
+                      sessionUpdate: "agent_message_chunk",
+                      content: { type: "text", text: `## Summary on ${selected}` },
+                    },
+                  } as never)
+                }
+                return { stopReason: "end_turn" as const }
+              }
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "seed answer" },
+                },
+              } as never)
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Compaction model retry",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) =>
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Quota ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID), Model.Info.default(PROVIDER_ID, FALLBACK_MODEL_ID)],
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.gen(function* () {
+            if (event.sessionID !== session.id) return
+            seen.push({
+              type: event.error.type,
+              ...(event.error.retryAfterMs === undefined ? {} : { retryAfterMs: event.error.retryAfterMs }),
+              attempt: event.attempt,
+            })
+            if (event.decision.retry) return
+            yield* sessions
+              .switchModel({
+                sessionID: session.id,
+                model: Model.Ref.make({ id: FALLBACK_MODEL_ID, providerID: PROVIDER_ID }),
+              })
+              .pipe(Effect.orDie)
+            event.decision = { retry: true, delay: 0 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "seed conversation" })
+      yield* sessions.wait(session.id)
+      yield* sessions.compact({ sessionID: session.id })
+      yield* sessions.wait(session.id)
+
+      expect(summaryModels).toEqual([String(MODEL_ID), String(FALLBACK_MODEL_ID)])
+      expect(selections).toContain(String(FALLBACK_MODEL_ID))
+      expect(seen).toEqual([{ type: "provider.quota", retryAfterMs: 7_200_000, attempt: 1 }])
+      expect((yield* sessions.get(session.id)).model?.id).toBe(FALLBACK_MODEL_ID)
+      const messages = yield* sessions.context(session.id)
+      expect(messages.findLast((message) => message.type === "compaction")).toMatchObject({
+        status: "completed",
+        summary: `## Summary on ${FALLBACK_MODEL_ID}`,
+      })
+    }),
+  )
+
+  it.live("fails compaction explicitly when the retry hook leaves the selected account unavailable", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      let account: AcpBackend.Account = { key: "a", env: { TEST_ACP_ACCOUNT: "a" } }
+      const connectedAccounts: Array<string | undefined> = []
+      const summaryPrompts: string[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Quota ACP",
+        providerID: PROVIDER_ID,
+        command: ["quota-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => account,
+        noticePrefix: "⚠",
+        detectQuotaBanner: antigravityQuotaBanner,
+        quotaBannerCandidate: antigravityQuotaBannerCandidate,
+        connect: async (_command, _cwd, client, _signal, _resume, _mcp, env) => {
+          connectedAccounts.push(env?.TEST_ACP_ACCOUNT)
+          const sessionId = `peer-unavailable-${connectedAccounts.length}`
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              if (text.includes("Output only the summary.")) {
+                summaryPrompts.push(text)
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "⚠ quota reached. Resets in 2h." },
+                  },
+                } as never)
+                return { stopReason: "end_turn" as const }
+              }
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "seed answer" },
+                },
+              } as never)
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Compaction unavailable account",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.gen(function* () {
+            if (event.sessionID !== session.id || event.decision.retry) return
+            account = { key: "bad", unavailable: true }
+            event.decision = { retry: true, delay: 0 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "seed conversation" })
+      yield* sessions.wait(session.id)
+      yield* sessions.compact({ sessionID: session.id })
+      yield* sessions.wait(session.id)
+
+      expect(connectedAccounts).toEqual(["a"])
+      expect(summaryPrompts).toHaveLength(1)
+      expect(yield* sessions.get(session.id)).toBeDefined()
+      const messages = yield* sessions.context(session.id)
+      const compaction = messages.findLast((message) => message.type === "compaction")
+      expect(compaction).toMatchObject({
+        type: "compaction",
+        status: "failed",
+        error: { type: "compaction.failed" },
+      })
+      expect(compaction?.type === "compaction" && compaction.status === "failed" ? compaction.error.message : "").toContain(
+        "account is unavailable",
+      )
+    }),
+  )
+
+  it.live("does not retry compaction when the retry hook changes real session configuration", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      const summaryPrompts: string[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Quota ACP",
+        providerID: PROVIDER_ID,
+        command: ["quota-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: "a" }),
+        noticePrefix: "⚠",
+        detectQuotaBanner: antigravityQuotaBanner,
+        quotaBannerCandidate: antigravityQuotaBannerCandidate,
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "peer-config-change"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              if (text.includes("Output only the summary.")) {
+                summaryPrompts.push(text)
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "⚠ quota reached. Resets in 2h." },
+                  },
+                } as never)
+                return { stopReason: "end_turn" as const }
+              }
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "seed answer" },
+                },
+              } as never)
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Compaction config change",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.gen(function* () {
+            if (event.sessionID !== session.id || event.decision.retry) return
+            yield* sessions
+              .setPermissions({
+                sessionID: session.id,
+                permissions: [{ action: "edit", resource: "*", effect: "deny" }],
+              })
+              .pipe(Effect.orDie)
+            event.decision = { retry: true, delay: 0 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "seed conversation" })
+      yield* sessions.wait(session.id)
+      yield* sessions.compact({ sessionID: session.id })
+      yield* sessions.wait(session.id)
+
+      expect(summaryPrompts).toHaveLength(1)
+      const messages = yield* sessions.context(session.id)
+      expect(messages.findLast((message) => message.type === "compaction")).toMatchObject({
+        type: "compaction",
+        status: "failed",
+        error: { type: "provider.quota", retryAfterMs: 7_200_000 },
+      })
+    }),
+  )
 })

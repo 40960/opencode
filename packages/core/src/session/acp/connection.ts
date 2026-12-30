@@ -22,6 +22,7 @@ export interface ListSessionsResult {
 
 const CLOSE_TIMEOUT_MS = 2_000
 const SESSION_CLOSE_TIMEOUT_MS = 2_000
+const CANCEL_CONFIRM_TIMEOUT_MS = 1_000
 const MAX_FILTERED_LIST_PAGES = 5
 
 export const supported = true
@@ -275,7 +276,11 @@ export async function connect(
   cwd: string,
   client: Client,
   signal: AbortSignal,
-  resume?: { sessionId: string; legacy?: boolean; fork?: { readonly messageId?: string } },
+  resume?: {
+    sessionId: string
+    legacy?: boolean
+    fork?: { readonly messageId?: string; readonly perTurn?: boolean }
+  },
   mcpServers?: readonly McpServer[],
   env?: NodeJS.ProcessEnv,
   sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
@@ -283,7 +288,6 @@ export async function connect(
   const {
     connection,
     rpc,
-    stop,
     close: closeProcess,
     reaped,
     promptWritten,
@@ -291,35 +295,72 @@ export async function connect(
     permissionDrained,
     stderr,
   } = await openProcess(command, cwd, client, signal, env)
-  const interrupt = () => stop()
-  signal.addEventListener("abort", interrupt, { once: true })
   let sessionIdForClose: string | undefined
   let supportsSessionClose = false
   let closing: Promise<void> | undefined
+  let cancelInFlight: Promise<unknown> | undefined
+  const activePrompts = new Set<Promise<unknown>>()
+  const sendCancel = () => {
+    const target = sessionIdForClose
+    if (target === undefined) return Promise.resolve()
+    if (!cancelInFlight) {
+      cancelInFlight = rpc(connection.cancel({ sessionId: target })).finally(() => {
+        cancelInFlight = undefined
+      })
+    }
+    return cancelInFlight
+  }
+  let interrupt: () => void = () => {}
   // ACP session/close lets the agent stop its own background work and persist state before
-  // stdio teardown. Keep it bounded and best-effort: unsupported, failing, or hung close
-  // requests must never delay or prevent killing the process group.
+  // stdio teardown. When a prompt is still active, cancel it and wait for confirmation first;
+  // every wait is bounded so an unsupported, failing, or hung agent never blocks process teardown.
   const close = () =>
     (closing ??= (async () => {
+      signal.removeEventListener("abort", interrupt)
       const target = sessionIdForClose
-      if (target !== undefined && supportsSessionClose) {
-        let timer: ReturnType<typeof setTimeout> | undefined
-        try {
-          await Promise.race([
-            rpc(connection.closeSession({ sessionId: target })),
-            new Promise<void>((resolve) => {
-              timer = setTimeout(resolve, SESSION_CLOSE_TIMEOUT_MS)
-              timer.unref?.()
-            }),
-          ])
-        } catch {
-          // Close remains best-effort; process teardown continues below.
-        } finally {
-          clearTimeout(timer)
+      if (target !== undefined) {
+        if (activePrompts.size > 0) {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([
+              (async () => {
+                await sendCancel().catch(() => {})
+                await Promise.allSettled([...activePrompts])
+              })(),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, CANCEL_CONFIRM_TIMEOUT_MS)
+                timer.unref?.()
+              }),
+            ])
+          } finally {
+            clearTimeout(timer)
+          }
+        }
+        if (supportsSessionClose) {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          try {
+            await Promise.race([
+              rpc(connection.closeSession({ sessionId: target })),
+              new Promise<void>((resolve) => {
+                timer = setTimeout(resolve, SESSION_CLOSE_TIMEOUT_MS)
+                timer.unref?.()
+              }),
+            ])
+          } catch {
+            // Close remains best-effort; process teardown continues below.
+          } finally {
+            clearTimeout(timer)
+          }
         }
       }
       await closeProcess()
     })())
+  interrupt = () => {
+    void close().catch(() => {})
+  }
+  signal.addEventListener("abort", interrupt, { once: true })
+  void reaped.then(() => signal.removeEventListener("abort", interrupt))
+  if (signal.aborted) interrupt()
   try {
     const initialized = await rpc(
       connection.initialize({ protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } }),
@@ -341,6 +382,10 @@ export async function connect(
       if (typeof connection.unstable_forkSession !== "function")
         throw Object.assign(new Error("ACP client does not support session/fork"), { code: "ACP_FORK_UNSUPPORTED" })
       const messageId = resume.fork.messageId
+      if (messageId !== undefined && resume.fork.perTurn !== true)
+        throw Object.assign(new Error("ACP agent does not support per-turn session/fork"), {
+          code: "ACP_FORK_UNSUPPORTED",
+        })
       const forkMeta =
         meta || messageId
           ? {
@@ -398,9 +443,16 @@ export async function connect(
       audio: initialized.agentCapabilities?.promptCapabilities?.audio === true,
       embeddedContext: initialized.agentCapabilities?.promptCapabilities?.embeddedContext === true,
       prompt: (prompt: Parameters<typeof connection.prompt>[0]["prompt"], written?: () => void) => {
+        if (closing) return Promise.reject(new Error("ACP connection is closing"))
         promptWritten.push(written)
         try {
-          return rpc(connection.prompt({ sessionId, prompt }))
+          const pending = rpc(connection.prompt({ sessionId, prompt }))
+          activePrompts.add(pending)
+          void pending.then(
+            () => activePrompts.delete(pending),
+            () => activePrompts.delete(pending),
+          )
+          return pending
         } catch (error) {
           promptWritten.pop()
           throw error
@@ -413,7 +465,7 @@ export async function connect(
           permissionDrained.delete(listener)
         }
       },
-      cancel: () => rpc(connection.cancel({ sessionId })),
+      cancel: () => sendCancel(),
       setConfig: (configId: string, value: string) =>
         rpc(connection.setSessionConfigOption({ sessionId, configId, value })),
       extension: (method: string, params: Record<string, unknown>) =>
@@ -431,7 +483,5 @@ export async function connect(
     const err = stderr().trim()
     const detail = err && !raw.includes(err) ? `${raw}: ${err}` : raw
     throw new Error(`ACP setup failed: ${detail}`, { cause })
-  } finally {
-    signal.removeEventListener("abort", interrupt)
   }
 }

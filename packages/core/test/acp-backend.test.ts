@@ -37,7 +37,7 @@ import { AbsolutePath } from "../src/schema.js"
 import { Session } from "../src/session.js"
 import { SessionEvent } from "@opencode/core/session/event"
 import { AcpBackend } from "../src/session/acp/backend.js"
-import { generateText, ProfileError } from "../src/session/acp/generate.js"
+import { generateText, ProfileError, QuotaError } from "../src/session/acp/generate.js"
 import { generateTitle } from "../src/session/acp/title.js"
 import { SessionExecution } from "../src/session/execution.js"
 import { SessionInbox } from "../src/session/inbox.js"
@@ -312,6 +312,20 @@ describe("AcpBackend provider ownership", () => {
         },
         { reply: "⚠ Rate limit handling in ACP\n", expected: "⚠ Rate limit handling in ACP" },
         { reply: "Tighten sidebar spacing\nignore this line", expected: "Tighten sidebar spacing" },
+        {
+          reply:
+            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6h.\nTighten sidebar spacing\n",
+          expected: undefined,
+        },
+        {
+          reply:
+            "Summary line\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.\nMore summary",
+          expected: undefined,
+        },
+        {
+          reply: "The quota for this month is 50%.\n⚠ Rate limit handling in ACP",
+          expected: "The quota for this month is 50%.",
+        },
       ]
 
       for (const entry of cases) {
@@ -332,6 +346,31 @@ describe("AcpBackend provider ownership", () => {
           prompt: "Answer from the prompt",
         }),
       ).toBe("Response body")
+
+      const prefixed = yield* Effect.flip(
+        generateText({
+          backend: fakeBackend(
+            "Summary line\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits.\nResets in 6h.\nMore text",
+          ),
+          cwd: "/tmp",
+          modelID: "test-model",
+          prompt: "Answer from the prompt",
+        }),
+      )
+      expect(prefixed).toBeInstanceOf(QuotaError)
+      expect(prefixed).toMatchObject({
+        message:
+          "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6h.",
+        retryAfterMs: 21_600_000,
+      })
+
+      const ordinary = yield* generateText({
+        backend: fakeBackend("The quota is 5%.\n⚠ Rate limit handling in ACP"),
+        cwd: "/tmp",
+        modelID: "test-model",
+        prompt: "Answer from the prompt",
+      })
+      expect(ordinary).toBe("The quota is 5%.\n⚠ Rate limit handling in ACP")
     }),
   )
 

@@ -91,20 +91,25 @@ export async function probeContextLimits(
     if (signal.aborted) throw signal.reason
     if (deadline.aborted) return limits
     // Best-effort: agy acp emits usage_update whenever a model switch changes the context window.
-    // An update is attributed only to the select that preceded it by seq, so a timed out or
-    // missing notification never copies the previous model's window onto the current model.
-    // After a missing update, wait for a quiet window so a late notification is drained before
-    // selecting the next model instead of being attributed to it.
+    // usage_update carries no model identity, so only attribute an update to a select once no
+    // earlier model is still missing its notification. After a missing update, wait for a quiet
+    // window to drain a late notification; if none arrives, drop the next model's observation
+    // instead of copying the previous model's window onto it.
     const drainQuiet = async (afterSeq: number) => {
       let seq = afterSeq
+      let observed = false
       while (!probeSignal.aborted && !deadline.aborted) {
-        if (!(await usage.wait(seq, modelMs, probeSignal))) return
+        if (!(await usage.wait(seq, modelMs, probeSignal))) return observed
         seq = usage.seq()
+        observed = true
       }
+      return observed
     }
+    let staleModels = 0
     for (const model of models) {
       if (signal.aborted) throw signal.reason
       if (deadline.aborted) break
+      const staleBefore = staleModels
       const before = usage.seq()
       let onAbort: (() => void) | undefined
       try {
@@ -122,11 +127,37 @@ export async function probeContextLimits(
       } finally {
         if (onAbort) probeSignal.removeEventListener("abort", onAbort)
       }
+      if (staleBefore > 0) {
+        const after = usage.seq()
+        const observedDuring = after - before
+        if (observedDuring > 0) {
+          staleModels = Math.max(0, staleModels - observedDuring)
+          if (staleModels === 0) {
+            const updated = await usage.wait(after, modelMs, probeSignal)
+            if (signal.aborted) throw signal.reason
+            if (deadline.aborted) break
+            if (updated) {
+              const limit = usage.current()
+              if (limit !== undefined) limits[model.id] = limit
+            } else {
+              const observed = await drainQuiet(usage.seq())
+              if (!observed) staleModels += 1
+            }
+          } else {
+            await drainQuiet(after)
+          }
+        } else {
+          const observed = await drainQuiet(after)
+          if (observed) staleModels = Math.max(0, staleModels - 1)
+        }
+        continue
+      }
       const updated = await usage.wait(before, modelMs, probeSignal)
       if (signal.aborted) throw signal.reason
       if (deadline.aborted) break
       if (!updated) {
-        await drainQuiet(usage.seq())
+        const observed = await drainQuiet(usage.seq())
+        if (!observed) staleModels += 1
         continue
       }
       const limit = usage.current()
