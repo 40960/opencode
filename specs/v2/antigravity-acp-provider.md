@@ -290,6 +290,9 @@ tool calls while an interactive ACP prompt is active.
   ACP session only gets the conversation it missed plus the new request. The
   history JSON keeps roles, order, tool calls, and tool results, and marks them as
   context so they are not treated as instructions to replay.
+- A native fork/revert uses the agent's own session context instead of replaying
+  bounded history, preserving full long-context turns, tool results, and media that
+  the 32 KB JSON handoff would otherwise truncate.
 - Switching back to a normal model leaves the ACP reply and tool results in the same
   transcript, so the next model sees them. Provider-executed tool results are lowered
   to portable text so foreign tool call IDs are never replayed to another provider.
@@ -313,12 +316,16 @@ tool calls while an interactive ACP prompt is active.
 - Compaction reuses the active ACP session when valid and can rebuild from bounded
   history if restoration fails before dispatch. It denies ACP permission requests
   and publishes `Compaction.Ended` only for a nonempty summary with an `end_turn`
-  response. A failed request is not automatically retried; the previous history stays
-  available, and the peer is closed and its mapping retired in either case. When
-  automatic compaction fails with a recoverable ACP error (such as peer disconnect,
-  timeout, or a truncated/empty summary), OpenCode records `Compaction.Failed` and
-  continues promoting the waiting user prompt onto a fresh peer using bounded-history
-  rebuild; user cancellation and persistence/write failures still stop the turn.
+  response. A failed, timed-out, cancelled, or quota-rejected request is not
+  automatically retried and must not destroy the active conversation: the previous
+  mapping, checkpoint, and live session (or a safely resumable session after a
+  bounded cancel confirmation) stay available, and the next user turn continues with
+  the full native context. Only a successful compaction clears the mapping and closes
+  the peer so the next turn starts from the compacted summary. When automatic
+  compaction fails with a recoverable ACP error (such as peer disconnect, timeout,
+  quota banner, or a truncated/empty summary), OpenCode records `Compaction.Failed`
+  and continues promoting the waiting user prompt on the preserved/recovered native
+  session; user cancellation and persistence/write failures still stop the turn.
 
 ## Session Mapping and Recovery
 
@@ -330,7 +337,13 @@ the assistant's native metadata:
 - the fingerprint of the history before that turn,
 - the fingerprint of the reply content,
 - the working directory and whether the agent used the legacy model list,
-- the active account key (`accountKey`, omitted only when no Antigravity credential is selected and ambient default `HOME` is used as the source profile for a derived isolated ACP profile; an explicit external profile credential with an empty path uses the same derived isolated profile source but records its credential ID as `accountKey`).
+- the active account key (`accountKey`, omitted only when no Antigravity credential is selected and ambient default `HOME` is used as the source profile for a derived isolated ACP profile; an explicit external profile credential with an empty path uses the same derived isolated profile source but records its credential ID as `accountKey`),
+- the agent-issued message ID anchoring the completed turn for native per-turn forks (when the agent emits one).
+
+Each assistant segment also records its own `native.acpMessageId` when the agent supplies
+a step `messageId` on message/thought chunks, so split segments, failed turns, and copied
+fork boundaries retain their agent-side turn anchor without changing the checkpoint hash
+schemas for older sessions.
 
 A separate KV entry per backend and OpenCode session remembers the latest mapping (including `accountKey`).
 Antigravity retains the existing `antigravity:<session>` key and can read checkpoints
@@ -338,6 +351,21 @@ written before backend identity was recorded. KV is outside the transcript, so
 rewinding does not make an older checkpoint look current. Switching ACP backends
 closes the previous connection without discarding its valid mapping. Session deletion
 clears all ACP mappings, including those for a backend that is no longer registered.
+A same-prefix KV continuation marker (`$resume:<backend>`) records a dispatched turn's
+new ACP session and transcript anchor before the peer reports success; it lets a failed,
+cancelled, or crashed turn resume the same native session instead of rebuilding from
+bounded JSON history, and is cleared whenever a successful turn replaces the mapping.
+A `$revert` marker set when a revert commits forces the next ACP turn to resolve a
+native fork boundary (or safely rebuild) instead of resuming a session that still holds
+the reverted turns.
+
+Checkpoint lookup matches the mapped assistant by its cursor even when later failed or
+cancelled turns were appended, so one failed or cancelled turn does not invalidate the
+last successful native session. Only successful settlement replaces the latest mapping;
+failure, cancellation, compaction failure, or a crash keeps the prior mapping and/or
+continuation marker instead of invalidating context before dispatch. A different working
+directory, an account switch, capability changes, refusal, or a rewind still forces a
+safe rebuild or native fork as described below.
 
 The assistant records its backend identity when it starts, and successful, failed,
 and interrupted turns retain it independently of the registry. This lets history
@@ -345,12 +373,55 @@ conversion preserve external tool results as portable text after a backend is re
 
 For ordinary OpenCode sessions, reuse requires the same backend, working directory,
 and `accountKey`, a matching transcript prefix and reply hash, and a KV cursor that
-matches the checkpoint. Then OpenCode resumes the agent's session and sends only the
-turns it missed. A different working directory, an account switch, provider capability
-changes, a failed turn, a rewind, or a rejected resume forces a clean rebuild from
-bounded OpenCode history. Before dispatch, OpenCode invalidates the previous mapping.
-Only successful settlement replaces it, so an interrupted or crashed turn cannot make
-an older checkpoint resume a session that saw the failed prompt.
+matches the checkpoint (or a valid same-prefix continuation marker). Then OpenCode
+resumes the agent's session and sends only the turns it missed. A different working
+directory, an account switch, provider capability changes, a refusal, a rejected
+resume, or an unmappable rewind forces a clean rebuild from bounded OpenCode history.
+Before dispatch, OpenCode no longer invalidates the previous mapping: the new
+continuation marker is written only after the prompt frame is written, and only a
+confirmed successful settlement replaces the mapping. A failed, cancelled, stopped,
+or crashed turn therefore keeps the prior mapping/checkpoint (or its successful
+continuation marker) so the next turn continues the same ACP session instead of
+falling back to the 32 KB transcript handoff. On user cancellation OpenCode sends
+`session/cancel` and waits a bounded interval for the prompt RPC to settle before
+closing a peer that did not confirm; a confirmed cancellation can reuse the peer and
+an unconfirmed one is closed so the next turn reconnects/resumes without overlapping a
+busy session.
+
+### Native Fork and Revert
+
+- OpenCode `Session.fork` checks the copied transcript for the latest surviving
+  assistant checkpoint (after the last completed compaction) and, when the parent's
+  backend/account/cwd/workspace match and the parent has no external binding mismatch,
+  asks the ACP agent to fork natively during the child's first turn. The runtime
+  checks the negotiated `sessionCapabilities.fork` capability rather than a version
+  number; an unsupported agent, rejected fork, or unknown turn ID falls back to the
+  ordinary bounded-history rebuild before any prompt is sent.
+- When the surviving boundary assistant has a persisted agent `messageId`, OpenCode
+  calls ACP `session/fork` with `_meta.jetbrains.air.fork.messageId` so the agent
+  branches immediately after that turn (excluding later parent turns). A full
+  `session/fork` without turn metadata is used only when the parent transcript still
+  ends exactly at that checkpoint with no staged revert or later conversation. On
+  success the child binds its own mapping/continuation marker to the new forked ACP
+  sessionId and sends only its new request; the parent mapping and session stay
+  untouched.
+- Forked history copies the parent's assistant checkpoints and message IDs so later
+  forks/reverts can anchor on them, but resets ACP occupancy/usage-reporting metadata
+  (`native.acp.contextUsed`, `native.acp.contextSize`, and `native.usageReported`) on
+  copied assistant messages. The child therefore starts with zero stale usage and cannot trigger
+  immediate auto-compaction before its new ACP session reports real occupancy.
+- A committed revert records a `$revert` marker. The next ACP turn resolves the last
+  surviving ACP assistant (never crossing a completed compaction), forks the current
+  ACP session after that turn using its persisted messageId, and rebinds the session to
+  the new fork; if the boundary cannot be mapped safely or native fork is unavailable,
+  OpenCode clears the stale mapping and rebuilds from the surviving bounded history so
+  reverted turns are never carried into the next session. File snapshot recovery
+  semantics are unchanged, and mid-turn steer file-overlap safety is unchanged.
+- Externally attached sessions keep fail-closed strict binding semantics: OpenCode
+  does not replace an external binding with a forked session, and a fork child of an
+  external parent only uses native fork when the parent binding's backend, cwd,
+  workspace, account and reverse target ownership all match. Existing external session
+  tests continue to cover the strict missing/corrupt/account/cwd rejection paths.
 
 Externally attached ACP sessions (gated by `acp_external_sessions`, stored under
 `acp-external:<sessionID>` and `metadata.acpExternal`) follow stricter rules: unlike
@@ -425,10 +496,12 @@ database, so an opencode restart can restore the same ACP session.
 
 - One reusable ACP turn peer per OpenCode session, owned by a backend. Different
   sessions run independently; catalog discovery and title generation use separate peers.
-- The process is closed after 10 idle minutes and after a turn failure or interrupt; finished
+- The process is closed after 10 idle minutes and after a turn failure or interrupt (unless a
+  compaction failure/timeout leaves a healthy peer whose next turn can continue on it); finished
   subagent sessions (`parentID` set) with no outstanding background work retire their idle peer
-  immediately while keeping the saved checkpoint for the normal restoration path (resume when
-  advertised, otherwise load or rebuild). The next turn restores or rebuilds as above.
+  immediately while keeping the saved checkpoint/continuation marker for the
+  normal restoration path (resume when advertised, otherwise load or rebuild). The next turn
+  restores or rebuilds as above, preserving the native session across failures and cancellations.
 - Each connection or model-selection attempt has a 60 second cap, including on retry.
   Compaction has a 15 minute total cap; interactive turns have
   no wall-clock cap (bounded by user cancellation and child-process exit).
@@ -729,7 +802,10 @@ ID; their checkpoint cursors and restored state remain separate.
 `packages/core/test/acp-output.test.ts` covers tool output formatting and empty-output failure fallbacks,
 `packages/core/test/acp-mid-turn-steer.test.ts` covers mid-turn steering eligibility and rollover,
 `packages/core/test/acp-tool-batch-split.test.ts` covers tool-batch assistant message splitting and file ownership,
-and `packages/core/test/acp-shutdown-recovery.test.ts` covers shutdown claim preservation and recovery.
+`packages/core/test/acp-shutdown-recovery.test.ts` covers shutdown claim preservation and recovery,
+and `packages/core/test/acp-context-preservation.test.ts` covers failed/cancelled turn continuity,
+compaction-failure retention, native per-turn fork/fallback, fork occupancy reset, revert fork
+resolution, and ACP `session/fork` capability negotiation.
 Real-agent checks are separate from the synthetic backend test.
 
 ## Launcher and account trust boundaries

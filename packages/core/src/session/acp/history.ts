@@ -9,7 +9,7 @@ import { toLLMMessages } from "../runner/to-llm-message.js"
 import { Mime } from "../../mime.js"
 import { ImageGenerateTool } from "../../tool/plugin/image-generate.js"
 import { VideoGenerateTool } from "../../tool/plugin/video-generate.js"
-import { backendOf, Checkpoint, type Mapping } from "./mapping.js"
+import { backendOf, Checkpoint, ResumeCheckpoint, type Mapping } from "./mapping.js"
 export type Checkpoint = typeof Checkpoint.Type
 
 export const fingerprint = (messages: readonly unknown[]) =>
@@ -24,7 +24,11 @@ export function checkpoint(
   accountKey?: string,
 ) {
   if (!expected) return
-  const index = messages.findLastIndex((message) => message.type === "assistant" && backendOf(message) === backendID)
+  // Locate the mapped assistant directly rather than requiring it to be the latest assistant:
+  // a later failed, cancelled, or reverted turn must not discard the last successful checkpoint.
+  const index = messages.findIndex(
+    (message) => message.id === expected.cursor && message.type === "assistant" && backendOf(message) === backendID,
+  )
   const reply = messages[index]
   if (reply?.type !== "assistant" || reply.error || !reply.finish) return
   const value = Option.getOrUndefined(Schema.decodeUnknownOption(Checkpoint)(reply.native?.acp))
@@ -34,6 +38,37 @@ export function checkpoint(
   if (value.prefix !== fingerprint(messages.slice(0, index))) return
   if (value.reply !== fingerprint(reply.content)) return
   return { value, offset: index + 1, targetKey: expected.targetKey }
+}
+
+/**
+ * Validates a KV-stored continuation marker against the current transcript. The anchor may be a
+ * failed or cancelled assistant, so its stored reply hash is optional; the prefix and session
+ * identity still fail closed after a revert, account/cwd change, or transcript rewrite.
+ */
+export function resumeCheckpoint(
+  messages: readonly SessionMessage.Info[],
+  backendID: string,
+  cwd: string,
+  sessionID: string,
+  raw: unknown,
+  accountKey?: string,
+) {
+  if (raw === undefined) return
+  const value = Option.getOrUndefined(Schema.decodeUnknownOption(ResumeCheckpoint)(raw))
+  if (!value || value.openCodeSessionID !== sessionID || value.cwd !== cwd) return
+  if ((value.accountKey ?? undefined) !== accountKey) return
+  const index = messages.findIndex((message) => message.id === value.cursor)
+  const anchor = messages[index]
+  if (index < 0 || anchor?.type !== "assistant" || backendOf(anchor) !== backendID) return
+  if (value.prefix !== fingerprint(messages.slice(0, index))) return
+  const reply = fingerprint(anchor.content)
+  if (value.reply !== undefined && value.reply !== reply) return
+  const { targetKey, ...fields } = value
+  return {
+    value: { ...fields, reply },
+    offset: index + 1,
+    targetKey,
+  }
 }
 
 // Model/agent selectors and idle markers do not belong to the conversation sent to the peer.

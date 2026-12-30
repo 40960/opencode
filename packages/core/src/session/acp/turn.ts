@@ -40,6 +40,7 @@ import {
   CONTEXT_INSTRUCTIONS_REMOVED,
   fingerprint,
   PROJECT_INSTRUCTIONS_REMOVED,
+  resumeCheckpoint,
   runtimeInstructions,
   transcript,
 } from "./history.js"
@@ -47,6 +48,8 @@ import { PluginHooks } from "../../plugin/hooks.js"
 import { SessionHookMessage } from "../hook-message.js"
 import { toLLMMessages } from "../runner/to-llm-message.js"
 import {
+  backendOf,
+  Checkpoint,
   clearDispatchingSteer,
   clearPendingSteer,
   ExternalBinding,
@@ -61,6 +64,9 @@ import {
   markDispatchingSteer,
   pendingKey,
   restorePendingSteer,
+  resumeKey,
+  ResumeCheckpoint,
+  revertKey,
   type AcpFileRange,
   type RetryBoundary,
   retryBoundaryKey,
@@ -165,6 +171,37 @@ type CompactInput = {
 type UsageSnapshot = { readonly used: number; readonly size: number }
 type PromptResponse = Awaited<ReturnType<Peer["prompt"]>>
 type PromptUsage = PromptResponse["usage"]
+type CheckpointValue = NonNullable<ReturnType<typeof checkpoint>>["value"]
+type NativeForkPlan = {
+  readonly sourceSessionId: string
+  readonly messageId?: string
+  readonly legacy?: boolean
+  readonly offset: number
+  readonly anchorID: SessionMessage.ID
+  readonly prefix: string
+  readonly reply: string
+  readonly checkpoint: CheckpointValue
+  readonly requireAgentMode: boolean
+}
+
+const CANCEL_CONFIRM_MS = 1_000
+
+async function waitForSettled(promises: readonly Promise<unknown>[], timeoutMs: number) {
+  if (promises.length === 0) return true
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const outcome = await Promise.race([
+      Promise.allSettled(promises).then(() => "settled" as const),
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), timeoutMs)
+        timer.unref?.()
+      }),
+    ])
+    return outcome === "settled"
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 function addUsage(a: PromptUsage, b: PromptUsage): PromptUsage {
   if (!a) return b
@@ -275,16 +312,10 @@ const stopReasonNotice = (stopReason: string) => {
 const turnOutput = new Set(["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update", "plan"])
 
 function cancelOnAbort(peer: Peer, signal: AbortSignal) {
-  let kill: ReturnType<typeof setTimeout> | undefined
-  const abort = () => {
-    void peer.cancel().catch(() => {})
-    kill = setTimeout(() => void peer.close().catch(() => {}), 1_000)
-  }
-  signal.addEventListener("abort", abort, { once: true })
-  return () => {
-    signal.removeEventListener("abort", abort)
-    clearTimeout(kill)
-  }
+  const abort = () => void peer.cancel().catch(() => {})
+  if (signal.aborted) abort()
+  else signal.addEventListener("abort", abort, { once: true })
+  return () => signal.removeEventListener("abort", abort)
 }
 
 // API callers can supply arbitrary Session and Message IDs. Keep the usual IDs readable
@@ -563,6 +594,7 @@ export const make = Effect.gen(function* () {
     agent?: Agent.ID
     toolPolicy?: PermissionPolicy.Policy
     launchContext?: AcpBackend.LaunchContext
+    fork?: NativeForkPlan
   }) => {
     const {
       sessionID,
@@ -580,6 +612,7 @@ export const make = Effect.gen(function* () {
       agent,
       toolPolicy,
       launchContext,
+      fork,
     } = options
     const launchKey = launchContext && backend.launchKey ? backend.launchKey(launchContext) : undefined
     let launched = false
@@ -625,7 +658,11 @@ export const make = Effect.gen(function* () {
       owner = undefined
     }
     const client: Client = { requestPermission: cancelled, sessionUpdate: () => {} }
-    const open = async (resume?: { sessionId: string; legacy?: boolean }) => {
+    const open = async (resume?: {
+      sessionId: string
+      legacy?: boolean
+      fork?: { readonly messageId?: string }
+    }) => {
       setupSignal.throwIfAborted()
       if (accountChanged()) throw accountChangedError()
       const openedAtInvalidationSeq = invalidationSeq
@@ -795,6 +832,50 @@ export const make = Effect.gen(function* () {
     }
     const invalidatedOwner = (candidate: NonNullable<typeof owner>) =>
       isOwnerInvalidated(candidate) || (offset > 0 && !isCheckpointValid())
+    if (fork) {
+      if (owner) {
+        await remove(sessionID, owner)
+        owner = undefined
+      }
+      try {
+        const opened = await open({
+          sessionId: fork.sourceSessionId,
+          ...(fork.legacy === undefined ? {} : { legacy: fork.legacy }),
+          fork: fork.messageId ? { messageId: fork.messageId } : {},
+        })
+        try {
+          if (isOwnerInvalidated(opened)) throw new Error("ACP forked session was invalidated during setup")
+          await configure(opened.peer)
+          if (fork.requireAgentMode && opened.peer.selectAgent === undefined)
+            throw new Error("ACP agent lost mode selection support for forked session")
+        } catch (error) {
+          await remove(sessionID, opened)
+          throw error
+        }
+        if (opened.closed || setupSignal.aborted || accountChanged()) {
+          await remove(sessionID, opened)
+          throw accountChanged() ? accountChangedError() : (setupSignal.reason ?? new Error("ACP setup aborted"))
+        }
+        if (verifyAccount) {
+          try {
+            await verifyAccount()
+          } catch (error) {
+            await remove(sessionID, opened)
+            throw error
+          }
+        }
+        clearTimeout(opened.idle)
+        opened.idle = undefined
+        opened.retiring = false
+        opened.activeTurns += 1
+        return { owner: opened, offset: fork.offset, resumed: true, launched: true, forked: true }
+      } catch (error) {
+        if (setupSignal.aborted || accountChanged()) throw error
+        // Native fork is an optimization over the ordinary bounded-history rebuild. Capability loss,
+        // an unknown turn id, or a rejected fork falls back cleanly before any prompt is sent.
+      }
+    }
+    const forked = false
     if (!owner) owner = resumeTarget ? await restorePeer() : await rebuild()
     clearTimeout(owner.idle)
     owner.idle = undefined
@@ -860,7 +941,7 @@ export const make = Effect.gen(function* () {
     }
     clearTimeout(owner.idle)
     owner.activeTurns += 1
-    return { owner, offset, resumed, launched }
+    return { owner, offset, resumed, launched, forked }
     } finally {
       pendingConnects.delete(pendingConnect)
     }
@@ -1016,6 +1097,8 @@ export const make = Effect.gen(function* () {
     const priorRetryRanges = () =>
       input.retryBoundary ? [...(input.retryBoundary.ranges ?? []), retryRange(input.retryBoundary)] : []
     const key = mappingKey(input.sessionID, input.backend.id)
+    const recoveryBaseKey = resumeKey(input.sessionID, input.backend.id)
+    const revertMarkerKey = revertKey(input.sessionID)
     const extContextKey = externalContextKey(input.sessionID, input.backend.id)
     const pending = pendingKey(input.sessionID)
     const retryKey = retryBoundaryKey(input.sessionID)
@@ -1034,7 +1117,7 @@ export const make = Effect.gen(function* () {
           ),
         )
       : undefined
-    const saved = checkpoint(
+    const savedCheckpoint = checkpoint(
       input.prior,
       input.backend.id,
       input.cwd,
@@ -1042,10 +1125,149 @@ export const make = Effect.gen(function* () {
       Option.getOrUndefined(mapping),
       input.account?.key,
     )
+    const recoveryRaw = yield* kv.get(recoveryBaseKey)
+    const recovery = resumeCheckpoint(
+      input.prior,
+      input.backend.id,
+      input.cwd,
+      input.sessionID,
+      recoveryRaw,
+      input.account?.key,
+    )
+    const revertPending = (yield* kv.get(revertMarkerKey)) !== undefined
     const toolBatchSplitEnabled = Option.isSome(flagService)
       ? yield* flagService.value.enabled("acp_tool_batch_split")
       : true
     const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+    const side = !!currentSession?.fork && (yield* store.sideParent(input.sessionID)) !== undefined
+    const isExternalSession = currentSession?.metadata?.acpExternal !== undefined || externalBindingRaw !== undefined
+    const revertNeedsFork = revertPending && !isExternalSession
+    if (revertPending && isExternalSession) yield* kv.remove(revertMarkerKey)
+    let savedForRun = revertNeedsFork ? undefined : (recovery ?? savedCheckpoint)
+    let forkPlan: NativeForkPlan | undefined
+    const needsFork =
+      revertNeedsFork || (savedForRun === undefined && !!currentSession?.fork && !side && !isExternalSession)
+    if (needsFork) {
+      const rawRecovery = recoveryRaw
+        ? Option.getOrUndefined(Schema.decodeUnknownOption(ResumeCheckpoint)(recoveryRaw))
+        : undefined
+      let sourceSessionId: string | undefined
+      if (revertNeedsFork) {
+        if (Option.isSome(mapping) && (mapping.value.accountKey ?? undefined) === input.account?.key)
+          sourceSessionId = mapping.value.sessionId
+        if (
+          !sourceSessionId &&
+          rawRecovery &&
+          rawRecovery.openCodeSessionID === input.sessionID &&
+          rawRecovery.cwd === input.cwd &&
+          (rawRecovery.accountKey ?? undefined) === input.account?.key
+        )
+          sourceSessionId = rawRecovery.sessionId
+      }
+      const lastCompaction = input.prior.findLastIndex(
+        (message) => message.type === "compaction" && message.status === "completed",
+      )
+      let anchorIndex = -1
+      let anchor: SessionMessage.Assistant | undefined
+      let anchorValue: CheckpointValue | undefined
+      for (let index = input.prior.length - 1; index > lastCompaction; index--) {
+        const message = input.prior[index]
+        if (message?.type !== "assistant" || backendOf(message) !== input.backend.id) continue
+        const value = Option.getOrUndefined(Schema.decodeUnknownOption(Checkpoint)(message.native?.acp))
+        if (!value?.sessionId) continue
+        if (canonicalPath(value.cwd) !== canonicalPath(input.cwd)) continue
+        if ((value.accountKey ?? undefined) !== input.account?.key) continue
+        anchorIndex = index
+        anchor = message
+        anchorValue = value
+        break
+      }
+      if (anchor && anchorValue) {
+        const anchorMessageId =
+          anchorValue.messageId ??
+          (typeof anchor.native?.acpMessageId === "string" && anchor.native.acpMessageId.length > 0
+            ? anchor.native.acpMessageId
+            : undefined)
+        const fromFork = !!currentSession?.fork && !revertNeedsFork
+        let allowed = true
+        if (fromFork) {
+          sourceSessionId = anchorValue.sessionId
+          const parentID = currentSession!.fork!.sessionID
+          const parent = yield* store.get(parentID).pipe(Effect.orElseSucceed(() => undefined))
+          const parentBindingRaw = yield* kv.get(externalBindingKey(parentID))
+          if (parent?.metadata?.acpExternal !== undefined || parentBindingRaw !== undefined) {
+            const parentBinding = Option.getOrUndefined(Schema.decodeUnknownOption(ExternalBinding)(parentBindingRaw))
+            const parentMeta = Option.getOrUndefined(
+              Schema.decodeUnknownOption(ExternalMetadata)(parent?.metadata?.acpExternal),
+            )
+            const workspaceID = currentSession!.location.workspaceID ?? self.workspaceID
+            allowed =
+              parentBinding !== undefined &&
+              parentBinding.backendID === input.backend.id &&
+              canonicalPath(parentBinding.cwd) === canonicalPath(input.cwd) &&
+              (parentBinding.workspaceID ?? undefined) === (workspaceID ?? undefined) &&
+              (parentBinding.accountKey ?? undefined) === input.account?.key &&
+              parentBinding.sessionId === anchorValue.sessionId &&
+              (!parentMeta ||
+                (parentMeta.backendID === parentBinding.backendID &&
+                  parentMeta.sessionId === parentBinding.sessionId))
+            if (allowed && parentBinding) {
+              const owner = yield* kv.get(
+                externalTargetKey(
+                  parentBinding.backendID,
+                  canonicalPath(parentBinding.cwd),
+                  parentBinding.sessionId,
+                  parentBinding.accountKey,
+                  parentBinding.workspaceID,
+                ),
+              )
+              allowed = owner === parentID
+            }
+          }
+        }
+        if (allowed && !anchorMessageId) {
+          if (revertNeedsFork) {
+            allowed = false
+          } else {
+            const parentID = currentSession?.fork?.sessionID
+            const parent = parentID
+              ? yield* store.get(parentID).pipe(Effect.orElseSucceed(() => undefined))
+              : undefined
+            const parentMapping = parentID
+              ? Schema.decodeUnknownOption(Mapping)(yield* kv.get(mappingKey(parentID, input.backend.id)))
+              : undefined
+            const parentMessages = parentID
+              ? transcript(yield* store.context(parentID, "local").pipe(Effect.orElseSucceed(() => [] as const)))
+              : []
+            const lastParent = parentMessages.at(-1)
+            allowed =
+              parent !== undefined &&
+              parent.revert === undefined &&
+              parentMapping !== undefined &&
+              Option.isSome(parentMapping) &&
+              parentMapping.value.sessionId === anchorValue.sessionId &&
+              parentMapping.value.cursor === anchorValue.cursor &&
+              (parentMapping.value.accountKey ?? undefined) === input.account?.key &&
+              anchorIndex === input.prior.length - 1 &&
+              lastParent?.type === "assistant" &&
+              lastParent.id === anchorValue.cursor
+          }
+        }
+        if (allowed && sourceSessionId) {
+          forkPlan = {
+            sourceSessionId,
+            ...(anchorMessageId ? { messageId: anchorMessageId } : {}),
+            legacy: anchorValue.legacy,
+            offset: anchorIndex + 1,
+            anchorID: anchor.id,
+            prefix: fingerprint(input.prior.slice(0, anchorIndex)),
+            reply: fingerprint(anchor.content),
+            checkpoint: anchorValue,
+            requireAgentMode: anchorValue.agentMode === true,
+          }
+        }
+      }
+    }
     const { launchContext, bridgeSelection, contextInstructions, executeTool, mcpInstructions, evaluateContext, subagentLimitReached } =
       yield* resolveBridgeLaunch({
         sessionID: input.sessionID,
@@ -1196,6 +1418,7 @@ export const make = Effect.gen(function* () {
           contextInstructions?: string
           instructionsHash?: string
           instructionsSent: boolean
+          messageId?: string
           steeredThisRun: boolean
           steeredSinceSegmentStart: boolean
           orderReconcilable: boolean
@@ -1263,7 +1486,7 @@ export const make = Effect.gen(function* () {
                   cwd: input.cwd,
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   account: input.account,
-                  saved,
+                  saved: savedForRun,
                 })
                 releaseExternalTarget = external
                   ? acquireExternalTarget(external, input.backend.name, input.sessionID)
@@ -1275,6 +1498,7 @@ export const make = Effect.gen(function* () {
                   offset,
                   resumed,
                   launched,
+                  forked,
                 } = await preparePeer({
                   workspaceID: currentSession?.location.workspaceID ?? self.workspaceID,
                   sessionID: input.sessionID,
@@ -1284,7 +1508,7 @@ export const make = Effect.gen(function* () {
                   account: input.account,
                   expectedEpoch: startEpoch,
                   verifyAccount,
-                  saved,
+                  saved: savedForRun,
                   external,
                   signal,
                   bridgeSelection,
@@ -1292,7 +1516,68 @@ export const make = Effect.gen(function* () {
                   agent: input.agent,
                   toolPolicy: input.toolPolicy,
                   launchContext,
+                  ...(forkPlan ? { fork: forkPlan } : {}),
                 })
+                if (needsFork) {
+                  if (forked && forkPlan) {
+                    const baseCheckpoint: CheckpointValue = {
+                      sessionId: selectedOwner.peer.sessionId,
+                      openCodeSessionID: input.sessionID,
+                      cwd: input.cwd,
+                      legacy: selectedOwner.peer.legacy ?? forkPlan.checkpoint.legacy,
+                      prefix: forkPlan.prefix,
+                      reply: forkPlan.reply,
+                      cursor: forkPlan.anchorID,
+                      ...(forkPlan.checkpoint.mcpInstructions === undefined
+                        ? {}
+                        : { mcpInstructions: forkPlan.checkpoint.mcpInstructions }),
+                      ...(forkPlan.checkpoint.runtimeInstructions === undefined
+                        ? {}
+                        : { runtimeInstructions: forkPlan.checkpoint.runtimeInstructions }),
+                      ...(forkPlan.checkpoint.contextInstructions === undefined
+                        ? {}
+                        : { contextInstructions: forkPlan.checkpoint.contextInstructions }),
+                      ...(forkPlan.checkpoint.instructionsHash === undefined
+                        ? {}
+                        : { instructionsHash: forkPlan.checkpoint.instructionsHash }),
+                      ...(forkPlan.checkpoint.instructionsSent === undefined
+                        ? {}
+                        : { instructionsSent: forkPlan.checkpoint.instructionsSent }),
+                      ...(forkPlan.messageId === undefined ? {} : { messageId: forkPlan.messageId }),
+                      ...(selectedOwner.launchKey === undefined ? {} : { launchKey: selectedOwner.launchKey }),
+                      ...(input.account?.key ? { accountKey: input.account.key } : {}),
+                      agentMode: selectedOwner.peer.selectAgent !== undefined,
+                    }
+                    savedForRun = {
+                      value: baseCheckpoint,
+                      offset: forkPlan.offset,
+                      targetKey: selectedOwner.targetKey,
+                    }
+                    await runEffect(
+                      Effect.uninterruptible(
+                        Effect.gen(function* () {
+                          yield* kv.set(recoveryBaseKey, {
+                            ...baseCheckpoint,
+                            targetKey: selectedOwner.targetKey,
+                          })
+                          yield* kv.remove(key)
+                          yield* kv.remove(revertMarkerKey)
+                        }),
+                      ),
+                    )
+                  } else {
+                    savedForRun = undefined
+                    await runEffect(
+                      Effect.uninterruptible(
+                        Effect.gen(function* () {
+                          yield* kv.remove(key)
+                          yield* kv.remove(recoveryBaseKey)
+                          yield* kv.remove(revertMarkerKey)
+                        }),
+                      ),
+                    )
+                  }
+                }
                 if (launched && selectedOwner.launch) {
                   const log = managedAgentLaunchLog({
                     sessionID: traceID(input.sessionID),
@@ -1343,7 +1628,7 @@ export const make = Effect.gen(function* () {
                 const priorMcpHash = !resumed
                   ? undefined
                   : offset > 0
-                    ? (saved?.value.mcpInstructions ?? matchedExternalContext?.mcpInstructions)
+                    ? (savedForRun?.value.mcpInstructions ?? matchedExternalContext?.mcpInstructions)
                     : matchedExternalContext?.mcpInstructions
                 const sendMcp =
                   current !== undefined && (!resumed || priorMcpHash !== recordedMcp)
@@ -1356,7 +1641,7 @@ export const make = Effect.gen(function* () {
                 const priorContextHash = !resumed
                   ? undefined
                   : offset > 0
-                    ? (saved?.value.contextInstructions ?? matchedExternalContext?.contextInstructions)
+                    ? (savedForRun?.value.contextInstructions ?? matchedExternalContext?.contextInstructions)
                     : matchedExternalContext?.contextInstructions
                 const sendContext =
                   contextInstructions !== undefined && (!resumed || priorContextHash !== recordedContext)
@@ -1374,11 +1659,11 @@ export const make = Effect.gen(function* () {
                 const currentInstructions = effectiveInstructions?.trim() ? effectiveInstructions : undefined
                 const recordedInstructions =
                   currentInstructions === undefined ? "" : fingerprint([currentInstructions])
-                const priorInstructionsSent = offset === 0 ? false : saved?.value.instructionsSent !== false
+                const priorInstructionsSent = offset === 0 ? false : savedForRun?.value.instructionsSent !== false
                 const priorInstructionsHash = !resumed
                   ? undefined
                   : offset > 0
-                    ? (saved?.value.instructionsHash ?? matchedExternalContext?.instructionsHash)
+                    ? (savedForRun?.value.instructionsHash ?? matchedExternalContext?.instructionsHash)
                     : matchedExternalContext?.instructionsHash
                 const externalUnknownBaseline =
                   external !== undefined &&
@@ -1409,7 +1694,7 @@ export const make = Effect.gen(function* () {
                   subagentLimitReached,
                 })
                 const runtimeHash = fingerprint([runtime])
-                const priorRuntimeHash = offset === 0 ? undefined : saved?.value.runtimeInstructions
+                const priorRuntimeHash = offset === 0 ? undefined : savedForRun?.value.runtimeInstructions
                 let effectivePrior = input.prior
                 if (!external && offset === 0 && input.prior.length > 0 && input.current.length > 0) {
                   const latest = transcript(await runEffect(store.context(input.sessionID, "local")))
@@ -1598,7 +1883,6 @@ export const make = Effect.gen(function* () {
                               })
                           : undefined,
                       )
-                      yield* kv.set(key, { sessionId: "", cursor: "" })
                       yield* kv.remove(pending)
                     }),
                   ),
@@ -1628,6 +1912,15 @@ export const make = Effect.gen(function* () {
                 const rpcRecords = new Map<number, RpcRecord>([
                   [1, { seq: 1, owner: initialSegment, settled: false, written: true }],
                 ])
+                const pendingPromptRpcs = new Set<Promise<PromptResponse>>()
+                const trackPromptRpc = (promise: Promise<PromptResponse>) => {
+                  pendingPromptRpcs.add(promise)
+                  promise.then(
+                    () => pendingPromptRpcs.delete(promise),
+                    () => pendingPromptRpcs.delete(promise),
+                  )
+                  return promise
+                }
                 const unclaimedSteerRpcs: number[] = []
                 let steeredThisRun = false
                 let steeredSinceSegmentStart = false
@@ -1916,6 +2209,7 @@ export const make = Effect.gen(function* () {
                       const segNative = {
                         acpBackend: input.backend.id,
                         usageReported: segUsage != null || useOccupancyFallback,
+                        ...(seg.lastMessageId === undefined ? {} : { acpMessageId: seg.lastMessageId }),
                         ...(segRanges.length > 0 ? { acpFileRanges: segRanges } : {}),
                         ...(seg === initialSegment && lateRefreshedStart !== undefined
                           ? { acpStartSnapshot: lateRefreshedStart }
@@ -2212,6 +2506,7 @@ export const make = Effect.gen(function* () {
                         const prevNative = {
                           acpBackend: input.backend.id,
                           usageReported: false,
+                          ...(prev.lastMessageId === undefined ? {} : { acpMessageId: prev.lastMessageId }),
                           ...(prev.ambiguousRunStartMessageID
                             ? {
                                 acpFileBoundary: {
@@ -3016,7 +3311,7 @@ export const make = Effect.gen(function* () {
                             externalContextPersisted = true
                             persistExternalContext(steerCommittedContextHash, nextMcpHash)
                           }
-                          nextRpc = peer.steer!(steerPrompt.blocks, () => {
+                          nextRpc = trackPromptRpc(peer.steer!(steerPrompt.blocks, () => {
                             record.written = true
                             confirmSteerContext()
                             for (const id of steeredIDs) confirmedSteerIDs.add(id)
@@ -3024,7 +3319,7 @@ export const make = Effect.gen(function* () {
                             void runSerialized(armOnce)
                             written.resolve()
                             trace?.("prompt.steer.written")
-                          })
+                          }))
                           nextWritten = Promise.race([written.promise, peer.closed.catch(() => undefined)])
                           void nextRpc.then(
                             () => {
@@ -3289,8 +3584,30 @@ export const make = Effect.gen(function* () {
                       imageBlocks: current.filter((part) => part.type === "image").length,
                     })
                   }
-                  const initialRpc = peer.prompt(prompt.blocks, () => {
+                  const recoveryRecord = {
+                    sessionId: peer.sessionId,
+                    openCodeSessionID: input.sessionID,
+                    cwd: input.cwd,
+                    legacy: peer.legacy ?? false,
+                    cursor: initialAssistantMessageID,
+                    prefix: fingerprint([...effectivePrior, ...input.current]),
+                    ...(nextMcpHash === undefined ? {} : { mcpInstructions: nextMcpHash }),
+                    ...(prompt.runtimeInstructionsSent
+                      ? { runtimeInstructions: runtimeHash }
+                      : priorRuntimeHash === undefined
+                        ? {}
+                        : { runtimeInstructions: priorRuntimeHash }),
+                    ...(initialContextHash === undefined ? {} : { contextInstructions: initialContextHash }),
+                    ...(nextInstructionsHash === undefined ? {} : { instructionsHash: nextInstructionsHash }),
+                    ...(nextInstructionsSent ? {} : { instructionsSent: false }),
+                    ...(selectedOwner.launchKey === undefined ? {} : { launchKey: selectedOwner.launchKey }),
+                    ...(input.account?.key ? { accountKey: input.account.key } : {}),
+                    agentMode: peer.selectAgent !== undefined,
+                    targetKey: selectedOwner.targetKey,
+                  }
+                  const initialRpc = trackPromptRpc(peer.prompt(prompt.blocks, () => {
                     dispatched = true
+                    enqueue(Effect.uninterruptible(kv.set(recoveryBaseKey, recoveryRecord)))
                     persistExternalContext(initialContextHash, nextMcpHash)
                     if (retainedRetryBoundary) {
                       retainedRetryBoundary = undefined
@@ -3298,7 +3615,7 @@ export const make = Effect.gen(function* () {
                     }
                     trace?.("prompt.written")
                     scheduleSteer()
-                  })
+                  }))
                   watchRpc(rpcSeq, initialRpc)
                   const response = await turnDone.promise
                   trace?.("peer.response", {
@@ -3382,6 +3699,14 @@ export const make = Effect.gen(function* () {
                   const finalUsage = addUsage(currentSegment.rpcUsage, response.usage)
                   currentSegment.rpcUsage = undefined
                   currentSegment.usageFinalized = true
+                  const finalMessageId =
+                    currentSegment.lastMessageId ??
+                    [...openSegments]
+                      .reverse()
+                      .find(
+                        (segment) =>
+                          segment.originRpcSeq === currentSegment.originRpcSeq && segment.lastMessageId !== undefined,
+                      )?.lastMessageId
                   return {
                     peer,
                     owner: selectedOwner,
@@ -3395,6 +3720,7 @@ export const make = Effect.gen(function* () {
                     contextInstructions: activeContextHash,
                     instructionsHash: nextInstructionsHash,
                     instructionsSent: nextInstructionsSent,
+                    ...(finalMessageId === undefined ? {} : { messageId: finalMessageId }),
                     steeredThisRun,
                     steeredSinceSegmentStart,
                     orderReconcilable,
@@ -3405,6 +3731,10 @@ export const make = Effect.gen(function* () {
                   turnSettled = true
                   steerLifetime.abort()
                   notifySteerWaiters()
+                  if ((signal.aborted || peerCancelled) && pendingPromptRpcs.size > 0) {
+                    void peer.cancel().catch(() => {})
+                    await waitForSettled([...pendingPromptRpcs], CANCEL_CONFIRM_MS)
+                  }
                   if (activeSteer) await activeSteer.catch(() => {})
                   signal.removeEventListener("abort", onAbortTurn)
                   stopPermissionFence?.()
@@ -3731,6 +4061,9 @@ export const make = Effect.gen(function* () {
                   error,
                   native: {
                     acpBackend: input.backend.id,
+                    ...(currentSegment.lastMessageId === undefined
+                      ? {}
+                      : { acpMessageId: currentSegment.lastMessageId }),
                     ...(failureFileBoundary ? { acpFileBoundary: failureFileBoundary } : {}),
                     ...(publishedRetryRanges(currentSegment).length > 0
                       ? { acpFileRanges: publishedRetryRanges(currentSegment) }
@@ -3796,6 +4129,7 @@ export const make = Effect.gen(function* () {
           contextInstructions: recordedContext,
           instructionsHash: recordedInstructionsHash,
           instructionsSent: recordedInstructionsSent,
+          messageId: recordedMessageId,
           steeredThisRun: didSteer,
           steeredSinceSegmentStart: finalSteeredWithoutRollover,
           orderReconcilable: finalOrderReconcilable,
@@ -3842,6 +4176,7 @@ export const make = Effect.gen(function* () {
                 rawFinish: response.stopReason === "refusal" ? response.stopReason : "refusal",
                 native: {
                   acpBackend: input.backend.id,
+                  ...(recordedMessageId === undefined ? {} : { acpMessageId: recordedMessageId }),
                   usageReported: usage != null || useFinalOccupancyFallback,
                   ...(fileBoundary ? { acpFileBoundary: fileBoundary } : {}),
                   ...(publishedRetryRanges(currentSegment).length > 0
@@ -3862,6 +4197,17 @@ export const make = Effect.gen(function* () {
               {
                 commit: () =>
                   Effect.gen(function* () {
+                    yield* kv.remove(recoveryBaseKey)
+                    const currentMapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(key))
+                    if (
+                      Option.isSome(currentMapping) &&
+                      (currentMapping.value.targetKey !== undefined
+                        ? currentMapping.value.targetKey === completedOwner.targetKey
+                        : currentMapping.value.sessionId === peer.sessionId &&
+                          (currentMapping.value.accountKey ?? undefined) === input.account?.key)
+                    ) {
+                      yield* kv.set(key, { sessionId: "", cursor: "" })
+                    }
                     if (clearAttemptCommit) yield* clearAttemptCommit()
                     currentSegment.terminalPublished = true
                   }),
@@ -3931,6 +4277,7 @@ export const make = Effect.gen(function* () {
               rawFinish: response.stopReason,
               native: {
                 acpBackend: input.backend.id,
+                ...(recordedMessageId === undefined ? {} : { acpMessageId: recordedMessageId }),
                 ...(fileBoundary ? { acpFileBoundary: fileBoundary } : {}),
                 ...(publishedRetryRanges(currentSegment).length > 0
                   ? { acpFileRanges: publishedRetryRanges(currentSegment) }
@@ -3951,6 +4298,7 @@ export const make = Effect.gen(function* () {
                         cursor: currentSegment.assistantMessageID,
                         prefix: checkpointPrefix,
                         reply: fingerprint(recorded.content),
+                        ...(recordedMessageId === undefined ? {} : { messageId: recordedMessageId }),
                         ...(recordedMcp === undefined ? {} : { mcpInstructions: recordedMcp }),
                         ...(recordedRuntime === undefined ? {} : { runtimeInstructions: recordedRuntime }),
                         ...(recordedContext === undefined ? {} : { contextInstructions: recordedContext }),
@@ -3981,6 +4329,7 @@ export const make = Effect.gen(function* () {
               commit: () =>
                 Effect.gen(function* () {
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
+                  yield* kv.remove(recoveryBaseKey)
                   if (canCheckpoint && !isOwnerInvalidated(completedOwner)) {
                     yield* kv.set(key, {
                       targetKey: completedOwner.targetKey,
@@ -3989,6 +4338,8 @@ export const make = Effect.gen(function* () {
                       ...(input.account?.key ? { accountKey: input.account.key } : {}),
                     })
                     clearPeerInvalidation(completedOwner)
+                  } else {
+                    yield* kv.set(key, { sessionId: "", cursor: "" })
                   }
                   if (clearAttemptCommit) yield* clearAttemptCommit()
                   if (currentSegment.refused) return yield* new LateRefusalDuringEnd()
@@ -4027,6 +4378,7 @@ export const make = Effect.gen(function* () {
       throw new Error("ACP compaction requires the session launch context for managed backends")
     }
     const key = mappingKey(input.sessionID, input.backend.id)
+    const recoveryBaseKey = resumeKey(input.sessionID, input.backend.id)
     const history = input.history.filter((message) => message.type !== "compaction" || message.status !== "running")
     const hasHistory = history.some(
       (message) =>
@@ -4062,14 +4414,24 @@ export const make = Effect.gen(function* () {
       : undefined
     const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
     const isExternalSession = currentSession?.metadata?.acpExternal !== undefined || externalBindingRaw !== undefined
-    const saved = checkpoint(
+    const recovery = resumeCheckpoint(
       history,
       input.backend.id,
       input.cwd,
       input.sessionID,
-      Option.getOrUndefined(mapping),
+      yield* kv.get(recoveryBaseKey),
       input.account?.key,
     )
+    const saved =
+      recovery ??
+      checkpoint(
+        history,
+        input.backend.id,
+        input.cwd,
+        input.sessionID,
+        Option.getOrUndefined(mapping),
+        input.account?.key,
+      )
     const context = yield* Effect.context<never>()
     const runEffect = Effect.runPromiseWith(context)
     const writes = orderedWrites()
@@ -4078,6 +4440,8 @@ export const make = Effect.gen(function* () {
     const instruction = `${buildPrompt(hasPrevious, false)}\n\nDo not invoke any tools or modify any files. Output only the summary.`
     let task: Promise<{ text: string; response: Awaited<ReturnType<Peer["prompt"]>> }> | undefined
     let compactionUsage: Awaited<ReturnType<Peer["prompt"]>>["usage"]
+    let compactionOwner: SessionOwner | undefined
+    let compactionPrompt: Promise<Awaited<ReturnType<Peer["prompt"]>>> | undefined
 
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -4087,7 +4451,6 @@ export const make = Effect.gen(function* () {
             reason: "auto",
           })
         }
-        if (!input.unavailable) yield* kv.set(key, { sessionId: "", cursor: "" })
         const result = yield* restore(
           Effect.tryPromise({
             try: (interrupt) => {
@@ -4128,6 +4491,7 @@ export const make = Effect.gen(function* () {
                   toolPolicy: input.toolPolicy,
                   launchContext: input.launchContext,
                 })
+                compactionOwner = owner
                 if (launched && owner.launch) {
                   const log = managedAgentLaunchLog({
                     sessionID: traceID(input.sessionID),
@@ -4178,7 +4542,10 @@ export const make = Effect.gen(function* () {
                     throw new Error(`Active ${input.backend.name} account changed`)
                   }
                   // A failed request may already have run tools, even if the agent never streamed text.
-                  const response = await peer.prompt([...priorBlocks, { type: "text", text: instruction }])
+                  const rpc = peer.prompt([...priorBlocks, { type: "text", text: instruction }])
+                  compactionPrompt = rpc
+                  const response = await rpc
+                  compactionPrompt = undefined
                   compactionUsage = response.usage
                   signal.throwIfAborted()
                   if (response.stopReason !== "end_turn")
@@ -4205,11 +4572,27 @@ export const make = Effect.gen(function* () {
             Effect.timeoutOrElse({ duration: COMPACT_MS, orElse: () => Effect.fail("ACP compaction timed out") }),
           ),
         ).pipe(Effect.exit)
-        yield* Effect.promise(async () => {
-          await task?.catch(() => {})
-          await remove(input.sessionID)
-          await writes.drain().catch(() => {})
-        })
+        const cancelledPrompt = compactionPrompt
+        if (cancelledPrompt) {
+          yield* Effect.promise(async () => {
+            void compactionOwner?.peer.cancel().catch(() => {})
+            const settled = await waitForSettled([cancelledPrompt], CANCEL_CONFIRM_MS)
+            if (!settled && compactionOwner) await remove(input.sessionID, compactionOwner)
+            await Promise.race([
+              task?.catch(() => {}) ?? Promise.resolve(),
+              new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, CANCEL_CONFIRM_MS)
+                timer.unref?.()
+              }),
+            ]).catch(() => {})
+            await writes.drain().catch(() => {})
+          })
+        } else {
+          yield* Effect.promise(async () => {
+            await task?.catch(() => {})
+            await writes.drain().catch(() => {})
+          })
+        }
         if (Exit.isFailure(result)) {
           if (Exit.hasInterrupts(result)) {
             if (input.reason === "auto") {
@@ -4263,8 +4646,16 @@ export const make = Effect.gen(function* () {
             cost: Money.USD.zero,
             tokens,
           },
-          { metadata },
+          {
+            metadata,
+            commit: () =>
+              Effect.gen(function* () {
+                yield* kv.remove(key)
+                yield* kv.remove(recoveryBaseKey)
+              }),
+          },
         )
+        yield* Effect.promise(() => remove(input.sessionID))
         if (result.value.response.usage != null) {
           yield* bus.publish(SessionEvent.UsageRecorded, {
             sessionID: input.sessionID,

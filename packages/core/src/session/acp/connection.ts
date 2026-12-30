@@ -273,7 +273,7 @@ export async function connect(
   cwd: string,
   client: Client,
   signal: AbortSignal,
-  resume?: { sessionId: string; legacy?: boolean },
+  resume?: { sessionId: string; legacy?: boolean; fork?: { readonly messageId?: string } },
   mcpServers?: readonly McpServer[],
   env?: NodeJS.ProcessEnv,
   sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
@@ -292,30 +292,59 @@ export async function connect(
       if ("type" in server && server.type === "sse") return mcpCaps?.sse === true
       return true
     })
-    const session = resume
-      ? {
-          ...(await rpc(
-            initialized.agentCapabilities?.sessionCapabilities?.resume
-              ? connection.resumeSession({
-                  cwd,
-                  sessionId: resume.sessionId,
-                  mcpServers: servers,
-                  ...(meta ? { _meta: meta } : {}),
-                })
-              : initialized.agentCapabilities?.loadSession
-                ? connection.loadSession({
-                    cwd,
-                    sessionId: resume.sessionId,
-                    mcpServers: servers,
-                    ...(meta ? { _meta: meta } : {}),
-                  })
-                : Promise.reject(new Error("ACP session cannot be restored: agent does not support resume or load")),
-          )),
+    let session: Awaited<ReturnType<typeof connection.newSession>> | Awaited<ReturnType<typeof connection.unstable_forkSession>>
+    let sessionId: string
+    if (resume?.fork) {
+      if (initialized.agentCapabilities?.sessionCapabilities?.fork == null)
+        throw Object.assign(new Error("ACP agent does not support session/fork"), { code: "ACP_FORK_UNSUPPORTED" })
+      if (typeof connection.unstable_forkSession !== "function")
+        throw Object.assign(new Error("ACP client does not support session/fork"), { code: "ACP_FORK_UNSUPPORTED" })
+      const messageId = resume.fork.messageId
+      const forkMeta =
+        meta || messageId
+          ? {
+              ...(meta ?? {}),
+              ...(messageId ? { "jetbrains.air.fork": { messageId } } : {}),
+            }
+          : undefined
+      const forked = await rpc(
+        connection.unstable_forkSession({
           sessionId: resume.sessionId,
-        }
-      : await rpc(connection.newSession({ cwd, mcpServers: servers, ...(meta ? { _meta: meta } : {}) }))
+          cwd,
+          mcpServers: servers,
+          ...(forkMeta ? { _meta: forkMeta } : {}),
+        }),
+      )
+      if (!forked?.sessionId) throw new Error("ACP session/fork returned no session id")
+      if (forked.sessionId === resume.sessionId)
+        throw new Error("ACP session/fork returned the source session id")
+      session = forked
+      sessionId = forked.sessionId
+    } else if (resume) {
+      const restored = await rpc(
+        initialized.agentCapabilities?.sessionCapabilities?.resume
+          ? connection.resumeSession({
+              cwd,
+              sessionId: resume.sessionId,
+              mcpServers: servers,
+              ...(meta ? { _meta: meta } : {}),
+            })
+          : initialized.agentCapabilities?.loadSession
+            ? connection.loadSession({
+                cwd,
+                sessionId: resume.sessionId,
+                mcpServers: servers,
+                ...(meta ? { _meta: meta } : {}),
+              })
+            : Promise.reject(new Error("ACP session cannot be restored: agent does not support resume or load")),
+      )
+      session = { ...restored, sessionId: resume.sessionId }
+      sessionId = resume.sessionId
+    } else {
+      session = await rpc(connection.newSession({ cwd, mcpServers: servers, ...(meta ? { _meta: meta } : {}) }))
+      sessionId = session.sessionId
+    }
     signal.throwIfAborted()
-    const sessionId = session.sessionId
     return {
       close,
       closed: Promise.race([connection.closed, reaped]),

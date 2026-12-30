@@ -922,7 +922,7 @@ withGlobal.live(
         expect(recovered.error).toBeUndefined()
         expect(JSON.stringify(recovered.content)).toContain("Recovered reply")
       }
-      expect(promptTexts.at(-1)).toContain(existingSummary)
+      expect(promptTexts.at(-1)).toContain("follow-up after failed compaction")
       expect(promptTexts.at(-1)).not.toContain("Third-party quota reached")
     }),
 )

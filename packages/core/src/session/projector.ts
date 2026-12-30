@@ -27,6 +27,7 @@ import {
   externalTargetKey,
   legacyMappingKey,
   mappingPrefix,
+  revertKey,
   withoutExternalMetadata,
 } from "./acp/mapping.js"
 import { SessionStored } from "./stored.js"
@@ -288,6 +289,20 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
           const hasMetaBoundary = Boolean(
             rawMeta && "acpFileBoundary" in rawMeta && rawMeta.acpFileBoundary && typeof rawMeta.acpFileBoundary === "object",
           )
+          // A forked session starts a new ACP context; never inherit parent occupancy statistics
+          // that could immediately trip auto-compaction on the child's first wake.
+          const stripForkStats = (native: Record<string, unknown> | undefined) => {
+            if (!native) return undefined
+            const { usageReported: _, ...rest } = native
+            const acp = rest.acp
+            if (acp && typeof acp === "object" && !Array.isArray(acp)) {
+              const { contextSize: __, contextUsed: ___, ...acpRest } = acp as Record<string, unknown>
+              rest.acp = acpRest
+            }
+            return rest
+          }
+          const nextNativeBase = stripForkStats(rawNative)
+          const nextMetaBase = rawMeta ? { ...rawMeta } : undefined
           if (hasNativeBoundary || hasMetaBoundary) {
             const remapID = (id: unknown) =>
               Schema.is(SessionMessage.ID)(id)
@@ -320,26 +335,20 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
                   ...(remappedSteers !== undefined ? { unattributedSteers: remappedSteers } : {}),
                 }
               })
-            const nextNative =
-              hasNativeBoundary && rawNative
-                ? {
-                    ...rawNative,
-                    acpFileBoundary: yield* remapBoundary(rawNative.acpFileBoundary),
-                  }
-                : undefined
-            const nextMeta =
-              hasMetaBoundary && rawMeta
-                ? {
-                    ...rawMeta,
-                    acpFileBoundary: yield* remapBoundary(rawMeta.acpFileBoundary),
-                  }
-                : undefined
+            if (hasNativeBoundary && nextNativeBase && rawNative) {
+              nextNativeBase.acpFileBoundary = yield* remapBoundary(rawNative.acpFileBoundary)
+            }
+            if (hasMetaBoundary && nextMetaBase && rawMeta) {
+              nextMetaBase.acpFileBoundary = yield* remapBoundary(rawMeta.acpFileBoundary)
+            }
+          }
+          if (nextNativeBase !== undefined || nextMetaBase !== undefined) {
             return {
               ...copy,
               data: {
                 ...copy.data,
-                ...(nextNative !== undefined ? { native: nextNative } : {}),
-                ...(nextMeta !== undefined ? { metadata: nextMeta } : {}),
+                ...(nextNativeBase !== undefined ? { native: nextNativeBase } : {}),
+                ...(nextMetaBase !== undefined ? { metadata: nextMetaBase } : {}),
               },
             }
           }
@@ -1434,6 +1443,14 @@ function projectSession(
         yield* ToolState.rewind(db, event.data.sessionID, boundary.seq)
         yield* SessionBlob.releaseFrom(db, event.data.sessionID, boundary.seq)
         yield* repl.releaseFrom(db, event.data.sessionID, boundary.seq)
+        // The ACP session may still contain the turns just removed from OpenCode history.
+        // Record that a native fork/revert boundary must be resolved before resuming it.
+        yield* db
+          .insert(KVTable)
+          .values({ key: revertKey(event.data.sessionID), value: true })
+          .onConflictDoUpdate({ target: KVTable.key, set: { value: true, time_updated: Date.now() } })
+          .run()
+          .pipe(Effect.orDie)
       })
     case SessionEvent.MessageContentUpdated.type:
     case SessionEvent.Synthetic.type:

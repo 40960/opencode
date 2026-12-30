@@ -2156,7 +2156,8 @@ test("switches providers through the session API and preserves ACP context", () 
         .findLast((message) => message.type === "assistant")
         ?.content.flatMap((part) => (part.type === "text" ? [part.text] : []))
         .join("")!
-      expect(afterAutoReply.split(":")[1]).not.toBe(beforeAuto)
+      const beforeTruncated = afterAutoReply.split(":")[1]!
+      expect(beforeTruncated).not.toBe(beforeAuto)
       expect(afterAutoReply).toContain(`ACP_COMPACTION_SUMMARY:gemini-one:${beforeAuto}`)
       expect(afterAutoReply).toContain("after high usage")
 
@@ -2175,14 +2176,15 @@ test("switches providers through the session API and preserves ACP context", () 
         .findLast((message) => message.type === "assistant")
         ?.content.flatMap((part) => (part.type === "text" ? [part.text] : []))
         .join("")!
-      expect(afterTruncatedReply).toContain(`ACP_COMPACTION_SUMMARY:gemini-one:${beforeAuto}`)
+      expect(afterTruncatedReply.split(":")[1]).toBe(beforeTruncated)
+      expect(afterTruncatedReply).toContain("after truncated compact: report high usage")
       expect(afterTruncatedReply).not.toContain("ACP_PARTIAL_SUMMARY")
 
       yield* Effect.promise(() => Bun.write(compactionBehavior, `disconnect:${afterTruncatedReply.split(":")[1]}`))
       yield* call(`${compactRoot}/prompt`, { text: "prompt after disconnected compaction" })
       yield* compactWait()
       // Recoverable auto-compaction failure records Compaction.Failed and still promotes the waiting prompt
-      // onto a fresh peer with bounded history — no second wake message needed.
+      // on the preserved/recovered session — no second wake message needed.
       const afterDisconnected = yield* compactMessages()
       expect(afterDisconnected.findLast((message) => message.type === "compaction")).toMatchObject({
         reason: "auto",
@@ -2210,7 +2212,8 @@ test("switches providers through the session API and preserves ACP context", () 
         .findLast((message) => message.type === "assistant")
         ?.content.flatMap((part) => (part.type === "text" ? [part.text] : []))
         .join("")!
-      expect(afterQuotaCompactReply).toContain(`ACP_COMPACTION_SUMMARY:gemini-one:${beforeAuto}`)
+      expect(afterQuotaCompactReply.split(":")[1]).toBe(beforeTruncated)
+      expect(afterQuotaCompactReply).toContain("after quota compact")
       expect(afterQuotaCompactReply).not.toContain("Individual quota reached")
 
       const titled = yield* call<{ title: string }>(`/api/session/${compactSession.id}`).pipe(
@@ -2358,7 +2361,10 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* send("antigravity", "gemini-one", "hang during write failure")
       yield* wait().pipe(Effect.timeout("10 seconds"))
       expect((yield* assistant())?.error?.message).toMatch(/query|SQL|fixture write failure/i)
-      expect(yield* savedMapping).toEqual({ sessionId: "", cursor: "" })
+      // A failed dispatched turn preserves the previous/continuation mapping so the next turn can
+      // continue the agent session instead of rebuilding from truncated history.
+      expect(yield* savedMapping).toMatchObject({ sessionId: expect.any(String), cursor: expect.any(String) })
+      expect(JSON.stringify(yield* savedMapping)).not.toContain('"sessionId":""')
       const failedPID = Number(
         yield* Effect.promise(() => Bun.file(path.join(tmp.path, ".acp-fixture-write-pid")).text()),
       )

@@ -89,7 +89,7 @@ export async function connectAntigravity(
   cwd: string,
   client: Client,
   signal: AbortSignal,
-  resume?: { sessionId: string; legacy?: boolean },
+  resume?: { sessionId: string; legacy?: boolean; fork?: { readonly messageId?: string } },
   mcpServers?: readonly McpServer[],
   env?: NodeJS.ProcessEnv,
   sessionMeta?: (initialized: InitializeResponse) => Record<string, unknown> | undefined,
@@ -118,13 +118,14 @@ export async function connectAntigravity(
       "models" in peer.session && peer.session.models != null ? decodeModels(peer.session.models) : undefined
     const hasNative = option?.type === "select"
     // Prefer the current negotiated capability over a stale checkpoint flag; rebuild when capabilities change.
-    const legacy = published !== undefined ? true : hasNative ? false : resume?.legacy === true
-    if (resume && resume.legacy !== undefined && resume.legacy !== legacy)
+    const forking = resume?.fork !== undefined
+    const legacy = published !== undefined ? true : hasNative ? false : forking ? false : resume?.legacy === true
+    if (resume && !forking && resume.legacy !== undefined && resume.legacy !== legacy)
       throw new Error("ACP agent model selection capabilities changed since checkpoint")
     const nativeModels = choices(option).map((model) => ({ id: model.value, name: model.name }))
     const models = published?.availableModels.map((model) => ({ id: model.modelId, name: model.name })) ?? nativeModels
     if (!resume && !models.length) throw new Error("ACP agent returned no selectable models")
-    if (resume && !legacy && !hasNative)
+    if (resume && !legacy && !hasNative && !forking)
       throw new Error("ACP restored session did not advertise a model selector")
     // Synchronize the mode only when both values are advertised; the option ID comes from the agent, not a constant.
     const modeOption = peer.session.configOptions?.find((entry) => entry.category === "mode")
@@ -143,7 +144,7 @@ export async function connectAntigravity(
       ...peer,
       launch: {
         key: prepared.key,
-        metadata: { ...prepared.metadata, sessionAction: resume ? "resume" : "new" },
+        metadata: { ...prepared.metadata, sessionAction: forking ? "fork" : resume ? "resume" : "new" },
       },
       models,
       legacy,
