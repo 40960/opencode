@@ -518,6 +518,7 @@ cat "$dir/old.json"
       const releaseRemove = yield* Deferred.make<void>()
       const key = "antigravity:quota:cooldown:cred_a"
       const paused = { done: false }
+      let extendedWritten = false
       yield* withUsage(
         {
           root,
@@ -527,6 +528,17 @@ cat "$dir/old.json"
           wrapKV: (base) =>
             KV.Service.of({
               ...base,
+              set: (target, value) => {
+                if (
+                  target === key &&
+                  typeof value === "object" &&
+                  value !== null &&
+                  !Array.isArray(value) &&
+                  (value as Record<string, unknown>).until === 1_600_000
+                )
+                  extendedWritten = true
+                return base.set(target, value)
+              },
               remove: (target) =>
                 target === key && !paused.done
                   ? Effect.uninterruptible(
@@ -549,13 +561,19 @@ cat "$dir/old.json"
             })
             const oldQuery = yield* Effect.forkChild(usage.get())
             yield* Deferred.await(removeStarted)
-            yield* recordAntigravityQuotaCooldown(kv, {
-              credentialID: "cred_a",
-              retryAfterMs: 600_000,
-              now: 1_000_000,
-            })
+            const extend = yield* Effect.forkChild(
+              recordAntigravityQuotaCooldown(kv, {
+                credentialID: "cred_a",
+                retryAfterMs: 600_000,
+                now: 1_000_000,
+              }),
+            )
+            yield* Effect.sleep("25 millis")
+            expect(extendedWritten).toBe(false)
             yield* Deferred.succeed(releaseRemove, undefined)
             const result = yield* Fiber.join(oldQuery)
+            yield* Fiber.join(extend)
+            expect(extendedWritten).toBe(true)
             expect(result.accounts[0]).toMatchObject({
               status: "cooling",
               cooldown: { since: 1_000_000, until: 1_600_000, reason: "provider.quota", scope: "account" },

@@ -9,6 +9,7 @@ import { Bus } from "../../../bus.js"
 import { Credential } from "../../../credential.js"
 import { Integration } from "../../../integration.js"
 import { KV } from "../../../kv.js"
+import { KeyedMutex } from "../../../effect/keyed-mutex.js"
 import { ensureForcedFileStorageMarkerForEnv, isAntigravityCredential, resolveAntigravityAccount } from "./profile.js"
 
 const INTEGRATION_ID = Integration.ID.make(Provider.ID.antigravity)
@@ -363,7 +364,9 @@ export function runAntigravityUsageCommand(options: RunUsageOptions): Promise<st
 const COOLDOWN_SCOPE = "account" as const
 const COOLDOWN_REASON = "provider.quota"
 const cooldownEpochs = new Map<string, number>()
-const latestCooldowns = new Map<string, StoredCooldown>()
+// Fallback for KV implementations without atomic removeIf: serialize all cooldown
+// mutations per credential so a conditional clear cannot delete a concurrent record.
+const cooldownMutex = KeyedMutex.makeUnsafe<string>()
 const cooldownEpoch = (credentialID: string) => cooldownEpochs.get(credentialID) ?? 0
 const bumpCooldownEpoch = (credentialID: string) => {
   cooldownEpochs.set(credentialID, cooldownEpoch(credentialID) + 1)
@@ -386,34 +389,30 @@ export function recordAntigravityQuotaCooldown(
     return Effect.void
   const now = input.now ?? Date.now()
   const key = cooldownKey(credentialID)
-  return Effect.gen(function* () {
-    const raw = yield* kv.get(key)
-    const decoded = Schema.decodeUnknownOption(StoredCooldown)(raw)
-    const until = now + retryAfterMs
-    const next: StoredCooldown = {
-      since: Option.isSome(decoded) ? Math.min(decoded.value.since, now) : now,
-      until: Option.isSome(decoded) ? Math.max(decoded.value.until, until) : until,
-      reason: input.reason ?? COOLDOWN_REASON,
-      scope: COOLDOWN_SCOPE,
-    }
-    yield* kv.set(key, next)
-    latestCooldowns.set(credentialID, next)
-    bumpCooldownEpoch(credentialID)
-  })
-}
-
-export function clearAntigravityQuotaCooldown(kv: KV.Interface, credentialID: string) {
-  return kv.remove(cooldownKey(credentialID)).pipe(
-    Effect.tap(() =>
-      Effect.sync(() => {
-        latestCooldowns.delete(credentialID)
-        bumpCooldownEpoch(credentialID)
-      }),
-    ),
+  return cooldownMutex.withLock(credentialID)(
+    Effect.gen(function* () {
+      const raw = yield* kv.get(key)
+      const decoded = Schema.decodeUnknownOption(StoredCooldown)(raw)
+      const until = now + retryAfterMs
+      const next: StoredCooldown = {
+        since: Option.isSome(decoded) ? Math.min(decoded.value.since, now) : now,
+        until: Option.isSome(decoded) ? Math.max(decoded.value.until, until) : until,
+        reason: input.reason ?? COOLDOWN_REASON,
+        scope: COOLDOWN_SCOPE,
+      }
+      yield* kv.set(key, next)
+      bumpCooldownEpoch(credentialID)
+    }),
   )
 }
 
-function removeAntigravityQuotaCooldownIf(
+export function clearAntigravityQuotaCooldown(kv: KV.Interface, credentialID: string) {
+  return cooldownMutex.withLock(credentialID)(
+    kv.remove(cooldownKey(credentialID)).pipe(Effect.tap(() => Effect.sync(() => bumpCooldownEpoch(credentialID)))),
+  )
+}
+
+function removeAntigravityQuotaCooldownIfUnlocked(
   kv: KV.Interface,
   credentialID: string,
   expected: StoredCooldown,
@@ -423,31 +422,27 @@ function removeAntigravityQuotaCooldownIf(
     if (kv.removeIf) {
       const removed = yield* kv.removeIf(key, expected)
       if (!removed) return false
-      const latest = latestCooldowns.get(credentialID)
-      if (latest && sameCooldown(latest, expected)) latestCooldowns.delete(credentialID)
       bumpCooldownEpoch(credentialID)
       return true
     }
-    const beforeEpoch = cooldownEpoch(credentialID)
     const raw = yield* kv.get(key)
     const current = Option.getOrUndefined(Schema.decodeUnknownOption(StoredCooldown)(raw))
     if (!current || !sameCooldown(current, expected)) return false
     yield* kv.remove(key)
-    const latest = latestCooldowns.get(credentialID)
-    const newer = latest !== undefined && !sameCooldown(latest, expected)
-    if (newer || cooldownEpoch(credentialID) !== beforeEpoch) {
-      const afterRaw = yield* kv.get(key)
-      const after = Option.getOrUndefined(Schema.decodeUnknownOption(StoredCooldown)(afterRaw))
-      if (!after && newer) yield* kv.set(key, latest)
-      return false
-    }
-    if (latest && sameCooldown(latest, expected)) latestCooldowns.delete(credentialID)
     bumpCooldownEpoch(credentialID)
     return true
   })
 }
 
-export function readAntigravityQuotaCooldown(
+function removeAntigravityQuotaCooldownIf(
+  kv: KV.Interface,
+  credentialID: string,
+  expected: StoredCooldown,
+): Effect.Effect<boolean> {
+  return cooldownMutex.withLock(credentialID)(removeAntigravityQuotaCooldownIfUnlocked(kv, credentialID, expected))
+}
+
+function readAntigravityQuotaCooldownUnlocked(
   kv: KV.Interface,
   credentialID: string,
   now: number,
@@ -458,7 +453,7 @@ export function readAntigravityQuotaCooldown(
     const decoded = Schema.decodeUnknownOption(StoredCooldown)(raw)
     if (Option.isNone(decoded)) return undefined
     if (decoded.value.until <= now) {
-      const removed = yield* removeAntigravityQuotaCooldownIf(kv, credentialID, decoded.value)
+      const removed = yield* removeAntigravityQuotaCooldownIfUnlocked(kv, credentialID, decoded.value)
       if (removed) return undefined
       const latestRaw = yield* kv.get(key)
       const latest = Option.getOrUndefined(Schema.decodeUnknownOption(StoredCooldown)(latestRaw))
@@ -466,6 +461,14 @@ export function readAntigravityQuotaCooldown(
     }
     return decoded.value
   })
+}
+
+export function readAntigravityQuotaCooldown(
+  kv: KV.Interface,
+  credentialID: string,
+  now: number,
+): Effect.Effect<StoredCooldown | undefined> {
+  return cooldownMutex.withLock(credentialID)(readAntigravityQuotaCooldownUnlocked(kv, credentialID, now))
 }
 
 export interface Options {
