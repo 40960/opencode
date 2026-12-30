@@ -589,6 +589,43 @@ describe("ACP context preservation, native fork, and revert", () => {
     }),
   )
 
+  it.live("forking a parent immediately after a committed revert rebuilds without the reverted native turn", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeAcp({
+        onPrompt: async ({ sessionId, text, written, client }) => {
+          written?.()
+          if (text.includes("reverted secret")) throw new Error("provider failed after dispatch")
+          await client.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              messageId: `step-${++fake.nextMessage}`,
+              content: { type: "text", text: `reply:${text}` },
+            },
+          } as never)
+          return { stopReason: "end_turn" as const }
+        },
+      })
+      const { sessions, session } = yield* setup(fake)
+      yield* sessions.prompt({ sessionID: session.id, text: "keep this turn" })
+      yield* sessions.wait(session.id)
+      yield* sessions.prompt({ sessionID: session.id, text: "reverted secret" })
+      yield* sessions.wait(session.id)
+      const secondUser = (yield* userMessages(sessions, session.id))[1]!
+      yield* sessions.revert.stage({ sessionID: session.id, messageID: secondUser.id, files: false })
+      yield* sessions.revert.commit(session.id)
+
+      const child = yield* sessions.fork({ sessionID: session.id })
+      yield* sessions.prompt({ sessionID: child.id, text: "child question" })
+      yield* sessions.wait(child.id)
+      expect(fake.forks).toEqual([])
+      const childPrompt = fake.prompts.findLast((prompt) => prompt.text.includes("child question"))!
+      expect(childPrompt.sessionId).toBe("peer-2")
+      expect(childPrompt.text).toContain("keep this turn")
+      expect(childPrompt.text).not.toContain("reverted secret")
+    }),
+  )
+
   it.live("revert on a generic fork-capable backend without per-turn fork safely rebuilds from history", () =>
     Effect.gen(function* () {
       const fake = makeFakeAcp({ perTurnFork: false })

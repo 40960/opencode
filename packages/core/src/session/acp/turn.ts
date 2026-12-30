@@ -1320,6 +1320,25 @@ export const make = Effect.gen(function* () {
             }
           }
         }
+        if (allowed && fromFork) {
+          // A fork can only inherit the parent's native session when no ancestor still has a
+          // revert this backend has not resolved; its native history may contain reverted turns.
+          let ancestorID: SessionSchema.ID | undefined = currentSession!.fork!.sessionID
+          const visited = new Set<SessionSchema.ID>()
+          while (ancestorID && !visited.has(ancestorID)) {
+            visited.add(ancestorID)
+            const ancestor = yield* store.get(ancestorID).pipe(Effect.orElseSucceed(() => undefined))
+            if (!ancestor) break
+            const pendingRevert =
+              (yield* kv.get(revertKey(ancestorID))) !== undefined &&
+              (yield* kv.get(revertHandledKey(ancestorID, input.backend.id))) === undefined
+            if (ancestor.revert !== undefined || pendingRevert) {
+              allowed = false
+              break
+            }
+            ancestorID = ancestor.fork?.sessionID
+          }
+        }
         let fullTip = false
         if (allowed && fromFork) {
           const parentID = currentSession!.fork!.sessionID
