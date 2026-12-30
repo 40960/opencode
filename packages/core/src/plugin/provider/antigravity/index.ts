@@ -144,8 +144,14 @@ export async function probeContextLimits(
         if (!observed) staleModels += 1
         continue
       }
+      // One select can switch through intermediate models before the final one (for example,
+      // resetting the thinking level through a thoughtless model). Let the update stream settle
+      // so the last notification, not an intermediate model's window, is attributed here.
+      await drainQuiet(usage.seq())
+      if (signal.aborted) throw signal.reason
       const limit = usage.current()
       if (limit !== undefined) limits[model.id] = limit
+      if (deadline.aborted) break
     }
     return limits
   } finally {

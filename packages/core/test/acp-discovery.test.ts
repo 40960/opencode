@@ -195,6 +195,32 @@ describe("ACP discovery context-limit probing", () => {
     expect(limits).toEqual({ a: 200_000, c: 400_000 })
   })
 
+  test("attributes the settled final notification when one select switches through intermediate models", async () => {
+    const usage = makeUsageProbe()
+    usage.emit(1_048_576)
+    const agent = {
+      select: async (id: string) => {
+        if (id === "model-a") usage.emit(200_000)
+        if (id === "model-b") {
+          usage.emit(300_000)
+          setTimeout(() => usage.emit(1_000_000), 5)
+        }
+      },
+      close: async () => {},
+    }
+    const limits = await probeContextLimits(
+      agent,
+      [
+        { id: "a", modelID: "model-a" },
+        { id: "b", modelID: "model-b" },
+      ],
+      usage.probe,
+      new AbortController().signal,
+      { initialMs: 5, modelMs: 20, timeoutMs: 500 },
+    )
+    expect(limits).toEqual({ a: 200_000, b: 1_000_000 })
+  })
+
   test("does not attribute a delayed previous model update to the next selected model", async () => {
     const usage = makeUsageProbe()
     usage.emit(1_048_576)
