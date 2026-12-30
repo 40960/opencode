@@ -38,7 +38,12 @@ describe("ACP output translation", () => {
         new AbortController().signal,
         { noticePrefix: "⚠" },
       )
-    const chunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }) as const
+    const chunk = (text: string, messageId?: string) =>
+      ({
+        sessionUpdate: "agent_message_chunk",
+        ...(messageId === undefined ? {} : { messageId }),
+        content: { type: "text", text },
+      }) as const
     const banner = chunk("⚠ Individual quota reached.")
     const turn = create()
     turn.update(chunk("hello"))
@@ -62,7 +67,7 @@ describe("ACP output translation", () => {
     const long = create()
     const beforeLong = events.length
     long.update(chunk("⚠" + "x".repeat(2048)))
-    long.update(banner)
+    long.update(chunk(banner.content.text, "quota-message"))
     expect(long.end(antigravityOutputError)).toBe("⚠ Individual quota reached.")
     expect(
       events
@@ -94,7 +99,12 @@ describe("ACP output translation", () => {
   })
 
   test("withholds a trailing quota banner after text, reasoning, tools, or a plan while keeping ordinary warnings", () => {
-    const chunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }) as const
+    const chunk = (text: string, messageId?: string) =>
+      ({
+        sessionUpdate: "agent_message_chunk",
+        ...(messageId === undefined ? {} : { messageId }),
+        content: { type: "text", text },
+      }) as const
     const create = () => {
       const events: StreamEvent[] = []
       const turn = output(
@@ -123,7 +133,7 @@ describe("ACP output translation", () => {
           sessionUpdate: "plan",
           entries: [{ content: "Inspect files", status: "completed", priority: "medium" }],
         })
-      turn.update(chunk("⚠ 5-hour third-party usage limit reached. "))
+      turn.update(chunk("⚠ 5-hour third-party usage limit reached. ", "quota-message"))
       turn.update(chunk("Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s."))
       const quota = turn.end(antigravityQuotaBanner)
       expect(quota).toEqual({

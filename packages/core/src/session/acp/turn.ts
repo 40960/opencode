@@ -1327,7 +1327,9 @@ export const make = Effect.gen(function* () {
           const visited = new Set<SessionSchema.ID>()
           while (ancestorID && !visited.has(ancestorID)) {
             visited.add(ancestorID)
-            const ancestor = yield* store.get(ancestorID).pipe(Effect.orElseSucceed(() => undefined))
+            const ancestor: SessionSchema.Info | undefined = yield* store
+              .get(ancestorID)
+              .pipe(Effect.orElseSucceed(() => undefined))
             if (!ancestor) break
             const pendingRevert =
               (yield* kv.get(revertKey(ancestorID))) !== undefined &&
