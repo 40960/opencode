@@ -60,12 +60,13 @@ const PROBE_TIMEOUT_MS = 5_000
 export type UsageProbe = {
   readonly current: () => number | undefined
   readonly seq: () => number
-  readonly wait: (afterSeq: number, ms: number, signal: AbortSignal) => Promise<void>
+  /** Resolves true only when a usage update arrives after `afterSeq`; false on timeout or abort. */
+  readonly wait: (afterSeq: number, ms: number, signal: AbortSignal) => Promise<boolean>
 }
 
 export async function probeContextLimits(
   agent: {
-    readonly select: (id: string) => Promise<void>
+    readonly select: (id: string, effort?: string) => Promise<void>
     readonly close: () => Promise<void>
   },
   models: readonly { readonly id: string; readonly modelID: string }[],
@@ -74,6 +75,7 @@ export async function probeContextLimits(
   options?: { readonly initialMs?: number; readonly modelMs?: number; readonly timeoutMs?: number },
 ) {
   const limits: Record<string, number> = {}
+  const modelMs = options?.modelMs ?? MODEL_USAGE_MS
   const deadline = AbortSignal.timeout(options?.timeoutMs ?? PROBE_TIMEOUT_MS)
   const probeSignal = AbortSignal.any([signal, deadline])
   const stop = () => {
@@ -83,10 +85,19 @@ export async function probeContextLimits(
   try {
     await usage.wait(0, options?.initialMs ?? INITIAL_USAGE_MS, probeSignal)
     if (signal.aborted) throw signal.reason
-    if (deadline.aborted || usage.current() === undefined) return limits
-    // Best-effort: agy acp emits usage_update on session/new and whenever session/set_model
-    // switches to a model with a different context window. Probing only covers representative
-    // catalog models and never blocks returning the discovered model list on timeout.
+    if (deadline.aborted) return limits
+    // Best-effort: agy acp emits usage_update whenever a model switch changes the context window.
+    // An update is attributed only to the select that preceded it by seq, so a timed out or
+    // missing notification never copies the previous model's window onto the current model.
+    // After a missing update, wait for a quiet window so a late notification is drained before
+    // selecting the next model instead of being attributed to it.
+    const drainQuiet = async (afterSeq: number) => {
+      let seq = afterSeq
+      while (!probeSignal.aborted && !deadline.aborted) {
+        if (!(await usage.wait(seq, modelMs, probeSignal))) return
+        seq = usage.seq()
+      }
+    }
     for (const model of models) {
       if (signal.aborted) throw signal.reason
       if (deadline.aborted) break
@@ -107,9 +118,13 @@ export async function probeContextLimits(
       } finally {
         if (onAbort) probeSignal.removeEventListener("abort", onAbort)
       }
-      await usage.wait(before, options?.modelMs ?? MODEL_USAGE_MS, probeSignal)
+      const updated = await usage.wait(before, modelMs, probeSignal)
       if (signal.aborted) throw signal.reason
       if (deadline.aborted) break
+      if (!updated) {
+        await drainQuiet(usage.seq())
+        continue
+      }
       const limit = usage.current()
       if (limit !== undefined) limits[model.id] = limit
     }
@@ -127,17 +142,23 @@ async function discover(directory: string, signal: AbortSignal, env?: NodeJS.Pro
     current: () => observedLimit,
     seq: () => usageSeq,
     wait: (afterSeq, ms, waitSignal) => {
-      if (usageSeq > afterSeq || waitSignal.aborted) return Promise.resolve()
-      return new Promise<void>((resolve) => {
-        const done = () => {
+      if (usageSeq > afterSeq) return Promise.resolve(true)
+      if (waitSignal.aborted) return Promise.resolve(false)
+      return new Promise<boolean>((resolve) => {
+        let seen = false
+        const notify = () => finish(true)
+        const finish = (updated: boolean) => {
+          if (seen) return
+          seen = true
           clearTimeout(timer)
-          waitSignal.removeEventListener("abort", done)
-          if (notifyUsage === done) notifyUsage = undefined
-          resolve()
+          waitSignal.removeEventListener("abort", onAbort)
+          if (notifyUsage === notify) notifyUsage = undefined
+          resolve(updated)
         }
-        notifyUsage = done
-        waitSignal.addEventListener("abort", done, { once: true })
-        const timer = setTimeout(done, ms)
+        const onAbort = () => finish(false)
+        notifyUsage = notify
+        waitSignal.addEventListener("abort", onAbort, { once: true })
+        const timer = setTimeout(() => finish(false), ms)
       })
     },
   }

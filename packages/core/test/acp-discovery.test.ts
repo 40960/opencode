@@ -36,17 +36,23 @@ function makeUsageProbe() {
     current: () => current,
     seq: () => seq,
     wait: (afterSeq, ms, signal) => {
-      if (seq > afterSeq || signal.aborted) return Promise.resolve()
-      return new Promise<void>((resolve) => {
-        const done = () => {
+      if (seq > afterSeq) return Promise.resolve(true)
+      if (signal.aborted) return Promise.resolve(false)
+      return new Promise<boolean>((resolve) => {
+        let done = false
+        const finish = (updated: boolean) => {
+          if (done) return
+          done = true
           clearTimeout(timer)
-          signal.removeEventListener("abort", done)
-          if (notify === done) notify = undefined
-          resolve()
+          signal.removeEventListener("abort", onAbort)
+          if (notify === onNotify) notify = undefined
+          resolve(updated)
         }
-        notify = done
-        signal.addEventListener("abort", done, { once: true })
-        const timer = setTimeout(done, ms)
+        const onNotify = () => finish(true)
+        const onAbort = () => finish(false)
+        notify = onNotify
+        signal.addEventListener("abort", onAbort, { once: true })
+        const timer = setTimeout(() => finish(false), ms)
       })
     },
   }
@@ -98,10 +104,10 @@ describe("ACP discovery context-limit probing", () => {
     const selected: string[] = []
     let closed = 0
     const agent = {
-      select: (id: string) => {
+      select: async (id: string) => {
         selected.push(id)
+        if (id === "model-a") usage.emit(500_000)
         if (id === "model-hang") return new Promise<void>(() => {})
-        return Promise.resolve()
       },
       close: async () => {
         closed++
@@ -118,7 +124,7 @@ describe("ACP discovery context-limit probing", () => {
       new AbortController().signal,
       { initialMs: 10, modelMs: 10, timeoutMs: 40 },
     )
-    expect(limits).toEqual({ a: 1_048_576 })
+    expect(limits).toEqual({ a: 500_000 })
     expect(selected).toEqual(["model-a", "model-hang"])
     expect(closed).toBe(1)
   })
@@ -132,6 +138,10 @@ describe("ACP discovery context-limit probing", () => {
     const agent = {
       select: (id: string) => {
         selected.push(id)
+        if (id === "model-a") {
+          usage.emit(500_000)
+          return Promise.resolve()
+        }
         if (id === "model-hang") {
           setTimeout(() => controller.abort(new Error("plugin stopped")), 15)
           return new Promise<void>(() => {})
@@ -159,17 +169,14 @@ describe("ACP discovery context-limit probing", () => {
     expect(closed).toBe(1)
   })
 
-  test("demonstrates best-effort attribution when a late usage_update arrives during the next model", async () => {
-    // ACP usage_update carries no modelId, so a notification delayed past modelMs can be
-    // attributed to the following model. Real turn usage_update values stay authoritative
-    // and are stored separately so discovery probing never overwrites verified limits.
+  test("attributes updates only to the select that emitted them and drains delayed notifications", async () => {
     const usage = makeUsageProbe()
     usage.emit(1_048_576)
     const agent = {
       select: async (id: string) => {
-        if (id === "model-b") {
-          setTimeout(() => usage.emit(1_000_000), 30)
-        }
+        if (id === "model-a") usage.emit(200_000)
+        if (id === "model-b") setTimeout(() => usage.emit(300_000), 15)
+        if (id === "model-c") usage.emit(400_000)
       },
       close: async () => {},
     }
@@ -179,12 +186,65 @@ describe("ACP discovery context-limit probing", () => {
         { id: "a", modelID: "model-a" },
         { id: "b", modelID: "model-b" },
         { id: "c", modelID: "model-c" },
+        { id: "d", modelID: "model-d" },
       ],
       usage.probe,
       new AbortController().signal,
-      { initialMs: 10, modelMs: 15, timeoutMs: 500 },
+      { initialMs: 10, modelMs: 10, timeoutMs: 500 },
     )
-    expect(limits).toEqual({ a: 1_048_576, b: 1_048_576, c: 1_000_000 })
+    expect(limits).toEqual({ a: 200_000, c: 400_000 })
+  })
+
+  test("records distinct limits for multiple models and stops writing when the total deadline expires", async () => {
+    const usage = makeUsageProbe()
+    usage.emit(1_000)
+    const selected: string[] = []
+    const agent = {
+      select: async (id: string) => {
+        selected.push(id)
+        if (id === "model-a") usage.emit(111_000)
+        if (id === "model-b") usage.emit(222_000)
+        if (id === "model-c") usage.emit(333_000)
+      },
+      close: async () => {},
+    }
+    const all = await probeContextLimits(
+      agent,
+      [
+        { id: "a", modelID: "model-a" },
+        { id: "b", modelID: "model-b" },
+        { id: "c", modelID: "model-c" },
+      ],
+      usage.probe,
+      new AbortController().signal,
+      { initialMs: 10, modelMs: 10, timeoutMs: 500 },
+    )
+    expect(all).toEqual({ a: 111_000, b: 222_000, c: 333_000 })
+
+    const slow = makeUsageProbe()
+    slow.emit(1_000)
+    const timed: string[] = []
+    const limits = await probeContextLimits(
+      {
+        select: async (id: string) => {
+          timed.push(id)
+          if (id === "model-a") slow.emit(111_000)
+          if (id === "model-b") await new Promise((resolve) => setTimeout(resolve, 5))
+          if (id === "model-c") slow.emit(333_000)
+        },
+        close: async () => {},
+      },
+      [
+        { id: "a", modelID: "model-a" },
+        { id: "b", modelID: "model-b" },
+        { id: "c", modelID: "model-c" },
+      ],
+      slow.probe,
+      new AbortController().signal,
+      { initialMs: 5, modelMs: 30, timeoutMs: 45 },
+    )
+    expect(limits).toEqual({ a: 111_000 })
+    expect(timed).not.toContain("model-c")
   })
 
   test("caps published Antigravity context limits to effective compaction ceilings", () => {
