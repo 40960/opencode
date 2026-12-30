@@ -279,7 +279,7 @@ function capProgressOutput(text: string | undefined): string | undefined {
 
 export function output(
   adapter: ToolAdapter,
-  emit: (event: StreamEvent) => void,
+  emitEvent: (event: StreamEvent) => void,
   ask: Ask,
   progress: (
     id: string,
@@ -301,6 +301,12 @@ export function output(
 ) {
   const permSignal = options?.permissionSignal ?? signal
   const cwd = options?.cwd ?? "."
+  let beforeEmitHook: ((event: StreamEvent) => void) | undefined
+  const emit = (event: StreamEvent) => {
+    const hook = beforeEmitHook
+    if (hook) hook(event)
+    emitEvent(event)
+  }
   type Entry = NormalizedTool & {
     id: string
     settled: boolean
@@ -630,22 +636,26 @@ export function output(
     },
     update(update: SessionUpdate) {
       if (signal.aborted) return
-      if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") {
-        if (update.sessionUpdate === "plan" || update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+        let prepared = false
+        beforeEmitHook = (event) => {
+          if (prepared || (event.type !== "tool-call" && event.type !== "tool-result")) return
+          prepared = true
           flushBanner()
           streamLineStart = true
         }
-      } else if (update.sessionUpdate === "agent_thought_chunk") {
-        flushBanner()
-        streamLineStart = true
-      }
-      if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-        tool(update)
+        try {
+          tool(update)
+        } finally {
+          beforeEmitHook = undefined
+        }
         return
       }
       if (update.sessionUpdate === "plan") {
         const todos = parseTodos(update.entries)
         if (!todos) return
+        flushBanner()
+        streamLineStart = true
         wrote = true
         endActive()
         const id = crypto.randomUUID()
@@ -670,13 +680,21 @@ export function output(
       if (update.sessionUpdate === "agent_message_chunk") {
         const messageId =
           "messageId" in update && typeof update.messageId === "string" && update.messageId ? update.messageId : undefined
-        if (messageId !== undefined && messageId !== streamMessageId) {
-          if (pendingBanner !== undefined) flushBanner()
-          streamMessageId = messageId
-          streamLineStart = true
+        if (messageId !== undefined) {
+          if (streamMessageId === undefined) {
+            streamMessageId = messageId
+          } else if (messageId !== streamMessageId) {
+            if (pendingBanner !== undefined) flushBanner()
+            streamMessageId = messageId
+            streamLineStart = true
+          }
         }
         writeStreamText(update.content.text)
-      } else write("reasoning", update.content.text)
+      } else {
+        flushBanner()
+        streamLineStart = true
+        write("reasoning", update.content.text)
+      }
     },
     async permission(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
       if (permSignal.aborted) return cancelled()

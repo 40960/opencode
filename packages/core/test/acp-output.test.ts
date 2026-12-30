@@ -66,7 +66,7 @@ describe("ACP output translation", () => {
     ).toBe(false)
     const long = create()
     const beforeLong = events.length
-    long.update(chunk("⚠" + "x".repeat(2048)))
+    long.update(chunk("⚠" + "x".repeat(2048), "long-warning"))
     long.update(chunk(banner.content.text, "quota-message"))
     expect(long.end(antigravityOutputError)).toBe("⚠ Individual quota reached.")
     expect(
@@ -98,6 +98,53 @@ describe("ACP output translation", () => {
     ])
   })
 
+  test("keeps inline quota notices inline across empty tool updates and optional message ids", () => {
+    const chunk = (text: string, messageId?: string) =>
+      ({
+        sessionUpdate: "agent_message_chunk",
+        ...(messageId === undefined ? {} : { messageId }),
+        content: { type: "text", text },
+      }) as const
+    const create = () => {
+      const events: StreamEvent[] = []
+      const turn = output(
+        antigravityTools,
+        (event) => events.push(event),
+        async () => false,
+        () => {},
+        new AbortController().signal,
+        { noticePrefix: "⚠", quotaBannerCandidate: antigravityQuotaBannerCandidate },
+      )
+      return { turn, events }
+    }
+    const visible = (events: StreamEvent[]) =>
+      events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join("")
+
+    const emptyTool = create()
+    emptyTool.turn.update(chunk("Before ", "message-1"))
+    emptyTool.turn.update({ sessionUpdate: "tool_call_update", toolCallId: "empty" } as never)
+    emptyTool.turn.update(chunk("⚠ Individual quota reached. Resets in 1h.", "message-1"))
+    expect(emptyTool.turn.end(antigravityOutputError)).toBeUndefined()
+    expect(visible(emptyTool.events)).toBe("Before ⚠ Individual quota reached. Resets in 1h.")
+
+    const optionalID = create()
+    optionalID.turn.update(chunk("Before "))
+    optionalID.turn.update(chunk("⚠ Individual quota reached. Resets in 1h.", "later-message"))
+    expect(optionalID.turn.end(antigravityOutputError)).toBeUndefined()
+    expect(visible(optionalID.events)).toBe("Before ⚠ Individual quota reached. Resets in 1h.")
+
+    const newMessage = create()
+    newMessage.turn.update(chunk("Earlier reply", "message-1"))
+    newMessage.turn.update(chunk("⚠ Individual quota reached. Resets in 1h.", "message-2"))
+    expect(newMessage.turn.end(antigravityQuotaBanner)).toEqual({
+      message: "⚠ Individual quota reached. Resets in 1h.",
+      retryAfterMs: 3_600_000,
+    })
+  })
+
   test("withholds a trailing quota banner after text, reasoning, tools, or a plan while keeping ordinary warnings", () => {
     const chunk = (text: string, messageId?: string) =>
       ({
@@ -123,7 +170,7 @@ describe("ACP output translation", () => {
 
     for (const prefix of ["text", "reasoning", "tool", "plan"] as const) {
       const { turn, events } = create()
-      if (prefix === "text") turn.update(chunk("Here is the answer."))
+      if (prefix === "text") turn.update(chunk("Here is the answer.", "answer-message"))
       if (prefix === "reasoning")
         turn.update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "checking details" } })
       if (prefix === "tool")
