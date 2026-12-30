@@ -2359,6 +2359,92 @@ rl.on("line", (line) => {
     }),
   )
 
+  it.live("declines untagged steered file reverts when a late pre-steer tool overlaps the captured steer snapshot", () =>
+    Effect.gen(function* () {
+      const oP1 = yield* Deferred.make<FakePromptCall>()
+      const oP2 = yield* Deferred.make<FakePromptCall>()
+      let oPeer: FakePeerRecord | undefined
+      yield* withFakeAcp(
+        ({ dir }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const fileA = path.join(dir, "late-pre-steer-a.txt")
+            yield* Effect.promise(() => fs.writeFile(fileA, "orig-a"))
+
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Late pre-steer overlap revert",
+              model: acpModel,
+            })
+            yield* sessions.prompt({ sessionID: session.id, text: "LateOverlap P1" })
+            const p1 = yield* Deferred.await(oP1)
+            const peer = oPeer!
+            peer.client.sessionUpdate({
+              sessionId: peer.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "step-1",
+                content: { type: "text", text: "A1 text only" },
+              } as never,
+            })
+            yield* sessions.prompt({ sessionID: session.id, text: "LateOverlap U2", delivery: "steer" })
+            const p2 = yield* Deferred.await(oP2)
+            // No tool was unsettled when U2 captured its pre-write snapshot; A1 starts a tool late.
+            peer.client.sessionUpdate({
+              sessionId: peer.sessionId,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "late_pre_tool",
+                title: "edit a",
+                kind: "execute",
+                status: "in_progress",
+                rawInput: { command: "edit a" },
+              },
+            })
+            yield* waitTick(30)
+            yield* Effect.promise(() => fs.writeFile(fileA, "a1-late-tool-edit"))
+            peer.client.sessionUpdate({
+              sessionId: peer.sessionId,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "late_pre_tool",
+                status: "completed",
+                rawOutput: { stdout: "done" },
+              },
+            })
+            yield* waitTick(30)
+            p1.resolve({ stopReason: "end_turn" })
+            p2.resolve({ stopReason: "end_turn" })
+            yield* sessions.wait(session.id)
+
+            const msgs = (yield* store.context(session.id, "local")).filter((m) => m.type !== "idle")
+            const u2 = msgs[2]!
+            const err = yield* sessions.revert
+              .stage({ sessionID: session.id, messageID: u2.id, files: true })
+              .pipe(Effect.flip)
+            expect(err._tag).toBe("Snapshot.Error")
+            expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("a1-late-tool-edit")
+
+            // The full U1 revert still restores the pre-turn baseline.
+            yield* sessions.revert.stage({ sessionID: session.id, messageID: msgs[0]!.id, files: true })
+            expect(yield* Effect.promise(() => fs.readFile(fileA, "utf8"))).toBe("orig-a")
+          }),
+        {
+          git: true,
+          onConnect: (peer) => {
+            oPeer = peer
+          },
+          onCall: (_peer, call) => {
+            call.notifyWritten()
+            if (call.text.includes("LateOverlap U2")) Effect.runSync(Deferred.succeed(oP2, call))
+            else if (call.text.includes("LateOverlap P1")) Effect.runSync(Deferred.succeed(oP1, call))
+          },
+        },
+      )
+    }),
+  )
+
   it.live("revalidates policy after a post-promotion permission fence and hands unsent U2 to the next turn instead of sending to the stale peer", () =>
     Effect.gen(function* () {
       const p1Started = yield* Deferred.make<FakePromptCall>()

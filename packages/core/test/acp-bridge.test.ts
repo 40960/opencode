@@ -6,6 +6,7 @@ import { Permission } from "../src/permission.js"
 import { PermissionPolicy } from "../src/permission/policy.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { antigravityBackend } from "../src/plugin/provider/antigravity/backend.js"
+import { managedAgentSpec } from "../src/plugin/provider/antigravity/managed-agent.js"
 import { AcpToolBridge } from "../src/session/acp/bridge.js"
 import { runtimeInstructions } from "../src/session/acp/history.js"
 import { SubagentTool } from "../src/tool/plugin/subagent.js"
@@ -335,6 +336,43 @@ describe("AcpToolBridge", () => {
     // When no image/video model is available the tools are not registered, so nothing is offered.
     const withoutMedia = await Effect.runPromise(AcpToolBridge.select(makeToolRegistry([{ id: "shell" }])))
     expect(withoutMedia?.definitions.map((item) => item.name)).toEqual(["shell"])
+  })
+
+  test("renamed bridged image tool still trims native generate_image for managed agents", async () => {
+    const base = await Effect.runPromise(
+      AcpToolBridge.select(makeToolRegistry([{ id: "generate_image", description: "Generate an image." }])),
+    )
+    if (!base) throw new Error("Expected base selection")
+    const { given, tools } = AcpToolBridge.prepareContextTools(base)
+    tools.draw_image = tools.generate_image!
+    delete tools.generate_image
+    const renamed = AcpToolBridge.applyContextTools(base, given, tools)
+    if (!renamed) throw new Error("Expected renamed selection")
+    expect(renamed.byName.get("draw_image")?.name).toBe("generate_image")
+
+    // The original image tool name must still trim agy's native generate_image after a hook rename.
+    const renamedSpec = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([]),
+      bridgeTools: new Set(renamed.byName.keys()),
+      originalToolNames: new Set(Array.from(renamed.byName.values(), (item) => item.name)),
+    })
+    expect(renamedSpec.tools).not.toContain("generate_image")
+
+    // An advertised alias that itself becomes generate_image also replaces the native tool.
+    const aliasCollision = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([]),
+      bridgeTools: new Set(["generate_image"]),
+    })
+    expect(aliasCollision.tools).not.toContain("generate_image")
+
+    // Runtime guidance still recognizes renamed shell capabilities from original tool names.
+    const runtime = runtimeInstructions({
+      bridgeName: "opencode-a1b2c3d4",
+      bridgeTools: new Set(["terminal"]),
+      originalBridgeTools: new Set(["shell"]),
+      routingOffered: true,
+    })
+    expect(runtime).not.toContain("shell commands")
   })
 
   test("describes the available subagents and fingerprints their list", async () => {

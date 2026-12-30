@@ -24,6 +24,7 @@ export interface LaunchContext {
   readonly agent?: Agent.ID
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly bridgeTools?: ReadonlySet<string>
+  readonly originalToolNames?: ReadonlySet<string>
   readonly subagentLimitReached?: boolean
 }
 

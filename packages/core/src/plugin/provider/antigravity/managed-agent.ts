@@ -48,6 +48,7 @@ export interface ManagedAgentOptions {
   readonly purpose?: "session" | "text" | "restricted"
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly bridgeTools?: ReadonlySet<string>
+  readonly originalToolNames?: ReadonlySet<string>
   readonly subagentLimitReached?: boolean
 }
 
@@ -77,7 +78,8 @@ function selectTools(options: ManagedAgentOptions): string[] {
   if ((options.purpose ?? "session") !== "session") return []
   const denied = (action: string) =>
     options.toolPolicy !== undefined && PermissionPolicy.isActionDenied(options.toolPolicy, action)
-  const hasBridgeTool = (name: string) => options.bridgeTools?.has(name) === true
+  const hasBridgeTool = (name: string) =>
+    options.bridgeTools?.has(name) === true || options.originalToolNames?.has(name) === true
   return ANTIGRAVITY_NATIVE_TOOLS.filter((tool) => {
     if (tool === "run_command" && (hasBridgeTool("shell") || hasBridgeTool("execute"))) return false
     // When OpenCode's image tool is bridged, let the model call it once with OpenCode's model and

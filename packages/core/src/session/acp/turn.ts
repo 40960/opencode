@@ -1139,13 +1139,17 @@ export const make = Effect.gen(function* () {
       : { selection: baseBridgeSelection, contextInstructions: undefined }
     const bridgeSelection = initialContext.selection
     const contextInstructions = initialContext.contextInstructions
+    const originalToolNames = bridgeSelection
+      ? new Set(Array.from(bridgeSelection.byName.values(), (item) => item.name))
+      : undefined
     const launchContext: AcpBackend.LaunchContext = {
       purpose: "session",
       agent: options.agent,
       toolPolicy: options.toolPolicy,
       ...(bridgeSelection
         ? {
-            bridgeTools: new Set(Array.from(bridgeSelection.byName.values(), (item) => item.name)),
+            bridgeTools: new Set([...bridgeSelection.byName.keys(), ...(originalToolNames ?? [])]),
+            ...(originalToolNames ? { originalToolNames } : {}),
           }
         : {}),
       subagentLimitReached,
@@ -1527,6 +1531,10 @@ export const make = Effect.gen(function* () {
     const permissionCorrections: string[] = []
     let steeredThisRunOuter = false
     let steeredSinceSegmentStartOuter = false
+    let segmentOverlappedSteer = false
+    // True when post-steer work was accepted onto the pre-steer segment before it could
+    // roll over (for example a new tool started while an older tool was still running).
+    let steerBoundaryDirty = false
     const steeredIDsSinceLastRolloverOuter: string[] = []
     const steerStartSnapshots = new Map<string, Snapshot.ID>()
     const unsentKey = unsentSteerKey(input.sessionID)
@@ -1868,6 +1876,7 @@ export const make = Effect.gen(function* () {
                 const runtime = runtimeInstructions({
                   bridgeName: offered ? selectedOwner.bridge?.name : undefined,
                   bridgeTools: offered ? selectedOwner.bridge?.toolNames : undefined,
+                  originalBridgeTools: offered ? selectedOwner.bridge?.originalToolNames : undefined,
                   executeTool,
                   routingOffered: selectedOwner.routingOffered,
                   subagentLimitReached,
@@ -2105,10 +2114,6 @@ export const make = Effect.gen(function* () {
                 let steeredSinceSegmentStart = false
                 let preSteerMessageId: string | undefined
                 let sawPreSteerTool = false
-                let segmentOverlappedSteer = false
-                // True when post-steer work was accepted onto the pre-steer segment before it could
-                // roll over (for example a new tool started while an older tool was still running).
-                let steerBoundaryDirty = false
                 const unwrittenSteerIDs: SessionMessage.ID[] = []
                 let orderReconcilable = true
                 const steeredIDsSinceLastRollover: SessionMessage.ID[] = []
@@ -4265,8 +4270,12 @@ export const make = Effect.gen(function* () {
         const combineFileBoundary = (unattributed: readonly string[], endSnapshot?: Snapshot.ID) => {
           const unresolved: string[] = []
           const steers: Array<{ messageID: string; start: Snapshot.ID; snapshot: Snapshot.ID }> = []
+          // Overlapped pre-steer tools or post-steer work accepted before rollover make the captured
+          // pre-write snapshot inseparable from this segment's file changes; decline instead of
+          // publishing a range that could revert an earlier turn's edits.
+          const steerRangeSafe = !segmentOverlappedSteer && !steerBoundaryDirty
           for (const id of unattributed) {
-            const start = steerStartSnapshots.get(id)
+            const start = steerRangeSafe ? steerStartSnapshots.get(id) : undefined
             if (start !== undefined && endSnapshot !== undefined) {
               if (start !== endSnapshot) steers.push({ messageID: id, start, snapshot: endSnapshot })
             } else {

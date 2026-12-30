@@ -344,19 +344,21 @@ function historyEntry(
 export function runtimeInstructions(options: {
   readonly bridgeName?: string
   readonly bridgeTools?: ReadonlySet<string>
+  readonly originalBridgeTools?: ReadonlySet<string>
   readonly executeTool?: string
   readonly routingOffered?: boolean
   readonly subagentLimitReached?: boolean
 }) {
   const bridgeName = options.bridgeName
-  const hasQuestion = bridgeName !== undefined && options.bridgeTools?.has("question") === true
+  const originalBridgeTools = options.originalBridgeTools ?? options.bridgeTools
+  const hasQuestion = bridgeName !== undefined && originalBridgeTools?.has("question") === true
   const nativeTools = [
     "file read/write/edit",
     "search",
-    ...(!options.routingOffered || !options.bridgeTools?.has("shell") ? ["shell commands"] : []),
+    ...(!options.routingOffered || !originalBridgeTools?.has("shell") ? ["shell commands"] : []),
     "web fetch/search",
     "planning steps",
-    ...(!options.subagentLimitReached && (!options.routingOffered || !options.bridgeTools?.has("subagent"))
+    ...(!options.subagentLimitReached && (!options.routingOffered || !originalBridgeTools?.has("subagent"))
       ? ["your own subagents"]
       : []),
   ]
@@ -383,8 +385,8 @@ export function runtimeInstructions(options: {
       `- OpenCode host, plugin, and bridged MCP tools are exposed only through the active trusted \`${bridgeName}\` MCP server. When OpenCode or client instructions refer to those tools${exampleText}, invoke them via \`${bridgeName}\`; do not retry rejected native or workspace MCP tools or assume another same-named MCP server is OpenCode's bridge.`,
     )
     if (!options.routingOffered) {
-      const hasShell = options.bridgeTools?.has("shell") === true
-      const hasSubagent = options.bridgeTools?.has("subagent") === true && !options.subagentLimitReached
+      const hasShell = originalBridgeTools?.has("shell") === true
+      const hasSubagent = originalBridgeTools?.has("subagent") === true && !options.subagentLimitReached
       const bridgedCompat = [...(hasShell ? ["shell"] : []), ...(hasSubagent ? ["subagent"] : [])]
       if (bridgedCompat.length > 0) {
         const nativeNames = [...(hasShell ? ["`run_command`"] : []), ...(hasSubagent ? ["`invoke_subagent`"] : [])]
