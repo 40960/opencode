@@ -12,11 +12,11 @@ export const registry = {
   acp_generate_text:
     "Allow explicit Antigravity models for stateless text generation. Starts a local agy process with terminal restrictions and consumes account quota. Follows Antigravity by default; set false to disable.",
   acp_external_sessions:
-    "Discover and lazily attach external ACP sessions from enabled ACP backends in the server API and TUI.",
+    "Discover and lazily attach external ACP sessions from enabled ACP backends in the server API and TUI. Follows Antigravity by default; set false to disable.",
   acp_mid_turn_steer:
-    "Allow mid-turn steering of active ACP turns by forwarding steered prompts into the running peer session.",
+    "Allow mid-turn steering of active ACP turns by forwarding steered prompts into the running peer session. Follows Antigravity by default; set false to disable.",
   acp_tool_batch_split:
-    "Split ACP assistant messages at completed tool-batch boundaries when visible non-whitespace assistant text follows.",
+    "Split ACP assistant messages at completed tool-batch boundaries when visible non-whitespace assistant text follows. Follows Antigravity by default; set false to disable.",
   todo: "Enable the experimental todowrite tool. Off by default in every build, including local and dev; opt in with OPENCODE_FLAGS=todo or experimental.todo: true.",
   media_blob: "Store new session media once in a deduplicated blob table instead of inline in every message row.",
   session_asset:

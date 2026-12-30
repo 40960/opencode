@@ -65,13 +65,43 @@ describe("Flag.resolve", () => {
     },
   )
 
-  test("ACP text follows Antigravity unless disabled separately", () => {
+  const acpFollowers = [
+    "acp_generate_text",
+    "acp_external_sessions",
+    "acp_mid_turn_steer",
+    "acp_tool_batch_split",
+  ] as const
+
+  test.each(acpFollowers)("%s follows Antigravity unless disabled separately", (key) => {
     const entries = [document({ antigravity: true })]
-    expect(Flag.resolve({ entries, channel: "latest" }).acp_generate_text.enabled).toBe(true)
-    expect(Flag.resolve({ entries, channel: "latest", overrides: "-acp_generate_text" }).acp_generate_text.enabled).toBe(false)
-    expect(Flag.resolve({ entries: [], channel: "dev", overrides: "-antigravity" }).acp_generate_text.enabled).toBe(false)
-    const disabled = [document({ antigravity: true, acp_generate_text: false })]
-    expect(Flag.resolve({ entries: disabled, channel: "dev" }).acp_generate_text.enabled).toBe(false)
+    expect(Flag.resolve({ entries, channel: "latest" })[key]).toEqual({ enabled: true, source: "default" })
+    expect(Flag.resolve({ entries, channel: "latest", overrides: `-${key}` })[key]).toEqual({
+      enabled: false,
+      source: "env",
+    })
+    expect(Flag.resolve({ entries: [], channel: "dev", overrides: "-antigravity" })[key]).toEqual({
+      enabled: false,
+      source: "default",
+    })
+    expect(Flag.resolve({ entries: [], channel: "dev" })[key]).toEqual({ enabled: true, source: "default" })
+    expect(Flag.resolve({ entries: [], channel: "latest" })[key]).toEqual({ enabled: false, source: "default" })
+    expect(Flag.resolve({ entries, channel: "latest", overrides: "all" })[key]).toEqual({
+      enabled: true,
+      source: "env",
+    })
+    expect(Flag.resolve({ entries: [document({ all_flags: true })], channel: "latest" })[key]).toEqual({
+      enabled: true,
+      source: "config",
+    })
+    const disabled = [document({ antigravity: true, [key]: false })]
+    expect(Flag.resolve({ entries: disabled, channel: "dev" })[key]).toEqual({ enabled: false, source: "config" })
+    expect(Flag.resolve({ entries: [document({ antigravity: true })], channel: "latest" })[key].source).toBe(
+      "default",
+    )
+    expect(
+      Flag.resolve({ entries: [document({ antigravity: true })], channel: "latest", overrides: `-${key}` })[key]
+        .source,
+    ).toBe("env")
   })
 
   test.each(["full_codemode", "codemode_repl", "sqlite_fts", "mcp_apps", "codemode_agents"] as const)(

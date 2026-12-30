@@ -18,6 +18,7 @@ export const ANTIGRAVITY_NATIVE_TOOLS = [
   "define_subagent",
   "manage_subagents",
   "search_web",
+  "read_url_content",
   "run_workflow",
   "generate_image",
 ] as const
@@ -35,6 +36,7 @@ const TOOL_POLICY_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   define_subagent: ["subagent"],
   manage_subagents: ["subagent"],
   search_web: ["websearch"],
+  read_url_content: ["webfetch"],
   run_workflow: ["run_workflow"],
   generate_image: ["generate_image", "edit"],
 }

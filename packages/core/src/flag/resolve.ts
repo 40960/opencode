@@ -61,8 +61,15 @@ export function resolve(input: {
           : [!optInOnly && onByDefault(input.channel), "default"]
     return { enabled, source }
   })
-  // Explicit Antigravity selections can generate text on every channel unless separately disabled.
-  if (flags.acp_generate_text.source === "default")
-    return { ...flags, acp_generate_text: { ...flags.acp_generate_text, enabled: flags.antigravity.enabled } }
-  return flags
+  // ACP support features follow an explicit or default Antigravity selection unless separately overridden.
+  const result = { ...flags }
+  for (const key of [
+    "acp_generate_text",
+    "acp_external_sessions",
+    "acp_mid_turn_steer",
+    "acp_tool_batch_split",
+  ] as const) {
+    if (result[key].source === "default") result[key] = { ...result[key], enabled: flags.antigravity.enabled }
+  }
+  return result
 }
