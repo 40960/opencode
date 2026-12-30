@@ -5655,6 +5655,228 @@ describe("ACP provider retry", () => {
     }),
   )
 
+  it.live("retries compaction onto a native fallback model with a different model-specific tool set", () =>
+    Effect.gen(function* () {
+      const { project, server, llm } = yield* makeWorld
+      const nativeProvider = Provider.ID.make("test-native-tools")
+      const nativeModel = Model.ID.make("gpt-5")
+      const nativePackage = "@opencode/ai/providers/openai/chat"
+      const summaryPrompts: string[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Quota ACP",
+        providerID: PROVIDER_ID,
+        command: ["quota-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: "a" }),
+        noticePrefix: "⚠",
+        detectQuotaBanner: antigravityQuotaBanner,
+        quotaBannerCandidate: antigravityQuotaBannerCandidate,
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "peer-tool-switch"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              if (text.includes("Output only the summary.")) {
+                summaryPrompts.push(text)
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "⚠ quota reached. Resets in 2h." },
+                  },
+                } as never)
+                return { stopReason: "end_turn" as const }
+              }
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "seed answer" } },
+              } as never)
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      yield* Context.get(llm, TestLLM.Test).push(
+        TestLLM.text("## Objective\n- fallback tool summary", "fallback-tools"),
+      )
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Compaction native tool switch",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) => {
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Quota ACP", activation: "enabled", package: "" },
+            models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+          })
+          editor.add({
+            info: { id: nativeProvider, name: "Native", activation: "enabled", package: nativePackage },
+            models: [{ ...Model.Info.default(nativeProvider, nativeModel), package: nativePackage }],
+          })
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.gen(function* () {
+            if (event.sessionID !== session.id || event.decision.retry) return
+            yield* sessions
+              .switchModel({
+                sessionID: session.id,
+                model: Model.Ref.make({ id: nativeModel, providerID: nativeProvider }),
+              })
+              .pipe(Effect.orDie)
+            event.decision = { retry: true, delay: 0 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "seed conversation" })
+      yield* sessions.wait(session.id)
+      yield* sessions.compact({ sessionID: session.id })
+      yield* sessions.wait(session.id)
+
+      expect(summaryPrompts).toHaveLength(1)
+      expect((yield* sessions.get(session.id)).model).toMatchObject({ providerID: nativeProvider, id: nativeModel })
+      const messages = yield* sessions.context(session.id)
+      expect(messages.findLast((message) => message.type === "compaction")).toMatchObject({
+        status: "completed",
+        summary: "## Objective\n- fallback tool summary",
+        model: { providerID: nativeProvider, id: nativeModel },
+      })
+    }),
+  )
+
+  it.live("continues a queued prompt when native fallback compaction is skipped as unnecessary", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      const nativeProvider = Provider.ID.make("test-native-skip")
+      const nativeModel = Model.ID.make("native-skip-model")
+      const nativePackage = "@opencode/ai/providers/openai/chat"
+      const summaryPrompts: string[] = []
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Quota ACP",
+        providerID: PROVIDER_ID,
+        command: ["quota-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: "a" }),
+        noticePrefix: "⚠",
+        detectQuotaBanner: antigravityQuotaBanner,
+        quotaBannerCandidate: antigravityQuotaBannerCandidate,
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "peer-skip-fallback"
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              if (text.includes("Output only the summary.")) {
+                summaryPrompts.push(text)
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "⚠ quota reached. Resets in 2h." },
+                  },
+                } as never)
+                return { stopReason: "end_turn" as const }
+              }
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "seed answer" } },
+              } as never)
+              await client.sessionUpdate({
+                sessionId,
+                update: { sessionUpdate: "usage_update", used: 900, size: 1000 },
+              } as never)
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* sessions.create({
+        location: { directory: AbsolutePath.make(project) },
+        title: "Compaction skipped fallback",
+        agent: Agent.ID.make("build"),
+        model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+      })
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* Provider.Service.use((providers) =>
+        providers.transform((editor) => {
+          editor.add({
+            info: { id: PROVIDER_ID, name: "Quota ACP", activation: "enabled", package: "" },
+            models: [{ ...Model.Info.default(PROVIDER_ID, MODEL_ID), limit: { context: 1000, output: 32000 } }],
+          })
+          editor.add({
+            info: { id: nativeProvider, name: "Native Skip", activation: "enabled", package: nativePackage },
+            models: [{ ...Model.Info.default(nativeProvider, nativeModel), package: nativePackage }],
+          })
+        }),
+      ).pipe(Effect.provide(services), Scope.provide(scope))
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.gen(function* () {
+            if (event.sessionID !== session.id || event.decision.retry) return
+            yield* sessions
+              .switchModel({
+                sessionID: session.id,
+                model: Model.Ref.make({ id: nativeModel, providerID: nativeProvider }),
+              })
+              .pipe(Effect.orDie)
+            event.decision = { retry: true, delay: 0 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "seed conversation" })
+      yield* sessions.wait(session.id)
+      yield* sessions.prompt({ sessionID: session.id, text: "after skipped fallback" })
+      yield* sessions.wait(session.id)
+
+      expect(summaryPrompts).toHaveLength(1)
+      expect((yield* sessions.get(session.id)).model).toMatchObject({ providerID: nativeProvider, id: nativeModel })
+      const messages = yield* sessions.context(session.id)
+      expect(messages.filter((message) => message.type === "user").at(-1)).toMatchObject({
+        text: "after skipped fallback",
+      })
+      const lastAssistant = messages.findLast((message) => message.type === "assistant")
+      expect(lastAssistant?.type === "assistant" ? lastAssistant.error : undefined).toBeUndefined()
+      expect(
+        lastAssistant?.type === "assistant"
+          ? lastAssistant.content.filter((part) => part.type === "text").map((part) => part.text).join("")
+          : "",
+      ).toContain("Done")
+    }),
+  )
+
   it.live("cancels compaction retry when the model changes during retry backoff", () =>
     Effect.gen(function* () {
       const { project, server } = yield* makeWorld

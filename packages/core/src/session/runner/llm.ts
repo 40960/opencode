@@ -1630,7 +1630,7 @@ const layer = Layer.effect(
           }
         })
       type Snapshot = Effect.Success<ReturnType<typeof capture>>
-      const selectionMatches = (a: Snapshot, b: Snapshot) =>
+      const selectionMatches = (a: Snapshot, b: Snapshot, allowModelToolChange = false) =>
         a.selection !== undefined &&
         b.selection !== undefined &&
         a.policy !== undefined &&
@@ -1638,11 +1638,12 @@ const layer = Layer.effect(
         a.selection.agent.id === b.selection.agent.id &&
         a.selection.agent.info.system === b.selection.agent.info.system &&
         isDeepStrictEqual(a.policy, b.policy) &&
-        isDeepStrictEqual(
-          a.selection.tools.definitions.map((definition) => definition.name),
-          b.selection.tools.definitions.map((definition) => definition.name),
-        )
-      const sameNonModelConfig = (a: Snapshot, b: Snapshot) =>
+        (allowModelToolChange ||
+          isDeepStrictEqual(
+            a.selection.tools.definitions.map((definition) => definition.name),
+            b.selection.tools.definitions.map((definition) => definition.name),
+          ))
+      const sameNonModelConfig = (a: Snapshot, b: Snapshot, allowModelToolChange = false) =>
         a.session !== undefined &&
         b.session !== undefined &&
         b.session.revert === undefined &&
@@ -1650,7 +1651,7 @@ const layer = Layer.effect(
         a.session.location.directory === b.session.location.directory &&
         isDeepStrictEqual(a.session.permissions, b.session.permissions) &&
         a.cwd === b.cwd &&
-        selectionMatches(a, b)
+        selectionMatches(a, b, allowModelToolChange)
       const sameAllConfig = (a: Snapshot, b: Snapshot) =>
         sameNonModelConfig(a, b) &&
         modelKey(a.session?.model) === modelKey(b.session?.model) &&
@@ -1672,7 +1673,8 @@ const layer = Layer.effect(
         })
         if (!event.decision.retry) return result
         const afterHook = yield* capture(current.backend)
-        if (!sameNonModelConfig(before, afterHook)) return result
+        const modelChangedByHook = modelKey(before.session?.model) !== modelKey(afterHook.session?.model)
+        if (!sameNonModelConfig(before, afterHook, modelChangedByHook)) return result
         const delay =
           Number.isFinite(event.decision.delay) && event.decision.delay >= 0 ? Math.ceil(event.decision.delay) : 0
         if (delay > 0) yield* Effect.sleep(Duration.millis(Math.min(delay, 900_000)))
@@ -1716,11 +1718,7 @@ const layer = Layer.effect(
             if (nativeResult.status === "failed") {
               return { status: "failed" as const, error: nativeResult.error, recoverable: false as const }
             }
-            return {
-              status: "failed" as const,
-              error: { type: "compaction.failed" as const, message: "Compaction was skipped" },
-              recoverable: false as const,
-            }
+            return { status: "skipped" as const }
           }
           const externalCheck = yield* checkExternalRoute(final.session!, model, backend)
           if (externalCheck.isExternal && externalCheck.error) {
