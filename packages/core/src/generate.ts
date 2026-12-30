@@ -298,6 +298,7 @@ export const layer = Layer.effect(
               backend,
               account,
               modelID: target.modelID,
+              ...(target.effort === undefined ? {} : { effort: target.effort }),
               cwd: location.directory,
               prompt: input.prompt,
             }).pipe(

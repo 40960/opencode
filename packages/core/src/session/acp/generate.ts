@@ -7,6 +7,7 @@ export interface Target {
   backend: AcpBackend.Descriptor
   cwd: string
   modelID?: string
+  effort?: string
   account?: AcpBackend.Account
 }
 
@@ -82,6 +83,7 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
     }
     const client: Client = {
       requestPermission: block,
+      createElicitation: async () => ({ action: "decline" }),
       sessionUpdate: ({ sessionId, update }) => {
         if (active.aborted) return
         if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
@@ -117,7 +119,7 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
       if (input.modelID !== undefined) {
         stage = "model selection"
         if (!peer.select) throw new Error("ACP agent does not provide model selection")
-        await peer.select(input.modelID)
+        await peer.select(input.modelID, input.effort)
       }
       active.throwIfAborted()
       stage = "permission mode selection"

@@ -1,8 +1,10 @@
 export * as SessionAcpTurn from "./turn.js"
 
-import type { Client, SessionUpdate } from "@agentclientprotocol/sdk"
+import type { Client, CreateElicitationRequest, CreateElicitationResponse, SessionUpdate } from "@agentclientprotocol/sdk"
+import { waitForAbort } from "@opencode/util/process"
 import { Agent } from "../../agent.js"
 import { Config } from "../../config.js"
+import { Form } from "../../form.js"
 import { Money } from "@opencode/schema/money"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
@@ -79,6 +81,7 @@ import {
   type AskDecision,
 } from "./output.js"
 import { SessionAcpPermission } from "./permission.js"
+import { SessionAcpElicitation } from "./elicitation.js"
 import { Location } from "../../location.js"
 import { LocationServiceMap } from "../../location-service-map.js"
 import { Permission } from "../../permission.js"
@@ -101,6 +104,7 @@ type Input = {
   readonly agent: Agent.ID
   readonly model: Model.Ref
   readonly modelID?: string
+  readonly effort?: string
   readonly account?: AcpBackend.Account
   readonly accountEpoch?: number
   readonly verifyAccount?: () => Effect.Effect<void, Error>
@@ -159,6 +163,7 @@ type CompactInput = {
   readonly sessionID: SessionSchema.ID
   readonly model: Model.Ref
   readonly modelID?: string
+  readonly effort?: string
   readonly account?: AcpBackend.Account
   readonly accountEpoch?: number
   readonly verifyAccount?: () => Effect.Effect<void, Error>
@@ -351,6 +356,8 @@ export function managedAgentLaunchLog(input: {
   }
 }
 
+const cancelElicitation = async (): Promise<CreateElicitationResponse> => ({ action: "cancel" })
+
 const invalidSession = (error: unknown) =>
   error instanceof Error &&
   /session.*(?:not found|expired|invalid|unknown|closed|does not exist)|(?:unknown|invalid|no such) session|acp agent exited|connection closed/i.test(
@@ -390,6 +397,7 @@ export const make = Effect.gen(function* () {
   const db = (yield* Database.Service).db
   const snapshots = yield* Snapshot.Service
   const authorize = yield* SessionAcpPermission.make
+  const formsService = yield* Effect.serviceOption(Form.Service)
   const store = yield* SessionStore.Service
   const jobs = Option.getOrUndefined(yield* Effect.serviceOption(Job.Service))
   const kv = yield* KV.Service
@@ -445,6 +453,32 @@ export const make = Effect.gen(function* () {
     accountKey?: string,
     workspaceID?: string,
   ) => externalTargetKey(backendID, canonicalPath(cwd), peerSessionId, accountKey, workspaceID)
+  // Ordinary sessions may resume the same ACP conversation after a directory move when account and
+  // workspace are unchanged. External bindings remain strictly cwd-bound and reject such reuse.
+  const acceptMigratedCheckpoint = <
+    T extends {
+      readonly value: { readonly cwd: string; readonly sessionId: string }
+      readonly targetKey?: string
+    },
+  >(
+    candidate: T | undefined,
+    input: { readonly backend: AcpBackend.Descriptor; readonly cwd: string; readonly account?: AcpBackend.Account },
+    workspaceID: string | undefined,
+    allowCwdChange: boolean,
+  ): T | undefined => {
+    if (!candidate) return undefined
+    if (canonicalPath(candidate.value.cwd) === canonicalPath(input.cwd)) return candidate
+    if (!allowCwdChange) return undefined
+    const expected = peerScopeKey(
+      input.backend.id,
+      candidate.value.cwd,
+      candidate.value.sessionId,
+      input.account?.key,
+      workspaceID,
+    )
+    if (candidate.targetKey !== undefined) return candidate.targetKey === expected ? candidate : undefined
+    return workspaceID === undefined ? candidate : undefined
+  }
   const peerInvalidationSeq = (owner: Pick<SessionOwner, "targetKey">) =>
     invalidatedSessions.get(owner.targetKey) ?? 0
   const isOwnerInvalidated = (
@@ -583,6 +617,7 @@ export const make = Effect.gen(function* () {
     backend: AcpBackend.Descriptor
     cwd: string
     modelID?: string
+    effort?: string
     account?: AcpBackend.Account
     expectedEpoch: number
     verifyAccount?: () => Promise<void>
@@ -601,6 +636,7 @@ export const make = Effect.gen(function* () {
       backend,
       cwd,
       modelID,
+      effort,
       account,
       expectedEpoch,
       verifyAccount,
@@ -626,13 +662,17 @@ export const make = Effect.gen(function* () {
     try {
     if (accountChanged()) throw accountChangedError()
     if (verifyAccount) await verifyAccount()
-    const targetKey = (id: string) => peerScopeKey(backend.id, cwd, id, account?.key, options.workspaceID)
-    const savedKey = saved ? targetKey(saved.value.sessionId) : undefined
+    const targetKey = (id: string, directory = cwd) =>
+      peerScopeKey(backend.id, directory, id, account?.key, options.workspaceID)
+    const savedKey = saved ? targetKey(saved.value.sessionId, saved.value.cwd) : undefined
+    const currentTargetKey = saved ? targetKey(saved.value.sessionId) : undefined
     const isCheckpointValid = () =>
       savedKey !== undefined &&
+      currentTargetKey !== undefined &&
       (saved?.targetKey === undefined || saved.targetKey === savedKey) &&
       (launchKey === undefined || saved?.value.launchKey === launchKey) &&
-      !invalidatedSessions.has(savedKey)
+      !invalidatedSessions.has(savedKey) &&
+      !invalidatedSessions.has(currentTargetKey)
     const resumeTarget = isCheckpointValid() ? saved!.value : external ? { sessionId: external.sessionId } : undefined
     const targetSessionId = resumeTarget?.sessionId
     let owner = sessions.get(sessionID)
@@ -657,7 +697,11 @@ export const make = Effect.gen(function* () {
       await remove(sessionID, owner)
       owner = undefined
     }
-    const client: Client = { requestPermission: cancelled, sessionUpdate: () => {} }
+    const client: Client = {
+      requestPermission: cancelled,
+      sessionUpdate: () => {},
+      createElicitation: cancelElicitation,
+    }
     const open = async (resume?: {
       sessionId: string
       legacy?: boolean
@@ -681,6 +725,7 @@ export const make = Effect.gen(function* () {
           cwd,
           {
             requestPermission: (request) => client.requestPermission(request),
+            createElicitation: (request) => client.createElicitation?.(request) ?? cancelElicitation(),
             sessionUpdate: (event) => {
               if (event.update.sessionUpdate === "available_commands_update" && (!peer || peer.sessionId === event.sessionId))
                 advertisedCommands = {
@@ -819,7 +864,7 @@ export const make = Effect.gen(function* () {
           peer,
           async () => {
             if (!peer.select) throw new Error("ACP agent does not provide model selection")
-            await peer.select(modelID)
+            await peer.select(modelID, effort)
           },
           `Timed out selecting ACP model ${modelID}`,
         )
@@ -1117,30 +1162,44 @@ export const make = Effect.gen(function* () {
           ),
         )
       : undefined
-    const savedCheckpoint = checkpoint(
-      input.prior,
-      input.backend.id,
-      input.cwd,
-      input.sessionID,
-      Option.getOrUndefined(mapping),
-      input.account?.key,
+    const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+    const side = !!currentSession?.fork && (yield* store.sideParent(input.sessionID)) !== undefined
+    const isExternalSession = currentSession?.metadata?.acpExternal !== undefined || externalBindingRaw !== undefined
+    const workspaceID = currentSession?.location.workspaceID ?? self.workspaceID
+    const allowCwdChange = !isExternalSession
+    const savedCheckpoint = acceptMigratedCheckpoint(
+      checkpoint(
+        input.prior,
+        input.backend.id,
+        input.cwd,
+        input.sessionID,
+        Option.getOrUndefined(mapping),
+        input.account?.key,
+        { allowCwdChange },
+      ),
+      input,
+      workspaceID,
+      allowCwdChange,
     )
     const recoveryRaw = yield* kv.get(recoveryBaseKey)
-    const recovery = resumeCheckpoint(
-      input.prior,
-      input.backend.id,
-      input.cwd,
-      input.sessionID,
-      recoveryRaw,
-      input.account?.key,
+    const recovery = acceptMigratedCheckpoint(
+      resumeCheckpoint(
+        input.prior,
+        input.backend.id,
+        input.cwd,
+        input.sessionID,
+        recoveryRaw,
+        input.account?.key,
+        { allowCwdChange },
+      ),
+      input,
+      workspaceID,
+      allowCwdChange,
     )
     const revertPending = (yield* kv.get(revertMarkerKey)) !== undefined
     const toolBatchSplitEnabled = Option.isSome(flagService)
       ? yield* flagService.value.enabled("acp_tool_batch_split")
       : true
-    const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
-    const side = !!currentSession?.fork && (yield* store.sideParent(input.sessionID)) !== undefined
-    const isExternalSession = currentSession?.metadata?.acpExternal !== undefined || externalBindingRaw !== undefined
     const revertNeedsFork = revertPending && !isExternalSession
     if (revertPending && isExternalSession) yield* kv.remove(revertMarkerKey)
     let savedForRun = revertNeedsFork ? undefined : (recovery ?? savedCheckpoint)
@@ -1505,6 +1564,7 @@ export const make = Effect.gen(function* () {
                   backend: input.backend,
                   cwd: input.cwd,
                   modelID: input.modelID,
+                  effort: input.effort,
                   account: input.account,
                   expectedEpoch: startEpoch,
                   verifyAccount,
@@ -2761,6 +2821,38 @@ export const make = Effect.gen(function* () {
                     }
                   })()
                 }
+                selectedOwner.client.createElicitation = async (
+                  request: CreateElicitationRequest,
+                ): Promise<CreateElicitationResponse> => {
+                  const requestSession = "sessionId" in request ? request.sessionId : undefined
+                  if (requestSession !== peer.sessionId) return { action: "cancel" }
+                  if (!SessionAcpElicitation.isFormRequest(request)) return { action: "decline" }
+                  const mapped = SessionAcpElicitation.formFields(request.requestedSchema)
+                  if (!mapped.ok) return { action: "decline" }
+                  if (mapped.fields.length === 0) return { action: "accept", content: {} }
+                  const forms = Option.getOrUndefined(formsService)
+                  if (!forms) return { action: "decline" }
+                  if (permissionSignal.aborted || signal.aborted || turnSettled) return { action: "cancel" }
+                  let resolvePending!: () => void
+                  const marker = new Promise<void>((resolve) => {
+                    resolvePending = resolve
+                  })
+                  pendingPermissions.add(marker)
+                  try {
+                    const form = SessionAcpElicitation.formRequest(request, input.sessionID, mapped.fields)
+                    const state = await runEffect(
+                      forms.ask(form).pipe(Effect.raceFirst(waitForAbort(permissionSignal))),
+                      { signal: permissionSignal },
+                    ).catch(() => undefined)
+                    if (!state) return { action: "cancel" }
+                    return SessionAcpElicitation.responseFor(state, mapped.fields)
+                  } finally {
+                    pendingPermissions.delete(marker)
+                    resolvePending()
+                    notifyPermissionFence()
+                    if (!peer.onPermissionDrained && pendingPermissions.size === 0) scheduleSteer()
+                  }
+                }
                 const stopPermissionFence = peer.onPermissionDrained?.(() => {
                   notifyPermissionFence()
                   scheduleSteer()
@@ -3630,6 +3722,7 @@ export const make = Effect.gen(function* () {
                   selectedOwner.bridge?.unbind()
                   permissionLifetime.abort()
                   selectedOwner.client.requestPermission = cancelled
+                  selectedOwner.client.createElicitation = cancelElicitation
                   selectedOwner.client.sessionUpdate = () => {}
                   signal.throwIfAborted()
                   if (response.stopReason === "cancelled" && !permissionCancelled) {
@@ -3742,6 +3835,7 @@ export const make = Effect.gen(function* () {
                   selectedOwner.bridge?.unbind()
                   permissionLifetime.abort()
                   selectedOwner.client.requestPermission = cancelled
+                  selectedOwner.client.createElicitation = cancelElicitation
                   selectedOwner.client.sessionUpdate = () => {}
                   for (const notify of [...permissionFenceWaiters]) notify()
                   permissionFenceWaiters.clear()
@@ -4508,23 +4602,37 @@ export const make = Effect.gen(function* () {
       : undefined
     const currentSession = yield* store.get(input.sessionID).pipe(Effect.orElseSucceed(() => undefined))
     const isExternalSession = currentSession?.metadata?.acpExternal !== undefined || externalBindingRaw !== undefined
-    const recovery = resumeCheckpoint(
-      history,
-      input.backend.id,
-      input.cwd,
-      input.sessionID,
-      yield* kv.get(recoveryBaseKey),
-      input.account?.key,
-    )
-    const saved =
-      recovery ??
-      checkpoint(
+    const workspaceID = currentSession?.location.workspaceID ?? self.workspaceID
+    const allowCwdChange = !isExternalSession
+    const recovery = acceptMigratedCheckpoint(
+      resumeCheckpoint(
         history,
         input.backend.id,
         input.cwd,
         input.sessionID,
-        Option.getOrUndefined(mapping),
+        yield* kv.get(recoveryBaseKey),
         input.account?.key,
+        { allowCwdChange },
+      ),
+      input,
+      workspaceID,
+      allowCwdChange,
+    )
+    const saved =
+      recovery ??
+      acceptMigratedCheckpoint(
+        checkpoint(
+          history,
+          input.backend.id,
+          input.cwd,
+          input.sessionID,
+          Option.getOrUndefined(mapping),
+          input.account?.key,
+          { allowCwdChange },
+        ),
+        input,
+        workspaceID,
+        allowCwdChange,
       )
     const context = yield* Effect.context<never>()
     const runEffect = Effect.runPromiseWith(context)
@@ -4575,6 +4683,7 @@ export const make = Effect.gen(function* () {
                   backend: input.backend,
                   cwd: input.cwd,
                   modelID: input.modelID,
+                  effort: input.effort,
                   account: input.account,
                   expectedEpoch: startEpoch,
                   verifyAccount,
@@ -4599,6 +4708,7 @@ export const make = Effect.gen(function* () {
                   const peer = owner.peer
                   let summary = ""
                   owner.client.requestPermission = cancelled
+                  owner.client.createElicitation = cancelElicitation
                   owner.client.sessionUpdate = ({ sessionId, update }) => {
                     if (signal.aborted || sessionId !== peer.sessionId) return
                     if (update.sessionUpdate !== "agent_message_chunk") return
@@ -4657,6 +4767,7 @@ export const make = Effect.gen(function* () {
                 } finally {
                   stopListening?.()
                   owner.client.sessionUpdate = () => {}
+                  owner.client.createElicitation = cancelElicitation
                   owner.activeTurns = Math.max(0, owner.activeTurns - 1)
                 }
               })().finally(() => releaseExternalTarget?.())

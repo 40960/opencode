@@ -249,6 +249,19 @@ export function Prompt(props: PromptProps) {
   const dialog = useDialog()
   const toast = useToast()
   const status = createMemo(() => data.session.status(props.sessionID ?? ""))
+  const attachmentCapabilities = createMemo(() => {
+    const selection = local.model.selection(props.sessionID)
+    const info = selection
+      ? data.location.model
+          .list(currentLocation.ref)
+          ?.find((item) => item.providerID === selection.providerID && item.id === selection.modelID)
+      : undefined
+    const input = info?.capabilities.input ?? []
+    return {
+      audio: input.some((item) => item.startsWith("audio")),
+      video: input.some((item) => item.startsWith("video")),
+    }
+  })
   const stash = usePromptStash()
   const keymap = Keymap.use()
   const renderer = useRenderer()
@@ -1651,7 +1664,12 @@ export function Prompt(props: PromptProps) {
   async function pasteInputText(text: string, changed: () => boolean) {
     const normalizedText = stripAnsiSequences(text).replace(/\r\n?/g, "\n")
     const pastedContent = normalizedText.trim()
-    const attachments = await resolvePastedAttachments(pastedContent, terminalEnvironment.platform, richMedia())
+    const attachments = await resolvePastedAttachments(
+      pastedContent,
+      terminalEnvironment.platform,
+      richMedia(),
+      attachmentCapabilities(),
+    )
     const oversized =
       !attachments && richMedia() ? await oversizedPastedVideo(pastedContent, terminalEnvironment.platform) : undefined
     if (changed()) return

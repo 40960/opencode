@@ -89,6 +89,28 @@ describe("prompt local attachments", () => {
     })
   })
 
+  test("only accepts audio and video attachments when the selected model supports them", async () => {
+    const content = new Uint8Array([1, 2, 3])
+    expect(await readLocalAttachmentWith(files({ mime: "audio/mpeg", bytes: content }), "/tmp/clip.mp3")).toBeUndefined()
+    expect(await readLocalAttachmentWith(files({ mime: "video/mp4", bytes: content }), "/tmp/clip.mp4")).toBeUndefined()
+    expect(
+      await readLocalAttachmentWith(files({ mime: "audio/mpeg", bytes: content }), "/tmp/clip.mp3", MAX_LOCAL_ATTACHMENT_BYTES, {
+        audio: true,
+      }),
+    ).toEqual({ type: "binary", mime: "audio/mpeg", content })
+    expect(
+      await readLocalAttachmentWith(files({ mime: "video/mp4", bytes: content }), "/tmp/clip.mp4", MAX_LOCAL_ATTACHMENT_BYTES, {
+        video: true,
+      }),
+    ).toEqual({ type: "binary", mime: "video/mp4", content })
+    expect(
+      await readLocalAttachmentWith(files({ mime: "text/plain", bytes: content }), "/tmp/file.txt", MAX_LOCAL_ATTACHMENT_BYTES, {
+        audio: true,
+        video: true,
+      }),
+    ).toBeUndefined()
+  })
+
   test("ignores unsupported and unreadable local files", async () => {
     expect(await readLocalAttachmentWith(files({ mime: "text/plain" }), "/tmp/file.txt")).toBeUndefined()
     expect(
@@ -115,6 +137,26 @@ describe("prompt local attachments", () => {
         { type: "file", uri: "data:image/png;base64,AQID", filename: "one image.png", path: file },
       ])
     }
+  })
+
+  test("resolves pasted audio and video only with matching model capabilities", async () => {
+    await using tmp = await tmpdir()
+    const audio = path.join(tmp.path, "clip.mp3")
+    const video = path.join(tmp.path, "clip.mp4")
+    await Promise.all([Bun.write(audio, new Uint8Array([1, 2, 3])), Bun.write(video, new Uint8Array([4, 5, 6]))])
+
+    expect(await resolvePastedAttachments(audio, process.platform)).toBeUndefined()
+    expect(await resolvePastedAttachments(audio, process.platform, false, { video: true })).toBeUndefined()
+    expect(await resolvePastedAttachments(audio, process.platform, false, { audio: true })).toEqual([
+      { type: "file", uri: "data:audio/mpeg;base64,AQID", filename: "clip.mp3", path: audio },
+    ])
+    expect(await resolvePastedAttachments(video, process.platform, false, { audio: true })).toBeUndefined()
+    expect(await resolvePastedAttachments(video, process.platform, false, { video: true })).toEqual([
+      { type: "file", uri: "data:video/mp4;base64,BAUG", filename: "clip.mp4", path: video },
+    ])
+    expect(await resolvePastedAttachments(video, process.platform, true)).toEqual([
+      { type: "file", uri: pathToFileURL(video).href, filename: "clip.mp4", path: video },
+    ])
   })
 
   test("resolves quoted paths and URI lists as ordered attachments", async () => {

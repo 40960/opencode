@@ -22,6 +22,7 @@ export function checkpoint(
   sessionID: string,
   expected: Mapping | undefined,
   accountKey?: string,
+  options?: { readonly allowCwdChange?: boolean },
 ) {
   if (!expected) return
   // Locate the mapped assistant directly rather than requiring it to be the latest assistant:
@@ -32,7 +33,13 @@ export function checkpoint(
   const reply = messages[index]
   if (reply?.type !== "assistant" || reply.error || !reply.finish) return
   const value = Option.getOrUndefined(Schema.decodeUnknownOption(Checkpoint)(reply.native?.acp))
-  if (!value || value.openCodeSessionID !== sessionID || value.cwd !== cwd || value.cursor !== reply.id) return
+  if (
+    !value ||
+    value.openCodeSessionID !== sessionID ||
+    (value.cwd !== cwd && options?.allowCwdChange !== true) ||
+    value.cursor !== reply.id
+  )
+    return
   if (expected.cursor !== reply.id || expected.sessionId !== value.sessionId) return
   if ((value.accountKey ?? undefined) !== accountKey || (expected.accountKey ?? undefined) !== accountKey) return
   if (value.prefix !== fingerprint(messages.slice(0, index))) return
@@ -52,10 +59,16 @@ export function resumeCheckpoint(
   sessionID: string,
   raw: unknown,
   accountKey?: string,
+  options?: { readonly allowCwdChange?: boolean },
 ) {
   if (raw === undefined) return
   const value = Option.getOrUndefined(Schema.decodeUnknownOption(ResumeCheckpoint)(raw))
-  if (!value || value.openCodeSessionID !== sessionID || value.cwd !== cwd) return
+  if (
+    !value ||
+    value.openCodeSessionID !== sessionID ||
+    (value.cwd !== cwd && options?.allowCwdChange !== true)
+  )
+    return
   if ((value.accountKey ?? undefined) !== accountKey) return
   const index = messages.findIndex((message) => message.id === value.cursor)
   const anchor = messages[index]
@@ -354,8 +367,8 @@ export function runtimeInstructions(options: {
     "",
     `- Keep using your own built-in tools for local coding work (${nativeTools.join(", ")}).`,
     hasQuestion
-      ? `- Do not call your built-in \`ask_question\` tool: ACP v1 has no reply channel for it and it will fail. When you need to ask the user structured questions, call the \`question\` tool exposed by the \`${bridgeName}\` MCP server instead (unless host instructions specify another interactive tool such as \`openchamber_render\`).`
-      : "- Do not call your built-in `ask_question` tool: ACP v1 has no reply channel for it and it will fail. Ask clarifying questions directly in plain text instead (unless host instructions specify another interactive tool).",
+      ? `- When you need to ask the user structured questions, call the \`question\` tool exposed by the \`${bridgeName}\` MCP server (unless host instructions specify another interactive tool such as \`openchamber_render\`). Native ACP elicitation is also supported; do not call both the bridged \`question\` tool and your built-in \`ask_question\` tool for the same question.`
+      : "- When you need to ask the user structured questions, use your built-in `ask_question` tool when it is available through ACP elicitation; on older agents where it is unavailable, ask clarifying questions directly in plain text (unless host instructions specify another interactive tool).",
   ]
   if (bridgeName) {
     const examples = ["question", "skill", options.executeTool ?? "execute"]

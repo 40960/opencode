@@ -528,6 +528,7 @@ const layer = Layer.effect(
                           model: target.model,
                           backend,
                           modelID: target.modelID,
+                          effort: target.effort,
                           account: target.account,
                           accountEpoch: target.accountEpoch,
                           verifyAccount: target.verifyAccount,
@@ -811,6 +812,7 @@ const layer = Layer.effect(
                         model: autoCompact.target.model,
                         backend,
                         modelID: autoCompact.target.modelID,
+                        effort: autoCompact.target.effort,
                         account: autoCompact.target.account,
                         accountEpoch: autoCompact.target.accountEpoch,
                         verifyAccount: autoCompact.target.verifyAccount,
@@ -954,6 +956,7 @@ const layer = Layer.effect(
                         if (
                           currentTarget.unavailable ||
                           currentTarget.modelID !== target.modelID ||
+                          currentTarget.effort !== target.effort ||
                           currentTarget.cwd !== target.cwd ||
                           currentTarget.account?.key !== attemptAccount.account?.key ||
                           currentTarget.accountEpoch !== attemptAccount.accountEpoch
@@ -1189,6 +1192,7 @@ const layer = Layer.effect(
                         if (
                           rechecked.unavailable ||
                           rechecked.modelID !== target.modelID ||
+                          rechecked.effort !== target.effort ||
                           rechecked.model.providerID !== target.model.providerID ||
                           rechecked.model.id !== target.model.id ||
                           rechecked.model.variant !== target.model.variant ||
@@ -1221,6 +1225,7 @@ const layer = Layer.effect(
                         agent: selected.agent.id,
                         model: target.model,
                         modelID: target.modelID,
+                        effort: target.effort,
                         account: target.account,
                         accountEpoch: target.accountEpoch,
                         verifyAccount: target.verifyAccount,

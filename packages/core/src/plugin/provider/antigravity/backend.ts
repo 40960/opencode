@@ -201,6 +201,7 @@ export const antigravityBackend: AcpBackend.Descriptor = {
     const info = available.find((item) => item.providerID === model.providerID && item.id === routed.catalogModelID)
     return {
       modelID: routed.modelID,
+      ...(routed.effort === undefined ? {} : { effort: routed.effort }),
       limit: info?.limit,
       onContextLimit: (size) => recordContextLimit(directory, routed.catalogModelID, size),
     }

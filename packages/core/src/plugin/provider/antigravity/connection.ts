@@ -5,6 +5,7 @@ import { PermissionPolicy } from "../../../permission/policy.js"
 import type { LaunchContext } from "../../../session/acp/backend.js"
 import { connect, listSessions } from "#acp-connection"
 import { prepareManagedAcpLaunch } from "./managed-agent.js"
+import { EFFORTS, type CatalogSource, type Choice } from "./models.js"
 import { ensureForcedFileStorageMarkerForEnv } from "./profile.js"
 
 const LegacyModels = Schema.Struct({
@@ -18,15 +19,15 @@ const LegacyModes = Schema.Struct({
 })
 const decodeModes = Schema.decodeUnknownOption(LegacyModes)
 
-// agy's Plan mode is native `plan` for `plan` and read-only agents; writable agents run in `default` so leaving Plan clears its rules.
+// Only OpenCode's explicit plan agent maps to agy's native `plan` mode; fine-grained permissions
+// for other agents stay in OpenCode's policy and permission bridge instead of disabling the whole session.
 const PLAN_MODE = "plan"
 const DEFAULT_MODE = "default"
-export const antigravityNativeMode = (agent: Agent.ID, policy?: PermissionPolicy.Policy) =>
-  agent === "plan" || (policy !== undefined && PermissionPolicy.isActionDenied(policy, "edit"))
-    ? PLAN_MODE
-    : DEFAULT_MODE
-const offersBothModes = (modes: readonly string[]) => modes.includes(PLAN_MODE) && modes.includes(DEFAULT_MODE)
+export const antigravityNativeMode = (agent: Agent.ID, _policy?: PermissionPolicy.Policy) =>
+  agent === "plan" ? PLAN_MODE : DEFAULT_MODE
 const MIN_STEER_VERSION = [1, 5, 29] as const
+const MIN_DEFAULT_EFFORT_VERSION = [1, 5, 31] as const
+const LEGACY_DEFAULT_EFFORT_ORDER = ["medium", "low", "none", "xhigh", "max", "high"] as const
 
 function versionAtLeast(version: string | undefined, min: readonly [number, number, number]) {
   if (!version) return false
@@ -60,6 +61,18 @@ function supportsMidTurnSteer(
 function choices(option: SessionConfigOption | undefined) {
   if (option?.type !== "select") return []
   return option.options.flatMap((item) => ("options" in item ? item.options : [item]))
+}
+
+function legacyFallbackID(
+  id: string,
+  published: { readonly currentModelId: string; readonly availableModels: readonly { readonly modelId: string }[] },
+) {
+  const candidates = published.availableModels
+    .map((model) => model.modelId)
+    .filter((modelId) => EFFORTS.some((effort) => modelId === `${id}-${effort}`))
+  if (candidates.length === 0) return undefined
+  const preferred = LEGACY_DEFAULT_EFFORT_ORDER.find((effort) => candidates.includes(`${id}-${effort}`))
+  return preferred ? `${id}-${preferred}` : candidates[0]
 }
 
 function managedSupportRequired(detail: string) {
@@ -113,33 +126,69 @@ export async function connectAntigravity(
   }
   try {
     const option = peer.session.configOptions?.find((entry) => entry.category === "model")
-    // agy publishes exact model/thinking-level combinations via the legacy model list.
+    const thoughtOption = peer.session.configOptions?.find((entry) => entry.category === "thought_level")
+    // agy can publish modern configOptions and a legacy exact model/effort list together.
     const published =
       "models" in peer.session && peer.session.models != null ? decodeModels(peer.session.models) : undefined
     const hasNative = option?.type === "select"
-    // Prefer the current negotiated capability over a stale checkpoint flag; rebuild when capabilities change.
     const forking = resume?.fork !== undefined
-    const legacy = published !== undefined ? true : hasNative ? false : forking ? false : resume?.legacy === true
-    if (resume && !forking && resume.legacy !== undefined && resume.legacy !== legacy)
-      throw new Error("ACP agent model selection capabilities changed since checkpoint")
-    const nativeModels = choices(option).map((model) => ({ id: model.value, name: model.name }))
-    const models = published?.availableModels.map((model) => ({ id: model.modelId, name: model.name })) ?? nativeModels
+    // Prefer the modern configOptions selector; legacy selection remains for older agents.
+    const legacy = hasNative ? false : published !== undefined ? true : forking ? false : resume?.legacy === true
+    const nativeChoices: Choice[] = choices(option).map((model) => ({ id: model.value, name: model.name }))
+    const legacyChoices: Choice[] = published?.availableModels.map((model) => ({ id: model.modelId, name: model.name })) ?? []
+    const thoughtLevels: Choice[] =
+      thoughtOption?.type === "select" ? choices(thoughtOption).map((level) => ({ id: level.value, name: level.name })) : []
+    const catalogSource: CatalogSource = {
+      ...(hasNative && option?.type === "select"
+        ? {
+            native: {
+              models: nativeChoices,
+              currentModelId: option.currentValue,
+              thoughtLevels,
+            },
+          }
+        : {}),
+      ...(published ? { legacy: { currentModelId: published.currentModelId, models: legacyChoices } } : {}),
+    }
+    const models = hasNative ? nativeChoices : legacyChoices
     if (!resume && !models.length) throw new Error("ACP agent returned no selectable models")
     if (resume && !legacy && !hasNative && !forking)
       throw new Error("ACP restored session did not advertise a model selector")
-    // Synchronize the mode only when both values are advertised; the option ID comes from the agent, not a constant.
+    // Every Antigravity session must explicitly select default or plan; never inherit agy's Auto default.
     const modeOption = peer.session.configOptions?.find((entry) => entry.category === "mode")
-    const configMode =
-      modeOption?.type === "select" && offersBothModes(choices(modeOption).map((mode) => mode.value))
-        ? modeOption
-        : undefined
     const declaredModes = Option.getOrUndefined(
       decodeModes("modes" in peer.session ? (peer.session.modes ?? undefined) : undefined),
     )
-    const legacyMode =
-      configMode === undefined && declaredModes !== undefined
-        ? offersBothModes(declaredModes.availableModes.map((mode) => mode.id))
-        : false
+    const configMode =
+      modeOption === undefined ? undefined : modeOption.type === "select" ? modeOption : null
+    const legacyModeIds = declaredModes?.availableModes.map((mode) => mode.id) ?? []
+    const requiredModes = context?.purpose === "text" ? [DEFAULT_MODE] : [DEFAULT_MODE, PLAN_MODE]
+    const offersRequiredModes = (modes: readonly string[]) => requiredModes.every((mode) => modes.includes(mode))
+    if (configMode === null) throw new Error("agy acp advertised an unsupported mode selector")
+    if (configMode) {
+      if (!offersRequiredModes(choices(configMode).map((mode) => mode.value)))
+        throw new Error("agy acp mode selector does not offer the required default and plan modes")
+    } else if (declaredModes) {
+      if (!offersRequiredModes(legacyModeIds))
+        throw new Error("agy acp declared modes do not offer the required default and plan modes")
+    } else {
+      throw new Error("agy acp did not advertise a mode selector")
+    }
+    const setMode = async (mode: string) => {
+      try {
+        if (configMode) {
+          const selected = await peer.setConfig(configMode.id, mode)
+          const current = selected.configOptions.find((entry) => entry.id === configMode.id)
+          if (current?.type !== "select" || current.currentValue !== mode)
+            throw new Error(`agy acp did not select mode ${mode}`)
+          return
+        }
+        await peer.extension("session/set_mode", { modeId: mode })
+      } catch (error) {
+        await peer.close().catch(() => {})
+        throw error
+      }
+    }
     return {
       ...peer,
       launch: {
@@ -148,50 +197,69 @@ export async function connectAntigravity(
       },
       models,
       legacy,
-      selectTextMode: async () => {
-        // Some builds offer default/auto but no plan. Never inherit auto.
-        if (modeOption?.type === "select") {
-          if (!choices(modeOption).some((mode) => mode.value === DEFAULT_MODE))
-            throw new Error("agy acp does not offer default mode")
-          const selected = await peer.setConfig(modeOption.id, DEFAULT_MODE)
-          const current = selected.configOptions.find((entry) => entry.id === modeOption.id)
-          if (current?.type !== "select" || current.currentValue !== DEFAULT_MODE)
-            throw new Error("agy acp did not select default mode")
-          return
-        }
-        if (!declaredModes) return
-        if (!declaredModes.availableModes.some((mode) => mode.id === DEFAULT_MODE))
-          throw new Error("agy acp does not offer default mode")
-        await peer.extension("session/set_mode", { modeId: DEFAULT_MODE })
-      },
+      catalog: catalogSource,
+      selectTextMode: async () => setMode(DEFAULT_MODE),
       // Verified agy acp builds (>= 1.5.29, or explicit capability) accept a concurrent session/prompt to steer.
       ...(supportsMidTurnSteer(peer.agentInfo, peer.agentCapabilities) ? { steer: peer.prompt } : {}),
-      ...(configMode || legacyMode
-        ? {
-            selectAgent: async (agent: Agent.ID, policy?: PermissionPolicy.Policy) => {
-              const mode = antigravityNativeMode(agent, policy)
-              if (configMode) {
-                const selected = await peer.setConfig(configMode.id, mode)
-                const current = selected.configOptions.find((entry) => entry.id === configMode.id)
-                if (current?.type !== "select" || current.currentValue !== mode)
-                  throw new Error(`agy acp did not select mode ${mode}`)
-                return
-              }
-              await peer.extension("session/set_mode", { modeId: mode })
-            },
-          }
-        : {}),
-      select: async (id: string) => {
-        if ((!resume || published) && !models.some((model) => model.id === id))
-          throw new Error(`ACP agent does not offer model ${id}`)
+      selectAgent: async (agent: Agent.ID, policy?: PermissionPolicy.Policy) =>
+        setMode(antigravityNativeMode(agent, policy)),
+      select: async (id: string, effort?: string) => {
         if (legacy) {
-          await peer.extension("session/set_model", { modelId: id })
+          const target = effort && !id.endsWith(`-${effort}`) ? `${id}-${effort}` : id
+          if (published && !published.availableModels.some((model) => model.modelId === target)) {
+            const family = published.availableModels.some((model) =>
+              EFFORTS.some((entry) => model.modelId === `${id}-${entry}`),
+            )
+            if (!family) throw new Error(`ACP agent does not offer model ${id}`)
+            const fallback = legacyFallbackID(id, published)
+            const version = peer.agentInfo?.version ?? undefined
+            const supportsBase = !version || versionAtLeast(version, MIN_DEFAULT_EFFORT_VERSION)
+            if (!supportsBase) {
+              if (!fallback) throw new Error(`ACP agent does not offer default model ${id}`)
+              await peer.extension("session/set_model", { modelId: fallback })
+              return
+            }
+            try {
+              await peer.extension("session/set_model", { modelId: id })
+              return
+            } catch (error) {
+              if (!fallback) throw error
+              await peer.extension("session/set_model", { modelId: fallback })
+              return
+            }
+          }
+          if (!published && (!resume || forking) && !legacyChoices.some((model) => model.id === target))
+            throw new Error(`ACP agent does not offer model ${id}`)
+          await peer.extension("session/set_model", { modelId: target })
           return
         }
         if (option?.type !== "select") throw new Error("agy acp did not advertise a model selector")
-        const selected = await peer.setConfig(option.id, id)
+        let modelID = id
+        let selectedEffort = effort
+        if (!nativeChoices.some((model) => model.id === modelID)) {
+          const alias = nativeChoices.find((model) =>
+            EFFORTS.some((entry) => `${model.id}-${entry}` === modelID),
+          )
+          if (!alias) throw new Error(`ACP agent does not offer model ${id}`)
+          selectedEffort ??= EFFORTS.find((entry) => `${alias.id}-${entry}` === modelID)
+          modelID = alias.id
+        }
+        const selected = await peer.setConfig(option.id, modelID)
         const model = selected.configOptions.find((entry) => entry.id === option.id)
-        if (model?.type !== "select" || model.currentValue !== id) throw new Error(`agy acp did not select model ${id}`)
+        if (model?.type !== "select" || model.currentValue !== modelID)
+          throw new Error(`agy acp did not select model ${modelID}`)
+        if (selectedEffort === undefined) return
+        const thought = selected.configOptions.find(
+          (entry) => entry.category === "thought_level" || entry.id === thoughtOption?.id,
+        )
+        if (thought?.type !== "select")
+          throw new Error(`agy acp does not offer a thinking level selector for model ${modelID}`)
+        if (!choices(thought).some((level) => level.value === selectedEffort))
+          throw new Error(`agy acp does not offer thinking level ${selectedEffort} for model ${modelID}`)
+        const selectedLevel = await peer.setConfig(thought.id, selectedEffort)
+        const current = selectedLevel.configOptions.find((entry) => entry.id === thought.id)
+        if (current?.type !== "select" || current.currentValue !== selectedEffort)
+          throw new Error(`agy acp did not select thinking level ${selectedEffort} for model ${modelID}`)
       },
     }
   } catch (cause) {

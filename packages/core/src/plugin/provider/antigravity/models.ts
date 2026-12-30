@@ -1,8 +1,6 @@
 import { Model } from "@opencode/schema/model"
 import { Effect } from "effect"
 
-type Choice = { id: string; name: string }
-
 type ContextLimit = { readonly size: number; readonly observed?: true }
 
 type LimitListener = {
@@ -81,70 +79,170 @@ export function effectiveContextLimit(modelID: string, reported: number) {
   return cap ? Math.min(Math.floor(reported), cap) : Math.floor(reported)
 }
 
-const efforts = ["low", "medium", "high", "xhigh"] as const
-const label = (effort: (typeof efforts)[number]) =>
-  effort === "xhigh" ? "XHigh" : effort[0].toUpperCase() + effort.slice(1)
+export const EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const
+export type Effort = (typeof EFFORTS)[number]
+
+const effortLabels: Readonly<Record<Effort, readonly string[]>> = {
+  none: ["None"],
+  low: ["Low"],
+  medium: ["Medium"],
+  high: ["High"],
+  xhigh: ["XHigh", "Extra"],
+  max: ["Max"],
+}
+
 const wireID = (model: string, effort: string) => `${model}-${effort}`
 
-function parseEffortChoice(choice: Choice) {
-  for (const effort of efforts) {
+export type Choice = { readonly id: string; readonly name: string }
+
+export type CatalogSource = {
+  readonly native?: {
+    readonly models: readonly Choice[]
+    readonly currentModelId?: string
+    readonly thoughtLevels: readonly Choice[]
+  }
+  readonly legacy?: {
+    readonly currentModelId?: string
+    readonly models: readonly Choice[]
+  }
+}
+
+export type CatalogModel = Choice & {
+  readonly modelID: string
+  readonly variants: readonly Model.Variant[]
+}
+
+export function parseEffortChoice(choice: Choice): { baseID: string; baseName: string; effort: Effort } | undefined {
+  for (const effort of EFFORTS) {
     const idSuffix = `-${effort}`
-    const nameSuffix = ` (${label(effort)})`
-    if (!choice.id.endsWith(idSuffix) || !choice.name.endsWith(nameSuffix)) continue
+    if (!choice.id.endsWith(idSuffix)) continue
+    if (!effortLabels[effort].some((label) => choice.name.endsWith(` (${label})`))) continue
     const baseID = choice.id.slice(0, -idSuffix.length)
-    const baseName = choice.name.slice(0, -nameSuffix.length)
+    const baseName = choice.name.slice(0, -(` (${effortLabels[effort][0]})`).length)
     if (!baseID || !baseName) continue
+    if (!choice.name.endsWith(` (${effortLabels[effort][0]})`)) {
+      // Tolerate alternate labels by removing the actual matched suffix.
+      const matched = effortLabels[effort].find((label) => choice.name.endsWith(` (${label})`))!
+      const trimmed = choice.name.slice(0, -(matched.length + 3))
+      if (!trimmed) continue
+      return { baseID, baseName: trimmed, effort }
+    }
     return { baseID, baseName, effort }
   }
   return undefined
 }
 
-export function catalog(choices: readonly Choice[], legacy: boolean) {
-  const models = new Map<string, Choice & { modelID: string; variants: Model.Variant[] }>(
-    choices.map((choice) => [choice.id, { ...choice, modelID: choice.id, variants: [] }]),
+function sortedEfforts(efforts: Iterable<Effort>) {
+  const set = new Set(efforts)
+  return EFFORTS.filter((effort) => set.has(effort))
+}
+
+function variant(effort: Effort, settings: Record<string, unknown>): Model.Variant {
+  return { id: Model.VariantID.make(effort), settings }
+}
+
+// Legacy-only peers publish exact model/effort combinations and no modern config selector.
+export function catalog(choices: readonly Choice[], legacy: boolean): CatalogModel[] {
+  const models = new Map<string, CatalogModel>(
+    choices.map((choice) => [
+      choice.id,
+      { ...choice, modelID: choice.id, variants: [] },
+    ]),
   )
   if (!legacy) return [...models.values()]
-  const grouped = new Map<string, { name: string; efforts: Set<(typeof efforts)[number]> }>()
+  const grouped = new Map<string, { name: string; efforts: Set<Effort> }>()
   for (const choice of choices) {
     const parsed = parseEffortChoice(choice)
     if (!parsed || models.has(parsed.baseID)) continue
     const entry = grouped.get(parsed.baseID)
     if (entry && entry.name !== parsed.baseName) continue
-    const next = entry ?? { name: parsed.baseName, efforts: new Set() }
+    const next = entry ?? { name: parsed.baseName, efforts: new Set<Effort>() }
     next.efforts.add(parsed.effort)
     grouped.set(parsed.baseID, next)
   }
   for (const [baseID, entry] of grouped) {
-    const variants = efforts.filter((effort) => entry.efforts.has(effort))
+    const variants = sortedEfforts(entry.efforts)
     if (variants.length < 2) continue
     for (const effort of variants) models.delete(wireID(baseID, effort))
     models.set(baseID, {
       id: baseID,
-      // Keep the most common explicit legacy selection resolvable as the request ID.
-      modelID: wireID(baseID, variants.includes("high") ? "high" : variants[0]),
+      // Omit an explicit effort by default so agy's own family default or saved effort wins.
+      modelID: baseID,
       name: entry.name,
-      variants: variants.map((effort) => ({
-        id: Model.VariantID.make(effort),
-        settings: { acpModelID: wireID(baseID, effort) },
-      })),
+      variants: variants.map((effort) => variant(effort, { acpModelID: wireID(baseID, effort) })),
     })
   }
   return [...models.values()]
+}
+
+export function catalogFromSource(source: CatalogSource): CatalogModel[] {
+  const native = source.native
+  if (!native) return catalog(source.legacy?.models ?? [], true)
+  const models = new Map<string, Choice>()
+  for (const choice of native.models) {
+    if (!models.has(choice.id)) models.set(choice.id, choice)
+  }
+  const effortsByModel = new Map<string, Set<Effort>>()
+  const add = (modelID: string, effort: Effort) => {
+    if (!models.has(modelID)) return
+    const set = effortsByModel.get(modelID) ?? new Set<Effort>()
+    set.add(effort)
+    effortsByModel.set(modelID, set)
+  }
+  for (const choice of source.legacy?.models ?? []) {
+    const parsed = parseEffortChoice(choice)
+    if (parsed) add(parsed.baseID, parsed.effort)
+  }
+  const current = native.currentModelId
+  if (current && models.has(current)) {
+    for (const level of native.thoughtLevels) {
+      if ((EFFORTS as readonly string[]).includes(level.id)) add(current, level.id as Effort)
+    }
+  }
+  return [...models.values()].map((model): CatalogModel => ({
+    ...model,
+    modelID: model.id,
+    variants: sortedEfforts(effortsByModel.get(model.id) ?? []).map((effort) =>
+      variant(effort, { acpModelID: model.id, acpEffort: effort }),
+    ),
+  }))
+}
+
+function routeVariant(model: CatalogModel, variantID: string) {
+  const match = model.variants.find((entry) => entry.id === variantID)
+  if (!match) return
+  const target = match.settings?.acpModelID
+  const effort = match.settings?.acpEffort
+  return {
+    modelID: typeof target === "string" ? target : model.modelID,
+    catalogModelID: model.id,
+    ...(typeof effort === "string" ? { effort } : {}),
+  }
 }
 
 export function antigravityRoute(models: readonly Model.Info[], ref: Model.Ref) {
   const offered = models.filter((model) => model.providerID === ref.providerID)
   const exact = offered.find((model) => model.id === ref.id)
   if (exact) {
-    if (!ref.variant || ref.variant === "default") return { modelID: exact.modelID, catalogModelID: exact.id }
-    const target = exact.variants.find((variant) => variant.id === ref.variant)?.settings?.acpModelID
-    if (typeof target === "string") return { modelID: target, catalogModelID: exact.id }
+    if (!ref.variant || ref.variant === "default")
+      return { modelID: exact.modelID, catalogModelID: exact.id }
+    const routed = routeVariant(exact, ref.variant)
+    if (routed) return routed
     return
   }
-  // Old IDs name an exact choice, independently of any stale variant in saved clients.
+  // Old IDs name an exact legacy choice, independently of any stale variant in saved clients.
   for (const model of offered) {
-    if (model.variants.some((variant) => variant.settings?.acpModelID === ref.id)) {
-      return { modelID: ref.id, catalogModelID: model.id }
+    for (const entry of model.variants) {
+      const target = entry.settings?.acpModelID
+      const matchesOld =
+        (typeof target === "string" && target === ref.id) || `${model.id}-${entry.id}` === ref.id
+      if (!matchesOld) continue
+      const effort = entry.settings?.acpEffort
+      return {
+        modelID: typeof target === "string" ? target : model.modelID,
+        catalogModelID: model.id,
+        ...(typeof effort === "string" ? { effort } : {}),
+      }
     }
   }
 }

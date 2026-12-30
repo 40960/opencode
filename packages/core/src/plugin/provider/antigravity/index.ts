@@ -13,7 +13,7 @@ import { connectAntigravity } from "./connection.js"
 import { which } from "../../../util/which.js"
 import { antigravityCommand } from "./command.js"
 import {
-  catalog,
+  catalogFromSource,
   effectiveContextLimit,
   hydrateContextLimit,
   registerContextLimitReloader,
@@ -37,7 +37,9 @@ const PROBED_LIMITS_KEY = "antigravity:probed-limits"
 const CATALOG_KEY = "antigravity:catalog"
 const StoredLimits = Schema.Record(Schema.String, Schema.Number)
 const StoredCatalog = Schema.Struct({
-  image: Schema.Boolean,
+  image: Schema.optionalKey(Schema.Boolean),
+  audio: Schema.optionalKey(Schema.Boolean),
+  embeddedContext: Schema.optionalKey(Schema.Boolean),
   models: Schema.Array(
     Schema.Struct({
       id: Schema.String,
@@ -56,6 +58,8 @@ const StoredCatalog = Schema.Struct({
 const INITIAL_USAGE_MS = 150
 const MODEL_USAGE_MS = 100
 const PROBE_TIMEOUT_MS = 5_000
+// agy exposes no model output-token ceiling, so publish OpenCode's conventional default instead of a misleading 0.
+const DEFAULT_OUTPUT_LIMIT = 32_000
 
 export type UsageProbe = {
   readonly current: () => number | undefined
@@ -167,6 +171,7 @@ async function discover(directory: string, signal: AbortSignal, env?: NodeJS.Pro
     directory,
     {
       requestPermission: () => ({ outcome: { outcome: "cancelled" } }),
+      createElicitation: async () => ({ action: "cancel" }),
       sessionUpdate: ({ update }) => {
         if (update.sessionUpdate !== "usage_update") return
         if (!Number.isFinite(update.size) || update.size <= 0) return
@@ -181,9 +186,15 @@ async function discover(directory: string, signal: AbortSignal, env?: NodeJS.Pro
     env,
   )
   try {
-    const models = catalog(agent.models, agent.legacy)
+    const models = catalogFromSource(agent.catalog)
     const limits = await probeContextLimits(agent, models, usage, signal)
-    return { models, image: agent.image, limits }
+    return {
+      models,
+      image: agent.image === true,
+      audio: agent.audio === true,
+      embeddedContext: agent.embeddedContext === true,
+      limits,
+    }
   } finally {
     await agent.close()
   }
@@ -201,7 +212,9 @@ export const AntigravityPlugin = define({
       : Option.none()
     let discovered: Omit<Awaited<ReturnType<typeof discover>>, "limits"> | undefined = Option.isSome(storedCatalog)
       ? {
-          image: storedCatalog.value.image,
+          image: storedCatalog.value.image === true,
+          audio: storedCatalog.value.audio === true,
+          embeddedContext: storedCatalog.value.embeddedContext === true,
           models: storedCatalog.value.models.map((model) => ({
             ...model,
             variants: model.variants.map((variant) => ({
@@ -291,9 +304,18 @@ export const AntigravityPlugin = define({
               model.id,
               verifiedLimits.get(model.id)?.size ?? probedLimits.get(model.id) ?? 0,
             ),
-            output: 0,
+            output: DEFAULT_OUTPUT_LIMIT,
           },
-          capabilities: { tools: false, input: discovered?.image ? ["text", "image"] : ["text"], output: ["text"] },
+          capabilities: {
+            tools: true,
+            input: [
+              "text",
+              ...(discovered?.image ? ["image"] : []),
+              ...(discovered?.audio ? ["audio"] : []),
+              ...(discovered?.embeddedContext ? ["pdf", "video"] : []),
+            ],
+            output: ["text"],
+          },
         })),
       })
     })
@@ -341,7 +363,12 @@ export const AntigravityPlugin = define({
           Effect.flatMap((result) =>
             Effect.gen(function* () {
               if (!(yield* stillActive())) return
-              const nextCatalog = { models: result.models, image: result.image }
+              const nextCatalog = {
+                models: result.models,
+                image: result.image,
+                audio: result.audio,
+                embeddedContext: result.embeddedContext,
+              }
               const catalogChanged = !isDeepStrictEqual(discovered, nextCatalog)
               discovered = nextCatalog
               const verifiedChanged = yield* hydrateVerifiedLimits(result.models.map((model) => model.id))

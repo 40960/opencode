@@ -170,7 +170,7 @@ export const Plugin = define({
         if (local && item.acp !== undefined && Object.keys(item.models ?? {}).length === 0 && !providers.get(providerID)?.models.size) {
           providers.models.update(providerID, "default", (model) => {
             model.name = item.name || providerID
-            model.capabilities = { tools: false, input: ["text"], output: ["text"] }
+            model.capabilities = { tools: true, input: ["text"], output: ["text"] }
           })
         }
         next.set(item, { providerID, protectedAcp, itemApiPackage, models: definitions })

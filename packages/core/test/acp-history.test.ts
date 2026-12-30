@@ -32,20 +32,22 @@ describe("ACP history handoff", () => {
       bridgeName: "opencode-12345678",
       bridgeTools: new Set(["question", "execute"]),
     })
-    expect(runtime).toContain("Do not call your built-in `ask_question` tool")
+    expect(runtime).not.toContain("no reply channel")
     expect(runtime).toContain("call the `question` tool exposed by the `opencode-12345678` MCP server")
+    expect(runtime).toContain("Native ACP elicitation is also supported")
     expect(runtime).toContain("such as `question` or `execute`")
 
     const noQuestion = runtimeInstructions({
       bridgeName: "opencode-12345678",
       bridgeTools: new Set(["execute"]),
     })
-    expect(noQuestion).toContain("Ask clarifying questions directly in plain text instead")
+    expect(noQuestion).toContain("ask clarifying questions directly in plain text")
+    expect(noQuestion).toContain("ask_question")
     expect(noQuestion).toContain("such as `execute`")
     expect(noQuestion).not.toContain("call the `question` tool")
 
     const noBridge = runtimeInstructions({})
-    expect(noBridge).toContain("Ask clarifying questions directly in plain text instead")
+    expect(noBridge).toContain("ask clarifying questions directly in plain text")
     expect(noBridge).not.toContain("MCP server")
 
     const prompt = content([], [userMessage("hello")], model, false, {
@@ -81,7 +83,7 @@ describe("ACP history handoff", () => {
     })
     expect(partial).not.toContain("shell commands")
     expect(partial).toContain("your own subagents")
-    expect(partial).toContain("Ask clarifying questions directly in plain text instead")
+    expect(partial).toContain("ask clarifying questions directly in plain text")
     const depthLimited = runtimeInstructions({
       bridgeName: "opencode-12345678",
       bridgeTools: new Set(["shell"]),

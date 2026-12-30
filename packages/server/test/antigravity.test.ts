@@ -191,7 +191,6 @@ test("switches providers through the session API and preserves ACP context", () 
       const antigravityModels = models.filter((model) => model.providerID === "antigravity")
       expect(antigravityModels.map((model) => String(model.id)).sort()).toEqual([
         "gemini-4-neon",
-        "gemini-4-neon-xhigh",
         "gemini-one",
         "gemini-two",
         "gemini-unavailable",
@@ -270,22 +269,31 @@ test("switches providers through the session API and preserves ACP context", () 
         expect(title).toBe(mode === "--legacy-mode" ? "ACP Generated Title" : undefined)
       }
       const neon = antigravityModels.find((model) => model.id === "gemini-4-neon")
-      expect(neon).toMatchObject({ modelID: "gemini-4-neon-high", variants: [{ id: "low" }, { id: "high" }], cost: [] })
-      expect(neon?.limit).toEqual({ context: 512000, output: 0 })
+      expect(neon).toMatchObject({
+        modelID: "gemini-4-neon",
+        variants: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
+        cost: [],
+        capabilities: {
+          tools: true,
+          input: ["text", "image", "audio", "pdf", "video"],
+          output: ["text"],
+        },
+      })
+      expect(neon?.limit).toEqual({ context: 512000, output: 32000 })
       expect(antigravityModels.find((model) => model.id === "new-model")).toMatchObject({
-        modelID: "new-model-high",
+        modelID: "new-model",
         variants: [{ id: "low" }, { id: "high" }],
-        limit: { context: 1000000, output: 0 },
+        limit: { context: 1000000, output: 32000 },
       })
       expect(antigravityModels.find((model) => model.id === "gemini-unavailable")?.limit).toEqual({
         context: 0,
-        output: 0,
+        output: 32000,
       })
       expect(yield* call("/api/provider")).toEqual(
         expect.arrayContaining([expect.objectContaining({ id: "antigravity" })]),
       )
       const modeFixture = path.join(tmp.path, ".acp-fixture-mode")
-      for (const transport of ["config", "legacy", "unsupported"]) {
+      for (const transport of ["config", "legacy"]) {
         yield* Effect.promise(() => Bun.write(modeFixture, transport))
         const modeSession = yield* call<{ id: string }>("/api/session", {
           location: { directory: tmp.path },
@@ -318,9 +326,7 @@ test("switches providers through the session API and preserves ACP context", () 
         expect(typeof peerID).toBe("string")
         expect(peerIDs).toEqual([peerID, peerID, peerID, peerID])
         const recorded = yield* Effect.promise(() => Bun.file(path.join(tmp.path, `.acp-fixture-${peerID}.json`)).json())
-        const expectedModes =
-          transport === "unsupported" ? ["default", "default", "default", "default"] : ["default", "plan", "plan", "default"]
-        expect(recorded.promptModes).toEqual(expectedModes)
+        expect(recorded.promptModes).toEqual(["default", "plan", "plan", "default"])
         expect(recorded.promptPids[1]).toBe(recorded.promptPids[0])
         expect(recorded.promptPids[3]).not.toBe(recorded.promptPids[2])
         expect(recorded.transcript[0]).toContain("ACP_AGENTS_RULE")
@@ -354,11 +360,10 @@ test("switches providers through the session API and preserves ACP context", () 
           expect(refreshed.transcript.at(-1)).toContain("<opencode_acp_runtime>")
           expect(refreshed.transcript.at(-1)).toContain(resumedCommand.bridgeName)
 
-          // A non-Plan agent whose effective policy denies all edits enters native Plan mode.
-          // Its trimmed managed tools require a new ACP agent profile, so the peer rebuilds;
-          // switching back to a writable agent rebuilds again with the default-mode profile.
+          // A non-Plan agent whose effective policy denies edits keeps OpenCode's default mode;
+          // its trimmed managed tools require a new ACP agent profile, so the peer rebuilds.
           yield* call(`${modeRoot}/agent`, { agent: "acp-readonly" })
-          yield* call(`${modeRoot}/prompt`, { text: "read-only policy enters plan" })
+          yield* call(`${modeRoot}/prompt`, { text: "edit-denied policy stays default" })
           yield* waitForMode()
           yield* call(`${modeRoot}/agent`, { agent: "build" })
           yield* call(`${modeRoot}/prompt`, { text: "writable agent returns to default" })
@@ -385,7 +390,7 @@ test("switches providers through the session API and preserves ACP context", () 
           const writableState = yield* Effect.promise(() =>
             Bun.file(path.join(tmp.path, `.acp-fixture-${writablePeerID}.json`)).json(),
           )
-          expect(readOnlyState.promptModes.at(-1)).toBe("plan")
+          expect(readOnlyState.promptModes.at(-1)).toBe("default")
           expect(writableState.promptModes.at(-1)).toBe("default")
           expect(writableState.promptPids.at(-1)).not.toBe(readOnlyState.promptPids.at(-1))
         }
@@ -449,16 +454,10 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* call(`${resumeRoot}/prompt`, { text: "restore after resume without modes" })
       yield* resumeWait()
       const restored = yield* resumeMessages()
-      expect(restored.findLast((item) => item.type === "assistant")?.error).toBeUndefined()
-      const freshPeer = peerOf(restored)
-      expect(freshPeer).toBeString()
-      expect(freshPeer).not.toBe(oldPeer)
+      expect(restored.findLast((item) => item.type === "assistant")?.error?.message).toContain(
+        "did not advertise a mode selector",
+      )
       expect((yield* readPeer(oldPeer)).transcript).toHaveLength(2)
-      const rebuilt = yield* readPeer(freshPeer)
-      expect(rebuilt.promptModes).toEqual(["default"])
-      expect(rebuilt.transcript[0]).toContain("ACP_AGENTS_RULE")
-      expect(rebuilt.transcript[0]).toContain("You are in Plan mode.")
-      expect(rebuilt.transcript[0]).toContain("restore after resume without modes")
 
       // Both mode surfaces are advertised, but the peer acknowledges the stale mode: the turn must fail closed.
       yield* Effect.promise(() => Bun.write(modeFixture, "stale"))
@@ -485,7 +484,278 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(stalePeer.transcript.join("\n")).not.toContain("stale plan, must not send")
       expect(stalePeer.modeRequests).toEqual(["session/set_config_option", "session/set_config_option"])
 
+      // A peer without a mode selector must fail closed instead of silently inheriting Auto.
+      yield* Effect.promise(() => Bun.write(modeFixture, "unsupported"))
+      const noModeSession = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP mode missing fails closed",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini-one" },
+      })
+      yield* call(`/api/session/${noModeSession.id}/prompt`, { text: "must not inherit auto mode" })
+      yield* call(`/api/experimental/session/${noModeSession.id}/wait`, {})
+      const noModeMessages = yield* call<SessionMessage.Info[]>(`/api/session/${noModeSession.id}/message?order=asc&limit=40`)
+      expect(noModeMessages.findLast((item) => item.type === "assistant")?.error?.message).toContain(
+        "did not advertise a mode selector",
+      )
+      const noModePeers = (yield* Effect.promise(() => fs.readdir(tmp.path)))
+        .filter((name) => name.startsWith(".acp-fixture-") && name.endsWith(".json"))
+      expect(
+        yield* Effect.promise(async () => {
+          for (const name of noModePeers) {
+            const state = await Bun.file(path.join(tmp.path, name)).json()
+            if (state.transcript?.some((line: string) => line.includes("must not inherit auto mode"))) return true
+          }
+          return false
+        }),
+      ).toBe(false)
+
       yield* Effect.promise(() => fs.unlink(modeFixture))
+      const assistantText = (message: SessionMessage.Info | undefined) =>
+        message?.type === "assistant"
+          ? message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
+          : ""
+
+      const mediaSession = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP multimodal attachments",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini-4-neon" },
+      })
+      const mediaRoot = `/api/session/${mediaSession.id}`
+      yield* call(`${mediaRoot}/prompt`, {
+        text: "multimodal fixture",
+        files: [
+          {
+            name: "clip.mp3",
+            uri: `data:audio/mpeg;base64,${Buffer.from([0x49, 0x44, 0x33, 3, 0, 0, 0, 0, 0xff, 0xfb, 0x90, 0]).toString("base64")}`,
+          },
+          {
+            name: "doc.pdf",
+            uri: `data:application/pdf;base64,${Buffer.from("%PDF-1.4\n%%EOF").toString("base64")}`,
+          },
+          {
+            name: "clip.mp4",
+            uri: `data:video/mp4;base64,${Buffer.from("\u0000\u0000\u0000\u0018ftypisom").toString("base64")}`,
+          },
+        ],
+      })
+      yield* call(`/api/experimental/session/${mediaSession.id}/wait`, {})
+      const mediaMessage = (
+        yield* call<SessionMessage.Info[]>(`${mediaRoot}/message?order=asc&limit=20`)
+      ).findLast((item) => item.type === "assistant")
+      const mediaText = assistantText(mediaMessage)
+      const blocksMarker = mediaText.lastIndexOf("prompt-blocks:")
+      expect(blocksMarker).toBeGreaterThanOrEqual(0)
+      const blocksLine = mediaText.slice(blocksMarker + "prompt-blocks:".length).split("\n")[0]!
+      const promptBlocks = JSON.parse(blocksLine) as Array<{
+        type: string
+        mimeType?: string
+        hasData?: boolean
+        hasBlob?: boolean
+      }>
+      expect(promptBlocks).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ type: "audio", mimeType: "audio/mpeg", hasData: true }),
+          expect.objectContaining({
+            type: "resource",
+            mimeType: "application/pdf",
+            hasBlob: true,
+          }),
+          expect.objectContaining({
+            type: "resource",
+            mimeType: "video/mp4",
+            hasBlob: true,
+          }),
+        ]),
+      )
+
+      const effortSession = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP effort defaults",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini-4-neon" },
+      })
+      const effortRoot = `/api/session/${effortSession.id}`
+      const effortMessages = () =>
+        call<SessionMessage.Info[]>(`${effortRoot}/message?order=asc&limit=100`)
+      const lastEffortPeer = () => {
+        const done = Effect.gen(function* () {
+          const messages = yield* effortMessages()
+          const message = messages.findLast((item) => item.type === "assistant")
+          const acp = message?.type === "assistant" ? message.native?.acp : undefined
+          return Schema.is(Schema.Struct({ sessionId: Schema.String }))(acp) ? acp.sessionId : undefined
+        })
+        return done
+      }
+      const waitEffort = () => call(`/api/experimental/session/${effortSession.id}/wait`, {})
+      yield* call(`${effortRoot}/prompt`, { text: "effort default" })
+      yield* waitEffort()
+      const firstEffortPeer = yield* lastEffortPeer()
+      expect(firstEffortPeer).toBeString()
+      expect((yield* readPeer(firstEffortPeer)).thoughtRequests).toEqual([])
+      yield* call(`${effortRoot}/model`, {
+        model: { providerID: "antigravity", id: "gemini-4-neon", variant: "high" },
+      })
+      yield* call(`${effortRoot}/prompt`, { text: "effort high" })
+      yield* waitEffort()
+      expect((yield* readPeer(yield* lastEffortPeer())).thoughtRequests).toEqual(["high"])
+      yield* call(`${effortRoot}/model`, {
+        model: { providerID: "antigravity", id: "gemini-4-neon" },
+      })
+      yield* call(`${effortRoot}/prompt`, { text: "effort default again" })
+      yield* waitEffort()
+      expect((yield* readPeer(yield* lastEffortPeer())).thoughtRequests).toEqual(["high"])
+      yield* call(`${effortRoot}/model`, {
+        model: { providerID: "antigravity", id: "gemini-4-neon", variant: "low" },
+      })
+      yield* call(`${effortRoot}/prompt`, { text: "effort low" })
+      yield* waitEffort()
+      expect((yield* readPeer(yield* lastEffortPeer())).thoughtRequests).toEqual(["high", "low"])
+
+      const mixedSession = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP fine-grained policy mode",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini-one" },
+        permissions: [
+          { action: "edit", resource: "*", effect: "deny" },
+          { action: "shell", resource: "*", effect: "allow" },
+        ],
+      })
+      const mixedRoot = `/api/session/${mixedSession.id}`
+      const mixedMessages = () =>
+        call<SessionMessage.Info[]>(`${mixedRoot}/message?order=asc&limit=100`)
+      const mixedSettled = () =>
+        call(`/api/experimental/session/${mixedSession.id}/wait`, {}).pipe(Effect.andThen(mixedMessages()))
+      const lastMixedReply = (messages: SessionMessage.Info[]) =>
+        assistantText(messages.findLast((item) => item.type === "assistant"))
+      const lastMixedPeer = (messages: SessionMessage.Info[]) => {
+        const message = messages.findLast((item) => item.type === "assistant")
+        const acp = message?.type === "assistant" ? message.native?.acp : undefined
+        return Schema.is(Schema.Struct({ sessionId: Schema.String }))(acp) ? acp.sessionId : undefined
+      }
+      yield* call(`${mixedRoot}/prompt`, {
+        text: `permission case:${JSON.stringify({
+          toolCallId: "mixed-shell",
+          name: "run_command",
+          kind: "execute",
+          title: "echo allowed",
+          rawInput: { CommandLine: "echo allowed" },
+        })}`,
+      })
+      const mixedShellMessages = yield* mixedSettled()
+      expect(lastMixedReply(mixedShellMessages)).toContain("permission:true")
+      const mixedShellPeer = lastMixedPeer(mixedShellMessages)
+      expect(mixedShellPeer).toBeString()
+      expect((yield* readPeer(mixedShellPeer)).promptModes.at(-1)).toBe("default")
+      yield* call(`${mixedRoot}/prompt`, {
+        text: `permission case:${JSON.stringify({
+          toolCallId: "mixed-edit",
+          name: "edit_file",
+          kind: "edit",
+          title: "Edit denied",
+          locations: [{ path: path.join(tmp.path, "mixed.txt") }],
+          rawInput: { Path: path.join(tmp.path, "mixed.txt"), Target: "a", Replacement: "b" },
+        })}`,
+      })
+      const mixedEditMessages = yield* mixedSettled()
+      expect(lastMixedReply(mixedEditMessages)).toContain("permission:false")
+      expect((yield* readPeer(lastMixedPeer(mixedEditMessages))).promptModes.at(-1)).toBe("default")
+      yield* call(`${mixedRoot}/agent`, { agent: "plan" })
+      yield* call(`${mixedRoot}/prompt`, {
+        text: `permission case:${JSON.stringify({
+          toolCallId: "mixed-plan-shell",
+          name: "run_command",
+          kind: "execute",
+          title: "echo planned",
+          rawInput: { CommandLine: "echo planned" },
+        })}`,
+      })
+      const mixedPlanMessages = yield* mixedSettled()
+      expect((yield* readPeer(lastMixedPeer(mixedPlanMessages))).promptModes.at(-1)).toBe("plan")
+
+      const callDir = <T = unknown>(directory: string, route: string, payload?: object, method = "POST") =>
+        Effect.promise(async () => {
+          const url = new URL(route, "http://opencode.local")
+          url.searchParams.set("location[directory]", directory)
+          const response = await server.fetch(
+            url,
+            payload === undefined
+              ? undefined
+              : {
+                  method,
+                  headers: { "content-type": "application/json" },
+                  body: JSON.stringify(payload),
+                },
+          )
+          if (!response.ok) throw new Error(`${route} returned ${response.status}: ${await response.text()}`)
+          return response.status === 204 ? (undefined as T) : ((await response.json()).data as T)
+        })
+      const moveDest = yield* tmpdirScoped()
+      const moveDest2 = yield* tmpdirScoped()
+      yield* Effect.promise(() => Bun.write(path.join(moveDest.path, "AGENTS.md"), "Follow MOVED_AGENTS_RULE in this repo.\n"))
+      const moveSession = yield* call<{ id: string }>("/api/session", {
+        location: { directory: tmp.path },
+        title: "ACP session move reuse",
+        agent: "build",
+        model: { providerID: "antigravity", id: "gemini-one" },
+      })
+      const moveRoot = `/api/session/${moveSession.id}`
+      const moveWait = (directory: string) => callDir(directory, `/api/experimental/session/${moveSession.id}/wait`, {})
+      const moveMessages = (directory: string) =>
+        callDir<SessionMessage.Info[]>(directory, `${moveRoot}/message?order=asc&limit=200`, undefined, "GET")
+      const moveUntil = (directory: string) =>
+        callDir<{ location: { directory: string } }>(directory, moveRoot, undefined, "GET").pipe(
+          Effect.flatMap((info) =>
+            info.location.directory === directory ? Effect.succeed(info) : Effect.fail("waiting for move"),
+          ),
+          Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+        )
+      yield* callDir(tmp.path, `${moveRoot}/prompt`, { text: "before move" })
+      yield* moveWait(tmp.path)
+      const beforeMoveMessage = (yield* moveMessages(tmp.path)).findLast((item) => item.type === "assistant")
+      const beforeMovePeer = peerOf(beforeMoveMessage ? [beforeMoveMessage] : [])
+      expect(beforeMovePeer).toBeString()
+      expect((yield* readPeer(beforeMovePeer)).transcript.join("\n")).toContain("ACP_AGENTS_RULE")
+      expect(
+        yield* callDir(tmp.path, `${moveRoot}/move`, { directory: moveDest.path }),
+      ).toBeUndefined()
+      yield* moveUntil(moveDest.path)
+      yield* callDir(moveDest.path, `${moveRoot}/prompt`, { text: "after move" })
+      yield* moveWait(moveDest.path)
+      const afterMoveMessage = (yield* moveMessages(moveDest.path)).findLast((item) => item.type === "assistant")
+      expect(afterMoveMessage?.type === "assistant" ? afterMoveMessage.error : undefined).toBeUndefined()
+      const afterMovePeer = peerOf(afterMoveMessage ? [afterMoveMessage] : [])
+      expect(afterMovePeer).toBe(beforeMovePeer)
+      const movedState = yield* readPeer(afterMovePeer)
+      expect(movedState.resumeCwds).toContain(moveDest.path)
+      expect(movedState.promptCwds.at(-1)).toBe(moveDest.path)
+      expect(movedState.transcript.at(-1)).toContain("MOVED_AGENTS_RULE")
+      expect(movedState.transcript.at(-1)).toContain("after move")
+      yield* callDir(moveDest.path, `${moveRoot}/prompt`, {
+        text: `bridge case:${JSON.stringify({ tool: "shell", arguments: { command: "pwd" } })}`,
+      })
+      yield* moveWait(moveDest.path)
+      const bridgeMovedMessage = (yield* moveMessages(moveDest.path)).findLast((item) => item.type === "assistant")
+      expect(assistantText(bridgeMovedMessage)).toContain(moveDest.path)
+      // When the agent rejects cross-directory resume, the ordinary session falls back to rebuilt history.
+      yield* Effect.promise(() => Bun.write(path.join(tmp.path, ".acp-fixture-resume-cwd-error"), "1"))
+      yield* callDir(moveDest.path, `${moveRoot}/move`, { directory: moveDest2.path })
+      yield* moveUntil(moveDest2.path)
+      yield* callDir(moveDest2.path, `${moveRoot}/prompt`, { text: "after fallback move" })
+      yield* moveWait(moveDest2.path)
+      const fallbackMessage = (yield* moveMessages(moveDest2.path)).findLast((item) => item.type === "assistant")
+      expect(fallbackMessage?.type === "assistant" ? fallbackMessage.error : undefined).toBeUndefined()
+      const fallbackPeer = peerOf(fallbackMessage ? [fallbackMessage] : [])
+      expect(fallbackPeer).toBeString()
+      expect(fallbackPeer).not.toBe(beforeMovePeer)
+      const fallbackState = yield* readPeer(fallbackPeer)
+      expect(fallbackState.promptCwds.at(-1)).toBe(moveDest2.path)
+      expect(fallbackState.transcript.join("\n")).toContain("before move")
+      expect(fallbackState.transcript.join("\n")).toContain("after fallback move")
+      yield* Effect.promise(() => fs.unlink(path.join(tmp.path, ".acp-fixture-resume-cwd-error")))
+
       const session = yield* call<{ id: string }>("/api/session", {
         location: { directory: tmp.path },
         title: "ACP test",
@@ -1060,6 +1330,145 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(cancelledQuestionEntry).toMatchObject({
         id: (cancelledQuestion.metadata as { tool?: { id?: string } }).tool?.id,
       })
+
+      const pendingForm = () =>
+        call<Form.Info[]>(`${guardedRoot}/form`).pipe(
+          Effect.flatMap((items) => (items[0] ? Effect.succeed(items[0]) : Effect.fail("waiting for ACP form"))),
+          Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+        )
+      const pendingForms = (count: number) =>
+        call<Form.Info[]>(`${guardedRoot}/form`).pipe(
+          Effect.flatMap((items) => (items.length === count ? Effect.succeed(items) : Effect.fail("waiting for ACP forms"))),
+          Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+        )
+      const emptyForms = () =>
+        call<Form.Info[]>(`${guardedRoot}/form`).pipe(
+          Effect.flatMap((items) => (items.length === 0 ? Effect.succeed(items) : Effect.fail("waiting for empty forms"))),
+          Effect.retry({ schedule: Schedule.spaced("25 millis"), times: 100 }),
+        )
+      const elicitationResults = (message: SessionMessage.Info) => {
+        const text = reply(message)
+        const index = text.lastIndexOf("elicitation:")
+        expect(index).toBeGreaterThanOrEqual(0)
+        return JSON.parse(text.slice(index + "elicitation:".length)) as Array<{
+          action: string
+          content?: Record<string, unknown>
+        }>
+      }
+
+      yield* call(`${guardedRoot}/prompt`, { text: "elicit fixture" })
+      const elicitationForm = yield* pendingForm()
+      expect(elicitationForm.title).toBe("Please fill the fixture form")
+      expect(elicitationForm.metadata).toMatchObject({
+        kind: "acp-elicitation",
+        message: "Please fill the fixture form",
+        schemaTitle: "Fixture elicitation",
+        schemaDescription: "A small fixture form",
+      })
+      expect(elicitationForm.fields.map((field) => [field.key, field.type])).toEqual([
+        ["name", "string"],
+        ["count", "integer"],
+        ["ratio", "number"],
+        ["enabled", "boolean"],
+        ["choice", "string"],
+        ["colors", "multiselect"],
+        ["tags", "multiselect"],
+      ])
+      expect(elicitationForm.fields.find((field) => field.key === "choice")).toMatchObject({
+        title: "Choice",
+        default: "b",
+        custom: false,
+        options: [
+          { value: "a", label: "Alpha" },
+          { value: "b", label: "Beta" },
+        ],
+      })
+      yield* call(`${guardedRoot}/form/${elicitationForm.id}/reply`, {
+        answer: {
+          name: "Ada",
+          count: 3,
+          ratio: 0.5,
+          enabled: true,
+          choice: "a",
+          colors: ["red", "blue"],
+          tags: ["one"],
+        },
+      })
+      const elicitationReply = yield* settled()
+      expect(elicitationResults(elicitationReply)).toEqual([
+        {
+          action: "accept",
+          content: {
+            name: "Ada",
+            count: 3,
+            ratio: 0.5,
+            enabled: true,
+            choice: "a",
+            colors: ["red", "blue"],
+            tags: ["one"],
+          },
+        },
+      ])
+      const elicitationNative = elicitationReply.native?.acp
+      if (!Schema.is(Schema.Struct({ sessionId: Schema.String }))(elicitationNative)) throw new Error("No ACP checkpoint")
+      const elicitationState = yield* Effect.promise(() =>
+        Bun.file(path.join(tmp.path, `.acp-fixture-${elicitationNative.sessionId}.json`)).json(),
+      )
+      expect(elicitationState.clientCapabilities).toMatchObject({ elicitation: { form: {} } })
+
+      yield* call(`${guardedRoot}/prompt`, { text: "elicit fixture cancel" })
+      const cancelledElicitation = yield* pendingForm()
+      const cancelElicitationResponse = yield* Effect.promise(() =>
+        server.fetch(new URL(`${guardedRoot}/form/${cancelledElicitation.id}`, "http://opencode.local"), {
+          method: "DELETE",
+        }),
+      )
+      expect(cancelElicitationResponse.status).toBe(204)
+      expect(elicitationResults(yield* settled())).toEqual([{ action: "cancel" }])
+
+      yield* call(`${guardedRoot}/prompt`, { text: "elicit fixture wrong session" })
+      expect(elicitationResults(yield* settled())).toEqual([{ action: "cancel" }])
+      expect(yield* call<Form.Info[]>(`${guardedRoot}/form`)).toEqual([])
+
+      yield* call(`${guardedRoot}/prompt`, { text: "elicit fixture url mode" })
+      expect(elicitationResults(yield* settled())).toEqual([{ action: "decline" }])
+
+      yield* call(`${guardedRoot}/prompt`, { text: "elicit fixture concurrent" })
+      const concurrentForms = yield* pendingForms(2)
+      expect(concurrentForms.map((form) => form.title).sort()).toEqual([
+        "First concurrent form",
+        "Second concurrent form",
+      ])
+      const firstConcurrent = concurrentForms.find((form) => form.title === "First concurrent form")!
+      const secondConcurrent = concurrentForms.find((form) => form.title === "Second concurrent form")!
+      yield* call(`${guardedRoot}/form/${secondConcurrent.id}/reply`, { answer: { note: "second" } })
+      yield* call(`${guardedRoot}/form/${firstConcurrent.id}/reply`, {
+        answer: { name: "Bo", count: 1, enabled: false, colors: ["red"] },
+      })
+      expect(elicitationResults(yield* settled())).toEqual([
+        {
+          action: "accept",
+          content: { name: "Bo", count: 1, enabled: false, colors: ["red"] },
+        },
+        { action: "accept", content: { note: "second" } },
+      ])
+
+      yield* call(`${guardedRoot}/prompt`, { text: "elicit fixture abort" })
+      yield* pendingForm()
+      yield* call(`${guardedRoot}/interrupt`, {})
+      yield* emptyForms()
+      const aborted = yield* Effect.retry(
+        call<SessionMessage.Info[]>(`${guardedRoot}/message?order=asc&limit=200`).pipe(
+          Effect.flatMap((items) => {
+            const message = items.findLast((item) => item.type === "assistant")
+            return message?.type === "assistant" && message.error
+              ? Effect.succeed(message)
+              : Effect.fail("waiting for aborted elicitation turn")
+          }),
+        ),
+        { schedule: Schedule.spaced("25 millis"), times: 100 },
+      )
+      expect(aborted.error?.type).toBe("aborted")
 
       const bridgeGuarded = yield* call<{ id: string }>("/api/session", {
         location: { directory: tmp.path },
@@ -1966,7 +2375,7 @@ test("switches providers through the session API and preserves ACP context", () 
         refreshedModels.find((model) => model.providerID === "antigravity" && model.id === "gemini-4-neon")?.limit,
       ).toEqual({
         context: 512000,
-        output: 0,
+        output: 32000,
       })
       const pluginStorage = storage(kv, "opencode.provider.antigravity")
       expect(yield* pluginStorage.get("antigravity:context-limit:gemini-4-neon")).toBe(1048576)
@@ -2050,7 +2459,7 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* call(`${root}/permission/${idlePeer.id}/reply`, { decision: "reject" })
       yield* wait()
       expect(process.kill(idlePeer.metadata.input.fixturePID, 0)).toBe(true)
-      yield* call(`${root}/model`, { model: { providerID: "antigravity", id: "gemini-4-neon", variant: "xhigh" } })
+      yield* call(`${root}/model`, { model: { providerID: "antigravity", id: "gemini-4-neon", variant: "max" } })
       yield* call(`${root}/prompt`, { text: "unpublished effort" })
       yield* wait()
       const unavailableAssistant = (yield* messages()).findLast((message) => message.type === "assistant")
@@ -2058,7 +2467,7 @@ test("switches providers through the session API and preserves ACP context", () 
         "Cause(",
       )
       expect(unavailableAssistant).toMatchObject({
-        error: { type: "unknown", message: expect.stringContaining("gemini-4-neon#xhigh") },
+        error: { type: "unknown", message: expect.stringContaining("gemini-4-neon#max") },
         content: [],
       })
       expect(unavailableAssistant?.type === "assistant" ? unavailableAssistant.time.streamed : undefined).toBeUndefined()
@@ -2377,7 +2786,7 @@ test("switches providers through the session API and preserves ACP context", () 
 
       const blockedRPC = path.join(tmp.path, ".acp-fixture-block-rpc")
       const blockedPID = path.join(tmp.path, ".acp-fixture-blocked-pid")
-      for (const method of ["initialize", "session/set_model"]) {
+      for (const method of ["initialize", "session/set_config_option"]) {
         yield* Effect.promise(() => Bun.write(blockedRPC, method))
         yield* send("antigravity", "gemini-one", `interrupt during ${method}`)
         const pid = yield* Effect.tryPromise(() => Bun.file(blockedPID).text()).pipe(

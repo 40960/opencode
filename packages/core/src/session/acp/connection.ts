@@ -206,6 +206,7 @@ export async function listSessions(
   const client: Client = {
     requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
     sessionUpdate: async () => {},
+    createElicitation: async () => ({ action: "cancel" }),
   }
   const { connection, rpc, stop, close } = await openProcess(command, cwd, client, signal, options?.env)
   const interrupt = () => stop()
@@ -283,7 +284,9 @@ export async function connect(
   const interrupt = () => stop()
   signal.addEventListener("abort", interrupt, { once: true })
   try {
-    const initialized = await rpc(connection.initialize({ protocolVersion: 1, clientCapabilities: {} }))
+    const initialized = await rpc(
+      connection.initialize({ protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } }),
+    )
     if (initialized.protocolVersion !== 1) throw new Error("ACP agent does not support ACP protocol version 1")
     const meta = sessionMeta?.(initialized)
     const mcpCaps = initialized.agentCapabilities?.mcpCapabilities

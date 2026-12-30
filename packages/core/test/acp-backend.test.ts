@@ -241,18 +241,23 @@ describe("AcpBackend provider ownership", () => {
     expect(antigravityQuotaBanner("⚠ Usage limit reached. Resets in " + "a".repeat(1025))).toBeUndefined()
   })
 
-  test("maps plan and edit-denied agents to native plan mode and writable policies to default", () => {
+  test("maps only the explicit plan agent to native plan mode while permissions stay fine-grained", () => {
     const denyAllEdits = PermissionPolicy.fromRules([{ action: "edit", resource: "*", effect: "deny" }])
     const allowOneEdit = PermissionPolicy.fromRules([
       { action: "edit", resource: "*", effect: "deny" },
       { action: "edit", resource: "allowed.txt", effect: "allow" },
+    ])
+    const allowShellDenyEdit = PermissionPolicy.fromRules([
+      { action: "edit", resource: "*", effect: "deny" },
+      { action: "shell", resource: "*", effect: "allow" },
     ])
     const askEdits = PermissionPolicy.fromRules([{ action: "edit", resource: "*", effect: "ask" }])
 
     expect(antigravityNativeMode(Agent.ID.make("plan"))).toBe("plan")
     expect(antigravityNativeMode(Agent.ID.make("plan"), allowOneEdit)).toBe("plan")
     expect(antigravityNativeMode(Agent.ID.make("build"))).toBe("default")
-    expect(antigravityNativeMode(Agent.ID.make("reviewer"), denyAllEdits)).toBe("plan")
+    expect(antigravityNativeMode(Agent.ID.make("build"), allowShellDenyEdit)).toBe("default")
+    expect(antigravityNativeMode(Agent.ID.make("reviewer"), denyAllEdits)).toBe("default")
     expect(antigravityNativeMode(Agent.ID.make("reviewer"), allowOneEdit)).toBe("default")
     expect(antigravityNativeMode(Agent.ID.make("reviewer"), askEdits)).toBe("default")
   })

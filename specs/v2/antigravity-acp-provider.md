@@ -82,33 +82,43 @@ The plugin skips registration where opencode cannot start local processes
 
 ## Model Catalog
 
-- `agy` publishes exact model/thinking-level combinations in legacy `models.availableModels`.
-  OpenCode dynamically groups legacy choices whose IDs end in `-low`, `-medium`, `-high`, or
-  `-xhigh` with matching display suffixes (` (Low)`, ` (Medium)`, ` (High)`, ` (XHigh)`) into
-  variants of a single model when at least two effort levels exist and no ungrouped base model
-  with that ID is already present. Standalone entries retain their own IDs, and a native-only
-  model list is not rewritten as legacy IDs.
-- A grouped model's default selects the published High ID when available. OpenCode
-  continues accepting each exact old ID for dispatch without listing it as a second
-  model. Clients that store exact model IDs and resolve them only from the visible
-  catalog can find the default via `modelID`, but need alias-aware migration for
-  their other saved favorites.
-- During model discovery, OpenCode listens for `usage_update.size` from `session/new`
-  and does a best-effort probe of each grouped catalog model's representative ID with
-  `session/set_model` (without sending any prompt, bounded by a 5-second total probing
-  timeout so a slow or hung selection never blocks model discovery). Because ACP
-  `usage_update` carries no `modelId`, probed limits are stored separately as
-  best-effort defaults (`antigravity:probed-limits`) and refreshed on subsequent
-  discoveries, while limits observed during real turns (`antigravity:context-limit:<modelID>`)
-  remain authoritative per model and are never overwritten by discovery probing or concurrent projects. Models start at
-  0 if the agent does not emit `usage_update` during setup. Because `agy acp` reports the
+- OpenCode prefers `agy`'s modern `configOptions` model/thought-level selectors when both
+  are advertised, while remaining compatible with legacy `models.availableModels`.
+  Legacy-only choices whose IDs end in `-none`, `-low`, `-medium`, `-high`, `-xhigh`, or
+  `-max` with matching display suffixes are grouped into variants of a single model when at
+  least two effort levels exist and no ungrouped base model with that ID is present. With
+  modern configOptions, base models come from the model selector and supported effort
+  variants come from the advertised thought-level options and matching legacy combinations;
+  only efforts a model actually supports are exposed, never as duplicate Max/None model rows.
+  Standalone entries retain their own IDs, and a native-only model list is not rewritten as
+  legacy IDs.
+- A model's default selection (no variant or `#default`) sends its base model family without
+  an explicit effort, so agy chooses its own server default or user-saved per-family effort
+  (agy >= 1.5.31 semantics). Only an explicit variant such as `#high` or `#max` pins that
+  effort. Older agents without base-family selection fall back to a non-High exact legacy
+  variant. OpenCode continues accepting each exact old ID for dispatch without listing it as a
+  second model. Clients that store exact model IDs and resolve them only from the visible
+  catalog can find the default via `modelID`, but need alias-aware migration for their other
+  saved favorites.
+- During model discovery, OpenCode listens for `usage_update.size` and does a best-effort probe
+  of each catalog model's representative ID with its model selector (without sending any prompt,
+  bounded by a 5-second total probing timeout so a slow or hung selection never blocks model
+  discovery). Each probe records a limit only when a fresh `usage_update` arrives for that
+  select; stale, timed-out, or delayed notifications are drained and never copied onto another
+  model. Because ACP `usage_update` carries no `modelId`, probed limits are stored separately
+  as best-effort defaults (`antigravity:probed-limits`) and refreshed on subsequent discoveries,
+  while limits observed during real turns (`antigravity:context-limit:<modelID>`) remain
+  authoritative per model and are never overwritten by discovery probing or concurrent projects.
+  Models start at 0 if the agent reports no usage update for them. Because `agy acp` reports the
   underlying model's physical window (for example 1M) rather than Antigravity's active
   compaction ceiling, published `limit.context` values are capped to known effective ceilings
   (512K for Gemini 4 and Orchestrator models, 840K for Claude 5.5) while keeping raw observed
   sizes in storage so explicit `opencode.json` overrides still win. The provider publishes no
-  prices. Input is text, plus images only when the agent advertises image prompts.
-  Model-level tool calling is marked unsupported because OpenCode does not run the
-  native LLM tool loop for ACP. Eligible host tools use the ACP tool bridge instead.
+  prices. Published capabilities reflect negotiated prompts: `tools: true`, text always,
+  `image` and `audio` when advertised, and `pdf`/`video` when embedded resource prompts are
+  advertised. Output limit uses OpenCode's conventional default (32,000 tokens) because agy
+  exposes no per-model output ceiling. Capability fields are persisted with the cached catalog;
+  older cached catalogs missing audio/embedded-context fields decode with those capabilities off.
 - `provider.list` keeps the provider registered even when discovery fails, with an
   empty model list. The error is logged with the `agy` hint.
 
@@ -169,15 +179,15 @@ The plugin skips registration where opencode cannot start local processes
   injected when the ACP conversation starts or is rebuilt, and updated or removed
   on live and resumed sessions whenever their content hash changes. A bare leading slash
   command that agy advertised keeps its original prompt blocks.
-- When agy offers both `plan` and `default`, OpenCode selects `plan` for its Plan
-  agent and agents whose effective permission policy denies all edits, and
-  `default` otherwise. It uses agy's advertised mode
-  config option, or the legacy mode method when only legacy modes support both
-  values. The current OpenCode selection applies before user prompts and background
-  results, including after resume. OpenCode still evaluates permissions with its
-  own policy. Older peers without those modes receive the agent instructions only.
-  If a previously mode-capable peer omits its selector after resume, OpenCode
-  starts a fresh ACP conversation from its transcript before prompting.
+- Every Antigravity session explicitly selects a safe mode: OpenCode's Plan agent maps to
+  agy `plan`; all other agents (including custom agents whose permissions deny edits) use agy
+  `default`. Fine-grained edit/shell permissions stay with OpenCode's permission policy and
+  tool bridge instead of turning the whole session into Plan. It uses agy's advertised mode
+  config option, or the legacy `session/set_mode` method when only legacy modes are offered,
+  verifying every modern mode acknowledgement. A peer that lacks a mode selector or does not
+  offer the required default/plan mode fails connection setup closed instead of inheriting
+  agy's Auto mode; the current selection applies before user prompts and background results,
+  including after resume.
 - **Step semantics (intentional exception to native one-LLM-call-per-Step):** Because an
   ACP agent owns its internal multi-step tool loop, OpenCode records one `Step` per
   completed ACP turn rather than per internal model call—except when `acp_tool_batch_split`
@@ -439,12 +449,15 @@ The assistant records its backend identity when it starts, and successful, faile
 and interrupted turns retain it independently of the registry. This lets history
 conversion preserve external tool results as portable text after a backend is removed.
 
-For ordinary OpenCode sessions, reuse requires the same backend, working directory,
-and `accountKey`, a matching transcript prefix and reply hash, and a KV cursor that
-matches the checkpoint (or a valid same-prefix continuation marker). Then OpenCode
-resumes the agent's session and sends only the turns it missed. A different working
-directory, an account switch, provider capability changes, a refusal, a rejected
-resume, or an unmappable rewind forces a clean rebuild from bounded OpenCode history.
+For ordinary OpenCode sessions, reuse requires the same backend and `accountKey`, a
+matching transcript prefix and reply hash, and a KV cursor that matches the checkpoint (or a
+valid same-prefix continuation marker). When a session moves to a new directory with the same
+account and workspace, ordinary sessions resume the same ACP session with the new `cwd`
+through `session/resume` or `session/load`, re-applying OpenCode's permissions, snapshot
+boundary, bridge cwd, managed-agent/instructions and workspace ownership for the new directory;
+if the agent rejects the cross-directory resume, OpenCode falls back to rebuilding from bounded
+history. An account switch, workspace change, provider capability change, refusal, rejected
+resume, or unmappable rewind forces a clean rebuild or native fork as described below.
 Before dispatch, OpenCode no longer invalidates the previous mapping: the new
 continuation marker is written only after the prompt frame is written, and only a
 confirmed successful settlement replaces the mapping. A failed, cancelled, stopped,
@@ -619,7 +632,8 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   `.agents/plugins/*/mcp_config.json`) for managed sessions and trims native tools replaced by OpenCode
   bridges or denied by the active policy (for example `run_command` when the bridge exposes `shell`,
   native subagent tools when `subagent` is bridged, write/edit tools for read-only agents, and always
-  `ask_question`/`swarm`). Agent definitions are written atomically (temp file + rename) using
+  `ask_question`/`swarm`), while retaining native `read_url_content` when OpenCode's `webfetch`
+  policy allows it and mapping its permission requests through `webfetch`. Agent definitions are written atomically (temp file + rename) using
   Node-compatible filesystem APIs, and hash-derived names keep concurrent sessions with different tool
   sets from overwriting each other. If the installed `agy` does not support `--agent` or `inheritMcp: false`
   (verified with `agy 1.6.3`), startup fails closed with an explicit diagnostic error and never silently
@@ -649,23 +663,25 @@ results, remote ACP session IDs, raw peer errors, or credentials.
 - Filesystem and terminal client capabilities are not advertised to ACP.
 - No automatic cross-agent scheduling: the user selects the model for each turn.
 - History attachments are passed by name; images are inlined when the agent
-  advertises image prompts, text/code attachments are decoded inline, and local
-  binary attachments (such as PDFs) pass their path so the agent can inspect them
-  on demand.
+  advertises image prompts, audio is inlined as ACP audio when audio prompts are
+  advertised, text/code attachments are decoded inline, and non-image/audio binary
+  attachments (PDFs, videos) are sent as embedded resource blobs when embedded context is
+  advertised, otherwise passing their path so the agent can inspect them on demand.
 - Prices are unknown (no prices are published). Context windows are unknown (0) until
   the agent reports `usage_update.size`, after which the raw observed window is persisted
   in plugin storage so restarts keep it until updated again, while published `limit.context`
   applies known effective compaction ceilings (512K for Gemini 4 / Orchestrator, 840K for
   Claude 5.5) and explicit `opencode.json` `providers.antigravity.models.<id>.limit.context`
-  overrides still win. In release builds, `antigravity`, `acp_external_sessions`,
-  `acp_mid_turn_steer`, and `acp_tool_batch_split` default to off (with `acp_generate_text`
-  following `antigravity`) unless explicitly enabled via `OPENCODE_FLAGS` or `experimental.*`.
+  overrides still win. In release builds, `antigravity` defaults to off unless explicitly
+  enabled via `OPENCODE_FLAGS` or `experimental.antigravity`; `acp_generate_text`,
+  `acp_external_sessions`, `acp_mid_turn_steer`, and `acp_tool_batch_split` follow
+  `antigravity` by default, with explicit overrides still winning.
 - Background precomputed compaction is not run for ACP turns; automatic compaction
   runs at the turn boundary once `usage_update` reaches the configured ceiling.
 - Generic ACP v1 has no standard mid-turn steer RPC, so non-steering ACP backends queue
   mid-turn input until the active prompt finishes or is cancelled. Mid-turn steering is
   gated by the standard flag `acp_mid_turn_steer` (on by default in local and dev builds,
-  off by default in release builds; override via `OPENCODE_FLAGS` or
+  following `antigravity` in release builds; override via `OPENCODE_FLAGS` or
   `experimental.acp_mid_turn_steer`; disabling it via configuration takes effect from
   subsequent turns and does not disable steering for an already-running turn). Even when
   enabled, the peer must advertise steering support: if `agentCapabilities._meta.antigravity.midTurnSteer`
@@ -689,13 +705,17 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   if attribution is ambiguous or no post-steer output arrives, OpenCode keeps all output,
   preserves latest context occupancy for compaction, and leaves the resume cursor invalid
   so the next turn rebuilds cleanly from OpenCode history.
-- ACP elicitation (`clientCapabilities.elicitation`) is not advertised yet, and `agy`'s
-  built-in `ask_question` tool has no ACP v1 reply channel and fails when called. Instead,
-  OpenCode exposes its own `question` tool through the HTTP MCP bridge (marked
-  `antigravity/alwaysLoad`) and instructs the agent via runtime instructions to call the
-  bridged `question` tool when available, or fall back to plain chat text when `question`
-  is unavailable (for example in non-interactive or child sessions). Any unmapped
-  permission requests fail closed (`cancelled`).
+- Native ACP form elicitation is advertised (`clientCapabilities.elicitation.form`) and
+  handled through OpenCode's `Form` service, mapping ACP string/number/integer/boolean/multiselect
+  schemas (titles, descriptions, required flags, options, ranges, formats, defaults) to native
+  forms bound to the active session and turn. Accepted answers return ACP `accept` content,
+  user cancellation or turn abort returns `cancel`, and unsupported modes/schemas decline.
+  Elicitations participate in the turn's pending-interaction fence and are canceled on session
+  move/interrupt/abort. The bridged `question` tool remains available (marked
+  `antigravity/alwaysLoad`) and runtime instructions prefer it while avoiding duplicate prompts
+  from both the bridged tool and a built-in `ask_question`; on older agents without elicitation,
+  plain-chat clarification remains the fallback. Any unmapped permission requests fail closed
+  (`cancelled`).
 - There are two distinct subagent paths:
   - **OpenCode bridged `subagent`** (preferred): exposed via the HTTP MCP bridge while below
     `experimental.subagent_depth` (default `2`). Runs real OpenCode child sessions (which can

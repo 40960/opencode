@@ -1934,6 +1934,13 @@ rl.on("line", (line) => {
     id: msg.id,
     result: {
       sessionId: "agy_1",
+      modes: {
+        currentModeId: "default",
+        availableModes: [
+          { id: "default", name: "Default" },
+          { id: "plan", name: "Plan" },
+        ],
+      },
       models: { currentModelId: "m1", availableModels: [{ modelId: "m1", name: "M1" }] },
     },
   })
