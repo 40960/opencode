@@ -16,6 +16,8 @@ import { Credential } from "../../credential.js"
 import { Database } from "../../database/database.js"
 import { Snapshot } from "../../snapshot.js"
 import { buildPrompt } from "../compaction.js"
+import { SessionCompactionSubagents } from "../compaction-subagents.js"
+import { SessionCompactionBackground } from "../compaction-background.js"
 import { SessionEvent } from "../event.js"
 import { StepFailedError } from "../error.js"
 import { SessionMessage } from "../message.js"
@@ -26,6 +28,7 @@ import type { RelativePath } from "../../schema.js"
 import type { SessionSchema } from "../schema.js"
 import { KV } from "../../kv.js"
 import { Flag } from "../../flag.js"
+import { Job } from "../../job.js"
 import { SessionStore } from "../store.js"
 import { SubagentDepth } from "../subagent-depth.js"
 import type { AcpBackend, Peer } from "./backend.js"
@@ -357,6 +360,7 @@ export const make = Effect.gen(function* () {
   const snapshots = yield* Snapshot.Service
   const authorize = yield* SessionAcpPermission.make
   const store = yield* SessionStore.Service
+  const jobs = Option.getOrUndefined(yield* Effect.serviceOption(Job.Service))
   const kv = yield* KV.Service
   const toolRegistry = yield* Effect.serviceOption(Tool.Service)
   const image = yield* Effect.serviceOption(Image.Service)
@@ -4069,7 +4073,7 @@ export const make = Effect.gen(function* () {
     const writes = orderedWrites()
     const enqueue = (effect: Effect.Effect<unknown>) => writes.enqueue(() => runEffect(effect))
     const hasPrevious = history.some((message) => message.type === "compaction" && message.status === "completed")
-    const instruction = `${buildPrompt(hasPrevious, false, false)}\n\nDo not invoke any tools or modify any files. Output only the summary.`
+    const instruction = `${buildPrompt(hasPrevious, false)}\n\nDo not invoke any tools or modify any files. Output only the summary.`
     let task: Promise<{ text: string; response: Awaited<ReturnType<Peer["prompt"]>> }> | undefined
     let compactionUsage: Awaited<ReturnType<Peer["prompt"]>>["usage"]
 
@@ -4239,14 +4243,26 @@ export const make = Effect.gen(function* () {
           return { status: "failed" as const, error, recoverable }
         }
         const tokens = contextTokens(result.value.response.usage, undefined)
-        yield* bus.publish(SessionEvent.Compaction.Ended, {
-          sessionID: input.sessionID,
-          reason: input.reason,
-          model: input.model,
-          text: result.value.text,
-          cost: Money.USD.zero,
-          tokens,
-        })
+        const lists = jobs
+          ? {
+              subagents: yield* SessionCompactionSubagents.collect(store, jobs, input.sessionID),
+              background: yield* SessionCompactionBackground.collect(jobs, input.sessionID),
+            }
+          : {}
+        const listed = Object.fromEntries(Object.entries(lists).filter(([, items]) => items.length > 0))
+        const metadata = Object.keys(listed).length > 0 ? listed : undefined
+        yield* bus.publish(
+          SessionEvent.Compaction.Ended,
+          {
+            sessionID: input.sessionID,
+            reason: input.reason,
+            model: input.model,
+            text: result.value.text,
+            cost: Money.USD.zero,
+            tokens,
+          },
+          { metadata },
+        )
         if (result.value.response.usage != null) {
           yield* bus.publish(SessionEvent.UsageRecorded, {
             sessionID: input.sessionID,

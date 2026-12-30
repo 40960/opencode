@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 import { Context, Effect, Exit, Layer, Logger, Scope } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../ai/test/lib/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Credential } from "@opencode/core/credential"
@@ -19,6 +19,7 @@ import { PersistentPty } from "@opencode/core/persistent-pty"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Provider } from "@opencode/core/provider"
+import { Flag } from "@opencode/core/flag"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
@@ -828,6 +829,7 @@ withGlobal.live(
             Environment.node.replace(recordingEnvironmentLayer(spawns)),
             Permission.node.replace(permissionLayer()),
             Watcher.node.replace(Watcher.configured({ enabled: false })),
+            Flag.node.replace(Flag.testLayer([], { overrides: "antigravity" })),
             AcpBackend.node.replace(AcpBackend.layer([backend])),
             offlineModels,
           ],

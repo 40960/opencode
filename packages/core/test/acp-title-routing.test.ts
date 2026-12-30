@@ -2,10 +2,10 @@ import { describe, expect } from "bun:test"
 import path from "path"
 import { Context, Deferred, Effect, Exit, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
-import { AI, StreamEvent, type LLMRequest } from "@opencode/ai/effect"
+import { AI, StreamEvent, type TextRequest } from "@opencode/ai/effect"
 import { languageModel } from "../../ai/test/lib/model"
 import { ChatCompletions } from "@opencode/ai/apis"
-import { TestAI } from "@opencode/ai/testing"
+import { TestAI } from "../../ai/test/lib/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Credential } from "@opencode/core/credential"
@@ -99,7 +99,7 @@ const waitUntil = <A>(check: Effect.Effect<A | undefined>, timeoutMs = 10_000) =
 
 const makeWorld = (options: {
   readonly backends: readonly AcpBackend.Descriptor[]
-  readonly titleRequests: LLMRequest[]
+  readonly titleRequests: TextRequest[]
   readonly titleText?: string
   readonly flags?: string
   readonly fallback?: () => Effect.Effect<Model.Info | undefined>
@@ -122,7 +122,7 @@ const makeWorld = (options: {
     const titleText = options.titleText ?? "Configured Model Title"
     const aiLayer = yield* Layer.build(
       TestAI.layer({
-        stream: (request: LLMRequest) => {
+        stream: (request: TextRequest) => {
           options.titleRequests.push(request)
           return Stream.make(
             StreamEvent.textStart({ id: "t1" }),
@@ -165,7 +165,7 @@ const makeWorld = (options: {
           Permission.node.replace(permissionLayer()),
           Watcher.node.replace(Watcher.configured({ enabled: false })),
           AcpBackend.node.replace(AcpBackend.layer(options.backends)),
-          ...(options.flags ? [Flag.node.replace(Flag.testLayer([], { overrides: options.flags }))] : []),
+          Flag.node.replace(Flag.testLayer([], { overrides: options.flags ?? "antigravity" })),
           ModelResolver.node.replace(
             Layer.mock(ModelResolver.Service)({
               resolveModel: (info, variant) =>
@@ -212,7 +212,7 @@ describe("ACP title routing and unavailable selected account handling", () => {
   for (const scenario of ["unregistered", "disabled", "no restricted profile", "remote cwd"])
     it.live(`skips initial titles and regenerations with an explicit ACP model and ${scenario}`, () =>
       Effect.gen(function* () {
-        const titleRequests: LLMRequest[] = []
+        const titleRequests: TextRequest[] = []
         let connects = 0
         const backend: AcpBackend.Descriptor = {
           ...antigravityBackend,
@@ -285,7 +285,7 @@ describe("ACP title routing and unavailable selected account handling", () => {
 
   it.live("honors agents.title.model for both auto-title and regenerate-title on ACP sessions", () =>
     Effect.gen(function* () {
-      const titleRequests: LLMRequest[] = []
+      const titleRequests: TextRequest[] = []
       const acpConnects: Array<{ cwd: string; isolated: boolean }> = []
       const backend: AcpBackend.Descriptor = {
         ...antigravityBackend,
@@ -370,7 +370,7 @@ describe("ACP title routing and unavailable selected account handling", () => {
 
   it.live("never launches a generic custom ACP backend without withTextProfile in project cwd for titles", () =>
     Effect.gen(function* () {
-      const titleRequests: LLMRequest[] = []
+      const titleRequests: TextRequest[] = []
       const connects: Array<{ cwd: string; prompts: string[] }> = []
       const genericBackend: AcpBackend.Descriptor = {
         id: CUSTOM_PROVIDER,
@@ -436,7 +436,7 @@ describe("ACP title routing and unavailable selected account handling", () => {
 
   it.live("keeps built-in Antigravity isolated title generation working when agents.title.model is unset", () =>
     Effect.gen(function* () {
-      const titleRequests: LLMRequest[] = []
+      const titleRequests: TextRequest[] = []
       const isolatedTextCwds: string[] = []
       const backend: AcpBackend.Descriptor = {
         ...antigravityBackend,
@@ -504,7 +504,7 @@ describe("ACP title routing and unavailable selected account handling", () => {
 
   it.live("fails the main ACP turn explicitly when the active credential is unavailable instead of falling back to default HOME", () =>
     Effect.gen(function* () {
-      const titleRequests: LLMRequest[] = []
+      const titleRequests: TextRequest[] = []
       let connects = 0
       const backend: AcpBackend.Descriptor = {
         ...antigravityBackend,
@@ -572,7 +572,7 @@ describe("ACP title routing and unavailable selected account handling", () => {
 
   it.live("routes explicit restricted ACP agents.title.model for auto-title and regenerate-title on native sessions", () =>
     Effect.gen(function* () {
-      const llmRequests: LLMRequest[] = []
+      const llmRequests: TextRequest[] = []
       const acpConnects: Array<{ cwd: string; isolated: boolean; prompt: string }> = []
       const titles = ["Auto ACP Title", "Regenerated ACP Title"]
       const backend: AcpBackend.Descriptor = {
@@ -669,7 +669,7 @@ describe("ACP title routing and unavailable selected account handling", () => {
 
   it.live("refuses to launch main ACP session when managed Antigravity OAuth credential lacks metadata.home", () =>
     Effect.gen(function* () {
-      const titleRequests: LLMRequest[] = []
+      const titleRequests: TextRequest[] = []
       let connects = 0
       const backend: AcpBackend.Descriptor = {
         ...antigravityBackend,
@@ -734,7 +734,7 @@ describe("ACP title routing and unavailable selected account handling", () => {
 
   it.live("does not fall back to native primary model when explicit restricted ACP agents.title.model fails", () =>
     Effect.gen(function* () {
-      const llmRequests: LLMRequest[] = []
+      const llmRequests: TextRequest[] = []
       const acpConnects: Array<{ cwd: string; isolated: boolean }> = []
       const firstTitleFailed = yield* Deferred.make<void>()
       const backend: AcpBackend.Descriptor = {
@@ -829,7 +829,7 @@ describe("ACP title routing and unavailable selected account handling", () => {
 
   it.live("generates ACP title when session.model is omitted and default model resolves to ACP", () =>
     Effect.gen(function* () {
-      const llmRequests: LLMRequest[] = []
+      const llmRequests: TextRequest[] = []
       const acpConnects: Array<{ cwd: string; isolated: boolean }> = []
       const agyDefault = Model.Info.default(Provider.ID.antigravity, AGY_MODEL)
       const backend: AcpBackend.Descriptor = {

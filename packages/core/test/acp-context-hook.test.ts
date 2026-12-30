@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { SystemPart } from "@opencode/ai/effect"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../ai/test/lib/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"

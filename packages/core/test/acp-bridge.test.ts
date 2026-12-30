@@ -301,7 +301,7 @@ describe("AcpToolBridge", () => {
   test("tools/list gives agy bounded subagent handoff guidance", async () => {
     const selection = await Effect.runPromise(
       AcpToolBridge.select(
-        makeToolRegistry([{ id: "shell" }, { id: "subagent", description: SubagentTool.description(false) }]),
+        makeToolRegistry([{ id: "shell" }, { id: "subagent", description: SubagentTool.description }]),
         undefined,
         "Available subagents:\n- coder",
       ),
