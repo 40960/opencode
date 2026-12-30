@@ -2,6 +2,7 @@ export * as KV from "./kv.js"
 
 import { and, asc, eq, gt, gte, lt, sql } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
+import { isDeepStrictEqual } from "node:util"
 import { Database } from "./database/database.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { KVTable } from "./kv/sql.js"
@@ -28,6 +29,8 @@ export interface Interface {
   readonly get: (key: string, options?: { onInvalid: Value }) => Effect.Effect<Value | undefined>
   readonly set: (key: string, value: Value) => Effect.Effect<void>
   readonly remove: (key: string) => Effect.Effect<void>
+  /** Atomically removes a key only if its current value still equals expected. */
+  readonly removeIf?: (key: string, expected: Value) => Effect.Effect<boolean>
   readonly scan: (options: ScanOptions) => Effect.Effect<ScanResult>
 }
 
@@ -80,6 +83,23 @@ const layer = Layer.effect(
       }),
       remove: Effect.fn("KV.remove")(function* (key) {
         yield* db.delete(KVTable).where(eq(KVTable.key, key)).run().pipe(Effect.orDie)
+      }),
+      removeIf: Effect.fn("KV.removeIf")(function* (key, expected) {
+        return yield* db
+          .transaction((tx) =>
+            Effect.gen(function* () {
+              const row = yield* tx
+                .select({ value: decoded })
+                .from(KVTable)
+                .where(eq(KVTable.key, key))
+                .get()
+                .pipe(Effect.orDie)
+              if (!row || Option.isNone(row.value) || !isDeepStrictEqual(row.value.value, expected)) return false
+              yield* tx.delete(KVTable).where(eq(KVTable.key, key)).run().pipe(Effect.orDie)
+              return true
+            }),
+          )
+          .pipe(Effect.orDie)
       }),
       scan: Effect.fn("KV.scan")(function* (options) {
         const limit = Number.isNaN(options.limit) ? 100 : Math.min(Math.max(Math.floor(options.limit ?? 100), 1), 1000)

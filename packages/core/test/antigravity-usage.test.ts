@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { watch, writeFileSync } from "node:fs"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { Effect, Fiber, Layer, Stream } from "effect"
+import { Deferred, Effect, Fiber, Layer, Stream } from "effect"
 import { AntigravityUsage } from "../src/plugin/provider/antigravity/usage.js"
 import {
   parseAntigravityUsageOutput,
@@ -182,6 +182,7 @@ const withUsage = <A, E>(
     readonly activeID?: string
     readonly options?: Partial<AntigravityUsage.Options>
     readonly now?: () => number
+    readonly wrapKV?: (kv: KV.Interface) => KV.Interface
   },
   body: (usage: AntigravityUsage.Interface, kv: KV.Interface) => Effect.Effect<A, E>,
 ) => {
@@ -192,7 +193,7 @@ const withUsage = <A, E>(
     value: account.value,
   }))
   const store = new Map<string, KV.Value>()
-  const kv = KV.Service.of({
+  const baseKV = KV.Service.of({
     get: (key) => Effect.sync(() => store.get(key)),
     set: (key, value) =>
       Effect.sync(() => {
@@ -204,6 +205,7 @@ const withUsage = <A, E>(
       }),
     scan: () => Effect.succeed({ entries: [] }),
   })
+  const kv = input.wrapKV ? input.wrapKV(baseKV) : baseKV
   const layers = Layer.mergeAll(
     Layer.mock(Credential.Service, {
       list: (id) =>
@@ -499,6 +501,70 @@ cat "$dir/old.json"
               expect(cached.accounts[0]?.groups[0]?.buckets[0]?.remainingPercent).toBe(0)
               expect(cached.accounts[0]?.status).toBe("cooling")
             }).pipe(Effect.ensuring(releaseFirst()))
+          }),
+      )
+    }),
+  )
+
+  it.live("keeps a concurrently extended cooldown when an old capacity query resumes its clear", () =>
+    Effect.gen(function* () {
+      const root = (yield* tmpdirScoped()).path
+      const dir = yield* Effect.promise(() =>
+        writeAccount(path.join(root, "a"), {
+          command: { data: { groups: [{ name: "Gemini Models", buckets: [{ id: "w", remaining_fraction: 0.7 }] }] } },
+        }),
+      )
+      const removeStarted = yield* Deferred.make<void>()
+      const releaseRemove = yield* Deferred.make<void>()
+      const key = "antigravity:quota:cooldown:cred_a"
+      const paused = { done: false }
+      yield* withUsage(
+        {
+          root,
+          now: () => 1_000_000,
+          accounts: [{ id: "cred_a", value: external(dir) }],
+          activeID: "cred_a",
+          wrapKV: (base) =>
+            KV.Service.of({
+              ...base,
+              remove: (target) =>
+                target === key && !paused.done
+                  ? Effect.uninterruptible(
+                      Effect.gen(function* () {
+                        paused.done = true
+                        yield* Deferred.succeed(removeStarted, undefined)
+                        yield* Deferred.await(releaseRemove)
+                        yield* base.remove(target)
+                      }),
+                    )
+                  : base.remove(target),
+            }),
+        },
+        (usage, kv) =>
+          Effect.gen(function* () {
+            yield* recordAntigravityQuotaCooldown(kv, {
+              credentialID: "cred_a",
+              retryAfterMs: 60_000,
+              now: 1_000_000,
+            })
+            const oldQuery = yield* Effect.forkChild(usage.get())
+            yield* Deferred.await(removeStarted)
+            yield* recordAntigravityQuotaCooldown(kv, {
+              credentialID: "cred_a",
+              retryAfterMs: 600_000,
+              now: 1_000_000,
+            })
+            yield* Deferred.succeed(releaseRemove, undefined)
+            const result = yield* Fiber.join(oldQuery)
+            expect(result.accounts[0]).toMatchObject({
+              status: "cooling",
+              cooldown: { since: 1_000_000, until: 1_600_000, reason: "provider.quota", scope: "account" },
+              resetAt: 1_600_000,
+            })
+            expect(yield* readAntigravityQuotaCooldown(kv, "cred_a", 1_000_000)).toMatchObject({
+              since: 1_000_000,
+              until: 1_600_000,
+            })
           }),
       )
     }),

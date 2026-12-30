@@ -363,10 +363,13 @@ export function runAntigravityUsageCommand(options: RunUsageOptions): Promise<st
 const COOLDOWN_SCOPE = "account" as const
 const COOLDOWN_REASON = "provider.quota"
 const cooldownEpochs = new Map<string, number>()
+const latestCooldowns = new Map<string, StoredCooldown>()
 const cooldownEpoch = (credentialID: string) => cooldownEpochs.get(credentialID) ?? 0
 const bumpCooldownEpoch = (credentialID: string) => {
   cooldownEpochs.set(credentialID, cooldownEpoch(credentialID) + 1)
 }
+const sameCooldown = (a: StoredCooldown, b: StoredCooldown) =>
+  a.since === b.since && a.until === b.until && a.reason === b.reason && a.scope === b.scope
 
 export function recordAntigravityQuotaCooldown(
   kv: KV.Interface,
@@ -394,12 +397,54 @@ export function recordAntigravityQuotaCooldown(
       scope: COOLDOWN_SCOPE,
     }
     yield* kv.set(key, next)
+    latestCooldowns.set(credentialID, next)
     bumpCooldownEpoch(credentialID)
   })
 }
 
 export function clearAntigravityQuotaCooldown(kv: KV.Interface, credentialID: string) {
-  return kv.remove(cooldownKey(credentialID)).pipe(Effect.tap(() => Effect.sync(() => bumpCooldownEpoch(credentialID))))
+  return kv.remove(cooldownKey(credentialID)).pipe(
+    Effect.tap(() =>
+      Effect.sync(() => {
+        latestCooldowns.delete(credentialID)
+        bumpCooldownEpoch(credentialID)
+      }),
+    ),
+  )
+}
+
+function removeAntigravityQuotaCooldownIf(
+  kv: KV.Interface,
+  credentialID: string,
+  expected: StoredCooldown,
+): Effect.Effect<boolean> {
+  const key = cooldownKey(credentialID)
+  return Effect.gen(function* () {
+    if (kv.removeIf) {
+      const removed = yield* kv.removeIf(key, expected)
+      if (!removed) return false
+      const latest = latestCooldowns.get(credentialID)
+      if (latest && sameCooldown(latest, expected)) latestCooldowns.delete(credentialID)
+      bumpCooldownEpoch(credentialID)
+      return true
+    }
+    const beforeEpoch = cooldownEpoch(credentialID)
+    const raw = yield* kv.get(key)
+    const current = Option.getOrUndefined(Schema.decodeUnknownOption(StoredCooldown)(raw))
+    if (!current || !sameCooldown(current, expected)) return false
+    yield* kv.remove(key)
+    const latest = latestCooldowns.get(credentialID)
+    const newer = latest !== undefined && !sameCooldown(latest, expected)
+    if (newer || cooldownEpoch(credentialID) !== beforeEpoch) {
+      const afterRaw = yield* kv.get(key)
+      const after = Option.getOrUndefined(Schema.decodeUnknownOption(StoredCooldown)(afterRaw))
+      if (!after && newer) yield* kv.set(key, latest)
+      return false
+    }
+    if (latest && sameCooldown(latest, expected)) latestCooldowns.delete(credentialID)
+    bumpCooldownEpoch(credentialID)
+    return true
+  })
 }
 
 export function readAntigravityQuotaCooldown(
@@ -413,8 +458,11 @@ export function readAntigravityQuotaCooldown(
     const decoded = Schema.decodeUnknownOption(StoredCooldown)(raw)
     if (Option.isNone(decoded)) return undefined
     if (decoded.value.until <= now) {
-      yield* kv.remove(key)
-      return undefined
+      const removed = yield* removeAntigravityQuotaCooldownIf(kv, credentialID, decoded.value)
+      if (removed) return undefined
+      const latestRaw = yield* kv.get(key)
+      const latest = Option.getOrUndefined(Schema.decodeUnknownOption(StoredCooldown)(latestRaw))
+      return latest && latest.until > now ? latest : undefined
     }
     return decoded.value
   })
@@ -679,10 +727,14 @@ export const layer = (options?: Options) =>
                 }
               }
               const hasAvailable = buckets.some((bucket) => bucket.remainingPercent > 0)
-              if (hasAvailable && cooldown) {
-                yield* clearAntigravityQuotaCooldown(kv, credential.id)
+              let remainingCooldown = hasAvailable ? undefined : cooldown
+              if (hasAvailable) {
+                const latest = yield* readAntigravityQuotaCooldown(kv, credential.id, now())
+                if (latest && cooldown && sameCooldown(latest, cooldown)) {
+                  yield* removeAntigravityQuotaCooldownIf(kv, credential.id, latest)
+                }
+                remainingCooldown = yield* readAntigravityQuotaCooldown(kv, credential.id, now())
               }
-              const remainingCooldown = hasAvailable ? undefined : cooldown
               const exhausted = buckets.length > 0 && !hasAvailable
               const resetAt =
                 remainingCooldown?.until ??

@@ -27,6 +27,22 @@ describe("KV", () => {
     }),
   )
 
+  it.effect("removes a key only when its value still matches the expected snapshot", () =>
+    Effect.gen(function* () {
+      const kv = yield* KV.Service
+      const removeIf = kv.removeIf!
+      yield* kv.set("cooldown:a", { since: 1, until: 2 })
+      expect(yield* removeIf("cooldown:a", { since: 1, until: 3 })).toBe(false)
+      expect(yield* kv.get("cooldown:a")).toEqual({ since: 1, until: 2 })
+      yield* kv.set("cooldown:a", { since: 1, until: 3 })
+      expect(yield* removeIf("cooldown:a", { since: 1, until: 2 })).toBe(false)
+      expect(yield* kv.get("cooldown:a")).toEqual({ since: 1, until: 3 })
+      expect(yield* removeIf("cooldown:a", { since: 1, until: 3 })).toBe(true)
+      expect(yield* kv.get("cooldown:a")).toBeUndefined()
+      expect(yield* removeIf("cooldown:a", { since: 1, until: 3 })).toBe(false)
+    }),
+  )
+
   it.effect("treats invalid JSON as a miss without replacing a damaged machine key", () =>
     Effect.gen(function* () {
       const kv = yield* KV.Service
