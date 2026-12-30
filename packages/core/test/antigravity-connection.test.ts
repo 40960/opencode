@@ -20,7 +20,7 @@ const models = [
   { value: "model-b", name: "Model B" },
   { value: "gemini-4-neon", name: "Gemini 4 Neon" },
   { value: "fresh-reset-model", name: "Fresh Reset Model" },
-  { value: "plain", name: "Plain" },
+  ...(process.env.FAKE_AGY_NO_RESET ? [] : [{ value: "plain", name: "Plain" }]),
 ]
 const thoughtValues = ["low", "medium", "high", "max"]
 const thoughtChoices = (id) => (id === "plain" ? [] : thoughtValues)
@@ -215,6 +215,43 @@ test("cold resume keeps the account's own saved default over another account's l
     }
   } finally {
     await second.tmp[Symbol.asyncDispose]()
+  }
+})
+
+test("cold resume without a Default option resets lingering max without a reset model", async () => {
+  const known = await setup({
+    FAKE_AGY_MODEL: "gemini-4-neon",
+    FAKE_AGY_THOUGHT: "max",
+    FAKE_AGY_NO_RESET: "1",
+  })
+  try {
+    const peer = await known.connect({ sessionId: "resumed-no-reset-neon" })
+    try {
+      expect(await thoughtValue(peer)).toBe("max")
+      await peer.select("gemini-4-neon")
+      expect(await thoughtValue(peer)).toBe("high")
+    } finally {
+      await known.close(peer)
+    }
+  } finally {
+    await known.tmp[Symbol.asyncDispose]()
+  }
+  const unknown = await setup({
+    FAKE_AGY_MODEL: "fresh-reset-model",
+    FAKE_AGY_THOUGHT: "max",
+    FAKE_AGY_NO_RESET: "1",
+  })
+  try {
+    const peer = await unknown.connect({ sessionId: "resumed-no-reset-unknown" })
+    try {
+      expect(await thoughtValue(peer)).toBe("max")
+      await peer.select("fresh-reset-model")
+      expect(await thoughtValue(peer)).toBe("medium")
+    } finally {
+      await unknown.close(peer)
+    }
+  } finally {
+    await unknown.tmp[Symbol.asyncDispose]()
   }
 })
 

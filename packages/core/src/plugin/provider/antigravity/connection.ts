@@ -355,9 +355,10 @@ export async function connectAntigravity(
           }
           offered = choices(thought).map((level) => level.value)
           if (wanted === undefined || !offered.includes(wanted)) {
-            // Prefer the protocol's negotiated value when discovery could not reset a default;
-            // hardcoded compatibility defaults are only the final fallback.
-            if (offered.includes(thought.currentValue)) wanted = thought.currentValue
+            // A resumed session or a previous explicit selection can leave the old level in the
+            // protocol current value. Only treat that value as a negotiated default when the
+            // user has not already pinned an explicit level.
+            if (!wasExplicit && offered.includes(thought.currentValue)) wanted = thought.currentValue
           }
           if (wanted === undefined || !offered.includes(wanted)) {
             const known = knownDefaultThought(modelID)
