@@ -395,6 +395,8 @@ import type {
   WebsearchQueryOutput,
   ExperimentalUsageLimitsInput,
   ExperimentalUsageLimitsOutput,
+  ExperimentalUsageAntigravityInput,
+  ExperimentalUsageAntigravityOutput,
   ExperimentalFlagGetInput,
   ExperimentalFlagGetOutput,
   ConfigGetInput,
@@ -2520,8 +2522,17 @@ const EndpointExperimentalUsageLimits = (raw: RawClient["server.usage"]) => (inp
     raw["usage.limits"]({ query: { location: input?.["location"] } }).pipe(Effect.mapError(mapClientError)),
   )
 
+const EndpointExperimentalUsageAntigravity =
+  (raw: RawClient["server.usage"]) => (input?: ExperimentalUsageAntigravityInput) =>
+    preserveEffect<ExperimentalUsageAntigravityOutput>()(
+      raw["usage.antigravity"]({ query: { location: input?.["location"], refresh: input?.["refresh"] } }).pipe(
+        Effect.mapError(mapClientError),
+      ),
+    )
+
 const adaptGroupExperimentalUsage = (raw: RawClient["server.usage"]) => ({
   limits: EndpointExperimentalUsageLimits(raw),
+  antigravity: EndpointExperimentalUsageAntigravity(raw),
 })
 
 const EndpointExperimentalFlagGet = (raw: RawClient["server.flag"]) => (input?: ExperimentalFlagGetInput) =>

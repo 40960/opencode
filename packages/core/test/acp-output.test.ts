@@ -9,7 +9,11 @@ import { formatPermissionDenialSummary, output, type AskDecision } from "../src/
 import { standardTools, unmappedTools } from "../src/session/acp/tool.js"
 import { normalizeImages } from "../src/tool.js"
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
-import { antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
+import {
+  antigravityOutputError,
+  antigravityQuotaBanner,
+  antigravityQuotaBannerCandidate,
+} from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { tmpdir } from "./fixture/tmpdir.js"
 
@@ -46,15 +50,25 @@ describe("ACP output translation", () => {
     expect(warning.end(antigravityOutputError)).toBeUndefined()
     expect(events.at(-2)).toMatchObject({ text: banner.content.text + "\nThis is an example." })
     const tool = create()
+    const beforeTool = events.length
     tool.update({ sessionUpdate: "tool_call", toolCallId: "1", title: "Read", status: "completed" })
     tool.update(banner)
-    expect(tool.end(antigravityOutputError)).toBeUndefined()
-    expect(events.at(-2)).toMatchObject({ text: banner.content.text })
+    expect(tool.end(antigravityOutputError)).toBe("⚠ Individual quota reached.")
+    expect(
+      events
+        .slice(beforeTool)
+        .some((event) => event.type === "text-delta" && event.text.includes(banner.content.text)),
+    ).toBe(false)
     const long = create()
+    const beforeLong = events.length
     long.update(chunk("⚠" + "x".repeat(2048)))
     long.update(banner)
-    expect(long.end(antigravityOutputError)).toBeUndefined()
-    expect(events.at(-2)).toMatchObject({ text: banner.content.text })
+    expect(long.end(antigravityOutputError)).toBe("⚠ Individual quota reached.")
+    expect(
+      events
+        .slice(beforeLong)
+        .some((event) => event.type === "text-delta" && event.text === banner.content.text),
+    ).toBe(false)
     const thoughtEvents: StreamEvent[] = []
     const interleaved = output(
       antigravityTools,
@@ -77,6 +91,75 @@ describe("ACP output translation", () => {
       "reasoning-delta:checking details",
       "text-delta:still normal output.",
     ])
+  })
+
+  test("withholds a trailing quota banner after text, reasoning, tools, or a plan while keeping ordinary warnings", () => {
+    const chunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }) as const
+    const create = () => {
+      const events: StreamEvent[] = []
+      const turn = output(
+        antigravityTools,
+        (event) => events.push(event),
+        async () => false,
+        () => {},
+        new AbortController().signal,
+        {
+          noticePrefix: "⚠",
+          quotaBannerCandidate: antigravityQuotaBannerCandidate,
+        },
+      )
+      return { turn, events }
+    }
+
+    for (const prefix of ["text", "reasoning", "tool", "plan"] as const) {
+      const { turn, events } = create()
+      if (prefix === "text") turn.update(chunk("Here is the answer."))
+      if (prefix === "reasoning")
+        turn.update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "checking details" } })
+      if (prefix === "tool")
+        turn.update({ sessionUpdate: "tool_call", toolCallId: "1", title: "Read", status: "completed" })
+      if (prefix === "plan")
+        turn.update({
+          sessionUpdate: "plan",
+          entries: [{ content: "Inspect files", status: "completed", priority: "medium" }],
+        })
+      turn.update(chunk("⚠ 5-hour third-party usage limit reached. "))
+      turn.update(chunk("Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s."))
+      const quota = turn.end(antigravityQuotaBanner)
+      expect(quota).toEqual({
+        message:
+          "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.",
+        retryAfterMs: 17_062_000,
+      })
+      const visible = events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join("")
+      expect(visible).not.toContain("quota")
+      expect(visible).not.toContain("Resets in")
+    }
+
+    const warning = create()
+    warning.turn.update(chunk("Here is a warning: "))
+    warning.turn.update(chunk("⚠ Note: this is not a quota banner."))
+    expect(warning.turn.end(antigravityOutputError)).toBeUndefined()
+    expect(
+      warning.events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join(""),
+    ).toBe("Here is a warning: ⚠ Note: this is not a quota banner.")
+
+    const toolWarning = create()
+    toolWarning.turn.update({ sessionUpdate: "tool_call", toolCallId: "2", title: "Read", status: "completed" })
+    toolWarning.turn.update(chunk("⚠ Rate limit handling in ACP"))
+    expect(toolWarning.turn.end(antigravityOutputError)).toBeUndefined()
+    expect(
+      toolWarning.events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join(""),
+    ).toBe("⚠ Rate limit handling in ACP")
   })
 
   test("pairs a bridged shell with its transcript ID and metadata", async () => {

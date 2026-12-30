@@ -316,16 +316,84 @@ tool calls while an interactive ACP prompt is active.
 - Compaction reuses the active ACP session when valid and can rebuild from bounded
   history if restoration fails before dispatch. It denies ACP permission requests
   and publishes `Compaction.Ended` only for a nonempty summary with an `end_turn`
-  response. A failed, timed-out, cancelled, or quota-rejected request is not
-  automatically retried and must not destroy the active conversation: the previous
-  mapping, checkpoint, and live session (or a safely resumable session after a
-  bounded cancel confirmation) stay available, and the next user turn continues with
-  the full native context. Only a successful compaction clears the mapping and closes
-  the peer so the next turn starts from the compacted summary. When automatic
-  compaction fails with a recoverable ACP error (such as peer disconnect, timeout,
-  quota banner, or a truncated/empty summary), OpenCode records `Compaction.Failed`
-  and continues promoting the waiting user prompt on the preserved/recovered native
-  session; user cancellation and persistence/write failures still stop the turn.
+  response. Quota banners, non-`end_turn` quota responses, and JSON-RPC errors carrying
+  a quota banner classify as `provider.quota` with `retryAfterMs`; they are offered to
+  the `session.retry` hook (up to two retries) so an account switch can retry compaction
+  without losing the session. A failed, timed-out, cancelled, or final quota-rejected
+  request must not destroy the active conversation: the previous mapping, checkpoint,
+  and live session (or a safely resumable session after a bounded cancel
+  confirmation) stay available, and the next user turn continues with the full native
+  context. Only a successful compaction clears the mapping and closes the peer so the
+  next turn starts from the compacted summary. When automatic compaction fails with a
+  recoverable ACP error (such as peer disconnect, timeout, or a truncated/empty
+  summary), OpenCode records `Compaction.Failed` and continues promoting the waiting
+  user prompt on the preserved/recovered native session; user cancellation, final
+  quota errors, and persistence/write failures still stop the turn.
+
+## Quota detection, failover retries, and account cooldowns
+
+- Quota recognition covers the whole turn path, not only an `end_turn` banner as the
+  first output. A trailing standalone banner after visible text, reasoning, tool calls,
+  a bridge tool, or a plan is withheld from assistant output and title generation and
+  classified as `provider.quota`. Multi-line banners and leading/trailing whitespace
+  are parsed after newline normalization, and reset durations become `retryAfterMs`.
+  Ordinary warning text (such as `⚠ Rate limit handling in ACP` or a sentence that
+  mentions quotas) stays visible text. Non-`end_turn` stop reasons and JSON-RPC errors
+  whose message or structured data carries a recognized banner map to the same
+  `provider.quota` error; shared ACP text generation uses the same detection.
+- When a provider failure is eligible for the plugin `session.retry` hook, the hook is
+  still called after text or bridge tools were already published. Without visible output
+  and without bridge tools, retry keeps the existing rollback boundary (same assistant
+  message, file-range ownership, revert safety, and config-change cancellation during
+  backoff). Once output or a bridge tool exists, the completed partial assistant is
+  committed as its own step and the local recovery/checkpoint mapping is cleared for
+  non-external sessions; the runner starts a fresh retry step with a synthetic
+  continuation instruction instead of replaying the turn. The new ACP session receives
+  the bounded prior conversation (including completed tool calls/results) as context,
+  so completed tools execute once and existing text is not repeated. Credential switch
+  events still rebuild the peer under the new account key; checkpoints and recovery
+  records never resume another account's ACP session under the wrong account.
+- A retry hook may switch credentials (`credential.activate`) or change the session
+  model (for example a fallback model through `session.switchModel`). A model or agent
+  change made inside the hook is treated as an intentional handoff: the partial step
+  is committed, a synthetic continuation is recorded, and the runner re-resolves the
+  new model/backend for the next step (ACP or ordinary LLM). Configuration changes made
+  during backoff after a scheduled retry still cancel the retry as before.
+  `Credential.Event.Switched` and `ProviderRefresh` continue to trigger Antigravity
+  discovery refresh; OpenChamber's limit-failover managed plugin listens to
+  `session.retry` and can activate another credential or switch its fallback model.
+  OpenCode never switches accounts silently on its own: retry decisions and account
+  selection remain under user/plugin control.
+- Cooldown state is recorded in the global KV under
+  `antigravity:quota:cooldown:<credentialID>` as
+  `{ since, until, reason: "provider.quota", scope: "account" }` whenever an ACP turn,
+  ACP compaction, or shared text generation returns a `provider.quota` error with a
+  `retryAfterMs` and the active Antigravity account key is a credential ID. Records
+  expire automatically and are cleared when the usage query reports available capacity
+  (any bucket above 0%). The service exposes them as per-account `cooldown`/`resetAt`
+  and `status: "cooling"`; errors carry `status: "error"`. The first implementation
+  records and displays cooldown state but does not preemptively block model sends,
+  because an account can hold different model-family quota pools and a false block
+  would prevent requests that could still succeed.
+- Multi-account usage is exposed at
+  `GET /api/experimental/usage/antigravity` (OpenAPI identifier
+  `experimental.usage.antigravity`; listed in `CodeModeApi.allowed` and generated
+  clients). The `Location`-wrapped success payload is
+  `UsageLimits.AntigravityUsage`: `{ fetchedAt, accounts: [{ credentialID, label?,
+  active, status: "available"|"cooling"|"error", groups: [{ name?, description?,
+  buckets: [{ id?, name?, window?, description?, remainingPercent, usedPercent?,
+  resetAt? }] }], fetchedAt, error?, resetAt?, cooldown? }] }`. `refresh=true` bypasses
+  the cache. Each stored Antigravity credential is queried with `agy usage --json`
+  under its own profile environment (reusing the existing profile/env resolution; no
+  model call and no ACP session is created), with a 12 second
+  timeout, bounded output, stdin closed, and process-group cleanup. Results are cached
+  per credential for 60 seconds, concurrent requests share one in-flight query, and
+  credential update/switch events invalidate the cache. A missing CLI, unsupported
+  command, invalid JSON, failed command, missing/invalid profile, or timeout becomes
+  that account's `error` without failing the other accounts or the endpoint. Parsed
+  output keeps only structured quota numbers, reset times, and sanitized group/bucket
+  labels; tokens, homes, paths, and full email addresses are never returned or logged,
+  and the tabular `response` fallback is parsed into the same schema.
 
 ## Session Mapping and Recovery
 
@@ -806,6 +874,12 @@ ID; their checkpoint cursors and restored state remain separate.
 and `packages/core/test/acp-context-preservation.test.ts` covers failed/cancelled turn continuity,
 compaction-failure retention, native per-turn fork/fallback, fork occupancy reset, revert fork
 resolution, and ACP `session/fork` capability negotiation.
+`packages/core/test/acp-provider-retry.test.ts` covers failover after partial output and bridge
+tools without replaying work, credential/model switching inside `session.retry`, quota classification
+for non-`end_turn` and JSON-RPC errors, compaction quota retry, and cooldown recording;
+`packages/core/test/antigravity-usage.test.ts` covers usage parsing (structured and response
+fallback), per-account command execution with cache/coalescing/refresh/errors/timeout, and cooldown
+record clearing; `packages/server/test/usage.test.ts` covers the new usage HTTP route.
 Real-agent checks are separate from the synthetic backend test.
 
 ## Launcher and account trust boundaries

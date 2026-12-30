@@ -518,6 +518,18 @@ export type WebSearchResult = { url: string; title?: string; content?: string; t
 
 export type UsageLimitsMeter = { percent: number; limited: boolean; resetsAt: number }
 
+export type UsageLimitsAntigravityBucket = {
+  id?: string
+  name?: string
+  window?: string
+  description?: string
+  remainingPercent: number
+  usedPercent?: number
+  resetAt?: number
+}
+
+export type UsageLimitsAntigravityCooldown = { since: number; until: number; reason: string; scope: "account" }
+
 export type ConfigModelShort = string
 
 export type McpProtocol = "legacy" | "auto" | "2026-07-28"
@@ -1360,6 +1372,12 @@ export type VcsInfo = { provider?: string; branch: VcsBranch }
 export type WebSearchProvider = { id: WebSearchID; name: string }
 
 export type UsageLimitsGo = { rolling: UsageLimitsMeter; weekly: UsageLimitsMeter; monthly: UsageLimitsMeter }
+
+export type UsageLimitsAntigravityGroup = {
+  name?: string
+  description?: string
+  buckets: Array<UsageLimitsAntigravityBucket>
+}
 
 export type ConfigModelCapabilities = {
   tools?: boolean
@@ -2821,6 +2839,18 @@ export type PushDevice = {
   time: { created: number; updated: number }
 }
 
+export type UsageLimitsAntigravityAccount = {
+  credentialID: string
+  label?: string
+  active: boolean
+  status: "available" | "cooling" | "error"
+  groups: Array<UsageLimitsAntigravityGroup>
+  fetchedAt: number
+  error?: string
+  resetAt?: number
+  cooldown?: UsageLimitsAntigravityCooldown
+}
+
 export type SessionInboxMove = {
   id: SessionMessageID
   sessionID: SessionID
@@ -3334,6 +3364,8 @@ export type FormFields1 = [FormField1, ...Array<FormField1>]
 export type SpacePage = SpaceSnapshot | SpaceDelta
 
 export type PushInfo = { settings: PushSettings; devices: Array<PushDevice>; sessions: { [x: string]: PushBell } }
+
+export type UsageLimitsAntigravityUsage = { accounts: Array<UsageLimitsAntigravityAccount>; fetchedAt: number }
 
 export type AgentInfo = {
   id: AgentID
@@ -5924,6 +5956,13 @@ export type ExperimentalUsageLimitsInput = {
 }
 
 export type ExperimentalUsageLimitsOutput = { location: LocationPublicRef; data: UsageLimitsInfo | null }
+
+export type ExperimentalUsageAntigravityInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly refresh?: boolean | undefined
+}
+
+export type ExperimentalUsageAntigravityOutput = { location: LocationPublicRef; data: UsageLimitsAntigravityUsage }
 
 export type ExperimentalFlagGetInput = { readonly location?: { readonly directory?: string | undefined } | undefined }
 

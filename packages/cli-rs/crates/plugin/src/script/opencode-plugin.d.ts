@@ -4512,6 +4512,46 @@ declare module "opencode:plugin" {
     duration?: number | null
   }>
 
+  export type UsageLimitsAntigravityAccount = {
+    credentialID: string
+    label?: string
+    active: boolean
+    status: "available" | "cooling" | "error"
+    groups: UsageLimitsAntigravityGroup[]
+    fetchedAt: number
+    error?: string
+    resetAt?: number
+    cooldown?: UsageLimitsAntigravityCooldown
+  }
+
+  export type UsageLimitsAntigravityBucket = {
+    id?: string
+    name?: string
+    window?: string
+    description?: string
+    remainingPercent: number
+    usedPercent?: number
+    resetAt?: number
+  }
+
+  export type UsageLimitsAntigravityCooldown = {
+    since: number
+    until: number
+    reason: string
+    scope: "account"
+  }
+
+  export type UsageLimitsAntigravityGroup = {
+    name?: string
+    description?: string
+    buckets: UsageLimitsAntigravityBucket[]
+  }
+
+  export type UsageLimitsAntigravityUsage = {
+    accounts: UsageLimitsAntigravityAccount[]
+    fetchedAt: number
+  }
+
   export type UsageLimitsBudget = {
     id: string
     limit: MoneyUSD
@@ -5596,6 +5636,13 @@ declare module "opencode:plugin" {
         }>
       }
       usage: {
+        antigravity: (input?: {
+          location?: { directory?: string }
+          refresh?: boolean
+        }) => Promise<{
+          location: LocationPublicRef
+          data: UsageLimitsAntigravityUsage
+        }>
         limits: (input?: {
           location?: { directory?: string }
         }) => Promise<{

@@ -1,9 +1,23 @@
 import { Location } from "@opencode/schema/location"
 import { UsageLimits } from "@opencode/schema/usage-limits"
-import { Schema } from "effect"
+import { Schema, SchemaGetter } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api"
 import { ServiceUnavailableError } from "../errors.js"
 import { LocationQuery, locationQueryOpenApi } from "./location.js"
+
+const BooleanFromString = Schema.Literals(["true", "false"]).pipe(
+  Schema.decodeTo(Schema.Boolean, {
+    decode: SchemaGetter.transform((value) => value === "true"),
+    encode: SchemaGetter.transform((value): "true" | "false" => (value ? "true" : "false")),
+  }),
+)
+
+const AntigravityUsageQuery = Schema.Struct({
+  ...LocationQuery.fields,
+  refresh: BooleanFromString.pipe(Schema.optional).annotate({
+    description: "Bypass the per-account cache and query every account again.",
+  }),
+})
 
 export const UsageGroup = HttpApiGroup.make("server.usage")
   .add(
@@ -19,6 +33,22 @@ export const UsageGroup = HttpApiGroup.make("server.usage")
           summary: "Get usage limits",
           description:
             "Return the OpenCode Go allowance and Console budgets of the OpenCode Console workspace the location is signed in to, or null when it isn't signed in.",
+        }),
+      ),
+  )
+  .add(
+    HttpApiEndpoint.get("usage.antigravity", "/api/experimental/usage/antigravity", {
+      query: AntigravityUsageQuery,
+      success: Location.response(UsageLimits.AntigravityUsage),
+      error: ServiceUnavailableError,
+    })
+      .annotateMerge(locationQueryOpenApi)
+      .annotateMerge(
+        OpenApi.annotations({
+          identifier: "experimental.usage.antigravity",
+          summary: "Get Antigravity account usage",
+          description:
+            "Return each stored Google Antigravity account's remaining quota windows, active flag, cooldown state, and per-account query errors.",
         }),
       ),
   )

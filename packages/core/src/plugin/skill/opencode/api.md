@@ -204,6 +204,7 @@ Call any endpoint below from Code Mode with `fetch("opencode:///api/...")`. Each
 ## api/usage.md
 
 - GET /api/experimental/usage/limits (experimental): Get usage limits
+- GET /api/experimental/usage/antigravity (experimental): Get Antigravity account usage
 
 ## api/vcs.md
 

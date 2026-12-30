@@ -23,6 +23,7 @@ import {
   antigravityBackend,
   antigravityOutputError,
   antigravityQuotaBanner,
+  antigravityQuotaBannerCandidate,
   parseAntigravityQuotaResetMs,
 } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityNativeMode } from "../src/plugin/provider/antigravity/connection.js"
@@ -162,6 +163,25 @@ describe("AcpBackend provider ownership", () => {
     for (const text of negative) {
       expect(antigravityOutputError(text)).toBeUndefined()
     }
+    expect(
+      antigravityOutputError(
+        "⚠ Individual quota reached.\nPlease upgrade your subscription to increase your limits.\nResets in 1h.",
+      ),
+    ).toBe("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h.")
+    expect(antigravityQuotaBanner("⚠ You've reached your weekly usage limit. Resets in 2h.")).toEqual({
+      message: "⚠ You've reached your weekly usage limit. Resets in 2h.",
+      retryAfterMs: 7_200_000,
+    })
+    expect(antigravityQuotaBanner("⚠ Usage limit reached.\nResets in\n2h.")).toEqual({
+      message: "⚠ Usage limit reached. Resets in 2h.",
+      retryAfterMs: 7_200_000,
+    })
+    expect(antigravityOutputError("⚠ You've reached your quota of draft exports.")).toBeUndefined()
+    expect(antigravityOutputError("⚠ Quota reached in the editor.\nMore details.")).toBeUndefined()
+    expect(antigravityQuotaBannerCandidate("⚠ Usage limit rea")).toBe(true)
+    expect(antigravityQuotaBannerCandidate("⚠ Usage limit reached. Resets in ")).toBe(true)
+    expect(antigravityQuotaBannerCandidate("⚠ Note: ")).toBe(false)
+    expect(antigravityQuotaBannerCandidate("⚠ Usage limit reached. This is not")).toBe(false)
   })
 
   test("parses Antigravity quota reset durations into retryAfterMs", () => {

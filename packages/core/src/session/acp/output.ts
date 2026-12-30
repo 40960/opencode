@@ -291,6 +291,7 @@ export function output(
   signal: AbortSignal,
   options?: {
     noticePrefix?: string
+    quotaBannerCandidate?: (text: string) => boolean
     cwd?: string
     complete?: Complete
     fail?: Fail
@@ -323,9 +324,19 @@ export function output(
   const tools = new Map<string, Entry>()
   const unsupported = new Set<string>()
   const denials = new Map<string, PermissionDenial>()
-  // Only a short, standalone text response can be a provider notice.
+  // A trailing, short, standalone text block can be a provider quota banner; hold it until we know
+  // whether it matched, so an earlier reply or tool call never publishes the banner as assistant text.
   const prefix = options?.noticePrefix
-  let notice = prefix ? "" : undefined
+  const bannerCandidate =
+    options?.quotaBannerCandidate ??
+    (prefix
+      ? (text: string) => {
+          const trimmed = text.trimStart()
+          if (!prefix || !trimmed) return true
+          return trimmed.startsWith(prefix[0]!) && text.trim().length <= 1024
+        }
+      : undefined)
+  let pendingBanner: string | undefined
   let active: { type: "text" | "reasoning"; id: string } | undefined
   let wrote = false
   let wroteText = false
@@ -357,9 +368,40 @@ export function output(
     const delta = { id: active.id, text }
     emit(type === "text" ? StreamEvent.textDelta(delta) : StreamEvent.reasoningDelta(delta))
   }
-  const flushNotice = () => {
-    if (notice) write("text", notice)
-    notice = undefined
+  const flushBanner = () => {
+    if (pendingBanner) write("text", pendingBanner)
+    pendingBanner = undefined
+  }
+  const findBannerSuffix = (text: string) => {
+    if (!prefix || !bannerCandidate) return undefined
+    const marker = prefix[0]!
+    let index = text.indexOf(marker)
+    while (index >= 0) {
+      const suffix = text.slice(index)
+      if (bannerCandidate(suffix)) return { index, suffix }
+      index = text.indexOf(marker, index + 1)
+    }
+    return undefined
+  }
+  const writeStreamText = (text: string) => {
+    if (!prefix || !bannerCandidate) {
+      write("text", text)
+      return
+    }
+    const combined = pendingBanner === undefined ? text : pendingBanner + text
+    pendingBanner = undefined
+    const split = findBannerSuffix(combined)
+    if (!split) {
+      write("text", combined)
+      return
+    }
+    const leading = combined.slice(0, split.index)
+    if (leading.trim() === "") {
+      pendingBanner = leading + split.suffix
+      return
+    }
+    write("text", leading)
+    pendingBanner = split.suffix
   }
   const tool = (update: ToolCallUpdate, request = false) => {
     wrote = true
@@ -567,25 +609,17 @@ export function output(
     },
     update(update: SessionUpdate) {
       if (signal.aborted) return
-      if (prefix && notice !== undefined && update.sessionUpdate === "agent_message_chunk") {
-        if (update.content.type === "text" && notice.length + update.content.text.length <= 1024) {
-          const next = notice + update.content.text
-          if (!next.trimStart() || next.trimStart().startsWith(prefix)) {
-            notice = next
-            return
-          }
-        }
-        flushNotice()
+      if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") {
+        if (update.sessionUpdate === "plan" || update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")
+          flushBanner()
+      } else if (update.sessionUpdate === "agent_thought_chunk") {
+        flushBanner()
       }
-      if (update.sessionUpdate === "agent_thought_chunk" && notice) flushNotice()
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-        flushNotice()
         tool(update)
         return
       }
       if (update.sessionUpdate === "plan") {
-        // A plan is visible output, but a later quota banner can still be the peer's only text.
-        if (notice) flushNotice()
         const todos = parseTodos(update.entries)
         if (!todos) return
         wrote = true
@@ -609,8 +643,8 @@ export function output(
       }
       if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") return
       if (update.content.type !== "text" || !update.content.text) return
-      const type = update.sessionUpdate === "agent_message_chunk" ? "text" : "reasoning"
-      write(type, update.content.text)
+      if (update.sessionUpdate === "agent_message_chunk") writeStreamText(update.content.text)
+      else write("reasoning", update.content.text)
     },
     async permission(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
       if (permSignal.aborted) return cancelled()
@@ -708,9 +742,9 @@ export function output(
     },
     end<T = string>(detect?: (text: string) => T | undefined): T | undefined {
       ended = true
-      const quota = notice ? detect?.(notice) : undefined
-      if (quota) notice = undefined
-      flushNotice()
+      const quota = pendingBanner !== undefined ? detect?.(pendingBanner) : undefined
+      if (quota) pendingBanner = undefined
+      else flushBanner()
       endActive()
       for (const entry of tools.values()) {
         if (entry.published || entry.settled) continue

@@ -39,6 +39,8 @@ import { Flag } from "./flag.js"
 import { Location } from "./location.js"
 import { AcpBackend } from "./session/acp/backend.js"
 import { AuthenticationError, generateText, ProfileError, QuotaError } from "./session/acp/generate.js"
+import { KV } from "./kv.js"
+import { recordAntigravityQuotaCooldown } from "./plugin/provider/antigravity/usage.js"
 import { Integration } from "./integration.js"
 import { ModelResolver } from "./model-resolver.js"
 import { Model } from "./model.js"
@@ -261,6 +263,7 @@ export const layer = Layer.effect(
     const http = yield* AIHttpClient
 
     const backends = yield* AcpBackend.Service
+    const kv = yield* Effect.serviceOption(KV.Service)
     const flags = yield* Flag.Service
     const environment = yield* Environment.Service
     const location = yield* Location.Service
@@ -298,6 +301,20 @@ export const layer = Layer.effect(
               cwd: location.directory,
               prompt: input.prompt,
             }).pipe(
+              Effect.tapError((error) =>
+                error instanceof QuotaError &&
+                error.retryAfterMs !== undefined &&
+                backend.providerID === Provider.ID.antigravity &&
+                account?.key &&
+                !account.key.startsWith("config:") &&
+                Option.isSome(kv)
+                  ? recordAntigravityQuotaCooldown(kv.value, {
+                      credentialID: account.key,
+                      retryAfterMs: error.retryAfterMs,
+                      now: Date.now(),
+                    })
+                  : Effect.void,
+              ),
               Effect.mapError((error) =>
                 error instanceof ProfileError
                   ? new UnavailableError({ service: ref.providerID, message: error.message })
@@ -802,6 +819,7 @@ export const node = makeLocationNode({
     App.node,
     Environment.node,
     Flag.node,
+    KV.node,
     Location.node,
     ModelResolver.node,
     Model.node,

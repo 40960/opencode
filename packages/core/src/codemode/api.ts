@@ -74,6 +74,7 @@ export const allowed = [
   "GET /api/provider*",
   "GET /api/reference",
   "GET /api/experimental/usage/limits",
+  "GET /api/experimental/usage/antigravity",
   "GET /api/mcp",
   "GET /api/mcp/resource",
   "POST /api/experimental/mcp/{server}/connect",

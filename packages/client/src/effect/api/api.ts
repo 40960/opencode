@@ -3326,8 +3326,21 @@ export type ExperimentalUsageLimitsOperation<E = never> = (
   input?: ExperimentalUsageLimitsInput,
 ) => Effect.Effect<ExperimentalUsageLimitsOutput, E>
 
+export type ExperimentalUsageAntigravityInput = {
+  readonly location?: { readonly directory?: string | undefined } | undefined
+  readonly refresh?: boolean | undefined
+}
+export type ExperimentalUsageAntigravityOutput = {
+  readonly location: Location.PublicRef
+  readonly data: UsageLimits.AntigravityUsage
+}
+export type ExperimentalUsageAntigravityOperation<E = never> = (
+  input?: ExperimentalUsageAntigravityInput,
+) => Effect.Effect<ExperimentalUsageAntigravityOutput, E>
+
 export interface ExperimentalUsageApi<E = never> {
   readonly limits: ExperimentalUsageLimitsOperation<E>
+  readonly antigravity: ExperimentalUsageAntigravityOperation<E>
 }
 
 export type ExperimentalFlagGetInput = { readonly location?: { readonly directory?: string | undefined } | undefined }

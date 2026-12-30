@@ -182,6 +182,9 @@ const CONTINUE_AFTER_EMPTY_RESPONSE =
 const CONTINUE_AFTER_RELOAD =
   "The location reloaded while you were working. The user did not stop the turn or reject the tool use. Continue from where you left off without repeating completed work."
 
+const CONTINUE_AFTER_PROVIDER_QUOTA =
+  "The previous provider attempt hit its quota or rate limit after the response above. Continue from where it stopped without repeating completed text, tool calls, or results that are already shown or recorded."
+
 const hasVisibleAssistantOutput = (message: SessionMessage.Assistant) =>
   message.content.some((part) => part.type === "tool" || (part.type === "text" && part.text.trim() !== ""))
 
@@ -334,6 +337,7 @@ const layer = Layer.effect(
       // A control can take over a boundary after its step hook ran; the rerun isn't the first step again.
       let hooked = false
       let deferredCompaction = false
+      let forcedContinuation = false
       const unsentKey = unsentSteerKey(sessionID)
       const appendUnsentInTx = (id: SessionMessage.ID) => addPendingSteer(kv, unsentKey, [id])
       const initialHandoff = yield* loadSteerHandoff(kv, unsentKey)
@@ -399,6 +403,8 @@ const layer = Layer.effect(
         Effect.uninterruptibleMask((restore) =>
           Effect.gen(function* () {
             while (true) {
+              const forced = forcedContinuation
+              forcedContinuation = false
               if (lifecycle.isClosed()) {
                 yield* restore(modelTransport.close(sessionID))
                 return DrainResult.Reloaded({ at })
@@ -516,23 +522,26 @@ const layer = Layer.effect(
                         backendID: backend.id,
                         messages: history,
                       })
-                      return yield* acp.compact({
-                        sessionID,
-                        model: target.model,
-                        backend,
-                        modelID: target.modelID,
-                        account: target.account,
-                        accountEpoch: target.accountEpoch,
-                        verifyAccount: target.verifyAccount,
-                        cwd: target.cwd,
-                        history,
-                        reason: "manual",
-                        inputID,
-                        unavailable: target.unavailable,
-                        agent: selected.agent.id,
-                        toolPolicy,
-                        launchContext,
-                      })
+                      return yield* compactAcp(
+                        {
+                          sessionID,
+                          model: target.model,
+                          backend,
+                          modelID: target.modelID,
+                          account: target.account,
+                          accountEpoch: target.accountEpoch,
+                          verifyAccount: target.verifyAccount,
+                          cwd: target.cwd,
+                          history,
+                          reason: "manual",
+                          inputID,
+                          unavailable: target.unavailable,
+                          agent: selected.agent.id,
+                          toolPolicy,
+                          launchContext,
+                        },
+                        { sessionID, agent: selected.agent.id },
+                      )
                     }
                     const resolved = yield* context.resolveModel(selected.session, {
                       kind: "compaction",
@@ -585,6 +594,7 @@ const layer = Layer.effect(
                 continue
               }
               if (
+                !forced &&
                 !carriedInputIDs?.length &&
                 (at._tag === "BetweenTurns" || (at._tag === "Fresh" && !at.forced)) &&
                 pending._tag !== "Promote" &&
@@ -795,22 +805,25 @@ const layer = Layer.effect(
                       backendID: backend.id,
                       messages: history,
                     })
-                    const compacted = yield* acp.compact({
-                      sessionID,
-                      model: autoCompact.target.model,
-                      backend,
-                      modelID: autoCompact.target.modelID,
-                      account: autoCompact.target.account,
-                      accountEpoch: autoCompact.target.accountEpoch,
-                      verifyAccount: autoCompact.target.verifyAccount,
-                      cwd: autoCompact.target.cwd,
-                      history,
-                      reason: "auto",
-                      unavailable: autoCompact.target.unavailable,
-                      agent: selected.agent.id,
-                      toolPolicy,
-                      launchContext,
-                    })
+                    const compacted = yield* compactAcp(
+                      {
+                        sessionID,
+                        model: autoCompact.target.model,
+                        backend,
+                        modelID: autoCompact.target.modelID,
+                        account: autoCompact.target.account,
+                        accountEpoch: autoCompact.target.accountEpoch,
+                        verifyAccount: autoCompact.target.verifyAccount,
+                        cwd: autoCompact.target.cwd,
+                        history,
+                        reason: "auto",
+                        unavailable: autoCompact.target.unavailable,
+                        agent: selected.agent.id,
+                        toolPolicy,
+                        launchContext,
+                      },
+                      { sessionID, agent: selected.agent.id },
+                    )
                     // Recoverable compaction failures (e.g. peer disconnect, timeout, truncated/empty summary)
                     // fall back to promoting the user prompt onto a fresh peer with bounded history.
                     if (compacted.status === "failed" && !compacted.recoverable)
@@ -850,14 +863,23 @@ const layer = Layer.effect(
                     // Forced recovery can settle an interrupted transcript, but only newly promoted
                     // eligible input—or an eligible batch whose turn died before writing its durable
                     // assistant marker—may dispatch an external agent that can have performed side effects.
-                    const batch = carriedBatchIDs
-                      ? yield* Effect.gen(function* () {
-                          const carriedSet = new Set(carriedBatchIDs)
-                          const current = yield* hydrateByIDs(carriedBatchIDs)
-                          if (current.length === 0) return undefined
-                          return { prior: messages.filter((message) => !carriedSet.has(message.id)), current }
-                        })
-                      : (recovered ?? (promoted > 0 && acpInput ? splitInput(messages, promoted) : undefined))
+                    const forcedBatch = forced
+                      ? (() => {
+                          const last = messages.at(-1)
+                          if (!last || last.type !== "synthetic") return undefined
+                          return { prior: messages.slice(0, -1), current: [last] }
+                        })()
+                      : undefined
+                    const batch =
+                      forcedBatch ??
+                      (carriedBatchIDs
+                        ? yield* Effect.gen(function* () {
+                            const carriedSet = new Set(carriedBatchIDs)
+                            const current = yield* hydrateByIDs(carriedBatchIDs)
+                            if (current.length === 0) return undefined
+                            return { prior: messages.filter((message) => !carriedSet.has(message.id)), current }
+                          })
+                        : (recovered ?? (promoted > 0 && acpInput ? splitInput(messages, promoted) : undefined)))
                     if (!batch) {
                       if (carriedBatchIDs) {
                         carriedInputIDs = undefined
@@ -1227,10 +1249,12 @@ const layer = Layer.effect(
                           error: {
                             readonly type: string
                             readonly message: string
+                            readonly retryAfterMs?: number
                           },
                         ) =>
-                          hooks
-                            .trigger("session", "retry", {
+                          Effect.gen(function* () {
+                            const before = yield* store.get(sessionID).pipe(Effect.orElseSucceed(() => undefined))
+                            const event = yield* hooks.trigger("session", "retry", {
                               sessionID,
                               agent: selected.agent.id,
                               model: target.model,
@@ -1238,11 +1262,25 @@ const layer = Layer.effect(
                               attempt,
                               decision: { retry: false },
                             })
-                            .pipe(
-                              Effect.map((event) =>
-                                event.decision.retry ? { retry: true, delay: event.decision.delay } : { retry: false },
-                              ),
-                            ),
+                            if (!event.decision.retry) return { retry: false as const }
+                            const after = yield* store.get(sessionID).pipe(Effect.orElseSucceed(() => undefined))
+                            const modelKey = (model: SessionSchema.Info["model"] | undefined) =>
+                              model === undefined
+                                ? ""
+                                : `${model.providerID}/${model.id}/${model.variant ?? ""}`
+                            const configChanged =
+                              before === undefined ||
+                              after === undefined ||
+                              before.agent !== after.agent ||
+                              before.location.directory !== after.location.directory ||
+                              (before.revert !== undefined) !== (after.revert !== undefined) ||
+                              modelKey(before.model) !== modelKey(after.model)
+                            return {
+                              retry: true as const,
+                              delay: event.decision.delay,
+                              ...(configChanged ? { configChanged: true } : {}),
+                            }
+                          }),
                       },
                     }
                   }
@@ -1283,6 +1321,7 @@ const layer = Layer.effect(
             let retries = 0
             let retryStartSnapshot: Snapshot.ID | undefined
             let pendingRetry: RetryBoundary | undefined
+            let rerunOnProviderSwitch = false
             yield* Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
                 const publishContinuation = (text: string) =>
@@ -1326,6 +1365,43 @@ const layer = Layer.effect(
                     carriedInputIDs = outcome.unsentSteer
                   if (outcome && "retry" in outcome) {
                     const retryDelay = outcome.retry ?? 0
+                    if (outcome.continuation) {
+                      retries++
+                      if (retryDelay > 0)
+                        yield* restore(Effect.sleep(Duration.millis(Math.min(retryDelay, 900_000))))
+                      if (outcome.configChanged) {
+                        yield* restore(
+                          bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_PROVIDER_QUOTA }),
+                        )
+                        forcedContinuation = true
+                        rerunOnProviderSwitch = true
+                        break
+                      }
+                      if (!(yield* restore(attempt.validateRetry()))) break
+                      const accountEpoch = acp.accountEpoch(attempt.input.backend.providerID)
+                      const account = yield* restore(backends.account(attempt.input.backend))
+                      const nextAccount = account?.unavailable ? undefined : account
+                      attempt.attemptAccount.account = nextAccount
+                      attempt.attemptAccount.accountEpoch = accountEpoch
+                      attempt = {
+                        ...attempt,
+                        input: {
+                          ...attempt.input,
+                          account: nextAccount,
+                          accountEpoch,
+                          verifyAccount: !account?.unavailable
+                            ? makeVerifyAccount(attempt.input.backend, nextAccount)
+                            : undefined,
+                          unavailable: account?.unavailable
+                            ? `Selected ${attempt.input.backend.name} account is unavailable`
+                            : undefined,
+                        },
+                      }
+                      pendingRetry = undefined
+                      retryStartSnapshot = undefined
+                      yield* restore(publishContinuation(CONTINUE_AFTER_PROVIDER_QUOTA))
+                      continue
+                    }
                     const retryBoundary = outcome.retryBoundary
                     if (!retryBoundary) break
                     retries++
@@ -1393,7 +1469,7 @@ const layer = Layer.effect(
                   : settleAssistant(sessionID, pendingRetry.assistantMessageID, attempt.input.backend.id, pendingRetry),
               ),
             )
-            at = { _tag: "BetweenTurns" }
+            at = rerunOnProviderSwitch ? { _tag: "Continue", step } : { _tag: "BetweenTurns" }
             entering = false
             continue
           }
@@ -1521,6 +1597,50 @@ const layer = Layer.effect(
             return yield* Effect.fail(new Error(detail))
           }
         })
+
+    const compactAcp = Effect.fnUntraced(function* (
+      input: Parameters<typeof acp.compact>[0],
+      context: { readonly sessionID: SessionSchema.ID; readonly agent: Agent.ID },
+    ) {
+      let current = input
+      for (let attempt = 1; ; attempt++) {
+        const result = yield* acp.compact(current)
+        if (result.status !== "failed" || result.error.type !== "provider.quota" || attempt > 2) return result
+        const before = yield* store.get(context.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+        const event = yield* hooks.trigger("session", "retry", {
+          sessionID: context.sessionID,
+          agent: context.agent,
+          model: current.model,
+          error: result.error,
+          attempt,
+          decision: { retry: false },
+        })
+        if (!event.decision.retry) return result
+        const delay =
+          Number.isFinite(event.decision.delay) && event.decision.delay >= 0 ? Math.ceil(event.decision.delay) : 0
+        if (delay > 0) yield* Effect.sleep(Duration.millis(Math.min(delay, 900_000)))
+        const after = yield* store.get(context.sessionID).pipe(Effect.orElseSucceed(() => undefined))
+        const sameConfig =
+          before !== undefined &&
+          after !== undefined &&
+          after.revert === undefined &&
+          before.agent === after.agent &&
+          before.location.directory === after.location.directory &&
+          before.model?.providerID === after.model?.providerID &&
+          before.model?.id === after.model?.id &&
+          (before.model?.variant ?? undefined) === (after.model?.variant ?? undefined)
+        if (!sameConfig) return result
+        const backend = current.backend
+        const account = yield* backends.account(backend)
+        const accountEpoch = acp.accountEpoch(backend.providerID)
+        current = {
+          ...current,
+          account: account?.unavailable ? undefined : account,
+          accountEpoch,
+          verifyAccount: account && !account.unavailable ? makeVerifyAccount(backend, account) : undefined,
+        }
+      }
+    })
 
     const resolveAcp = Effect.fnUntraced(function* (
       selected: Effect.Success<ReturnType<typeof context.select>>,

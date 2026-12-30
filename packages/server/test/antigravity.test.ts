@@ -2203,7 +2203,11 @@ test("switches providers through the session API and preserves ACP context", () 
       yield* compactWait()
       expect((yield* compactMessages()).findLast((message) => message.type === "compaction")).toMatchObject({
         status: "failed",
-        error: { type: "compaction.failed", message: expect.stringContaining("Individual quota reached") },
+        error: {
+          type: "provider.quota",
+          message: expect.stringContaining("Individual quota reached"),
+          retryAfterMs: 21_600_000,
+        },
       })
       yield* Effect.promise(() => Bun.write(compactionBehavior, ""))
       yield* call(`${compactRoot}/prompt`, { text: "after quota compact" })

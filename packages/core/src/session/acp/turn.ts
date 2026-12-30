@@ -89,6 +89,8 @@ import { SubagentTool } from "../../tool/plugin/subagent.js"
 import { McpInstructions } from "../../mcp/instructions.js"
 import { generateTitle } from "./title.js"
 import { workspaceMcpServerNames } from "./workspace-mcp.js"
+import { detectQuotaInError, quotaErrorText } from "./quota.js"
+import { recordAntigravityQuotaCooldown } from "../../plugin/provider/antigravity/usage.js"
 
 export { generateTitle } from "./title.js"
 
@@ -124,8 +126,9 @@ type Input = {
     error: {
       readonly type: string
       readonly message: string
+      readonly retryAfterMs?: number
     },
-  ) => Effect.Effect<{ readonly retry: boolean; readonly delay?: number }>
+  ) => Effect.Effect<{ readonly retry: boolean; readonly delay?: number; readonly configChanged?: boolean }>
   readonly interruption?: () => "user" | "shutdown" | undefined
   /** Consumes and returns the next eligible mid-turn steer batch when the session is still compatible. */
   readonly steer?: (
@@ -288,9 +291,6 @@ class AgentCancelledError extends Error {
     super("The ACP agent cancelled the turn on its own.")
   }
 }
-
-const causeMessage = (cause: Cause.Cause<string>) =>
-  Option.getOrElse(Cause.findErrorOption(cause), () => Cause.pretty(cause))
 
 const stopReasons = new Set(["end_turn", "max_tokens", "max_turn_requests", "refusal", "cancelled"])
 
@@ -2060,6 +2060,7 @@ export const make = Effect.gen(function* () {
                     signal,
                     {
                       noticePrefix: input.backend.noticePrefix,
+                      quotaBannerCandidate: input.backend.quotaBannerCandidate,
                       cwd: input.cwd,
                       permissionSignal,
                       onPermissionRejection: (denial) => {
@@ -3667,9 +3668,7 @@ export const make = Effect.gen(function* () {
                       )
                     }
                   }
-                  const quota = currentSegment.output?.end(
-                    response.stopReason === "end_turn" ? input.backend.detectQuotaBanner : undefined,
-                  )
+                  const quota = currentSegment.output?.end(input.backend.detectQuotaBanner)
                   if (!quota && !signal.aborted) {
                     currentSegment.output?.settleDeniedTools()
                     const stopNotice = permissionCancelled ? undefined : stopReasonNotice(response.stopReason)
@@ -3786,24 +3785,49 @@ export const make = Effect.gen(function* () {
                 throw cause
               })
             },
-            catch: (cause) =>
-              cause instanceof AgentCancelledError
-                ? ({ type: "aborted", message: cause.message } as const)
-                : cause instanceof QuotaError
-                  ? ({
-                      type: "provider.quota",
-                      message: cause.message,
-                      ...(cause.retryAfterMs === undefined ? {} : { retryAfterMs: cause.retryAfterMs }),
-                    } as const)
-                  : ({
-                      type: "unknown",
-                      message: `${input.backend.name}: ${cause instanceof Error ? cause.message : String(cause)}`,
-                    } as const),
+            catch: (cause) => {
+              if (cause instanceof AgentCancelledError)
+                return { type: "aborted" as const, message: cause.message }
+              if (cause instanceof QuotaError)
+                return {
+                  type: "provider.quota" as const,
+                  message: cause.message,
+                  ...(cause.retryAfterMs === undefined ? {} : { retryAfterMs: cause.retryAfterMs }),
+                }
+              const detected = detectQuotaInError(input.backend, cause)
+              if (detected) {
+                const quota = quotaErrorText(detected)
+                return {
+                  type: "provider.quota" as const,
+                  message: quota.message,
+                  ...(quota.retryAfterMs === undefined ? {} : { retryAfterMs: quota.retryAfterMs }),
+                }
+              }
+              return {
+                type: "unknown" as const,
+                message: `${input.backend.name}: ${cause instanceof Error ? cause.message : String(cause)}`,
+              }
+            },
           }),
         ).pipe(Effect.exit)
         const reason = input.interruption?.()
         const shuttingDown = reason !== "user" && (closing || reason === "shutdown" || Exit.hasInterrupts(result))
         const aborted = Exit.hasInterrupts(result) || shuttingDown
+        const failureError = Exit.isFailure(result) ? Option.getOrUndefined(Cause.findErrorOption(result.cause)) : undefined
+        if (
+          failureError?.type === "provider.quota" &&
+          failureError.retryAfterMs !== undefined &&
+          input.backend.providerID === Provider.ID.antigravity &&
+          input.account?.key &&
+          !input.account.key.startsWith("config:")
+        ) {
+          const now = yield* Clock.currentTimeMillis
+          yield* recordAntigravityQuotaCooldown(kv, {
+            credentialID: input.account.key,
+            retryAfterMs: failureError.retryAfterMs,
+            now,
+          })
+        }
         if (Exit.isFailure(result)) {
           trace?.(aborted ? "interrupted" : "failed")
           yield* Effect.promise(async () => {
@@ -4004,35 +4028,105 @@ export const make = Effect.gen(function* () {
             input.retryAttempt !== undefined &&
             input.retryProviderFailure &&
             dispatchedSteerIDs.length === 0 &&
-            rejectedSteers.length === 0 &&
-            !openSegments.some((segment) => segment.output?.wrote() || segment.hadBridgeTool)
+            rejectedSteers.length === 0
           ) {
             const decision = yield* input.retryProviderFailure(input.retryAttempt, error)
             if (decision.retry) {
-              const boundary: RetryBoundary = retainedRetryBoundary ?? {
-                assistantMessageID: currentSegment.assistantMessageID,
-                ...(currentSegment.startSnapshot === undefined ? {} : { start: currentSegment.startSnapshot }),
-                ...(end === undefined ? {} : { snapshot: end }),
-                ...(files === undefined ? {} : { files }),
-                ...(priorRanges.length === 0 ? {} : { ranges: priorRanges }),
-                ...(retryStartUnverified ? { unverifiedStart: true } : {}),
-              }
-              yield* bus.publish(
-                SessionEvent.RetryScheduled,
-                {
-                  sessionID: input.sessionID,
-                  assistantMessageID: boundary.assistantMessageID,
-                  attempt: input.retryAttempt,
-                  at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
-                  error,
-                },
-                { commit: () => kv.set(retryKey, boundary) },
+              const hasOutput = openSegments.some(
+                (segment) => segment.output?.wrote() || segment.hadBridgeTool,
               )
-              scheduledRetry = boundary
+              const simpleRetry =
+                !hasOutput && openSegments.length === 1 && currentSegment === initialSegment && !decision.configChanged
+              if (simpleRetry) {
+                const boundary: RetryBoundary = retainedRetryBoundary ?? {
+                  assistantMessageID: currentSegment.assistantMessageID,
+                  ...(currentSegment.startSnapshot === undefined ? {} : { start: currentSegment.startSnapshot }),
+                  ...(end === undefined ? {} : { snapshot: end }),
+                  ...(files === undefined ? {} : { files }),
+                  ...(priorRanges.length === 0 ? {} : { ranges: priorRanges }),
+                  ...(retryStartUnverified ? { unverifiedStart: true } : {}),
+                }
+                yield* bus.publish(
+                  SessionEvent.RetryScheduled,
+                  {
+                    sessionID: input.sessionID,
+                    assistantMessageID: boundary.assistantMessageID,
+                    attempt: input.retryAttempt,
+                    at: (yield* Clock.currentTimeMillis) + (decision.delay ?? 0),
+                    error,
+                  },
+                  { commit: () => kv.set(retryKey, boundary) },
+                )
+                scheduledRetry = boundary
+                return {
+                  retry: decision.delay ?? 0,
+                  continuation: false as const,
+                  retryBoundary: boundary,
+                  startSnapshot: currentSegment.startSnapshot,
+                }
+              }
+              // Output or bridge tools already ran, or the hook switched configuration. Keep the completed partial
+              // response durable and continue in a fresh step instead of replaying the turn and its tool calls.
+              if (!currentSegment.ended) {
+                yield* currentSegment.publisher.failUnsettledTools({
+                  type: "tool.result-missing",
+                  message: "The ACP agent started this tool but the response stopped before reporting whether it finished.",
+                })
+                const segUsage = currentSegment.rpcUsage
+                currentSegment.rpcUsage = undefined
+                currentSegment.usageFinalized = true
+                const segTokens = segUsage
+                  ? contextTokens(segUsage, currentSegment.usageUpdate)
+                  : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+                const segFinish =
+                  currentSegment.output?.hasTools() || currentSegment.hadBridgeTool ? ("tool-calls" as const) : ("stop" as const)
+                const segNative = {
+                  acpBackend: input.backend.id,
+                  usageReported: segUsage != null,
+                  ...(currentSegment.lastMessageId === undefined ? {} : { acpMessageId: currentSegment.lastMessageId }),
+                  ...(publishedRetryRanges(currentSegment).length > 0
+                    ? { acpFileRanges: publishedRetryRanges(currentSegment) }
+                    : {}),
+                  ...(currentSegment === initialSegment && lateRefreshedStart !== undefined
+                    ? { acpStartSnapshot: lateRefreshedStart }
+                    : {}),
+                  ...(currentSegment === initialSegment && retryStartUnverified
+                    ? { acpStartSnapshotUnverified: true }
+                    : {}),
+                }
+                yield* bus.publish(
+                  SessionEvent.Step.Ended,
+                  {
+                    sessionID: input.sessionID,
+                    assistantMessageID: currentSegment.assistantMessageID,
+                    finish: segFinish,
+                    rawFinish: segFinish === "tool-calls" ? "tool_calls" : "end_turn",
+                    native: segNative,
+                    cost: Money.USD.zero,
+                    tokens: segTokens,
+                    snapshot: end,
+                    files,
+                  },
+                  {
+                    commit: () =>
+                      Effect.gen(function* () {
+                        currentSegment.terminalPublished = true
+                        currentSegment.ended = true
+                        if (input.retryBoundary) yield* kv.remove(retryKey)
+                        if (!isExternalSession) {
+                          yield* kv.remove(recoveryBaseKey)
+                          yield* kv.set(key, { sessionId: "", cursor: "" })
+                        }
+                      }),
+                  },
+                )
+                currentSegment.terminalPublished = true
+                currentSegment.ended = true
+              }
               return {
                 retry: decision.delay ?? 0,
-                retryBoundary: boundary,
-                startSnapshot: currentSegment.startSnapshot,
+                continuation: true as const,
+                ...(decision.configChanged ? { configChanged: true as const } : {}),
               }
             }
           }
@@ -4548,13 +4642,17 @@ export const make = Effect.gen(function* () {
                   compactionPrompt = undefined
                   compactionUsage = response.usage
                   signal.throwIfAborted()
+                  const quota = input.backend.detectQuotaBanner?.(summary)
+                  if (quota)
+                    throw new QuotaError(
+                      typeof quota === "string" ? quota : quota.message,
+                      typeof quota === "string" ? undefined : quota.retryAfterMs,
+                    )
                   if (response.stopReason !== "end_turn")
                     throw new Error(`ACP compaction did not complete (${response.stopReason})`)
                   await writes.drain()
                   signal.throwIfAborted()
                   if (!summary.trim()) throw new Error("ACP compaction returned an empty summary")
-                  const quota = input.backend.detectQuotaBanner?.(summary)
-                  if (quota) throw new Error(typeof quota === "string" ? quota : quota.message)
                   return { text: summary.trim(), response }
                 } finally {
                   stopListening?.()
@@ -4567,9 +4665,20 @@ export const make = Effect.gen(function* () {
                 throw cause
               })
             },
-            catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
+            catch: (cause) => {
+              if (cause instanceof QuotaError) return cause
+              const detected = detectQuotaInError(input.backend, cause)
+              if (detected) {
+                const quota = quotaErrorText(detected)
+                return new QuotaError(quota.message, quota.retryAfterMs)
+              }
+              return new Error(cause instanceof Error ? cause.message : String(cause))
+            },
           }).pipe(
-            Effect.timeoutOrElse({ duration: COMPACT_MS, orElse: () => Effect.fail("ACP compaction timed out") }),
+            Effect.timeoutOrElse({
+              duration: COMPACT_MS,
+              orElse: () => Effect.fail(new Error("ACP compaction timed out")),
+            }),
           ),
         ).pipe(Effect.exit)
         const cancelledPrompt = compactionPrompt
@@ -4604,11 +4713,39 @@ export const make = Effect.gen(function* () {
             }
             return yield* Effect.interrupt
           }
-          const recoverable = !isExternalSession && !writes.signal.aborted && !Cause.hasDies(result.cause)
-          const error = {
-            type: "compaction.failed" as const,
-            message: `${input.backend.name}: ${causeMessage(result.cause)}`,
+          const failure = Option.getOrUndefined(Cause.findErrorOption(result.cause))
+          const quota = failure instanceof QuotaError ? failure : undefined
+          if (
+            quota?.retryAfterMs !== undefined &&
+            input.backend.providerID === Provider.ID.antigravity &&
+            input.account?.key &&
+            !input.account.key.startsWith("config:")
+          ) {
+            const now = yield* Clock.currentTimeMillis
+            yield* recordAntigravityQuotaCooldown(kv, {
+              credentialID: input.account.key,
+              retryAfterMs: quota.retryAfterMs,
+              now,
+            })
           }
+          const recoverable =
+            !isExternalSession && !writes.signal.aborted && !Cause.hasDies(result.cause) && !quota
+          const error = quota
+            ? {
+                type: "provider.quota" as const,
+                message: quota.message,
+                ...(quota.retryAfterMs === undefined ? {} : { retryAfterMs: quota.retryAfterMs }),
+              }
+            : {
+                type: "compaction.failed" as const,
+                message: `${input.backend.name}: ${
+                  failure instanceof Error
+                    ? failure.message
+                    : failure === undefined
+                      ? Cause.pretty(result.cause)
+                      : String(failure)
+                }`,
+              }
           const tokens = compactionUsage != null ? contextTokens(compactionUsage, undefined) : undefined
           yield* bus.publish(SessionEvent.Compaction.Failed, {
             sessionID: input.sessionID,

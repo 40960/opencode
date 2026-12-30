@@ -433,7 +433,10 @@ describe("ACP context preservation, native fork, and revert", () => {
       yield* sessions.wait(session.id)
       expect(compactAttempt).toBe(1)
       const compaction = (yield* sessions.context(session.id)).findLast((m) => m.type === "compaction")
-      expect(compaction).toMatchObject({ type: "compaction", error: { type: "compaction.failed" } })
+      expect(compaction).toMatchObject({
+        type: "compaction",
+        error: { type: "provider.quota", message: "⚠ quota reached" },
+      })
       expect(yield* kv.get(mappingKey(session.id, PROVIDER_ID))).toEqual(before)
 
       const connectsBefore = fake.connects.length

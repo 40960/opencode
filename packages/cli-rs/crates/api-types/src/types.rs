@@ -13931,6 +13931,105 @@ pub struct ExperimentalUsageLimitsOutput {
     pub data: Option<UsageLimitsInfo>,
 }
 
+/// Input of `Client::experimental_usage_antigravity`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalUsageAntigravityInput {
+    pub location: Option<LocationQueryInput>,
+    pub refresh: Option<bool>,
+}
+
+literal_enum! {
+UsageLimitsAntigravityAccountStatus {
+    Available => "available",
+    Cooling => "cooling",
+    Error => "error",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UsageLimitsAntigravityBucket {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(rename = "remainingPercent", serialize_with = "crate::ser::number")]
+    pub remaining_percent: f64,
+    #[serde(
+        rename = "usedPercent",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub used_percent: Option<f64>,
+    #[serde(
+        rename = "resetAt",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reset_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UsageLimitsAntigravityGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub buckets: Vec<UsageLimitsAntigravityBucket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UsageLimitsAntigravityCooldown {
+    #[serde(serialize_with = "crate::ser::number")]
+    pub since: f64,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub until: f64,
+    pub reason: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimitsAntigravityAccount {
+    #[serde(rename = "credentialID")]
+    pub credential_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub active: bool,
+    pub status: UsageLimitsAntigravityAccountStatus,
+    pub groups: Vec<UsageLimitsAntigravityGroup>,
+    #[serde(rename = "fetchedAt", serialize_with = "crate::ser::number")]
+    pub fetched_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(
+        rename = "resetAt",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reset_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown: Option<UsageLimitsAntigravityCooldown>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UsageLimitsAntigravityUsage {
+    pub accounts: Vec<UsageLimitsAntigravityAccount>,
+    #[serde(rename = "fetchedAt", serialize_with = "crate::ser::number")]
+    pub fetched_at: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalUsageAntigravityOutput {
+    pub location: LocationPublicRef,
+    pub data: UsageLimitsAntigravityUsage,
+}
+
 /// Input of `Client::experimental_flag_get`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExperimentalFlagGetInput {

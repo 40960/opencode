@@ -98,6 +98,8 @@ export interface Descriptor {
   /** Recognizes a backend failure banner emitted as plain output with stopReason "end_turn". */
   readonly noticePrefix?: string
   readonly detectQuotaBanner?: (text: string) => QuotaBanner | undefined
+  /** Whether trailing text could still become a quota banner; optional fast path for streaming. */
+  readonly quotaBannerCandidate?: (text: string) => boolean
 }
 
 export type QuotaBanner = string | { readonly message: string; readonly retryAfterMs?: number }

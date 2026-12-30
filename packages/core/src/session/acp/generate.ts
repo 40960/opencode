@@ -1,6 +1,7 @@
 import type { Client } from "@agentclientprotocol/sdk"
 import { Effect } from "effect"
 import type { AcpBackend } from "./backend.js"
+import { detectQuotaInError, quotaErrorText } from "./quota.js"
 
 export interface Target {
   backend: AcpBackend.Descriptor
@@ -131,7 +132,6 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
       )
       active.throwIfAborted()
       stage = "response"
-      if (response.stopReason !== "end_turn") throw new Error(`ACP generation stopped: ${response.stopReason}`)
       const quota = input.backend.detectQuotaBanner?.(outputText)
       if (quota) {
         throw new QuotaError(
@@ -139,11 +139,17 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
           typeof quota === "string" ? undefined : quota.retryAfterMs,
         )
       }
+      if (response.stopReason !== "end_turn") throw new Error(`ACP generation stopped: ${response.stopReason}`)
       if (!outputText.trim()) throw new Error("ACP returned no text")
       return outputText
     } catch (cause) {
       if (controller.signal.aborted) throw denied
       if (cause instanceof QuotaError) throw cause
+      const detected = detectQuotaInError(input.backend, cause)
+      if (detected) {
+        const quota = quotaErrorText(detected)
+        throw new QuotaError(quota.message, quota.retryAfterMs)
+      }
       const rpc = cause instanceof Error && cause.cause instanceof Error ? cause.cause : cause
       if (rpc instanceof Error && "code" in rpc && rpc.code === -32000)
         throw new AuthenticationError("ACP authentication required")

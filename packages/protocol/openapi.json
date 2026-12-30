@@ -19725,6 +19725,118 @@
         "summary": "Get usage limits"
       }
     },
+    "/api/experimental/usage/antigravity": {
+      "get": {
+        "tags": ["usage"],
+        "operationId": "experimental.usage.antigravity",
+        "parameters": [
+          {
+            "name": "location",
+            "in": "query",
+            "schema": {
+              "type": "object",
+              "properties": {
+                "directory": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Absolute path of the directory."
+                }
+              },
+              "additionalProperties": false
+            },
+            "required": false,
+            "style": "deepObject",
+            "explode": true,
+            "description": "Location to run the request in, sent as location[directory]. Omit to use the server's default location."
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "enum": ["true", "false"]
+                }
+              ]
+            },
+            "required": false,
+            "description": "Bypass the per-account cache and query every account again."
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "location": {
+                      "$ref": "#/components/schemas/Location.PublicRef"
+                    },
+                    "data": {
+                      "$ref": "#/components/schemas/UsageLimits.AntigravityUsage"
+                    }
+                  },
+                  "required": ["location", "data"],
+                  "additionalProperties": false
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "InvalidRequestError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "UnauthorizedError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "LocationNotFoundError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "ServiceUnavailableError",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceUnavailableErrorEncoded"
+                }
+              }
+            }
+          }
+        },
+        "description": "Return each stored Google Antigravity account's remaining quota windows, active flag, cooldown state, and per-account query errors.",
+        "summary": "Get Antigravity account usage"
+      }
+    },
     "/api/experimental/flag": {
       "get": {
         "tags": ["flag"],
@@ -32706,6 +32818,141 @@
           }
         },
         "required": ["_tag", "providerID", "modelID", "capability", "message"],
+        "additionalProperties": false
+      },
+      "UsageLimits.AntigravityAccount": {
+        "type": "object",
+        "properties": {
+          "credentialID": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["available", "cooling", "error"]
+          },
+          "groups": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageLimits.AntigravityGroup"
+            }
+          },
+          "fetchedAt": {
+            "type": "number",
+            "description": "Milliseconds since the Unix epoch"
+          },
+          "error": {
+            "type": "string"
+          },
+          "resetAt": {
+            "type": "number",
+            "description": "Milliseconds since the Unix epoch"
+          },
+          "cooldown": {
+            "$ref": "#/components/schemas/UsageLimits.AntigravityCooldown"
+          }
+        },
+        "required": ["credentialID", "active", "status", "groups", "fetchedAt"],
+        "additionalProperties": false
+      },
+      "UsageLimits.AntigravityBucket": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "window": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "remainingPercent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "usedPercent": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "resetAt": {
+            "type": "number",
+            "description": "Milliseconds since the Unix epoch"
+          }
+        },
+        "required": ["remainingPercent"],
+        "additionalProperties": false
+      },
+      "UsageLimits.AntigravityCooldown": {
+        "type": "object",
+        "properties": {
+          "since": {
+            "type": "number",
+            "description": "Milliseconds since the Unix epoch"
+          },
+          "until": {
+            "type": "number",
+            "description": "Milliseconds since the Unix epoch"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "scope": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": ["account"]
+              }
+            ]
+          }
+        },
+        "required": ["since", "until", "reason", "scope"],
+        "additionalProperties": false
+      },
+      "UsageLimits.AntigravityGroup": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "buckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageLimits.AntigravityBucket"
+            }
+          }
+        },
+        "required": ["buckets"],
+        "additionalProperties": false
+      },
+      "UsageLimits.AntigravityUsage": {
+        "type": "object",
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UsageLimits.AntigravityAccount"
+            }
+          },
+          "fetchedAt": {
+            "type": "number",
+            "description": "Milliseconds since the Unix epoch"
+          }
+        },
+        "required": ["accounts", "fetchedAt"],
         "additionalProperties": false
       },
       "UsageLimits.Budget": {

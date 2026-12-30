@@ -399,6 +399,8 @@ import type {
   WebsearchQueryOutput,
   ExperimentalUsageLimitsInput,
   ExperimentalUsageLimitsOutput,
+  ExperimentalUsageAntigravityInput,
+  ExperimentalUsageAntigravityOutput,
   ExperimentalFlagGetInput,
   ExperimentalFlagGetOutput,
   ConfigGetInput,
@@ -2425,6 +2427,18 @@ export function make(options: ClientOptions) {
               method: "GET",
               path: `/api/experimental/usage/limits`,
               query: { location: input?.["location"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 503],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        antigravity: (input?: ExperimentalUsageAntigravityInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalUsageAntigravityOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/usage/antigravity`,
+              query: { location: input?.["location"], refresh: input?.["refresh"] },
               successStatus: 200,
               declaredStatuses: [400, 401, 404, 503],
               empty: false,
