@@ -109,12 +109,13 @@ The plugin skips registration where opencode cannot start local processes
   as best-effort defaults (`antigravity:probed-limits`) and refreshed on subsequent discoveries,
   while limits observed during real turns (`antigravity:context-limit:<modelID>`) remain
   authoritative per model and are never overwritten by discovery probing or concurrent projects.
-  Models start at 0 if the agent reports no usage update for them. Published `limit.context`
-  uses the exact `usage_update.size` reported by the agent (from a real turn when available,
-  otherwise from the discovery probe); there is no model-name prefix cap table, so new model
-  families and `agy` versions follow the reported value without an OpenCode update. Explicit
-  `opencode.json` `providers.antigravity.models.<id>.limit.context` overrides still win over
-  reported values. The provider publishes no prices. Published capabilities reflect negotiated prompts: `tools: true`, text always,
+  Models start at 0 if the agent reports no usage update for them. Because `agy acp` reports the
+  underlying model's physical window in `usage_update.size` (for example 1M) rather than
+  Antigravity's active compaction ceiling, published `limit.context` values are capped to known
+  effective ceilings (512K for Gemini 4 and Orchestrator models, 840K for Claude 5.5) from the
+  reported value (a real turn when available, otherwise the discovery probe), while keeping raw
+  observed sizes in storage so explicit `opencode.json`
+  `providers.antigravity.models.<id>.limit.context` overrides still win. The provider publishes no prices. Published capabilities reflect negotiated prompts: `tools: true`, text always,
   `image` and `audio` when advertised, and `pdf`/`video` when embedded resource prompts are
   advertised. Output limit uses OpenCode's conventional default (32,000 tokens) because agy
   exposes no per-model output ceiling. Capability fields are persisted with the cached catalog;
@@ -143,7 +144,8 @@ The plugin skips registration where opencode cannot start local processes
   re-route an API-overridden ACP provider back to ACP, though it may still disable models (hiding
   the backend from external discovery/listing/opening when no ACP-routable model remains) or add
   explicit API-packaged models. Explicit `opencode.json` model overrides (such as
-  `providers.antigravity.models.<id>.limit.context`) still apply and win over discovered limits.
+  `providers.antigravity.models.<id>.limit.context`) still apply and win over discovered or capped
+  limits.
 - The shared ACP connection supports agents with a fixed model and no model selector.
   Antigravity's legacy model list and model-selection requirements live in its adapter.
 - Antigravity turns never enter opencode's LLM tool loop and are never wrapped as an
@@ -591,9 +593,10 @@ database, so an opencode restart can restore the same ACP session.
 - Usage is recorded only from what the agent reports. When `usage_update` reports the
   current context occupancy (`used`) and window (`size`), the raw `size` is persisted in
   plugin storage (`antigravity:context-limit:<modelID>`), the published `limit.context`
-  is updated to that reported value (no model-name prefix ceiling; explicit `opencode.json`
-  overrides still win), and cumulative multi-step turn prompt tokens are scaled to `used`
-  (preserving cache hit ratio) so context meters reflect real occupancy. When
+  is updated using `effectiveContextLimit` (applying the 512K Gemini 4 / Orchestrator and
+  840K Claude 5.5 ceilings unless overridden in `opencode.json`), and cumulative multi-step
+  turn prompt tokens are scaled to `used` (preserving cache hit ratio) so context meters
+  reflect real occupancy. When
   the agent reports nothing, counters are 0 and `usageReported: false`; cost is 0
   because opencode has no billing data. `usage_update` names neither a model nor a
   request, so a turn records one only after its `session/prompt` frame was written and
@@ -706,10 +709,10 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   advertised, otherwise passing their path so the agent can inspect them on demand.
 - Prices are unknown (no prices are published). Context windows are unknown (0) until
   the agent reports `usage_update.size`, after which the raw observed window is persisted
-  in plugin storage so restarts keep it until updated again, and published `limit.context`
-  uses that reported value directly (no model-name prefix ceiling table). Explicit
-  `opencode.json` `providers.antigravity.models.<id>.limit.context` overrides still win.
-  In release builds, `antigravity` defaults to off unless explicitly
+  in plugin storage so restarts keep it until updated again, while published `limit.context`
+  applies known effective compaction ceilings (512K for Gemini 4 / Orchestrator, 840K for
+  Claude 5.5) and explicit `opencode.json` `providers.antigravity.models.<id>.limit.context`
+  overrides still win. In release builds, `antigravity` defaults to off unless explicitly
   enabled via `OPENCODE_FLAGS` or `experimental.antigravity`; `acp_generate_text`,
   `acp_external_sessions`, `acp_mid_turn_steer`, and `acp_tool_batch_split` follow
   `antigravity` by default, with explicit overrides still winning.
@@ -930,7 +933,7 @@ close errors, unsupported agents, and idempotent concurrent closes;
 `packages/core/test/acp-mid-turn-steer.test.ts` covers mid-turn steering eligibility and rollover,
 steered-turn file attribution/revert granularity, and advertised ACP command tracking/fallback,
 `packages/core/test/acp-bridge.test.ts` covers bridge filtering including image/video generation tools,
-`packages/core/test/acp-discovery.test.ts` covers reported context limits without model-name caps,
+`packages/core/test/acp-discovery.test.ts` covers capped published context limits and raw stored observations for the 512K/840K ceilings,
 `packages/core/test/acp-tool-batch-split.test.ts` covers tool-batch assistant message splitting and file ownership,
 `packages/core/test/acp-shutdown-recovery.test.ts` covers shutdown claim preservation and recovery,
 and `packages/core/test/acp-context-preservation.test.ts` covers failed/cancelled turn continuity,

@@ -279,7 +279,7 @@ test("switches providers through the session API and preserves ACP context", () 
           output: ["text"],
         },
       })
-      expect(neon?.limit).toEqual({ context: 524288, output: 32000 })
+      expect(neon?.limit).toEqual({ context: 512000, output: 32000 })
       expect(antigravityModels.find((model) => model.id === "new-model")).toMatchObject({
         modelID: "new-model",
         variants: [{ id: "low" }, { id: "high" }],
@@ -2374,7 +2374,7 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(
         refreshedModels.find((model) => model.providerID === "antigravity" && model.id === "gemini-4-neon")?.limit,
       ).toEqual({
-        context: 1048576,
+        context: 512000,
         output: 32000,
       })
       const pluginStorage = storage(kv, "opencode.provider.antigravity")

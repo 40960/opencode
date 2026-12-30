@@ -55,12 +55,28 @@ export function recordContextLimit(directory: string, modelID: string, size: num
   return reloads.length ? Effect.forEach(reloads, (effect) => effect, { discard: true }) : Effect.void
 }
 
-// Context limits come from what the agent reports in usage_update.size (discovery
-// probes and real turns); agy can change its effective window or compaction behavior
-// without an OpenCode release. Explicit opencode.json model limit overrides still win.
-export function effectiveContextLimit(reported: number) {
+const GEMINI_4_CONTEXT_CAP = 512_000
+const CLAUDE_5_5_CONTEXT_CAP = 840_000
+
+function contextCap(modelID: string) {
+  if (
+    modelID.startsWith("gemini-4-") ||
+    modelID === "gemini-pro-orchestrator" ||
+    modelID.startsWith("gemini-pro-orchestrator-")
+  )
+    return GEMINI_4_CONTEXT_CAP
+  if (modelID.startsWith("claude-") && /(?:^|-)5-5(?:$|-)/.test(modelID)) return CLAUDE_5_5_CONTEXT_CAP
+  return undefined
+}
+
+// agy acp reports the underlying model's physical window in usage_update.size (e.g. 1M),
+// whereas Antigravity compacts active context earlier (512K for Gemini 4 / Orchestrator,
+// 840K for Claude 5.5). Cap the published limit while keeping raw observations in storage
+// so opencode.json overrides still win and future ceiling changes stay easy to adjust.
+export function effectiveContextLimit(modelID: string, reported: number) {
   if (!Number.isFinite(reported) || reported <= 0) return 0
-  return Math.floor(reported)
+  const cap = contextCap(modelID)
+  return cap ? Math.min(Math.floor(reported), cap) : Math.floor(reported)
 }
 
 export const EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const

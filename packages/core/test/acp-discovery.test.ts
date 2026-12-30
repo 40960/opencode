@@ -375,29 +375,41 @@ describe("ACP discovery context-limit probing", () => {
     expect(timed).not.toContain("model-c")
   })
 
-  test("publishes reported context limits without hardcoded model-name caps", () => {
-    expect(effectiveContextLimit(1_048_576)).toBe(1_048_576)
-    expect(effectiveContextLimit(1_000_000)).toBe(1_000_000)
-    expect(effectiveContextLimit(256_000)).toBe(256_000)
-    expect(effectiveContextLimit(4_194_304.9)).toBe(4_194_304)
-    expect(effectiveContextLimit(0)).toBe(0)
-    expect(effectiveContextLimit(-1)).toBe(0)
-    expect(effectiveContextLimit(Number.NaN)).toBe(0)
-    expect(effectiveContextLimit(Number.POSITIVE_INFINITY)).toBe(0)
+  test("caps published Antigravity context limits to effective compaction ceilings", () => {
+    expect(effectiveContextLimit("gemini-4-neon", 1_048_576)).toBe(512_000)
+    expect(effectiveContextLimit("gemini-4-carbon", 1_048_576)).toBe(512_000)
+    expect(effectiveContextLimit("gemini-4-hydrogen-high", 1_048_576)).toBe(512_000)
+    expect(effectiveContextLimit("gemini-pro-orchestrator", 1_048_576)).toBe(512_000)
+    expect(effectiveContextLimit("gemini-pro-orchestrator-neon", 1_048_576)).toBe(512_000)
+    expect(effectiveContextLimit("claude-opus-5-5", 1_000_000)).toBe(840_000)
+    expect(effectiveContextLimit("claude-sonnet-5-5-high", 1_000_000)).toBe(840_000)
+    expect(effectiveContextLimit("gemini-4-neon", 256_000)).toBe(256_000)
+    expect(effectiveContextLimit("claude-opus-5-5", 512_000)).toBe(512_000)
+    expect(effectiveContextLimit("future-model", 4_194_304.9)).toBe(4_194_304)
+    expect(effectiveContextLimit("future-model", 1_048_576)).toBe(1_048_576)
+    expect(effectiveContextLimit("claude-opus-5-4", 1_000_000)).toBe(1_000_000)
+    expect(effectiveContextLimit("gemini-4-neon", 0)).toBe(0)
+    expect(effectiveContextLimit("gemini-4-neon", -1)).toBe(0)
+    expect(effectiveContextLimit("gemini-4-neon", Number.NaN)).toBe(0)
+    expect(effectiveContextLimit("gemini-4-neon", Number.POSITIVE_INFINITY)).toBe(0)
   })
 
-  it.effect("keeps a fresh 1M usage_update observation for models that previously had prefix caps", () =>
+  it.effect("keeps raw 1M usage_update observations in storage while publishing capped limits", () =>
     Effect.gen(function* () {
-      const directory = "/context-limit-no-cap"
+      const directory = "/context-limit-capped"
       const limits = new Map<string, { size: number; observed?: true }>()
       yield* Effect.acquireRelease(
         Effect.sync(() => registerContextLimitReloader(directory, limits, () => Effect.void)),
         (unregister) => Effect.sync(unregister),
       )
-      for (const model of ["gemini-4-neon", "gemini-pro-orchestrator", "claude-opus-5-5"]) {
+      for (const [model, cap] of [
+        ["gemini-4-neon", 512_000],
+        ["gemini-pro-orchestrator", 512_000],
+        ["claude-opus-5-5", 840_000],
+      ] as const) {
         yield* recordContextLimit(directory, model, 1_048_576)
         expect(limits.get(model)).toEqual({ size: 1_048_576, observed: true })
-        expect(effectiveContextLimit(limits.get(model)!.size)).toBe(1_048_576)
+        expect(effectiveContextLimit(model, limits.get(model)!.size)).toBe(cap)
       }
     },
   ))
