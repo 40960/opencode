@@ -494,27 +494,32 @@ busy session.
   checks the negotiated `sessionCapabilities.fork` capability rather than a version
   number; an unsupported agent, rejected fork, or unknown turn ID falls back to the
   ordinary bounded-history rebuild before any prompt is sent.
-- When the surviving boundary assistant has a persisted agent `messageId`, OpenCode
-  calls ACP `session/fork` with `_meta.jetbrains.air.fork.messageId` so the agent
-  branches immediately after that turn (excluding later parent turns). A full
-  `session/fork` without turn metadata is used only when the parent transcript still
-  ends exactly at that checkpoint with no staged revert or later conversation. On
-  success the child binds its own mapping/continuation marker to the new forked ACP
-  sessionId and sends only its new request; the parent mapping and session stay
-  untouched.
+- A persisted agent `messageId` alone is not proof that per-turn native fork works.
+  OpenCode calls ACP `session/fork` with `_meta.jetbrains.air.fork.messageId` only for
+  a backend that explicitly declares verified `perTurnFork` support. Antigravity 1.6.6
+  does not honor the fork point (it copies the full source session), so it leaves
+  `perTurnFork` unset and mid-history forks or reverts rebuild from the retained
+  truncated history instead. A full `session/fork` without turn metadata is used only
+  when the parent transcript still ends exactly at that checkpoint with no staged or
+  unresolved revert or later conversation, and no ancestor fork still has a revert this
+  backend has not resolved. On success the child binds its own
+  mapping/continuation marker to the new forked ACP sessionId and sends only its new
+  request; the parent mapping and session stay untouched.
 - Forked history copies the parent's assistant checkpoints and message IDs so later
   forks/reverts can anchor on them, but resets ACP occupancy/usage-reporting metadata
   (`native.acp.contextUsed`, `native.acp.contextSize`, and `native.usageReported`) on
   copied assistant messages. The child therefore starts with zero stale usage and cannot trigger
   immediate auto-compaction before its new ACP session reports real occupancy.
-- A committed revert records a `$revert` marker. The next ACP turn resolves the last
-  surviving ACP assistant (never crossing a completed compaction), forks the current
-  ACP session after that turn using its persisted messageId, and rebinds the session to
-  the new fork; if the boundary cannot be mapped safely or native fork is unavailable,
-  OpenCode clears the stale mapping and rebuilds from the surviving bounded history so
-  reverted turns are never carried into the next session. File snapshot recovery uses the
-  per-segment and steered-turn file ownership rules above; forked sessions remap steered
-  command IDs and boundary markers to the copied message IDs.
+- A committed revert records a `$revert` marker and clears per-backend
+  acknowledgements. The next ACP turn for a backend must resolve the last surviving ACP
+  assistant (never crossing a completed compaction) and either use native per-turn fork
+  when that backend has verified support or clear the stale mapping and rebuild from the
+  surviving bounded history, rebinding the session safely so reverted turns are never
+  carried into the next session. A fork child of such a parent also refuses to reuse the
+  parent's native session until every ancestor's revert marker for that backend is
+  resolved. File snapshot recovery uses the per-segment and steered-turn file ownership
+  rules above; forked sessions remap steered command IDs and boundary markers to the
+  copied message IDs.
 - Mid-turn steer file recovery attributes each assistant segment from its own start/end
   snapshots. If a steer is written while pre-steer tools are active, the rollover boundary
   after those tools settle remains a clean attribution point and its files stay with the
