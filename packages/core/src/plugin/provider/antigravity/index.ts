@@ -87,14 +87,14 @@ export async function probeContextLimits(
   }
   probeSignal.addEventListener("abort", stop, { once: true })
   try {
-    await usage.wait(0, options?.initialMs ?? INITIAL_USAGE_MS, probeSignal)
+    const initial = await usage.wait(0, options?.initialMs ?? INITIAL_USAGE_MS, probeSignal)
     if (signal.aborted) throw signal.reason
-    if (deadline.aborted) return limits
+    if (!initial || deadline.aborted) return limits
     // Best-effort: agy acp emits usage_update whenever a model switch changes the context window.
-    // usage_update carries no model identity, so only attribute an update to a select once no
-    // earlier model is still missing its notification. After a missing update, wait for a quiet
-    // window to drain a late notification; if none arrives, drop the next model's observation
-    // instead of copying the previous model's window onto it.
+    // usage_update carries no model identity, so attribution requires exactly one notification
+    // for the select and no other notification in its quiet window. Any extra, delayed, or
+    // ambiguous notification drops accumulated guesses instead of assigning them to a model;
+    // real turns still report authoritative limits later.
     const drainQuiet = async (afterSeq: number) => {
       let seq = afterSeq
       let observed = false
@@ -105,11 +105,12 @@ export async function probeContextLimits(
       }
       return observed
     }
-    let staleModels = 0
+    const clearLimits = () => {
+      for (const key of Object.keys(limits)) delete limits[key]
+    }
     for (const model of models) {
       if (signal.aborted) throw signal.reason
       if (deadline.aborted) break
-      const staleBefore = staleModels
       const before = usage.seq()
       let onAbort: (() => void) | undefined
       try {
@@ -127,28 +128,26 @@ export async function probeContextLimits(
       } finally {
         if (onAbort) probeSignal.removeEventListener("abort", onAbort)
       }
-      if (staleBefore > 0) {
-        // A notification from the previous model can arrive in any order relative to this
-        // model's own notification, and usage_update carries no model id. Never attribute an
-        // observation while an older model is still missing one; drain until quiet and stay
-        // conservative instead of ever writing a value onto the wrong model.
-        const after = usage.seq()
-        await drainQuiet(after)
-        continue
-      }
       const updated = await usage.wait(before, modelMs, probeSignal)
       if (signal.aborted) throw signal.reason
-      if (deadline.aborted) break
       if (!updated) {
         const observed = await drainQuiet(usage.seq())
-        if (!observed) staleModels += 1
+        if (signal.aborted) throw signal.reason
+        if (deadline.aborted) break
+        const count = usage.seq() - before
+        if (!observed || count === 0) break
+        if (count !== 1) {
+          clearLimits()
+          break
+        }
         continue
       }
-      // One select can switch through intermediate models before the final one (for example,
-      // resetting the thinking level through a thoughtless model). Let the update stream settle
-      // so the last notification, not an intermediate model's window, is attributed here.
       await drainQuiet(usage.seq())
       if (signal.aborted) throw signal.reason
+      if (usage.seq() - before !== 1) {
+        clearLimits()
+        break
+      }
       const limit = usage.current()
       if (limit !== undefined) limits[model.id] = limit
       if (deadline.aborted) break
@@ -208,7 +207,15 @@ async function discover(directory: string, signal: AbortSignal, env?: NodeJS.Pro
   )
   try {
     const models = catalogFromSource(agent.catalog)
-    const limits = await probeContextLimits(agent, models, usage, signal)
+    const limits = await probeContextLimits(
+      {
+        select: (id) => agent.select(id, undefined, { probe: true }),
+        close: () => agent.close(),
+      },
+      models,
+      usage,
+      signal,
+    )
     return {
       models,
       image: agent.image === true,

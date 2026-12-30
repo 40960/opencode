@@ -240,7 +240,7 @@ export async function connectAntigravity(
       ...(supportsMidTurnSteer(peer.agentInfo, peer.agentCapabilities) ? { steer: peer.prompt } : {}),
       selectAgent: async (agent: Agent.ID, policy?: PermissionPolicy.Policy) =>
         setMode(antigravityNativeMode(agent, policy)),
-      select: async (id: string, effort?: string) => {
+      select: async (id: string, effort?: string, options?: { readonly probe?: boolean }) => {
         if (legacy) {
           const target = effort && !id.endsWith(`-${effort}`) ? `${id}-${effort}` : id
           if (published && !published.availableModels.some((model) => model.modelId === target)) {
@@ -291,6 +291,9 @@ export async function connectAntigravity(
         const selected = await chooseModel(modelID)
         let selectedModelID = modelID
         let thought = findThought(selected)
+        // Discovery only needs a single model switch; avoid the default-effort reset sequence
+        // that emits intermediate usage updates for models with an unknown default.
+        if (options?.probe === true) return
         if (selectedEffort === undefined) {
           const wasExplicit = explicitThought
           explicitThought = false

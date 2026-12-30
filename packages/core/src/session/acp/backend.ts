@@ -48,7 +48,11 @@ export type Peer = Omit<
   readonly embeddedContext?: boolean
   readonly selectTextMode?: () => Promise<void>
   readonly legacy?: boolean
-  readonly select?: (id: string, effort?: string) => Promise<void>
+  readonly select?: (
+    id: string,
+    effort?: string,
+    options?: { readonly probe?: boolean },
+  ) => Promise<void>
   // Only peers that can mirror the OpenCode agent's mode implement this.
   readonly selectAgent?: (agent: Agent.ID, policy?: PermissionPolicy.Policy) => Promise<void>
   // Only peers that accept a concurrent `session/prompt` to redirect an active turn implement this.

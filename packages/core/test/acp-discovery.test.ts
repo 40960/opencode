@@ -195,7 +195,7 @@ describe("ACP discovery context-limit probing", () => {
     expect(limits).toEqual({ a: 200_000, c: 400_000 })
   })
 
-  test("attributes the settled final notification when one select switches through intermediate models", async () => {
+  test("drops ambiguous multi-notification select results instead of attributing intermediate values", async () => {
     const usage = makeUsageProbe()
     usage.emit(1_048_576)
     const agent = {
@@ -218,7 +218,33 @@ describe("ACP discovery context-limit probing", () => {
       new AbortController().signal,
       { initialMs: 5, modelMs: 20, timeoutMs: 500 },
     )
-    expect(limits).toEqual({ a: 200_000, b: 1_000_000 })
+    expect(limits).toEqual({})
+  })
+
+  test("never attributes a delayed reset notification across models", async () => {
+    const usage = makeUsageProbe()
+    usage.emit(1_048_576)
+    const agent = {
+      select: async (id: string) => {
+        if (id === "model-a") {
+          usage.emit(1000)
+          setTimeout(() => usage.emit(100), 25)
+        }
+        if (id === "model-b") usage.emit(200)
+      },
+      close: async () => {},
+    }
+    const limits = await probeContextLimits(
+      agent,
+      [
+        { id: "a", modelID: "model-a" },
+        { id: "b", modelID: "model-b" },
+      ],
+      usage.probe,
+      new AbortController().signal,
+      { initialMs: 5, modelMs: 20, timeoutMs: 500 },
+    )
+    expect(limits).toEqual({})
   })
 
   test("does not attribute a delayed previous model update to the next selected model", async () => {
