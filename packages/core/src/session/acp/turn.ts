@@ -10,7 +10,7 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { Tool, normalizeImages } from "../../tool.js"
 import { Image } from "../../image.js"
-import { Cause, Clock, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
+import { Cause, Clock, DateTime, Effect, Exit, Fiber, Option, Schema, Stream } from "effect"
 import { createHash } from "node:crypto"
 import { TextBoundary } from "@opencode/util/text-boundary"
 import { Bus } from "../../bus.js"
@@ -198,6 +198,7 @@ type NativeForkPlan = {
   readonly reply: string
   readonly checkpoint: CheckpointValue
   readonly requireAgentMode: boolean
+  readonly parentFork?: { readonly sessionID: SessionSchema.ID; readonly fingerprint: string }
 }
 
 const CANCEL_CONFIRM_MS = 1_000
@@ -623,6 +624,44 @@ export const make = Effect.gen(function* () {
     }
     return binding.value
   }
+  const parentForkState = Effect.fnUntraced(function* (
+    parentID: SessionSchema.ID,
+    backendID: string,
+  ) {
+    const parent = yield* store.get(parentID).pipe(Effect.orElseSucceed(() => undefined))
+    if (!parent) return undefined
+    const messages = transcript(
+      yield* store.context(parentID, "local").pipe(Effect.orElseSucceed(() => [] as const)),
+    )
+    const mappingRaw = yield* kv.get(mappingKey(parentID, backendID))
+    const recoveryRaw = yield* kv.get(resumeKey(parentID, backendID))
+    const pendingRaw = yield* kv.get(pendingKey(parentID))
+    const revertRaw = yield* kv.get(revertKey(parentID))
+    const handledRaw = yield* kv.get(revertHandledKey(parentID, backendID))
+    const busy = parent.time.busy === undefined ? undefined : DateTime.toEpochMillis(parent.time.busy)
+    const idle = parent.time.idle === undefined ? undefined : DateTime.toEpochMillis(parent.time.idle)
+    const activeCount = active.get(parentID) ?? 0
+    return {
+      parent,
+      messages,
+      mapping: Schema.decodeUnknownOption(Mapping)(mappingRaw),
+      active: activeCount,
+      running: busy !== undefined && (idle === undefined || busy > idle),
+      fingerprint: fingerprint([
+        DateTime.toEpochMillis(parent.time.updated),
+        busy,
+        idle,
+        parent.revert,
+        messages,
+        mappingRaw,
+        recoveryRaw,
+        pendingRaw,
+        revertRaw,
+        handledRaw,
+        activeCount,
+      ]),
+    }
+  })
   const preparePeer = async (options: {
     workspaceID?: string
     sessionID: SessionSchema.ID
@@ -642,6 +681,7 @@ export const make = Effect.gen(function* () {
     toolPolicy?: PermissionPolicy.Policy
     launchContext?: AcpBackend.LaunchContext
     fork?: NativeForkPlan
+    validateFork?: () => Promise<boolean>
   }) => {
     const {
       sessionID,
@@ -661,6 +701,7 @@ export const make = Effect.gen(function* () {
       toolPolicy,
       launchContext,
       fork,
+      validateFork,
     } = options
     const launchKey = launchContext && backend.launchKey ? backend.launchKey(launchContext) : undefined
     let launched = false
@@ -923,6 +964,10 @@ export const make = Effect.gen(function* () {
               ? { messageId: fork.messageId, perTurn: backend.perTurnFork === true }
               : {},
         })
+        if (validateFork && !(await validateFork())) {
+          await remove(sessionID, opened)
+          throw new Error("ACP forked session is stale because the parent changed during fork")
+        }
         try {
           if (isOwnerInvalidated(opened)) throw new Error("ACP forked session was invalidated during setup")
           await configure(opened.peer)
@@ -1342,24 +1387,24 @@ export const make = Effect.gen(function* () {
           }
         }
         let fullTip = false
+        let parentFork: NativeForkPlan["parentFork"]
         if (allowed && fromFork) {
           const parentID = currentSession!.fork!.sessionID
-          const parent = yield* store.get(parentID).pipe(Effect.orElseSucceed(() => undefined))
-          const parentMapping = Schema.decodeUnknownOption(Mapping)(yield* kv.get(mappingKey(parentID, input.backend.id)))
-          const parentMessages = transcript(
-            yield* store.context(parentID, "local").pipe(Effect.orElseSucceed(() => [] as const)),
-          )
-          const lastParent = parentMessages.at(-1)
+          const parentState = yield* parentForkState(parentID, input.backend.id)
+          const lastParent = parentState?.messages.at(-1)
           fullTip =
-            parent !== undefined &&
-            parent.revert === undefined &&
-            Option.isSome(parentMapping) &&
-            parentMapping.value.sessionId === anchorValue.sessionId &&
-            parentMapping.value.cursor === anchorValue.cursor &&
-            (parentMapping.value.accountKey ?? undefined) === input.account?.key &&
+            parentState !== undefined &&
+            !parentState.running &&
+            parentState.active === 0 &&
+            parentState.parent.revert === undefined &&
+            Option.isSome(parentState.mapping) &&
+            parentState.mapping.value.sessionId === anchorValue.sessionId &&
+            parentState.mapping.value.cursor === anchorValue.cursor &&
+            (parentState.mapping.value.accountKey ?? undefined) === input.account?.key &&
             anchorIndex === input.prior.length - 1 &&
             lastParent?.type === "assistant" &&
             lastParent.id === anchorValue.cursor
+          if (fullTip && parentState) parentFork = { sessionID: parentID, fingerprint: parentState.fingerprint }
         }
         if (allowed && !anchorMessageId) {
           allowed = !revertNeedsFork && fullTip
@@ -1376,6 +1421,7 @@ export const make = Effect.gen(function* () {
             reply: fingerprint(anchor.content),
             checkpoint: anchorValue,
             requireAgentMode: anchorValue.agentMode === true,
+            ...(parentFork ? { parentFork } : {}),
           }
         }
       }
@@ -1636,6 +1682,20 @@ export const make = Effect.gen(function* () {
                   toolPolicy: input.toolPolicy,
                   launchContext,
                   ...(forkPlan ? { fork: forkPlan } : {}),
+                  ...(forkPlan?.parentFork
+                    ? {
+                        validateFork: () =>
+                          runEffect(
+                            parentForkState(forkPlan.parentFork!.sessionID, input.backend.id).pipe(
+                              Effect.map(
+                                (current) =>
+                                  current !== undefined &&
+                                  current.fingerprint === forkPlan.parentFork!.fingerprint,
+                              ),
+                            ),
+                          ),
+                      }
+                    : {}),
                 })
                 if (needsFork) {
                   if (forked && forkPlan) {

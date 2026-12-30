@@ -148,6 +148,7 @@ const makeFakeAcp = (options?: {
   readonly perTurnFork?: boolean
   readonly onPrompt?: FakeAcp["onPrompt"]
   readonly onCancel?: FakeAcp["onCancel"]
+  readonly onFork?: () => Promise<void>
   readonly detectQuotaBanner?: Descriptor["detectQuotaBanner"]
 }): FakeAcp => {
   const fake: FakeAcp = {
@@ -216,6 +217,7 @@ const makeFakeAcp = (options?: {
         if (fake.rejectFork) throw new Error("ACP agent does not support session/fork")
         fake.connects.push({ resumeSessionId: resume.sessionId, fork: true })
         const id = `fork-${++fake.nextFork}`
+        if (options?.onFork) await options.onFork()
         return makePeer(id, client as never)
       }
       if (resume?.sessionId) {
@@ -497,6 +499,74 @@ describe("ACP context preservation, native fork, and revert", () => {
       expect(childPrompt?.text).not.toContain("parent turn one")
       const kv = Context.get(one, KV.Service)
       expect(yield* kv.get(mappingKey(child.id, PROVIDER_ID))).toMatchObject({ sessionId: "fork-1" })
+    }),
+  )
+
+  it.live("discards a native full fork when the parent advances a turn while the fork RPC is running", () =>
+    Effect.gen(function* () {
+      const forkStarted = Promise.withResolvers<void>()
+      const releaseFork = Promise.withResolvers<void>()
+      const fake = makeFakeAcp({
+        onFork: async () => {
+          forkStarted.resolve()
+          await releaseFork.promise
+        },
+      })
+      const { one, sessions, session } = yield* setup(fake)
+      yield* sessions.prompt({ sessionID: session.id, text: "parent turn one" })
+      yield* sessions.wait(session.id)
+      const child = yield* sessions.fork({ sessionID: session.id })
+
+      yield* sessions.prompt({ sessionID: child.id, text: "child question" })
+      yield* Effect.promise(() => forkStarted.promise)
+      yield* sessions.prompt({ sessionID: session.id, text: "parent turn two" })
+      yield* sessions.wait(session.id)
+      releaseFork.resolve()
+      yield* sessions.wait(child.id)
+
+      expect(fake.forks).toEqual([{ sessionId: "peer-1", messageId: undefined }])
+      expect(fake.prompts.some((prompt) => prompt.sessionId === "fork-1")).toBe(false)
+      const childPrompt = fake.prompts.findLast((prompt) => prompt.text.includes("child question"))!
+      expect(childPrompt.sessionId).not.toBe("fork-1")
+      expect(childPrompt.text).toContain("parent turn one")
+      expect(childPrompt.text).not.toContain("parent turn two")
+      const kv = Context.get(one, KV.Service)
+      expect(yield* kv.get(mappingKey(child.id, PROVIDER_ID))).toMatchObject({ sessionId: childPrompt.sessionId })
+      expect(yield* kv.get(mappingKey(session.id, PROVIDER_ID))).toMatchObject({ sessionId: "peer-1" })
+    }),
+  )
+
+  it.live("discards a native full fork when the parent commits a revert while the fork RPC is running", () =>
+    Effect.gen(function* () {
+      const forkStarted = Promise.withResolvers<void>()
+      const releaseFork = Promise.withResolvers<void>()
+      const fake = makeFakeAcp({
+        onFork: async () => {
+          forkStarted.resolve()
+          await releaseFork.promise
+        },
+      })
+      const { sessions, session } = yield* setup(fake)
+      yield* sessions.prompt({ sessionID: session.id, text: "parent turn one" })
+      yield* sessions.wait(session.id)
+      const child = yield* sessions.fork({ sessionID: session.id })
+
+      yield* sessions.prompt({ sessionID: child.id, text: "child question" })
+      yield* Effect.promise(() => forkStarted.promise)
+      yield* sessions.prompt({ sessionID: session.id, text: "parent turn two" })
+      yield* sessions.wait(session.id)
+      const secondUser = (yield* userMessages(sessions, session.id))[1]!
+      yield* sessions.revert.stage({ sessionID: session.id, messageID: secondUser.id, files: false })
+      yield* sessions.revert.commit(session.id)
+      releaseFork.resolve()
+      yield* sessions.wait(child.id)
+
+      expect(fake.forks).toEqual([{ sessionId: "peer-1", messageId: undefined }])
+      expect(fake.prompts.some((prompt) => prompt.sessionId === "fork-1")).toBe(false)
+      const childPrompt = fake.prompts.findLast((prompt) => prompt.text.includes("child question"))!
+      expect(childPrompt.sessionId).not.toBe("fork-1")
+      expect(childPrompt.text).toContain("parent turn one")
+      expect(childPrompt.text).not.toContain("parent turn two")
     }),
   )
 
