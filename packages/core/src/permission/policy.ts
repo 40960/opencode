@@ -183,9 +183,7 @@ function pickMatchedRule(rules: ReadonlyArray<Permission.Rule | undefined>): Per
 export function evaluate(policy: Policy, action: string, resource: string, options?: EvaluateOptions): Permission.Rule {
   const variants = options?.resourceVariants
   if (!variants) return evaluateRule(policy, action, resource, options) ?? { action, resource: "*", effect: "ask" }
-  const requestVariants = [
-    ...new Set([resource, ...(options?.aliases?.(resource) ?? []), ...variants(action, resource)]),
-  ]
+  const requestVariants = [...new Set([resource, ...variants(action, resource)])]
   const direct = requestVariants.map((variant) => evaluateRule(policy, action, variant, options))
   const withRuleAliases: InternalEvaluateOptions = { ...options, ruleVariants: variants }
   const aliased = requestVariants.map((variant) => evaluateRule(policy, action, variant, withRuleAliases))

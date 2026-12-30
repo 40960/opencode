@@ -152,10 +152,11 @@ export const select = Effect.fn("AcpToolBridge.select")(function* (
   tools: Tool.Interface,
   policy: PermissionPolicy.Policy = PermissionPolicy.empty,
   subagents?: string,
-  options?: { readonly includeSubagentList?: boolean },
+  options?: { readonly includeSubagentList?: boolean; readonly side?: boolean },
 ): Effect.fn.Return<Selection | undefined> {
   const registered = yield* tools.list()
   const hidden = new Set(registered.map((tool) => tool.id).filter(isExcludedTool))
+  if (!options?.side) hidden.add("handoff")
   const snapshot = yield* tools.snapshot(policy, { tools: { hidden, direct: DIRECT_TOOL_NAMES }, foreground: true })
   const definitions = snapshot.definitions
     .filter((item) => !isExcludedTool(item.name) && (item.name !== "subagent" || subagents !== undefined))

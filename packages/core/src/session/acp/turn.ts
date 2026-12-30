@@ -887,9 +887,11 @@ export const make = Effect.gen(function* () {
         : undefined
     const runContextHooks =
       Option.isSome(pluginHooks) && (yield* pluginHooks.value.has("session", "context", options.model.providerID))
+    const side = !!currentSession?.fork && (yield* store.sideParent(options.sessionID)) !== undefined
     const baseBridgeSelection = Option.isSome(toolRegistry)
       ? yield* AcpToolBridge.select(toolRegistry.value, options.toolPolicy, subagents, {
           includeSubagentList: !runContextHooks,
+          side,
         })
       : undefined
     const evaluateContext = (messages: readonly SessionMessage.Info[]) =>

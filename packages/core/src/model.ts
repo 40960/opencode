@@ -460,11 +460,7 @@ export function supportsImage(model: Pick<Info, "capabilities">) {
   return model.capabilities.input.some((item) => item.startsWith("image"))
 }
 
-export function compatibility(input: unknown): Compatibility | undefined {
-  if (typeof input === "string") return { reasoningField: input }
-  if (typeof input !== "object" || input === null || Array.isArray(input) || !("field" in input)) return undefined
-  return typeof input.field === "string" ? { reasoningField: input.field } : undefined
-}
+export { compatibility } from "./model-compatibility.js"
 
 export function parse(input: string): { providerID: Provider.ID; modelID: ID } {
   const index = input.indexOf("/")
@@ -504,7 +500,8 @@ export function resolveTypeDefault(
   type: Model.Type,
 ): { readonly package?: string; readonly baseURL?: string } {
   if (type === "realtime") return {}
-  if (type === "chat") return { package: provider?.package || OPENAI_COMPATIBLE }
+  // An explicitly empty package marks an ACP provider; other unset chat packages default to OpenAI-compatible.
+  if (type === "chat") return { package: provider?.package === "" ? "" : provider?.package || OPENAI_COMPATIBLE }
   const providerPkg = provider?.package
   if (providerPkg) {
     const spec = ProviderPackages.get(Provider.packageName(providerPkg))
