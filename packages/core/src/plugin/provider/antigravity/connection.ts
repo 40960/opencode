@@ -37,7 +37,6 @@ const KNOWN_DEFAULT_THOUGHTS: Readonly<Record<string, string>> = {
   "claude-opus-5-5": "medium",
   "claude-sonnet-5-5": "medium",
 }
-const learnedDefaultThoughts = new Map<string, string>()
 function knownDefaultThought(modelID: string) {
   if (modelID in KNOWN_DEFAULT_THOUGHTS) return KNOWN_DEFAULT_THOUGHTS[modelID]
   if (modelID.startsWith("claude-")) return "medium"
@@ -172,13 +171,10 @@ export async function connectAntigravity(
     if (!legacy && option?.type === "select") {
       if (thoughtOption?.type === "select") {
         const offered = choices(thoughtOption).map((level) => level.value)
-        const known = knownDefaultThought(option.currentValue)
-        if (known && offered.includes(known)) {
-          defaultThoughts.set(option.currentValue, known)
-          learnedDefaultThoughts.set(option.currentValue, known)
-        } else if (!resume && !forking && offered.includes(thoughtOption.currentValue)) {
+        // A new session's protocol value is this account's own saved/default selection;
+        // a resumed session's value may still be a lingering explicit choice to reset.
+        if (!resume && !forking && offered.includes(thoughtOption.currentValue)) {
           defaultThoughts.set(option.currentValue, thoughtOption.currentValue)
-          learnedDefaultThoughts.set(option.currentValue, thoughtOption.currentValue)
         }
       } else {
         thoughtlessModels.add(option.currentValue)
@@ -309,10 +305,7 @@ export async function connectAntigravity(
           )
           if (defaultChoice) wanted = defaultChoice.value
           else {
-            const known =
-              defaultThoughts.get(modelID) ??
-              learnedDefaultThoughts.get(modelID) ??
-              knownDefaultThought(modelID)
+            const known = defaultThoughts.get(modelID)
             if (known && offered.includes(known)) wanted = known
           }
           if (wanted === undefined) {
@@ -349,7 +342,6 @@ export async function connectAntigravity(
                   if (!wasExplicit || resetThought.currentValue !== priorThoughtValue) {
                     wanted = resetThought.currentValue
                     defaultThoughts.set(modelID, wanted)
-                    learnedDefaultThoughts.set(modelID, wanted)
                   }
                 }
               }
@@ -362,6 +354,15 @@ export async function connectAntigravity(
             }
           }
           offered = choices(thought).map((level) => level.value)
+          if (wanted === undefined || !offered.includes(wanted)) {
+            // Prefer the protocol's negotiated value when discovery could not reset a default;
+            // hardcoded compatibility defaults are only the final fallback.
+            if (offered.includes(thought.currentValue)) wanted = thought.currentValue
+          }
+          if (wanted === undefined || !offered.includes(wanted)) {
+            const known = knownDefaultThought(modelID)
+            if (known && offered.includes(known)) wanted = known
+          }
           if (wanted === undefined || !offered.includes(wanted)) {
             wanted =
               LEGACY_DEFAULT_EFFORT_ORDER.find((level) => offered.includes(level) && level !== priorThoughtValue) ??

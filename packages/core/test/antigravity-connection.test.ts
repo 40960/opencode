@@ -12,6 +12,7 @@ const modelDefaults = {
   "model-b": "medium",
   "gemini-4-neon": "high",
   "fresh-reset-model": "medium",
+  ...JSON.parse(process.env.FAKE_AGY_DEFAULTS ?? "{}"),
 }
 let thought = process.env.FAKE_AGY_THOUGHT ?? modelDefaults[model] ?? "medium"
 const models = [
@@ -163,6 +164,57 @@ test("cold resume with a lingering max resets to the known model default", async
     }
   } finally {
     await tmp[Symbol.asyncDispose]()
+  }
+})
+
+test("new session keeps the account protocol thought level instead of a hardcoded default", async () => {
+  const { tmp, connect, close } = await setup({ FAKE_AGY_MODEL: "gemini-4-neon", FAKE_AGY_THOUGHT: "low" })
+  try {
+    const peer = await connect()
+    try {
+      expect(await thoughtValue(peer)).toBe("low")
+      await peer.select("gemini-4-neon")
+      expect(await thoughtValue(peer)).toBe("low")
+    } finally {
+      await close(peer)
+    }
+  } finally {
+    await tmp[Symbol.asyncDispose]()
+  }
+})
+
+test("cold resume keeps the account's own saved default over another account's learned value", async () => {
+  const first = await setup({
+    FAKE_AGY_MODEL: "model-a",
+    FAKE_AGY_DEFAULTS: JSON.stringify({ "fresh-reset-model": "low" }),
+  })
+  try {
+    const peer = await first.connect()
+    try {
+      await peer.select("fresh-reset-model")
+      expect(await thoughtValue(peer)).toBe("low")
+    } finally {
+      await first.close(peer)
+    }
+  } finally {
+    await first.tmp[Symbol.asyncDispose]()
+  }
+  const second = await setup({
+    FAKE_AGY_MODEL: "fresh-reset-model",
+    FAKE_AGY_THOUGHT: "max",
+    FAKE_AGY_DEFAULTS: JSON.stringify({ "fresh-reset-model": "high" }),
+  })
+  try {
+    const peer = await second.connect({ sessionId: "resumed-other-account" })
+    try {
+      expect(await thoughtValue(peer)).toBe("max")
+      await peer.select("fresh-reset-model")
+      expect(await thoughtValue(peer)).toBe("high")
+    } finally {
+      await second.close(peer)
+    }
+  } finally {
+    await second.tmp[Symbol.asyncDispose]()
   }
 })
 
