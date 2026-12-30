@@ -7,12 +7,27 @@ const MAX_BANNER_CANDIDATE = 1024
 type BannerDetector = Pick<AcpBackend.Descriptor, "detectQuotaBanner"> &
   Partial<Pick<AcpBackend.Descriptor, "noticePrefix">>
 
-function detectBannerLines(detect: (text: string) => AcpBackend.QuotaBanner | undefined, raw: string, prefix?: string) {
+function detectBannerLines(
+  detect: (text: string) => AcpBackend.QuotaBanner | undefined,
+  raw: string,
+  prefix?: string,
+  options?: { readonly allowPrefixed?: boolean },
+) {
   const marker = prefix ?? "⚠"
   const lines = raw.split(/\r\n|\r|\n|\u2028|\u2029/)
   for (let index = 0; index < lines.length; index++) {
     // A banner must open its own line (allowing indentation/BOM), never start mid-sentence.
-    const start = lines[index]!.replace(/^[ \t]*\uFEFF?/, "")
+    let start = lines[index]!.replace(/^[ \t]*\uFEFF?/, "")
+    if (!start.startsWith(marker) && options?.allowPrefixed) {
+      let markerIndex = start.indexOf(marker)
+      while (markerIndex > 0) {
+        if (/:\s+$/.test(start.slice(0, markerIndex))) {
+          start = start.slice(markerIndex)
+          break
+        }
+        markerIndex = start.indexOf(marker, markerIndex + 1)
+      }
+    }
     if (!start.startsWith(marker)) continue
     let candidate = start
     let best = detect(candidate)
@@ -49,7 +64,7 @@ export function detectQuotaInError(backend: BannerDetector, cause: unknown): Acp
   const seen = new Set<unknown>()
   const checkText = (raw: string, depth: number): AcpBackend.QuotaBanner | undefined => {
     if (!raw.trim() || raw.length > MAX_ERROR_STRING) return undefined
-    const found = detectBannerLines(detect, raw, backend.noticePrefix)
+    const found = detectBannerLines(detect, raw, backend.noticePrefix, { allowPrefixed: true })
     if (found) return found
     const first = raw.indexOf("{")
     const last = raw.lastIndexOf("}")

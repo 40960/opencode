@@ -38,6 +38,7 @@ import { Session } from "../src/session.js"
 import { SessionEvent } from "@opencode/core/session/event"
 import { AcpBackend } from "../src/session/acp/backend.js"
 import { generateText, ProfileError, QuotaError } from "../src/session/acp/generate.js"
+import { detectQuotaInError } from "../src/session/acp/quota.js"
 import { generateTitle } from "../src/session/acp/title.js"
 import { SessionExecution } from "../src/session/execution.js"
 import { SessionInbox } from "../src/session/inbox.js"
@@ -186,6 +187,24 @@ describe("AcpBackend provider ownership", () => {
     expect(antigravityQuotaBannerCandidate("⚠ Usage limit reached. Resets in ")).toBe(true)
     expect(antigravityQuotaBannerCandidate("⚠ Note: ")).toBe(false)
     expect(antigravityQuotaBannerCandidate("⚠ Usage limit reached. This is not")).toBe(false)
+  })
+
+  test("detects a prefixed quota banner in an error without matching inline prose", () => {
+    expect(
+      detectQuotaInError(
+        antigravityBackend,
+        new Error("ACP agent exited (1): ⚠ Usage limit reached. Resets in 45m."),
+      ),
+    ).toEqual({
+      message: "⚠ Usage limit reached. Resets in 45m.",
+      retryAfterMs: 2_700_000,
+    })
+    expect(
+      detectQuotaInError(
+        antigravityBackend,
+        new Error('Example: "⚠ Individual quota reached. Resets in 1h."'),
+      ),
+    ).toBeUndefined()
   })
 
   test("parses Antigravity quota reset durations into retryAfterMs", () => {
