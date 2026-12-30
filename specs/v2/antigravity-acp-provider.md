@@ -203,8 +203,8 @@ The plugin skips registration where opencode cannot start local processes
   `edit`, `write`, `grep`, `glob`, `webfetch`, `websearch`). Mapped calls store
   native input fields; unmapped calls retain their ACP input.
 - **Tool-batch assistant message splitting (`acp_tool_batch_split`):** Gated by the
-  standard flag `acp_tool_batch_split` (on by default in local and dev builds, off in
-  release builds), an ACP turn conditionally rolls over to a new assistant message when
+  standard flag `acp_tool_batch_split` (on by default in local and dev builds and following
+  `antigravity` in release builds), an ACP turn conditionally rolls over to a new assistant message when
   a completed tool batch is followed by visible non-whitespace assistant text. OpenCode
   protectively skips splitting when the current segment has a start snapshot and boundary
   snapshot capture fails, or when a new tool frame arrives during boundary snapshot

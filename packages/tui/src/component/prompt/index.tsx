@@ -256,7 +256,7 @@ export function Prompt(props: PromptProps) {
           .list(currentLocation.ref)
           ?.find((item) => item.providerID === selection.providerID && item.id === selection.modelID)
       : undefined
-    const input = info?.capabilities.input ?? []
+    const input = info?.capabilities?.input ?? []
     return {
       audio: input.some((item) => item.startsWith("audio")),
       video: input.some((item) => item.startsWith("video")),
