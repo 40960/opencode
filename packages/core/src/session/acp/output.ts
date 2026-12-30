@@ -338,6 +338,7 @@ export function output(
       : undefined)
   let pendingBanner: string | undefined
   let streamLineStart = true
+  let streamMessageId: string | undefined
   let active: { type: "text" | "reasoning"; id: string } | undefined
   let wrote = false
   let wroteText = false
@@ -666,8 +667,16 @@ export function output(
       }
       if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") return
       if (update.content.type !== "text" || !update.content.text) return
-      if (update.sessionUpdate === "agent_message_chunk") writeStreamText(update.content.text)
-      else write("reasoning", update.content.text)
+      if (update.sessionUpdate === "agent_message_chunk") {
+        const messageId =
+          "messageId" in update && typeof update.messageId === "string" && update.messageId ? update.messageId : undefined
+        if (messageId !== undefined && messageId !== streamMessageId) {
+          if (pendingBanner !== undefined) flushBanner()
+          streamMessageId = messageId
+          streamLineStart = true
+        }
+        writeStreamText(update.content.text)
+      } else write("reasoning", update.content.text)
     },
     async permission(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
       if (permSignal.aborted) return cancelled()

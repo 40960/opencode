@@ -4326,6 +4326,7 @@ describe("ACP provider retry", () => {
                 sessionId,
                 update: {
                   sessionUpdate: "agent_message_chunk",
+                  messageId: "partial-message",
                   content: { type: "text", text: "partial before quota" },
                 },
               } as never)
@@ -4333,6 +4334,7 @@ describe("ACP provider retry", () => {
                 sessionId,
                 update: {
                   sessionUpdate: "agent_message_chunk",
+                  messageId: "quota-message",
                   content: { type: "text", text: "⚠ Usage limit reached. Resets in 30m." },
                 },
               } as never)
@@ -4423,6 +4425,7 @@ describe("ACP provider retry", () => {
                   sessionId,
                   update: {
                     sessionUpdate: "agent_message_chunk",
+                    messageId: "partial-message",
                     content: { type: "text", text: "partial on primary" },
                   },
                 } as never)
@@ -4430,6 +4433,7 @@ describe("ACP provider retry", () => {
                   sessionId,
                   update: {
                     sessionUpdate: "agent_message_chunk",
+                    messageId: "quota-message",
                     content: { type: "text", text: "⚠ quota reached. Resets in 2h." },
                   },
                 } as never)
@@ -4830,6 +4834,7 @@ describe("ACP provider retry", () => {
                   sessionId,
                   update: {
                     sessionUpdate: "agent_message_chunk",
+                    messageId: "partial-message",
                     content: { type: "text", text: "first partial" },
                   },
                 } as never)
@@ -4837,6 +4842,7 @@ describe("ACP provider retry", () => {
                   sessionId,
                   update: {
                     sessionUpdate: "agent_message_chunk",
+                    messageId: "quota-message",
                     content: { type: "text", text: "⚠ quota reached. Resets in 15m." },
                   },
                 } as never)
