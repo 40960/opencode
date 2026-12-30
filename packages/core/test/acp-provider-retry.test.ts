@@ -5042,6 +5042,138 @@ describe("ACP provider retry", () => {
     }),
   )
 
+  it.live("only recognizes streamed quota notices at line starts and keeps inline quotes as chat", () =>
+    Effect.gen(function* () {
+      const { project, server } = yield* makeWorld
+      const seen: Array<{ type: string; message?: string; retryAfterMs?: number }> = []
+      let leadingAttempts = 0
+      const inlineSame = "Before ⚠ Individual quota reached. Resets in 1h."
+      const inlineSplit = "Before ⚠ Individual quota reached. Resets in 1h."
+      const quoted = 'Example: "⚠ Individual quota reached. Resets in 1h."'
+      const backend: AcpBackend.Descriptor = {
+        id: PROVIDER_ID,
+        name: "Quota ACP",
+        providerID: PROVIDER_ID,
+        command: ["quota-acp"],
+        loadTools: async () => unmappedTools,
+        resolve: () => ({}),
+        resolveAccount: () => ({ key: "a" }),
+        noticePrefix: "⚠",
+        detectQuotaBanner: antigravityQuotaBanner,
+        quotaBannerCandidate: antigravityQuotaBannerCandidate,
+        connect: async (_command, _cwd, client) => {
+          const sessionId = "peer-stream-notice"
+          const send = (text: string) =>
+            client.sessionUpdate({
+              sessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+            } as never)
+          return {
+            sessionId,
+            image: false,
+            mcpServers: [],
+            closed: new Promise<void>(() => {}),
+            prompt: async (blocks, written) => {
+              written?.()
+              const text = blocks.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("\n")
+              if (text.includes("inline same")) {
+                await send(inlineSame)
+                return { stopReason: "end_turn" as const }
+              }
+              if (text.includes("inline split")) {
+                await send("Before ")
+                await send("⚠ Individual quota reached. Resets in 1h.")
+                return { stopReason: "end_turn" as const }
+              }
+              if (text.includes("quoted inline")) {
+                await send(quoted)
+                return { stopReason: "end_turn" as const }
+              }
+              if (text.includes("leading banner")) {
+                leadingAttempts += 1
+                if (leadingAttempts === 1) {
+                  await send("  ")
+                  await send("⚠ Usage limit reached. Resets in 1h.")
+                  return { stopReason: "end_turn" as const }
+                }
+                await send("recovered after banner")
+                return { stopReason: "end_turn" as const }
+              }
+              await send("unexpected")
+              return { stopReason: "end_turn" as const }
+            },
+            cancel: async () => {},
+            close: async () => {},
+          }
+        },
+      }
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const one = yield* server(scope, backend)
+      const sessions = Context.get(one, Session.Service)
+      const createSession = (title: string) =>
+        sessions.create({
+          location: { directory: AbsolutePath.make(project) },
+          title,
+          agent: Agent.ID.make("build"),
+          model: Model.Ref.make({ id: MODEL_ID, providerID: PROVIDER_ID }),
+        })
+      const initial = yield* createSession("Streamed quota notices")
+      const services = Context.get(one, LocationServiceMap.Service).get(initial.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      yield* registerAcpModel(services, scope)
+      yield* PluginHooks.Service.use((hooks) =>
+        hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            seen.push({
+              type: event.error.type,
+              ...(event.error.message === undefined ? {} : { message: event.error.message }),
+              ...(event.error.retryAfterMs === undefined ? {} : { retryAfterMs: event.error.retryAfterMs }),
+            })
+            if (!event.decision.retry) event.decision = { retry: true, delay: 0 }
+          }),
+        ),
+      ).pipe(Effect.provide(services))
+      const assistantText = (messages: ReadonlyArray<{ type: string; error?: unknown; content?: unknown }>) => {
+        const last = messages.findLast((message) => message.type === "assistant") as
+          | { error?: unknown; content: Array<{ type: string; text?: string }> }
+          | undefined
+        return {
+          error: last?.error,
+          text: (last?.content ?? []).filter((part) => part.type === "text").map((part) => part.text ?? "").join(""),
+        }
+      }
+      const ask = Effect.fnUntraced(function* (id: Parameters<Session.Interface["wait"]>[0]) {
+        yield* sessions.wait(id)
+        return assistantText(yield* sessions.context(id))
+      })
+
+      const sameSession = yield* createSession("Inline same")
+      yield* sessions.prompt({ sessionID: sameSession.id, text: "inline same" })
+      expect(yield* ask(sameSession.id)).toEqual({ error: undefined, text: inlineSame })
+
+      const splitSession = yield* createSession("Inline split")
+      yield* sessions.prompt({ sessionID: splitSession.id, text: "inline split" })
+      expect(yield* ask(splitSession.id)).toEqual({ error: undefined, text: inlineSplit })
+
+      const quoteSession = yield* createSession("Quoted inline")
+      yield* sessions.prompt({ sessionID: quoteSession.id, text: "quoted inline" })
+      expect(yield* ask(quoteSession.id)).toEqual({ error: undefined, text: quoted })
+      expect(seen).toEqual([])
+
+      const bannerSession = yield* createSession("Leading banner")
+      yield* sessions.prompt({ sessionID: bannerSession.id, text: "leading banner" })
+      const recovered = yield* ask(bannerSession.id)
+      expect(recovered.error).toBeUndefined()
+      expect(recovered.text).toContain("recovered after banner")
+      expect(recovered.text).not.toContain("Usage limit reached")
+      expect(leadingAttempts).toBe(2)
+      expect(seen).toEqual([
+        { type: "provider.quota", message: "⚠ Usage limit reached. Resets in 1h.", retryAfterMs: 3_600_000 },
+      ])
+    }),
+  )
+
   it.live("recognizes a prefixed quota banner in a compaction summary without saving partial text", () =>
     Effect.gen(function* () {
       const { project, server } = yield* makeWorld

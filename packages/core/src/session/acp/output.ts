@@ -337,6 +337,7 @@ export function output(
         }
       : undefined)
   let pendingBanner: string | undefined
+  let streamLineStart = true
   let active: { type: "text" | "reasoning"; id: string } | undefined
   let wrote = false
   let wroteText = false
@@ -357,8 +358,15 @@ export function output(
     emit(active.type === "text" ? StreamEvent.textEnd({ id: active.id }) : StreamEvent.reasoningEnd({ id: active.id }))
     active = undefined
   }
+  const updateLineStart = (text: string) => {
+    for (const char of text) {
+      if (char === "\n" || char === "\r" || char === "\u2028" || char === "\u2029") streamLineStart = true
+      else if (streamLineStart && char !== " " && char !== "\t" && char !== "\uFEFF") streamLineStart = false
+    }
+  }
   const write = (type: "text" | "reasoning", text: string) => {
     wrote = true
+    if (type === "text") updateLineStart(text)
     if (type === "text" && text.trim().length > 0) wroteText = true
     if (active?.type !== type) {
       endActive()
@@ -372,14 +380,25 @@ export function output(
     if (pendingBanner) write("text", pendingBanner)
     pendingBanner = undefined
   }
-  const findBannerSuffix = (text: string) => {
+  const findBannerSuffix = (text: string, lineStart: boolean) => {
     if (!prefix || !bannerCandidate) return undefined
     const marker = prefix[0]!
-    let index = text.indexOf(marker)
-    while (index >= 0) {
+    let atLineStart = lineStart
+    for (let index = 0; index < text.length; index++) {
+      const char = text[index]!
+      if (char === "\n" || char === "\r" || char === "\u2028" || char === "\u2029") {
+        atLineStart = true
+        continue
+      }
+      if (!atLineStart) continue
+      if (char === " " || char === "\t" || char === "\uFEFF") continue
+      if (char !== marker) {
+        atLineStart = false
+        continue
+      }
       const suffix = text.slice(index)
       if (bannerCandidate(suffix)) return { index, suffix }
-      index = text.indexOf(marker, index + 1)
+      atLineStart = false
     }
     return undefined
   }
@@ -389,8 +408,9 @@ export function output(
       return
     }
     const combined = pendingBanner === undefined ? text : pendingBanner + text
+    const startsLine = pendingBanner === undefined ? streamLineStart : true
     pendingBanner = undefined
-    const split = findBannerSuffix(combined)
+    const split = findBannerSuffix(combined, startsLine)
     if (!split) {
       write("text", combined)
       return
@@ -610,10 +630,13 @@ export function output(
     update(update: SessionUpdate) {
       if (signal.aborted) return
       if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") {
-        if (update.sessionUpdate === "plan" || update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update")
+        if (update.sessionUpdate === "plan" || update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
           flushBanner()
+          streamLineStart = true
+        }
       } else if (update.sessionUpdate === "agent_thought_chunk") {
         flushBanner()
+        streamLineStart = true
       }
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
         tool(update)
