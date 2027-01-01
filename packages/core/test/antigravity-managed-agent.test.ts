@@ -29,6 +29,7 @@ describe("Antigravity managed ACP agent", () => {
     expect(build.tools).toContain("write_file")
     expect(build.tools).toContain("manage_task")
     expect(build.tools).toContain("search_web")
+    expect(build.tools).toContain("read_url_content")
     expect(build.tools).not.toContain("run_command")
     expect(build.tools).not.toContain("invoke_subagent")
     expect(build.tools).not.toContain("define_subagent")
@@ -62,13 +63,26 @@ describe("Antigravity managed ACP agent", () => {
       toolPolicy: denyAllAllow("read", "shell", "webfetch", "websearch"),
       bridgeTools: new Set(["shell", "read", "webfetch", "websearch"]),
     })
-    expect(explore.tools).toEqual(["read_file", "search_web"])
+    expect(explore.tools).toEqual(["read_file", "search_web", "read_url_content"])
     expect(explore.content).not.toContain("edit_file")
     expect(explore.content).not.toContain("write_file")
     expect(explore.content).not.toContain("run_command")
     expect(explore.content).not.toContain("invoke_subagent")
     expect(explore.content).not.toContain("generate_image")
     expect(explore.content).not.toContain("manage_task")
+
+    // An image model bridged by OpenCode replaces agy's same-named native tool instead of duplicating it.
+    const imageBridged = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([]),
+      bridgeTools: new Set(["generate_image"]),
+    })
+    expect(imageBridged.tools).not.toContain("generate_image")
+    expect(imageBridged.tools).toContain("read_file")
+    const imageDenied = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([{ action: "generate_image", resource: "*", effect: "deny" }]),
+      bridgeTools: new Set(["generate_image"]),
+    })
+    expect(imageDenied.tools).not.toContain("generate_image")
 
     const noBridge = managedAgentSpec({ toolPolicy: PermissionPolicy.fromRules([]) })
     expect(noBridge.tools).toContain("run_command")
@@ -90,6 +104,20 @@ describe("Antigravity managed ACP agent", () => {
     })
     expect(writeDeniedOnly.tools).toContain("edit_file")
     expect(writeDeniedOnly.tools).toContain("write_file")
+    const webfetchDenied = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([{ action: "webfetch", resource: "*", effect: "deny" }]),
+    })
+    expect(webfetchDenied.tools).not.toContain("read_url_content")
+    expect(webfetchDenied.tools).toContain("search_web")
+
+    const webfetchAllowed = managedAgentSpec({
+      toolPolicy: PermissionPolicy.fromRules([
+        { action: "*", resource: "*", effect: "deny" },
+        { action: "webfetch", resource: "*", effect: "allow" },
+      ]),
+    })
+    expect(webfetchAllowed.tools).toEqual(["read_url_content"])
+
     const editDenied = managedAgentSpec({
       toolPolicy: PermissionPolicy.fromRules([{ action: "edit", resource: "*", effect: "deny" }]),
     })
@@ -106,6 +134,7 @@ describe("Antigravity managed ACP agent", () => {
     expect(text.tools).toEqual([])
     expect(text.name).toBe(readDenied.name)
     expect(managedAgentSpec({ purpose: "restricted" }).tools).toEqual([])
+    expect(ANTIGRAVITY_NATIVE_TOOLS).toContain("read_url_content")
     expect(ANTIGRAVITY_NATIVE_TOOLS).not.toContain("ask_question")
     expect(ANTIGRAVITY_NATIVE_TOOLS).not.toContain("swarm")
   })

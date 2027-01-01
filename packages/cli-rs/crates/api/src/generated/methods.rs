@@ -68,9 +68,13 @@ impl Client {
     endpoint!(" `GET /api/experimental/session/stats` (`stats`)", experimental_session_stats, experimental_session_stats_call, data, ExperimentalSessionStatsOutput, input: ExperimentalSessionStatsInput);
     endpoint!(" `POST /api/experimental/session/import` (`import`)", experimental_session_import, experimental_session_import_call, data, ExperimentalSessionImportOutput, input: ExperimentalSessionImportInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/export` (`export`)", experimental_session_export, experimental_session_export_call, data, ExperimentalSessionExportOutput, input: ExperimentalSessionExportInput);
+    endpoint!(" `POST /api/experimental/session/:sessionID/side` (`side.create`)", experimental_session_side_create, experimental_session_side_create_call, data, ExperimentalSessionSideCreateOutput, input: ExperimentalSessionSideCreateInput);
+    endpoint!(" `GET /api/experimental/session/:sessionID/side` (`side.list`)", experimental_session_side_list, experimental_session_side_list_call, data, ExperimentalSessionSideListOutput, input: ExperimentalSessionSideListInput);
+    endpoint!(" `GET /api/experimental/session/:sessionID/side/metadata` (`side.metadata`)", experimental_session_side_metadata, experimental_session_side_metadata_call, data, ExperimentalSessionSideMetadataOutput, input: ExperimentalSessionSideMetadataInput);
     endpoint!(" `POST /api/experimental/session/:sessionID/skill` (`skill`)", experimental_session_skill, experimental_session_skill_call, empty, (), input: ExperimentalSessionSkillInput);
     endpoint!(" `POST /api/experimental/session/:sessionID/wait` (`wait`)", experimental_session_wait, experimental_session_wait_call, empty, (), input: ExperimentalSessionWaitInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/context/usage` (`contextUsage`)", experimental_session_context_usage, experimental_session_context_usage_call, data, ExperimentalSessionContextUsageOutput, input: ExperimentalSessionContextUsageInput);
+    endpoint!(" `GET /api/experimental/session/:sessionID/commands` (`commands`)", experimental_session_commands, experimental_session_commands_call, data, ExperimentalSessionCommandsOutput, input: ExperimentalSessionCommandsInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/context/raw` (`contextRaw`)", experimental_session_context_raw, experimental_session_context_raw_call, data, ExperimentalSessionContextRawOutput, input: ExperimentalSessionContextRawInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/asset` (`asset`)", experimental_session_asset, experimental_session_asset_call, json, ExperimentalSessionAssetOutput, input: ExperimentalSessionAssetInput);
     endpoint!(" `GET /api/experimental/session/:sessionID/instructions/entries` (`instructions.entry.list`)", experimental_session_instructions_entry_list, experimental_session_instructions_entry_list_call, data, ExperimentalSessionInstructionsEntryListOutput, input: ExperimentalSessionInstructionsEntryListInput);
@@ -243,13 +247,6 @@ impl Client {
         empty,
         ()
     );
-    endpoint!(
-        " `POST /api/experimental/location/scratch` (`location.scratch`)",
-        experimental_location_scratch,
-        experimental_location_scratch_call,
-        json,
-        ExperimentalLocationScratchOutput
-    );
     endpoint!(" `GET /api/shell` (`list`)", shell_list, shell_list_call, json, ShellListOutput, input: ShellListInput);
     endpoint!(" `POST /api/shell` (`create`)", shell_create, shell_create_call, json, ShellCreateOutput, input: ShellCreateInput);
     endpoint!(" `GET /api/shell/:id` (`get`)", shell_get, shell_get_call, json, ShellGetOutput, input: ShellGetInput);
@@ -285,6 +282,7 @@ impl Client {
     endpoint!(" `GET /api/websearch/provider` (`providers`)", websearch_providers, websearch_providers_call, json, WebsearchProvidersOutput, input: WebsearchProvidersInput);
     endpoint!(" `POST /api/websearch` (`query`)", websearch_query, websearch_query_call, json, WebsearchQueryOutput, input: WebsearchQueryInput);
     endpoint!(" `GET /api/experimental/usage/limits` (`limits`)", experimental_usage_limits, experimental_usage_limits_call, json, ExperimentalUsageLimitsOutput, input: ExperimentalUsageLimitsInput);
+    endpoint!(" `GET /api/experimental/usage/antigravity` (`antigravity`)", experimental_usage_antigravity, experimental_usage_antigravity_call, json, ExperimentalUsageAntigravityOutput, input: ExperimentalUsageAntigravityInput);
     endpoint!(" `GET /api/experimental/flag` (`get`)", experimental_flag_get, experimental_flag_get_call, json, ExperimentalFlagGetOutput, input: ExperimentalFlagGetInput);
     endpoint!(" `GET /api/config` (`get`)", config_get, config_get_call, json, ConfigGetOutput, input: ConfigGetInput);
     endpoint!(" `GET /api/config/shell` (`shells`)", config_shells, config_shells_call, json, ConfigShellsOutput);

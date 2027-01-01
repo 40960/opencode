@@ -91,12 +91,20 @@ import type {
   ExperimentalSessionImportOutput,
   ExperimentalSessionExportInput,
   ExperimentalSessionExportOutput,
+  ExperimentalSessionSideCreateInput,
+  ExperimentalSessionSideCreateOutput,
+  ExperimentalSessionSideListInput,
+  ExperimentalSessionSideListOutput,
+  ExperimentalSessionSideMetadataInput,
+  ExperimentalSessionSideMetadataOutput,
   ExperimentalSessionSkillInput,
   ExperimentalSessionSkillOutput,
   ExperimentalSessionWaitInput,
   ExperimentalSessionWaitOutput,
   ExperimentalSessionContextUsageInput,
   ExperimentalSessionContextUsageOutput,
+  ExperimentalSessionCommandsInput,
+  ExperimentalSessionCommandsOutput,
   ExperimentalSessionContextRawInput,
   ExperimentalSessionContextRawOutput,
   ExperimentalSessionAssetInput,
@@ -349,7 +357,6 @@ import type {
   ExperimentalSpaceUnsubscribeInput,
   ExperimentalSpaceUnsubscribeOutput,
   ExperimentalSpaceResetOutput,
-  ExperimentalLocationScratchOutput,
   ShellListInput,
   ShellListOutput,
   ShellCreateInput,
@@ -394,6 +401,8 @@ import type {
   WebsearchQueryOutput,
   ExperimentalUsageLimitsInput,
   ExperimentalUsageLimitsOutput,
+  ExperimentalUsageAntigravityInput,
+  ExperimentalUsageAntigravityOutput,
   ExperimentalFlagGetInput,
   ExperimentalFlagGetOutput,
   ConfigGetInput,
@@ -1188,6 +1197,42 @@ export function make(options: ClientOptions) {
             },
             requestOptions,
           ).then((value) => value.data),
+        side: {
+          create: (input: ExperimentalSessionSideCreateInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalSessionSideCreateOutput }>(
+              {
+                method: "POST",
+                path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/side`,
+                body: { question: input["question"] },
+                successStatus: 200,
+                declaredStatuses: [400, 401, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          list: (input: ExperimentalSessionSideListInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalSessionSideListOutput }>(
+              {
+                method: "GET",
+                path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/side`,
+                successStatus: 200,
+                declaredStatuses: [400, 401, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+          metadata: (input: ExperimentalSessionSideMetadataInput, requestOptions?: RequestOptions) =>
+            request<{ readonly data: ExperimentalSessionSideMetadataOutput }>(
+              {
+                method: "GET",
+                path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/side/metadata`,
+                successStatus: 200,
+                declaredStatuses: [400, 401, 404],
+                empty: false,
+              },
+              requestOptions,
+            ).then((value) => value.data),
+        },
         skill: (input: ExperimentalSessionSkillInput, requestOptions?: RequestOptions) =>
           request<ExperimentalSessionSkillOutput>(
             {
@@ -1217,6 +1262,17 @@ export function make(options: ClientOptions) {
               method: "GET",
               path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/context/usage`,
               query: { topItems: input["topItems"], includeText: input["includeText"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 500],
+              empty: false,
+            },
+            requestOptions,
+          ).then((value) => value.data),
+        commands: (input: ExperimentalSessionCommandsInput, requestOptions?: RequestOptions) =>
+          request<{ readonly data: ExperimentalSessionCommandsOutput }>(
+            {
+              method: "GET",
+              path: `/api/experimental/session/${encodeURIComponent(input.sessionID)}/commands`,
               successStatus: 200,
               declaredStatuses: [400, 401, 404, 500],
               empty: false,
@@ -2362,19 +2418,6 @@ export function make(options: ClientOptions) {
             requestOptions,
           ),
       },
-      location: {
-        scratch: (requestOptions?: RequestOptions) =>
-          request<ExperimentalLocationScratchOutput>(
-            {
-              method: "POST",
-              path: `/api/experimental/location/scratch`,
-              successStatus: 200,
-              declaredStatuses: [400, 401, 403, 404, 503],
-              empty: false,
-            },
-            requestOptions,
-          ),
-      },
       migration: {
         v1: {
           status: (requestOptions?: RequestOptions) =>
@@ -2397,6 +2440,18 @@ export function make(options: ClientOptions) {
               method: "GET",
               path: `/api/experimental/usage/limits`,
               query: { location: input?.["location"] },
+              successStatus: 200,
+              declaredStatuses: [400, 401, 404, 503],
+              empty: false,
+            },
+            requestOptions,
+          ),
+        antigravity: (input?: ExperimentalUsageAntigravityInput, requestOptions?: RequestOptions) =>
+          request<ExperimentalUsageAntigravityOutput>(
+            {
+              method: "GET",
+              path: `/api/experimental/usage/antigravity`,
+              query: { location: input?.["location"], refresh: input?.["refresh"] },
               successStatus: 200,
               declaredStatuses: [400, 401, 404, 503],
               empty: false,

@@ -3134,6 +3134,44 @@ pub struct SessionTransferData {
 /// Output of `Client::experimental_session_export`.
 pub type ExperimentalSessionExportOutput = SessionTransferData;
 
+/// Input of `Client::experimental_session_side_create`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionSideCreateInput {
+    pub session_id: SessionID,
+    pub question: String,
+}
+
+/// Output of `Client::experimental_session_side_create`.
+pub type ExperimentalSessionSideCreateOutput = SessionInfo;
+
+/// Input of `Client::experimental_session_side_list`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionSideListInput {
+    pub session_id: SessionID,
+}
+
+/// Output of `Client::experimental_session_side_list`.
+pub type ExperimentalSessionSideListOutput = Vec<SessionInfo>;
+
+/// Input of `Client::experimental_session_side_metadata`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionSideMetadataInput {
+    pub session_id: SessionID,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalSessionSideMetadataOutput2 {
+    #[serde(rename = "mainSessionID")]
+    pub main_session_id: SessionID,
+    #[serde(default, deserialize_with = "crate::de::double_option", skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Option<AgentID>>,
+    #[serde(default, deserialize_with = "crate::de::double_option", skip_serializing_if = "Option::is_none")]
+    pub model: Option<Option<ModelRef>>,
+}
+
+/// Output of `Client::experimental_session_side_metadata`.
+pub type ExperimentalSessionSideMetadataOutput = Option<ExperimentalSessionSideMetadataOutput2>;
+
 /// Input of `Client::experimental_session_skill`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExperimentalSessionSkillInput {
@@ -3344,6 +3382,32 @@ pub struct SessionContextUsageInfo {
 
 /// Output of `Client::experimental_session_context_usage`.
 pub type ExperimentalSessionContextUsageOutput = SessionContextUsageInfo;
+
+/// Input of `Client::experimental_session_commands`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalSessionCommandsInput {
+    pub session_id: SessionID,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CommandAdvertisedInput {
+    pub hint: String,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<IndexMap<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CommandAdvertisedCommand {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<CommandAdvertisedInput>,
+    #[serde(rename = "_meta", default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<IndexMap<String, serde_json::Value>>,
+}
+
+/// Output of `Client::experimental_session_commands`.
+pub type ExperimentalSessionCommandsOutput = Vec<CommandAdvertisedCommand>;
 
 /// Input of `Client::experimental_session_context_raw`.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -5749,6 +5813,15 @@ ModelCacheFormat {
 }
 
 literal_enum! {
+/// `Model.ToolUpdate`
+ModelToolUpdate {
+    Add => "add",
+    Remove => "remove",
+    Replace => "replace",
+}
+}
+
+literal_enum! {
 /// `Model.MediaInput`
 ModelMediaInput {
     Assets => "assets",
@@ -5783,6 +5856,8 @@ pub struct ModelCompatibility {
     pub supports_effort_updates: Option<bool>,
     #[serde(rename = "supportsSystemUpdates", default, skip_serializing_if = "Option::is_none")]
     pub supports_system_updates: Option<bool>,
+    #[serde(rename = "supportsToolUpdates", default, skip_serializing_if = "Option::is_none")]
+    pub supports_tool_updates: Option<Vec<ModelToolUpdate>>,
     #[serde(rename = "mediaInput", default, skip_serializing_if = "Option::is_none")]
     pub media_input: Option<ModelMediaInput>,
 }
@@ -13292,9 +13367,6 @@ pub struct ExperimentalSpaceUnsubscribeInput {
     pub spaces: Vec<SpaceName>,
 }
 
-/// Output of `Client::experimental_location_scratch`.
-pub type ExperimentalLocationScratchOutput = LocationPublicRef;
-
 /// Input of `Client::shell_list`.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ShellListInput {
@@ -13883,6 +13955,105 @@ pub struct ExperimentalUsageLimitsOutput {
     pub location: LocationPublicRef,
     #[serde(default)]
     pub data: Option<UsageLimitsInfo>,
+}
+
+/// Input of `Client::experimental_usage_antigravity`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExperimentalUsageAntigravityInput {
+    pub location: Option<LocationQueryInput>,
+    pub refresh: Option<bool>,
+}
+
+literal_enum! {
+UsageLimitsAntigravityAccountStatus {
+    Available => "available",
+    Cooling => "cooling",
+    Error => "error",
+}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UsageLimitsAntigravityBucket {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(rename = "remainingPercent", serialize_with = "crate::ser::number")]
+    pub remaining_percent: f64,
+    #[serde(
+        rename = "usedPercent",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub used_percent: Option<f64>,
+    #[serde(
+        rename = "resetAt",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reset_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UsageLimitsAntigravityGroup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub buckets: Vec<UsageLimitsAntigravityBucket>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UsageLimitsAntigravityCooldown {
+    #[serde(serialize_with = "crate::ser::number")]
+    pub since: f64,
+    #[serde(serialize_with = "crate::ser::number")]
+    pub until: f64,
+    pub reason: String,
+    pub scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageLimitsAntigravityAccount {
+    #[serde(rename = "credentialID")]
+    pub credential_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub active: bool,
+    pub status: UsageLimitsAntigravityAccountStatus,
+    pub groups: Vec<UsageLimitsAntigravityGroup>,
+    #[serde(rename = "fetchedAt", serialize_with = "crate::ser::number")]
+    pub fetched_at: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(
+        rename = "resetAt",
+        default,
+        serialize_with = "crate::ser::option_number",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reset_at: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cooldown: Option<UsageLimitsAntigravityCooldown>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UsageLimitsAntigravityUsage {
+    pub accounts: Vec<UsageLimitsAntigravityAccount>,
+    #[serde(rename = "fetchedAt", serialize_with = "crate::ser::number")]
+    pub fetched_at: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ExperimentalUsageAntigravityOutput {
+    pub location: LocationPublicRef,
+    pub data: UsageLimitsAntigravityUsage,
 }
 
 /// Input of `Client::experimental_flag_get`.
@@ -14899,13 +15070,11 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_speeds: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_updates: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_codemode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub subagent_join: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode_repl: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub codemode_shell_timeout: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codemode_agents: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -14915,13 +15084,7 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_overlay: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opencode_api: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compaction_jobs: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sqlite_fts: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub litellm_gateways: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub portkey: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -14933,9 +15096,9 @@ pub struct ConfigEntryDocumentInfoExperimental {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_apps: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub no_project: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidebar_multi_select: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_threads: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub video_generate: Option<ConfigEntryDocumentInfoExperimentalVideoGenerate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -8,7 +8,6 @@ import { Model } from "./model.js"
 import { Provider } from "./provider.js"
 import { Command } from "./command.js"
 import { CodeModeSnapshotSweep } from "./codemode/snapshot-sweep.js"
-import { CodeModeWarmup } from "./codemode/warmup.js"
 import { Config } from "./config.js"
 import { Flag } from "./flag.js"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -23,6 +22,7 @@ import { FileSystemSearch } from "./filesystem/search.js"
 import { Generate } from "./generate.js"
 import { Voice } from "./voice.js"
 import { UsageLimits } from "./usage-limits.js"
+import { AntigravityUsage } from "./plugin/provider/antigravity/usage.js"
 import { Form } from "./form.js"
 import { Image } from "./image.js"
 import { LocationWatcher } from "./filesystem/location-watcher.js"
@@ -110,7 +110,6 @@ const nodes = [
   Permission.node,
   Tool.node,
   CodeModeSnapshotSweep.node,
-  CodeModeWarmup.node,
   ToolOutput.node,
   Image.node,
   SkillInstructions.node,
@@ -119,6 +118,7 @@ const nodes = [
   Generate.node,
   Voice.node,
   UsageLimits.node,
+  AntigravityUsage.node,
   McpTool.node,
   SessionInstructions.node,
   SessionRunnerModel.node,

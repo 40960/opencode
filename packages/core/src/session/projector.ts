@@ -11,11 +11,13 @@ import { Bus } from "../bus.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { Model } from "@opencode/schema/model"
 import { SessionCwdStore } from "./cwd-store.js"
+import { SessionSide } from "./side.js"
 import { SessionEvent } from "./event.js"
 import { SessionMessage } from "./message.js"
 import { SessionMessageUpdater } from "./message-updater.js"
 import { SessionInbox } from "./inbox.js"
 import { InstructionState } from "./instruction-state.js"
+import { ToolState } from "./tool-state.js"
 import { SessionBlob } from "./blob.js"
 import { SessionInboxTable, SessionMessageTable, SessionPartTable, SessionTable, type SessionPartData } from "./sql.js"
 import { canonicalPath } from "#acp-connection"
@@ -25,6 +27,8 @@ import {
   externalTargetKey,
   legacyMappingKey,
   mappingPrefix,
+  revertHandledPrefix,
+  revertKey,
   withoutExternalMetadata,
 } from "./acp/mapping.js"
 import { SessionStored } from "./stored.js"
@@ -155,6 +159,9 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
   repl: CodeModeRepl.Interface,
   event: typeof SessionEvent.Forked.Type,
 ) {
+  // Kept in publish metadata while side_threads is experimental so session.forked's schema stays unchanged;
+  // EventTable omits metadata, so move this into event data before graduating or replaying persisted logs.
+  const side = event.metadata?.sideThread === true
   const parent = yield* db
     .select()
     .from(SessionTable)
@@ -207,7 +214,7 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
       title: forkTitle(parent.title ?? undefined),
       agent: parent.agent,
       model: parent.model,
-      metadata: withoutExternalMetadata(parent.metadata ?? undefined) ?? null,
+      metadata: SessionSide.writeStored(withoutExternalMetadata(parent.metadata ?? undefined) ?? null, side),
       permission: parent.permission,
       version: parent.version,
       cost: 0,
@@ -231,7 +238,10 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
   const forkedID = (seq: number) => SessionMessage.ID.make(`${SessionMessage.ID.fromEvent(event.id)}_${seq}`)
   // The child stores the parent's inline media as blobs; the parent's rows are never rewritten.
   const media = yield* SessionBlob.ForkMedia
-  let cursor = -1
+  // A side thread copies only what the model reads now; older rows stay on the parent.
+  const start =
+    side && copiedSeq !== undefined ? yield* SessionHistory.readStart(db, event.data.parentID, copiedSeq) : undefined
+  let cursor = start === undefined ? -1 : start - 1
   while (copiedSeq !== undefined) {
     const rows = yield* db
       .select()
@@ -280,6 +290,20 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
           const hasMetaBoundary = Boolean(
             rawMeta && "acpFileBoundary" in rawMeta && rawMeta.acpFileBoundary && typeof rawMeta.acpFileBoundary === "object",
           )
+          // A forked session starts a new ACP context; never inherit parent occupancy statistics
+          // that could immediately trip auto-compaction on the child's first wake.
+          const stripForkStats = (native: Record<string, unknown> | undefined) => {
+            if (!native) return undefined
+            const { usageReported: _, ...rest } = native
+            const acp = rest.acp
+            if (acp && typeof acp === "object" && !Array.isArray(acp)) {
+              const { contextSize: __, contextUsed: ___, ...acpRest } = acp as Record<string, unknown>
+              rest.acp = acpRest
+            }
+            return rest
+          }
+          const nextNativeBase = stripForkStats(rawNative)
+          const nextMetaBase = rawMeta ? { ...rawMeta } : undefined
           if (hasNativeBoundary || hasMetaBoundary) {
             const remapID = (id: unknown) =>
               Schema.is(SessionMessage.ID)(id)
@@ -306,32 +330,57 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
                       (id): id is SessionMessage.ID => id !== undefined,
                     )
                   : undefined
+                const rawRanges = Array.isArray((boundary as { readonly steers?: unknown }).steers)
+                  ? ((boundary as { readonly steers: unknown[] }).steers)
+                  : undefined
+                const remappedRanges = rawRanges
+                  ? (
+                      yield* Effect.forEach(rawRanges, (rawRange) =>
+                        Effect.gen(function* () {
+                          if (!rawRange || typeof rawRange !== "object") return undefined
+                          const range = rawRange as {
+                            readonly messageID?: unknown
+                            readonly start?: unknown
+                            readonly snapshot?: unknown
+                          }
+                          const messageID = yield* remapID(range.messageID)
+                          if (
+                            messageID === undefined ||
+                            typeof range.start !== "string" ||
+                            typeof range.snapshot !== "string"
+                          )
+                            return undefined
+                          return {
+                            ...(range as Record<string, unknown>),
+                            messageID,
+                            start: range.start,
+                            snapshot: range.snapshot,
+                          }
+                        }),
+                      )
+                    ).filter((range): range is NonNullable<typeof range> => range !== undefined)
+                  : undefined
                 return {
                   ...boundary,
                   ...(remappedStart !== undefined ? { runStartMessageID: remappedStart } : {}),
                   ...(remappedSteers !== undefined ? { unattributedSteers: remappedSteers } : {}),
+                  ...(remappedRanges !== undefined ? { steers: remappedRanges } : {}),
                 }
               })
-            const nextNative =
-              hasNativeBoundary && rawNative
-                ? {
-                    ...rawNative,
-                    acpFileBoundary: yield* remapBoundary(rawNative.acpFileBoundary),
-                  }
-                : undefined
-            const nextMeta =
-              hasMetaBoundary && rawMeta
-                ? {
-                    ...rawMeta,
-                    acpFileBoundary: yield* remapBoundary(rawMeta.acpFileBoundary),
-                  }
-                : undefined
+            if (hasNativeBoundary && nextNativeBase && rawNative) {
+              nextNativeBase.acpFileBoundary = yield* remapBoundary(rawNative.acpFileBoundary)
+            }
+            if (hasMetaBoundary && nextMetaBase && rawMeta) {
+              nextMetaBase.acpFileBoundary = yield* remapBoundary(rawMeta.acpFileBoundary)
+            }
+          }
+          if (nextNativeBase !== undefined || nextMetaBase !== undefined) {
             return {
               ...copy,
               data: {
                 ...copy.data,
-                ...(nextNative !== undefined ? { native: nextNative } : {}),
-                ...(nextMeta !== undefined ? { metadata: nextMeta } : {}),
+                ...(nextNativeBase !== undefined ? { native: nextNativeBase } : {}),
+                ...(nextMetaBase !== undefined ? { metadata: nextMetaBase } : {}),
               },
             }
           }
@@ -421,6 +470,7 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
   }
   if (copiedSeq !== undefined) yield* Bus.reserveSequence(db, event.data.sessionID, copiedSeq)
   yield* repl.fork(db, event.data.parentID, event.data.sessionID, copiedSeq)
+  if (copiedSeq !== undefined) yield* ToolState.fork(db, event.data.parentID, event.data.sessionID, copiedSeq)
   if (event.data.instructions) {
     // The parent's state through the copied history keeps the fork's prompt identical to the parent's, so it reuses the
     // parent's prompt cache. Before the parent's last compaction that state is gone; the newest values then supersede
@@ -1110,7 +1160,7 @@ function projectSession(
             title: event.data.title,
             agent: event.data.agent,
             model: event.data.model,
-            metadata: SessionCwdStore.writeStored(event.data.metadata, undefined),
+            metadata: SessionSide.writeStored(SessionCwdStore.writeStored(event.data.metadata, undefined), false),
             permission: event.data.permissions,
             version: event.data.version,
             time_created: event.created,
@@ -1167,6 +1217,30 @@ function projectSession(
               .pipe(Effect.orDie)
           }
         }
+        if (!event.data.projectID) return
+        // Automations that run through the session follow it to the new project, or every run pauses. A prompt sent to
+        // another session depends only on that session's project, so it stays.
+        const automations = yield* db
+          .select({ id: AutomationTable.id, action: AutomationTable.action })
+          .from(AutomationTable)
+          .where(eq(AutomationTable.session_id, event.data.sessionID))
+          .all()
+          .pipe(Effect.orDie)
+        const moved = automations
+          .filter(
+            (row) =>
+              row.action.type !== "prompt" ||
+              row.action.to.session === undefined ||
+              row.action.to.session === event.data.sessionID,
+          )
+          .map((row) => row.id)
+        if (moved.length === 0) return
+        yield* db
+          .update(AutomationTable)
+          .set({ project_id: event.data.projectID, time_updated: sql`${AutomationTable.time_updated}` })
+          .where(inArray(AutomationTable.id, moved))
+          .run()
+          .pipe(Effect.orDie)
       })
     case SessionEvent.Deleted.type:
       return Effect.gen(function* () {
@@ -1218,14 +1292,26 @@ function projectSession(
       return Effect.gen(function* () {
         yield* run(db, event)
         yield* setSession(db, event.data.sessionID, { model: event.data.model, time_updated: event.created })
+        yield* ToolState.clearIfModelChanged(
+          db,
+          event.data.sessionID,
+          `${event.data.model.providerID}/${event.data.model.id}`,
+        )
       })
     case SessionEvent.Renamed.type:
       return setSession(db, event.data.sessionID, { title: event.data.title, time_updated: event.created })
     case SessionEvent.MetadataUpdated.type:
       return Effect.gen(function* () {
-        const existing = yield* SessionCwdStore.read(db, event.data.sessionID)
+        const row = yield* db
+          .select({ metadata: SessionTable.metadata })
+          .from(SessionTable)
+          .where(eq(SessionTable.id, event.data.sessionID))
+          .get()
+          .pipe(Effect.orDie)
+        const cwd = SessionCwdStore.readStored(row?.metadata).cwd
+        const side = SessionSide.readStored(row?.metadata).side
         yield* setSession(db, event.data.sessionID, {
-          metadata: SessionCwdStore.writeStored(event.data.metadata, existing),
+          metadata: SessionSide.writeStored(SessionCwdStore.writeStored(event.data.metadata, cwd), side),
           time_updated: event.created,
         })
       })
@@ -1340,6 +1426,7 @@ function projectSession(
       return Effect.gen(function* () {
         yield* run(db, event)
         yield* InstructionState.advanceEpoch(db, event.data.sessionID, event.durable.seq)
+        yield* ToolState.clear(db, event.data.sessionID)
       })
     case SessionEvent.RevertEvent.Staged.type:
       repl.forget(event.data.sessionID)
@@ -1385,8 +1472,30 @@ function projectSession(
           time_updated: event.created,
         })
         yield* InstructionState.rewind(db, event.data.sessionID, boundary.seq)
+        yield* ToolState.rewind(db, event.data.sessionID, boundary.seq)
         yield* SessionBlob.releaseFrom(db, event.data.sessionID, boundary.seq)
         yield* repl.releaseFrom(db, event.data.sessionID, boundary.seq)
+        // The ACP session may still contain the turns just removed from OpenCode history.
+        // Record that every ACP backend must resolve a native fork/revert boundary before resuming,
+        // and clear older per-backend acknowledgements so another backend cannot reuse a stale one.
+        const handledPrefix = revertHandledPrefix(event.data.sessionID)
+        const handledEnd = prefixEnd(handledPrefix)
+        yield* db
+          .delete(KVTable)
+          .where(
+            and(
+              gte(KVTable.key, handledPrefix),
+              handledEnd === undefined ? undefined : lt(KVTable.key, handledEnd),
+            ),
+          )
+          .run()
+          .pipe(Effect.orDie)
+        yield* db
+          .insert(KVTable)
+          .values({ key: revertKey(event.data.sessionID), value: true })
+          .onConflictDoUpdate({ target: KVTable.key, set: { value: true, time_updated: Date.now() } })
+          .run()
+          .pipe(Effect.orDie)
       })
     case SessionEvent.MessageContentUpdated.type:
     case SessionEvent.Synthetic.type:

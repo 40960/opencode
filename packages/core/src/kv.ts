@@ -2,6 +2,7 @@ export * as KV from "./kv.js"
 
 import { and, asc, eq, gt, gte, lt, sql } from "drizzle-orm"
 import { Context, Effect, Layer, Option, Schema } from "effect"
+import { isDeepStrictEqual } from "node:util"
 import { Database } from "./database/database.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { KVTable } from "./kv/sql.js"
@@ -28,6 +29,8 @@ export interface Interface {
   readonly get: (key: string, options?: { onInvalid: Value }) => Effect.Effect<Value | undefined>
   readonly set: (key: string, value: Value) => Effect.Effect<void>
   readonly remove: (key: string) => Effect.Effect<void>
+  /** Atomically removes a key only if its current value still equals expected. */
+  readonly removeIf?: (key: string, expected: Value) => Effect.Effect<boolean>
   readonly scan: (options: ScanOptions) => Effect.Effect<ScanResult>
 }
 
@@ -48,6 +51,12 @@ export const scanAll = Effect.fn("KV.scanAll")(function* (kv: Interface, prefix:
 // Keep Drizzle's single JSON.parse, but isolate parse failures to the row being decoded.
 const decoded = sql<string>`${KVTable.value}`.mapWith(Option.liftThrowable(KVTable.value.mapFromDriverValue))
 
+const readValue = Effect.fnUntraced(function* (key: string, value: Option.Option<Value>) {
+  if (Option.isSome(value)) return Option.some(value.value)
+  yield* Effect.logWarning("Invalid JSON in KV entry", { key })
+  return Option.none<Value>()
+})
+
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
@@ -61,9 +70,8 @@ const layer = Layer.effect(
           .get()
           .pipe(Effect.orDie)
         if (!row) return
-        if (Option.isSome(row.value)) return row.value.value
-        yield* Effect.logWarning("Invalid JSON in KV entry", { key })
-        return options?.onInvalid
+        const value = yield* readValue(key, row.value)
+        return Option.isSome(value) ? value.value : options?.onInvalid
       }),
       set: Effect.fn("KV.set")(function* (key, value) {
         yield* db
@@ -75,6 +83,23 @@ const layer = Layer.effect(
       }),
       remove: Effect.fn("KV.remove")(function* (key) {
         yield* db.delete(KVTable).where(eq(KVTable.key, key)).run().pipe(Effect.orDie)
+      }),
+      removeIf: Effect.fn("KV.removeIf")(function* (key, expected) {
+        return yield* db
+          .transaction((tx) =>
+            Effect.gen(function* () {
+              const row = yield* tx
+                .select({ value: decoded })
+                .from(KVTable)
+                .where(eq(KVTable.key, key))
+                .get()
+                .pipe(Effect.orDie)
+              if (!row || Option.isNone(row.value) || !isDeepStrictEqual(row.value.value, expected)) return false
+              yield* tx.delete(KVTable).where(eq(KVTable.key, key)).run().pipe(Effect.orDie)
+              return true
+            }),
+          )
+          .pipe(Effect.orDie)
       }),
       scan: Effect.fn("KV.scan")(function* (options) {
         const limit = Number.isNaN(options.limit) ? 100 : Math.min(Math.max(Math.floor(options.limit ?? 100), 1), 1000)
@@ -95,11 +120,8 @@ const layer = Layer.effect(
           .pipe(Effect.orDie)
         const entries: Entry[] = []
         for (const row of rows.slice(0, limit)) {
-          if (Option.isNone(row.value)) {
-            yield* Effect.logWarning("Invalid JSON in KV entry", { key: row.key })
-            continue
-          }
-          entries.push({ key: row.key, value: row.value.value })
+          const value = yield* readValue(row.key, row.value)
+          if (Option.isSome(value)) entries.push({ key: row.key, value: value.value })
         }
         if (rows.length <= limit) return { entries }
         return { entries, next: rows[limit - 1].key }

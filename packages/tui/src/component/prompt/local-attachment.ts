@@ -16,7 +16,21 @@ export type LocalAttachment =
   | Readonly<{ type: "text"; mime: "image/svg+xml"; content: string }>
   | Readonly<{ type: "binary"; mime: string; content: Uint8Array }>
 
-export function readLocalAttachment(file: string, maxBytes = MAX_LOCAL_ATTACHMENT_BYTES) {
+export type LocalAttachmentOptions = {
+  readonly audio?: boolean
+  readonly video?: boolean
+}
+
+export type PastedAttachmentCapabilities = {
+  readonly audio?: boolean
+  readonly video?: boolean
+}
+
+export function readLocalAttachment(
+  file: string,
+  maxBytes = MAX_LOCAL_ATTACHMENT_BYTES,
+  options?: LocalAttachmentOptions,
+) {
   return readLocalAttachmentWith(
     {
       readText: async (value, limit) => (await readFileBounded(value, limit)).toString("utf8"),
@@ -25,22 +39,29 @@ export function readLocalAttachment(file: string, maxBytes = MAX_LOCAL_ATTACHMEN
     },
     file,
     maxBytes,
+    options,
   )
 }
 
-export async function resolvePastedAttachments(text: string, platform: string, video = false) {
+export async function resolvePastedAttachments(
+  text: string,
+  platform: string,
+  video = false,
+  capabilities: PastedAttachmentCapabilities = {},
+) {
   const pastedContent = text.trim()
   const filepath = normalizePastedFilepath(pastedContent, platform)
   if (/^(https?):\/\//.test(filepath)) return undefined
 
-  const attachment = await readPastedAttachment(filepath, MAX_LOCAL_ATTACHMENT_BYTES, video)
+  const options = { videoPath: video, audio: capabilities.audio === true, video: video || capabilities.video === true }
+  const attachment = await readPastedAttachment(filepath, MAX_LOCAL_ATTACHMENT_BYTES, options)
   const attachments = attachment ? [{ filepath, attachment }] : []
   if (!attachment) {
     const filepaths = parsePastedFilepaths(pastedContent, platform)
     if (filepaths.length <= 1) return undefined
     let remaining = MAX_LOCAL_ATTACHMENT_BYTES
     for (const candidate of filepaths) {
-      const next = await readPastedAttachment(candidate, remaining, video)
+      const next = await readPastedAttachment(candidate, remaining, options)
       if (!next) return undefined
       remaining -= next.type === "video" ? next.size : Buffer.byteLength(next.content)
       attachments.push({ filepath: candidate, attachment: next })
@@ -66,12 +87,18 @@ export async function resolvePastedAttachments(text: string, platform: string, v
 }
 
 // A video stays a path, read when the prompt is sent, so pasting one does not stall typing while it is encoded.
-async function readPastedAttachment(file: string, maxBytes: number, video: boolean) {
+async function readPastedAttachment(
+  file: string,
+  maxBytes: number,
+  options: { readonly videoPath: boolean; readonly audio: boolean; readonly video: boolean },
+) {
   const mime = mimeTypes[path.extname(file).toLowerCase()]
-  if (!video || !mime?.startsWith("video/")) return readLocalAttachment(file, maxBytes)
-  const info = await stat(file).catch(() => undefined)
-  if (!info?.isFile() || info.size > maxBytes) return undefined
-  return { type: "video" as const, size: info.size }
+  if (options.videoPath && mime?.startsWith("video/")) {
+    const info = await stat(file).catch(() => undefined)
+    if (!info?.isFile() || info.size > maxBytes) return undefined
+    return { type: "video" as const, size: info.size }
+  }
+  return readLocalAttachment(file, maxBytes, { audio: options.audio, video: options.video })
 }
 
 /** The video that takes a paste of otherwise attachable files over the attachment limit, so the paste stays text. */
@@ -151,16 +178,24 @@ export function videoFilePath(uri: string) {
 }
 
 const mimeTypes: Record<string, string> = {
+  ".aac": "audio/aac",
   ".avif": "image/avif",
+  ".flac": "audio/flac",
   ".gif": "image/gif",
   ".jpeg": "image/jpeg",
   ".jpg": "image/jpeg",
+  ".m4a": "audio/mp4",
   ".m4v": "video/x-m4v",
   ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
   ".mp4": "video/mp4",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/opus",
   ".pdf": "application/pdf",
   ".png": "image/png",
   ".svg": "image/svg+xml",
+  ".wav": "audio/wav",
+  ".webm": "video/webm",
   ".webp": "image/webp",
 }
 
@@ -266,10 +301,16 @@ export async function readLocalAttachmentWith(
   files: LocalFiles,
   path: string,
   maxBytes = MAX_LOCAL_ATTACHMENT_BYTES,
+  options?: LocalAttachmentOptions,
 ): Promise<LocalAttachment | undefined> {
   const mime = await files.mime(path).catch(() => undefined)
   if (!mime) return undefined
-  if (!mime.startsWith("image/") && mime !== "application/pdf") return undefined
+  const allowed =
+    mime.startsWith("image/") ||
+    mime === "application/pdf" ||
+    (options?.audio === true && mime.startsWith("audio/")) ||
+    (options?.video === true && mime.startsWith("video/"))
+  if (!allowed) return undefined
   if (mime === "image/svg+xml") {
     const content = await files.readText(path, maxBytes).catch(() => undefined)
     if (!content || Buffer.byteLength(content) > maxBytes) return undefined

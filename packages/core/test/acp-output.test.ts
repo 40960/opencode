@@ -5,11 +5,20 @@ import { mkdir, symlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Effect, Layer } from "effect"
 import { Image } from "../src/image.js"
-import { formatPermissionDenialSummary, output, type AskDecision } from "../src/session/acp/output.js"
+import {
+  bridgeResultMetadata,
+  formatPermissionDenialSummary,
+  output,
+  type AskDecision,
+} from "../src/session/acp/output.js"
 import { standardTools, unmappedTools } from "../src/session/acp/tool.js"
 import { normalizeImages } from "../src/tool.js"
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
-import { antigravityOutputError } from "../src/plugin/provider/antigravity/backend.js"
+import {
+  antigravityOutputError,
+  antigravityQuotaBanner,
+  antigravityQuotaBannerCandidate,
+} from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityTools } from "../src/plugin/provider/antigravity/tools.js"
 import { tmpdir } from "./fixture/tmpdir.js"
 
@@ -34,7 +43,12 @@ describe("ACP output translation", () => {
         new AbortController().signal,
         { noticePrefix: "⚠" },
       )
-    const chunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } }) as const
+    const chunk = (text: string, messageId?: string) =>
+      ({
+        sessionUpdate: "agent_message_chunk",
+        ...(messageId === undefined ? {} : { messageId }),
+        content: { type: "text", text },
+      }) as const
     const banner = chunk("⚠ Individual quota reached.")
     const turn = create()
     turn.update(chunk("hello"))
@@ -46,15 +60,25 @@ describe("ACP output translation", () => {
     expect(warning.end(antigravityOutputError)).toBeUndefined()
     expect(events.at(-2)).toMatchObject({ text: banner.content.text + "\nThis is an example." })
     const tool = create()
+    const beforeTool = events.length
     tool.update({ sessionUpdate: "tool_call", toolCallId: "1", title: "Read", status: "completed" })
     tool.update(banner)
-    expect(tool.end(antigravityOutputError)).toBeUndefined()
-    expect(events.at(-2)).toMatchObject({ text: banner.content.text })
+    expect(tool.end(antigravityOutputError)).toBe("⚠ Individual quota reached.")
+    expect(
+      events
+        .slice(beforeTool)
+        .some((event) => event.type === "text-delta" && event.text.includes(banner.content.text)),
+    ).toBe(false)
     const long = create()
-    long.update(chunk("⚠" + "x".repeat(2048)))
-    long.update(banner)
-    expect(long.end(antigravityOutputError)).toBeUndefined()
-    expect(events.at(-2)).toMatchObject({ text: banner.content.text })
+    const beforeLong = events.length
+    long.update(chunk("⚠" + "x".repeat(2048), "long-warning"))
+    long.update(chunk(banner.content.text, "quota-message"))
+    expect(long.end(antigravityOutputError)).toBe("⚠ Individual quota reached.")
+    expect(
+      events
+        .slice(beforeLong)
+        .some((event) => event.type === "text-delta" && event.text === banner.content.text),
+    ).toBe(false)
     const thoughtEvents: StreamEvent[] = []
     const interleaved = output(
       antigravityTools,
@@ -77,6 +101,166 @@ describe("ACP output translation", () => {
       "reasoning-delta:checking details",
       "text-delta:still normal output.",
     ])
+  })
+
+  test("keeps inline quota notices inline across empty tool updates and optional message ids", () => {
+    const chunk = (text: string, messageId?: string) =>
+      ({
+        sessionUpdate: "agent_message_chunk",
+        ...(messageId === undefined ? {} : { messageId }),
+        content: { type: "text", text },
+      }) as const
+    const create = () => {
+      const events: StreamEvent[] = []
+      const turn = output(
+        antigravityTools,
+        (event) => events.push(event),
+        async () => false,
+        () => {},
+        new AbortController().signal,
+        { noticePrefix: "⚠", quotaBannerCandidate: antigravityQuotaBannerCandidate },
+      )
+      return { turn, events }
+    }
+    const visible = (events: StreamEvent[]) =>
+      events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join("")
+
+    const emptyTool = create()
+    emptyTool.turn.update(chunk("Before ", "message-1"))
+    emptyTool.turn.update({ sessionUpdate: "tool_call_update", toolCallId: "empty" } as never)
+    emptyTool.turn.update(chunk("⚠ Individual quota reached. Resets in 1h.", "message-1"))
+    expect(emptyTool.turn.end(antigravityOutputError)).toBeUndefined()
+    expect(visible(emptyTool.events)).toBe("Before ⚠ Individual quota reached. Resets in 1h.")
+
+    const optionalID = create()
+    optionalID.turn.update(chunk("Before "))
+    optionalID.turn.update(chunk("⚠ Individual quota reached. Resets in 1h.", "later-message"))
+    expect(optionalID.turn.end(antigravityOutputError)).toBeUndefined()
+    expect(visible(optionalID.events)).toBe("Before ⚠ Individual quota reached. Resets in 1h.")
+
+    const newMessage = create()
+    newMessage.turn.update(chunk("Earlier reply", "message-1"))
+    newMessage.turn.update(chunk("⚠ Individual quota reached. Resets in 1h.", "message-2"))
+    expect(newMessage.turn.end(antigravityQuotaBanner)).toEqual({
+      message: "⚠ Individual quota reached. Resets in 1h.",
+      retryAfterMs: 3_600_000,
+    })
+  })
+
+  test("withholds a trailing quota banner after text, reasoning, tools, or a plan while keeping ordinary warnings", () => {
+    const chunk = (text: string, messageId?: string) =>
+      ({
+        sessionUpdate: "agent_message_chunk",
+        ...(messageId === undefined ? {} : { messageId }),
+        content: { type: "text", text },
+      }) as const
+    const create = () => {
+      const events: StreamEvent[] = []
+      const turn = output(
+        antigravityTools,
+        (event) => events.push(event),
+        async () => false,
+        () => {},
+        new AbortController().signal,
+        {
+          noticePrefix: "⚠",
+          quotaBannerCandidate: antigravityQuotaBannerCandidate,
+        },
+      )
+      return { turn, events }
+    }
+
+    for (const prefix of ["text", "reasoning", "tool", "plan"] as const) {
+      const { turn, events } = create()
+      if (prefix === "text") turn.update(chunk("Here is the answer.", "answer-message"))
+      if (prefix === "reasoning")
+        turn.update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "checking details" } })
+      if (prefix === "tool")
+        turn.update({ sessionUpdate: "tool_call", toolCallId: "1", title: "Read", status: "completed" })
+      if (prefix === "plan")
+        turn.update({
+          sessionUpdate: "plan",
+          entries: [{ content: "Inspect files", status: "completed", priority: "medium" }],
+        })
+      turn.update(chunk("⚠ 5-hour third-party usage limit reached. ", "quota-message"))
+      turn.update(chunk("Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s."))
+      const quota = turn.end(antigravityQuotaBanner)
+      expect(quota).toEqual({
+        message:
+          "⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.",
+        retryAfterMs: 17_062_000,
+      })
+      const visible = events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join("")
+      expect(visible).not.toContain("quota")
+      expect(visible).not.toContain("Resets in")
+    }
+
+    const warning = create()
+    warning.turn.update(chunk("Here is a warning: "))
+    warning.turn.update(chunk("⚠ Note: this is not a quota banner."))
+    expect(warning.turn.end(antigravityOutputError)).toBeUndefined()
+    expect(
+      warning.events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join(""),
+    ).toBe("Here is a warning: ⚠ Note: this is not a quota banner.")
+
+    const split = create()
+    split.turn.update(chunk("⚠ Ind"))
+    split.turn.update(chunk("ividual quota reached. Resets in 1h."))
+    expect(split.turn.end(antigravityQuotaBanner)).toEqual({
+      message: "⚠ Individual quota reached. Resets in 1h.",
+      retryAfterMs: 3_600_000,
+    })
+    expect(
+      split.events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join(""),
+    ).toBe("")
+
+    const charSplit = create()
+    const splitBanner = "⚠ Individual quota reached. Resets in 1h."
+    for (const character of splitBanner) charSplit.turn.update(chunk(character))
+    expect(charSplit.turn.end(antigravityQuotaBanner)).toEqual({
+      message: splitBanner,
+      retryAfterMs: 3_600_000,
+    })
+    expect(
+      charSplit.events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join(""),
+    ).toBe("")
+
+    const splitWarning = create()
+    splitWarning.turn.update(chunk("Here is a warning: ⚠ Ind"))
+    splitWarning.turn.update(chunk("ividual note."))
+    expect(splitWarning.turn.end(antigravityQuotaBanner)).toBeUndefined()
+    expect(
+      splitWarning.events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join(""),
+    ).toBe("Here is a warning: ⚠ Individual note.")
+
+    const toolWarning = create()
+    toolWarning.turn.update({ sessionUpdate: "tool_call", toolCallId: "2", title: "Read", status: "completed" })
+    toolWarning.turn.update(chunk("⚠ Rate limit handling in ACP"))
+    expect(toolWarning.turn.end(antigravityOutputError)).toBeUndefined()
+    expect(
+      toolWarning.events
+        .filter((event) => event.type === "text-delta")
+        .map((event) => (event.type === "text-delta" ? event.text : ""))
+        .join(""),
+    ).toBe("⚠ Rate limit handling in ACP")
   })
 
   test("pairs a bridged shell with its transcript ID and metadata", async () => {
@@ -749,11 +933,12 @@ describe("ACP output translation", () => {
     expect(completed[0]?.metadata).toEqual(expect.objectContaining({ openchamber: { ok: true } }))
   })
 
-  test("does not claim ambiguous bridged calls", async () => {
+  test("claims identical bridged calls FIFO", async () => {
+    const events: StreamEvent[] = []
     const completed: Array<{ metadata?: Record<string, unknown> }> = []
     const turn = output(
       antigravityTools,
-      () => {},
+      (event) => events.push(event),
       async () => true,
       () => {},
       new AbortController().signal,
@@ -774,10 +959,15 @@ describe("ACP output translation", () => {
       turn.update(call)
       await approveBridge(turn, call)
     }
+    const calls = () => events.filter((item) => item.type === "tool-call")
+    const first = turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })
+    const second = turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })
+    expect(first).toBe(calls()[0]?.id)
+    expect(second).toBe(calls()[1]?.id)
+    expect(first).not.toBe(second)
     expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })).toBeUndefined()
     for (const id of ["a", "b"]) turn.update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
     expect(completed).toHaveLength(2)
-    expect(completed.every((item) => item.metadata?.shellID === undefined)).toBe(true)
   })
 
   test("does not claim native agent commands", () => {
@@ -939,7 +1129,7 @@ describe("ACP output translation", () => {
     })
     expect(turn.claimBridge(bridgeServer, "shell", argsA)).toBe(toolEvents()[2]?.id)
 
-    // Two unsettled identical auto-approved calls are ambiguous and refuse to claim.
+    // Two unsettled identical auto-approved calls claim FIFO, then stop when both are claimed.
     for (const toolCallId of ["ambig-1", "ambig-2"]) {
       turn.update({
         sessionUpdate: "tool_call",
@@ -951,6 +1141,8 @@ describe("ACP output translation", () => {
         rawInput: { command: "echo dup" },
       })
     }
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "echo dup" })).toBe(toolEvents()[3]?.id)
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "echo dup" })).toBe(toolEvents()[4]?.id)
     expect(turn.claimBridge(bridgeServer, "shell", { command: "echo dup" })).toBeUndefined()
   })
 
@@ -3462,6 +3654,114 @@ describe("ACP output translation", () => {
     expect(formatPermissionDenialSummary([turn.permissionDenials()[1]!])).toBe(
       "An ACP tool call had no matching OpenCode permission and was rejected by default.",
     )
+  })
+
+  test("fails a bridged call reported completed when bridge metadata marks an error", async () => {
+    const failed: Array<{ text: string; metadata?: Record<string, unknown> }> = []
+    const completed: string[] = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (id) => completed.push(id),
+        fail: (_id, _name, result) => failed.push({ text: result.text, metadata: result.metadata }),
+      },
+    )
+    const args = { code: 'return await tools.opencode.session.move({ directory: "sub" })' }
+    const call = {
+      sessionUpdate: "tool_call",
+      toolCallId: "bridge-error-completed",
+      name: `mcp_${bridgeServer}_execute`,
+      title: "execute",
+      kind: "other",
+      status: "pending",
+      rawInput: args,
+    } as const
+    turn.update(call)
+    const id = turn.claimBridge(bridgeServer, "execute", args)
+    expect(id).toBeDefined()
+    turn.bridgeResult(id!, { error: true })
+    // Even if the agent reports the call completed, an error bridge result must record a failure.
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "bridge-error-completed",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "Error: Permission declined by user." } }],
+    })
+    expect(completed).toEqual([])
+    expect(failed).toHaveLength(1)
+    expect(failed[0]?.text).toContain("Permission declined by user.")
+    expect(failed[0]?.metadata).toMatchObject({ error: true })
+    expect(failed[0]?.metadata?.status).not.toBe("completed")
+  })
+
+  test("prefers bridge error text for concurrent identical calls completed with empty or generic output", async () => {
+    const failed: Array<{ id?: string; text: string; metadata?: Record<string, unknown> }> = []
+    const completed: string[] = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (id) => completed.push(id),
+        fail: (id, _name, result) => failed.push({ id, text: result.text, metadata: result.metadata }),
+      },
+    )
+    const args = { code: 'return await tools.opencode.session.move({ directory: "sub" })' }
+    for (const toolCallId of ["dup-error-1", "dup-error-2"]) {
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        name: `mcp_${bridgeServer}_execute`,
+        title: "execute",
+        kind: "other",
+        status: "pending",
+        rawInput: args,
+      })
+    }
+    const first = turn.claimBridge(bridgeServer, "execute", args)
+    const second = turn.claimBridge(bridgeServer, "execute", args)
+    expect(first).toBeDefined()
+    expect(second).toBeDefined()
+    expect(first).not.toBe(second)
+    for (const id of [first!, second!]) turn.bridgeResult(id, { error: "Permission declined by user." })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "dup-error-1",
+      status: "completed",
+      content: [],
+    })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "dup-error-2",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "Completed" } }],
+    })
+    expect(completed).toEqual([])
+    expect(failed).toHaveLength(2)
+    expect(failed.map((item) => item.text)).toEqual(["Permission declined by user.", "Permission declined by user."])
+    for (const item of failed) {
+      expect(item.metadata).toMatchObject({ error: "Permission declined by user." })
+      expect(item.metadata?.status).not.toBe("completed")
+    }
+  })
+
+  test("adds readable error text to boolean bridge error metadata", () => {
+    const content = [{ type: "text", text: "Error: codemode boom" }]
+    expect(bridgeResultMetadata({ error: true, toolCalls: [] }, content)).toEqual({
+      error: "Error: codemode boom",
+      toolCalls: [],
+    })
+    expect(bridgeResultMetadata({ error: "already set" }, content)).toEqual({ error: "already set" })
+    expect(bridgeResultMetadata({ toolCalls: [] }, content)).toEqual({ toolCalls: [] })
+    expect(bridgeResultMetadata({ error: true }, [])).toEqual({
+      error: "Tool execution failed without returning an error message.",
+    })
   })
 
   test("preserves raw output diagnostics and bridge errors instead of generic empty failure text", async () => {

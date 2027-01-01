@@ -31,7 +31,7 @@ import { Session } from "../src/session.js"
 import { AcpBackend, type Peer } from "../src/session/acp/backend.js"
 import { canonicalPath, listSessions } from "../src/session/acp/connection.js"
 import { SessionAcpExternal } from "../src/session/acp/external.js"
-import { externalBindingKey, externalTargetKey, mappingKey } from "../src/session/acp/mapping.js"
+import { externalBindingKey, externalTargetKey, mappingKey, revertKey } from "../src/session/acp/mapping.js"
 import { SessionAcpTurn } from "../src/session/acp/turn.js"
 import { SessionEvent } from "../src/session/event.js"
 import { SessionMessage } from "../src/session/message.js"
@@ -41,7 +41,7 @@ import { SessionExecution } from "../src/session/execution.js"
 import { SessionRunnerLLM } from "../src/session/runner/llm.js"
 import { SessionTable } from "../src/session/sql.js"
 import { KVTable } from "../src/kv/sql.js"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../ai/test/lib/testing"
 import { languageModel } from "../../ai/test/lib/model"
 import { ChatCompletions } from "@opencode/ai/apis"
 import { SessionRunnerModel } from "../src/session/runner/model.js"
@@ -1044,6 +1044,98 @@ describe("SessionAcpExternal + strict SessionAcpTurn resume", () => {
         sessionId: "shared-profile-id",
       }).pipe(Effect.provide(Layer.merge(profileALayer, disabledFlagLayer)), Effect.exit)
       expect(Exit.isFailure(disabledOpen)).toBe(true)
+    }),
+  )
+
+  it.live("refuses to continue an external session after reverted messages were committed", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped()).path
+      const kv = yield* KV.Service
+      const prompts: string[] = []
+      let connects = 0
+      const backend: AcpBackend.Descriptor = {
+        ...antigravityBackend,
+        flag: undefined,
+        loadTools: async () => antigravityTools,
+        listSessions: async () => ({ supportsList: false, sessions: [] }),
+        connect: async (_command, _cwd, client, _signal, resume) => {
+          connects += 1
+          const sessionId = resume?.sessionId ?? "unexpected-new-session"
+          const record = { closed: false }
+          return {
+            sessionId,
+            mcpServers: [],
+            image: false,
+            legacy: false,
+            closed: new Promise<void>(() => {}),
+            close: async () => {
+              record.closed = true
+            },
+            cancel: async () => {},
+            select: async () => {},
+            prompt: async (blocks, written) => {
+              written?.()
+              prompts.push(blocks.map((block) => (block.type === "text" ? block.text : "")).join("\n"))
+              await client.sessionUpdate({
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "external reply" },
+                },
+              })
+              return { stopReason: "end_turn" }
+            },
+          }
+        },
+      }
+      const locationLayer = Layer.mergeAll(
+        Layer.succeed(Location.Service, {
+          directory: AbsolutePath.make(dir),
+          project: { id: "global", directory: AbsolutePath.make(dir) },
+        } as unknown as Location.Interface),
+        AcpBackend.layer([backend]),
+        Layer.succeed(
+          Model.Service,
+          Model.Service.of({
+            available: () => Effect.succeed([ModelSchema.Info.default(ProviderSchema.ID.antigravity, model.id)]),
+          } as never),
+        ),
+      )
+      const turn = yield* SessionAcpTurn.make.pipe(Effect.provide(locationLayer))
+      const opened = yield* SessionAcpExternal.openExternalSession({
+        backendID: backend.id,
+        sessionId: "ext-revert-thread",
+      }).pipe(Effect.provide(locationLayer))
+      yield* turn.run({
+        backend,
+        cwd: dir,
+        sessionID: opened.session.id,
+        agent: Agent.ID.make("build"),
+        model,
+        modelID: "gemini-4-neon",
+        prior: [],
+        current: [userMessage("external before revert")],
+      })
+      expect(prompts).toHaveLength(1)
+      expect(connects).toBe(1)
+      yield* kv.set(revertKey(opened.session.id), true)
+      const failed = yield* turn
+        .run({
+          backend,
+          cwd: dir,
+          sessionID: opened.session.id,
+          agent: Agent.ID.make("build"),
+          model,
+          modelID: "gemini-4-neon",
+          prior: [],
+          current: [userMessage("external after revert")],
+        })
+        .pipe(Effect.exit)
+      expect(Exit.isFailure(failed)).toBe(true)
+      expect(prompts).toHaveLength(1)
+      expect(connects).toBe(1)
+      expect(yield* kv.get(revertKey(opened.session.id))).toBe(true)
+      expect(yield* kv.get(externalBindingKey(opened.session.id))).toBeDefined()
     }),
   )
 

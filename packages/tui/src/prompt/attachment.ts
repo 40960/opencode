@@ -15,8 +15,9 @@ type ProjectedFile = Readonly<
 function attachmentKind(uri: string) {
   if (uri.startsWith("data:image/")) return "Image"
   if (uri.startsWith("data:application/pdf;")) return "PDF"
+  if (uri.startsWith("data:audio/")) return "Audio"
   // A pasted local video stays a file until the prompt is sent.
-  if (uri.startsWith("data:video/") || /^file:.*\.(mp4|mov|m4v)$/i.test(uri)) return "Video"
+  if (uri.startsWith("data:video/") || /^file:.*\.(mp4|mov|m4v|webm)$/i.test(uri)) return "Video"
   return undefined
 }
 

@@ -4,7 +4,7 @@ import path from "node:path"
 import { Context, Deferred, Effect, Exit, Layer, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../ai/test/lib/testing"
 import { Model } from "@opencode/schema/model"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
@@ -23,6 +23,7 @@ import {
   antigravityBackend,
   antigravityOutputError,
   antigravityQuotaBanner,
+  antigravityQuotaBannerCandidate,
   parseAntigravityQuotaResetMs,
 } from "../src/plugin/provider/antigravity/backend.js"
 import { antigravityNativeMode } from "../src/plugin/provider/antigravity/connection.js"
@@ -36,7 +37,8 @@ import { AbsolutePath } from "../src/schema.js"
 import { Session } from "../src/session.js"
 import { SessionEvent } from "@opencode/core/session/event"
 import { AcpBackend } from "../src/session/acp/backend.js"
-import { generateText, ProfileError } from "../src/session/acp/generate.js"
+import { generateText, ProfileError, QuotaError } from "../src/session/acp/generate.js"
+import { detectQuotaInError } from "../src/session/acp/quota.js"
 import { generateTitle } from "../src/session/acp/title.js"
 import { SessionExecution } from "../src/session/execution.js"
 import { SessionInbox } from "../src/session/inbox.js"
@@ -115,6 +117,10 @@ describe("AcpBackend provider ownership", () => {
     expect(routed).toEqual({ modelID: "explicit-wire-id", catalogModelID: Model.ID.make("explicit-model") })
   })
 
+  test("does not claim unverified per-turn native fork support", () => {
+    expect(antigravityBackend.perTurnFork).not.toBe(true)
+  })
+
   test("identifies Antigravity quota banners without rejecting normal text", () => {
     const positive = [
       "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h21m49s.\n",
@@ -162,6 +168,58 @@ describe("AcpBackend provider ownership", () => {
     for (const text of negative) {
       expect(antigravityOutputError(text)).toBeUndefined()
     }
+    expect(
+      antigravityOutputError(
+        "⚠ Individual quota reached.\nPlease upgrade your subscription to increase your limits.\nResets in 1h.",
+      ),
+    ).toBe("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h.")
+    expect(antigravityQuotaBanner("⚠ You've reached your weekly usage limit. Resets in 2h.")).toEqual({
+      message: "⚠ You've reached your weekly usage limit. Resets in 2h.",
+      retryAfterMs: 7_200_000,
+    })
+    expect(antigravityQuotaBanner("⚠ Usage limit reached.\nResets in\n2h.")).toEqual({
+      message: "⚠ Usage limit reached. Resets in 2h.",
+      retryAfterMs: 7_200_000,
+    })
+    expect(antigravityOutputError("⚠ You've reached your quota of draft exports.")).toBeUndefined()
+    expect(antigravityOutputError("⚠ Quota reached in the editor.\nMore details.")).toBeUndefined()
+    expect(antigravityQuotaBannerCandidate("⚠ Usage limit rea")).toBe(true)
+    expect(antigravityQuotaBannerCandidate("⚠ Usage limit reached. Resets in ")).toBe(true)
+    expect(antigravityQuotaBannerCandidate("⚠ Note: ")).toBe(false)
+    expect(antigravityQuotaBannerCandidate("⚠ Usage limit reached. This is not")).toBe(false)
+  })
+
+  test("detects a prefixed quota banner in an error without matching inline prose", () => {
+    expect(
+      detectQuotaInError(
+        antigravityBackend,
+        new Error("ACP agent exited (1): ⚠ Usage limit reached. Resets in 45m."),
+      ),
+    ).toEqual({
+      message: "⚠ Usage limit reached. Resets in 45m.",
+      retryAfterMs: 2_700_000,
+    })
+    expect(
+      detectQuotaInError(
+        antigravityBackend,
+        new Error('Example: "⚠ Individual quota reached. Resets in 1h."'),
+      ),
+    ).toBeUndefined()
+    expect(
+      detectQuotaInError(
+        antigravityBackend,
+        new Error("The documentation quotes an example: ⚠ Usage limit reached. Resets in 45m."),
+      ),
+    ).toBeUndefined()
+    expect(
+      detectQuotaInError(
+        antigravityBackend,
+        new Error("ACP setup failed: ⚠ Usage limit reached. Resets in 45m."),
+      ),
+    ).toEqual({
+      message: "⚠ Usage limit reached. Resets in 45m.",
+      retryAfterMs: 2_700_000,
+    })
   })
 
   test("parses Antigravity quota reset durations into retryAfterMs", () => {
@@ -221,18 +279,23 @@ describe("AcpBackend provider ownership", () => {
     expect(antigravityQuotaBanner("⚠ Usage limit reached. Resets in " + "a".repeat(1025))).toBeUndefined()
   })
 
-  test("maps plan and edit-denied agents to native plan mode and writable policies to default", () => {
+  test("maps only the explicit plan agent to native plan mode while permissions stay fine-grained", () => {
     const denyAllEdits = PermissionPolicy.fromRules([{ action: "edit", resource: "*", effect: "deny" }])
     const allowOneEdit = PermissionPolicy.fromRules([
       { action: "edit", resource: "*", effect: "deny" },
       { action: "edit", resource: "allowed.txt", effect: "allow" },
+    ])
+    const allowShellDenyEdit = PermissionPolicy.fromRules([
+      { action: "edit", resource: "*", effect: "deny" },
+      { action: "shell", resource: "*", effect: "allow" },
     ])
     const askEdits = PermissionPolicy.fromRules([{ action: "edit", resource: "*", effect: "ask" }])
 
     expect(antigravityNativeMode(Agent.ID.make("plan"))).toBe("plan")
     expect(antigravityNativeMode(Agent.ID.make("plan"), allowOneEdit)).toBe("plan")
     expect(antigravityNativeMode(Agent.ID.make("build"))).toBe("default")
-    expect(antigravityNativeMode(Agent.ID.make("reviewer"), denyAllEdits)).toBe("plan")
+    expect(antigravityNativeMode(Agent.ID.make("build"), allowShellDenyEdit)).toBe("default")
+    expect(antigravityNativeMode(Agent.ID.make("reviewer"), denyAllEdits)).toBe("default")
     expect(antigravityNativeMode(Agent.ID.make("reviewer"), allowOneEdit)).toBe("default")
     expect(antigravityNativeMode(Agent.ID.make("reviewer"), askEdits)).toBe("default")
   })
@@ -287,6 +350,31 @@ describe("AcpBackend provider ownership", () => {
         },
         { reply: "⚠ Rate limit handling in ACP\n", expected: "⚠ Rate limit handling in ACP" },
         { reply: "Tighten sidebar spacing\nignore this line", expected: "Tighten sidebar spacing" },
+        {
+          reply:
+            "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6h.\nTighten sidebar spacing\n",
+          expected: undefined,
+        },
+        {
+          reply:
+            "Summary line\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h44m22s.\nMore summary",
+          expected: undefined,
+        },
+        {
+          reply: "The quota for this month is 50%.\n⚠ Rate limit handling in ACP",
+          expected: "The quota for this month is 50%.",
+        },
+        {
+          reply:
+            'The sample "⚠ Individual quota reached. Resets in 1h." is just an example, not a provider error.',
+          expected:
+            'The sample "⚠ Individual quota reached. Resets in 1h." is just an example, not a provider error.',
+        },
+        {
+          reply:
+            'Example banner:\n  "⚠ Individual quota reached. Resets in 1h."\nThis is only an example, not a provider error.',
+          expected: "Example banner:",
+        },
       ]
 
       for (const entry of cases) {
@@ -307,6 +395,42 @@ describe("AcpBackend provider ownership", () => {
           prompt: "Answer from the prompt",
         }),
       ).toBe("Response body")
+
+      const prefixed = yield* Effect.flip(
+        generateText({
+          backend: fakeBackend(
+            "Summary line\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits.\nResets in 6h.\nMore text",
+          ),
+          cwd: "/tmp",
+          modelID: "test-model",
+          prompt: "Answer from the prompt",
+        }),
+      )
+      expect(prefixed).toBeInstanceOf(QuotaError)
+      expect(prefixed).toMatchObject({
+        message:
+          "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6h.",
+        retryAfterMs: 21_600_000,
+      })
+
+      const ordinary = yield* generateText({
+        backend: fakeBackend("The quota is 5%.\n⚠ Rate limit handling in ACP"),
+        cwd: "/tmp",
+        modelID: "test-model",
+        prompt: "Answer from the prompt",
+      })
+      expect(ordinary).toBe("The quota is 5%.\n⚠ Rate limit handling in ACP")
+
+      const quoted =
+        'Example:\n  "⚠ Individual quota reached. Resets in 1h."\nThis quote explains the UI banner.'
+      expect(
+        yield* generateText({
+          backend: fakeBackend(quoted),
+          cwd: "/tmp",
+          modelID: "test-model",
+          prompt: "Answer from the prompt",
+        }),
+      ).toBe(quoted)
     }),
   )
 

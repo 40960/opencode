@@ -14,9 +14,17 @@ import { ShellPermissions } from "../../shell/permissions.js"
 import { ShellSelect } from "../../shell/select.js"
 import { AbsolutePath } from "../../schema.js"
 import { Skill } from "../../skill.js"
-import { fetchURL } from "../../tool/plugin/webfetch.js"
 import { SessionStore } from "../store.js"
 import type { ToolPermission } from "./tool.js"
+
+function fetchURL(input: string) {
+  const url = new URL(input)
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("URL must use http:// or https://")
+  // Rules match the URL, so `https://user@evil.com` would slip past a rule for `https://evil.com/*`.
+  if (url.username || url.password) throw new Error("URL must not include credentials")
+  url.hash = ""
+  return url
+}
 
 function isRegularFile(file: string) {
   try {

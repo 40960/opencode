@@ -5,7 +5,7 @@ import { Context, Deferred, Effect, Exit, Layer, Schema, Scope } from "effect"
 import type { ChildProcess } from "effect/process"
 import type { Client, ContentBlock, McpServer, SessionUpdate } from "@agentclientprotocol/sdk"
 import { AI } from "@opencode/ai/effect"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../ai/test/lib/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { CodeModeAgents } from "@opencode/core/codemode/agents"
@@ -902,7 +902,7 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
     }),
   )
 
-  it.live("keeps plan prose together and only retries a quota failure before visible output", () =>
+  it.live("keeps plan prose together and retries quota failures after a plan or before visible output", () =>
     Effect.gen(function* () {
       let promptCalls = 0
       const { services, sessions, session } = yield* runScenario(
@@ -917,12 +917,19 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
             emit(textChunk("Outro text."))
             return { stopReason: "end_turn" }
           }
-          if (callIndex === 2)
+          if (callIndex === 2) {
             emit({
               sessionUpdate: "plan",
               entries: [{ content: "Step 2", status: "in_progress", priority: "medium" }],
             } as SessionUpdate)
-          emit(textChunk(callIndex <= 3 ? "⚠ quota reached" : "Retry succeeded."))
+            emit(textChunk("⚠ quota reached"))
+            return { stopReason: "end_turn" }
+          }
+          if (callIndex === 3 || callIndex === 5) {
+            emit(textChunk("⚠ quota reached"))
+            return { stopReason: "end_turn" }
+          }
+          emit(textChunk(callIndex === 4 ? "Retry succeeded." : "Final success."))
           return { stopReason: "end_turn" }
         },
         {
@@ -949,20 +956,21 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       expect(textParts(afterTurn1[0]!)).toEqual(["Intro text.", "Outro text."])
 
       yield* sessions.prompt({ sessionID: session.id, text: "plan then quota" })
-      yield* sessions.wait(session.id).pipe(Effect.ignore)
+      yield* sessions.wait(session.id)
       const afterTurn2 = assistantsOf(yield* sessions.context(session.id))
-      expect(afterTurn2).toHaveLength(2)
-      expect(afterTurn2[1]!.error).toMatchObject({ type: "provider.quota", message: "⚠ quota reached" })
-      expect(toolParts(afterTurn2[1]!)).toHaveLength(1)
+      expect(afterTurn2).toHaveLength(3)
+      expect(afterTurn2[1]!.error).toBeUndefined()
       expect(textParts(afterTurn2[1]!)).toEqual([])
-      expect(promptCalls).toBe(2)
-      expect(retries).toEqual([])
+      expect(afterTurn2[2]!.error).toBeUndefined()
+      expect(textParts(afterTurn2[2]!)).toEqual(["Retry succeeded."])
+      expect(promptCalls).toBe(4)
+      expect(retries).toEqual(["provider.quota:1", "provider.quota:2"])
 
       yield* sessions.prompt({ sessionID: session.id, text: "quota before output" })
       yield* sessions.wait(session.id)
-      expect(promptCalls).toBe(4)
-      expect(retries).toEqual(["provider.quota:1"])
-      expect(textParts(assistantsOf(yield* sessions.context(session.id)).at(-1)!)).toEqual(["Retry succeeded."])
+      expect(promptCalls).toBe(6)
+      expect(retries).toEqual(["provider.quota:1", "provider.quota:2", "provider.quota:1"])
+      expect(textParts(assistantsOf(yield* sessions.context(session.id)).at(-1)!)).toEqual(["Final success."])
     }),
   )
 

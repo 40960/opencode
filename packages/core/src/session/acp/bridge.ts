@@ -18,8 +18,11 @@ export const SERVER_NAME = "opencode"
 const MAX_BODY_BYTES = 16 * 1024 * 1024
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26"
 
-// OpenCode built-ins owned by the ACP agent's own harness or native-only execution loop.
+// Exact blacklist only: OpenCode built-ins owned by the ACP agent's own harness or
+// native-only execution loop. Host-only tools (session/worktree management, artifacts,
+// automations, machines, browser, MCP resources/events) stay available through the bridge.
 const EXCLUDED_TOOL_NAMES = new Set([
+  // File/search/shell harness tools: the ACP agent runs its own versions.
   "read",
   "edit",
   "write",
@@ -32,24 +35,13 @@ const EXCLUDED_TOOL_NAMES = new Set([
   "list",
   "webfetch",
   "websearch",
+  // Native-only OpenCode loop controls and tools.
   "todo",
   "todowrite",
   "todoread",
   "task",
   "cancel",
   "classify",
-  "image_generate",
-  "generate_image",
-  "video_generate",
-  "generate_video",
-])
-
-// Safe server-level OpenCode tools allowed through the `opencode_` prefix filter.
-const ALLOWED_OPENCODE_TOOLS = new Set([
-  "opencode_session_search",
-  "opencode_session_read",
-  "opencode_session_rename",
-  "opencode_models",
 ])
 
 // Code Mode's shell schema has no `background` or `timeout`, so the bridge always lists the direct shell.
@@ -60,8 +52,6 @@ const SUBAGENT_HANDOFF =
   "In a new handoff, include the goal, files in scope, expected result, constraints and verification. Give each implementation worker one bounded patch and split unrelated work into separate calls. If a worker rejects the scope, for example with NEEDS_SCOPE, narrow the assignment. Use the same sessionID for a follow-up, or give a new worker a complete brief."
 const SUBAGENT_NOTE =
   "These are OpenCode's subagents. Each one reports back to this session when it finishes, and its report starts your next turn. Subagents you start with your own tools don't report back to OpenCode."
-
-const EXCLUDED_TOOL_PREFIXES = ["opencode_", "session_", "artifact_", "automation_", "machine_", "browser_"]
 
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown))
 
@@ -97,10 +87,7 @@ export interface Instance {
 }
 
 export function isExcludedTool(name: string) {
-  const lower = name.toLowerCase()
-  if (ALLOWED_OPENCODE_TOOLS.has(lower)) return false
-  if (EXCLUDED_TOOL_NAMES.has(lower)) return true
-  return EXCLUDED_TOOL_PREFIXES.some((prefix) => lower.startsWith(prefix))
+  return EXCLUDED_TOOL_NAMES.has(name.toLowerCase())
 }
 
 export function isServerName(name: string) {
@@ -145,17 +132,19 @@ export function routingInstructions(
 }
 
 /**
- * Resolves the OpenCode host tools (configured external MCP servers and plugin tools) eligible to be
- * bridged into an ACP session. Built-in harness tools are excluded.
+ * Resolves the OpenCode host tools (configured external MCP servers, plugin tools, and host-only
+ * OpenCode tools) eligible to be bridged into an ACP session. Only the exact native harness
+ * blacklist is excluded.
  */
 export const select = Effect.fn("AcpToolBridge.select")(function* (
   tools: Tool.Interface,
   policy: PermissionPolicy.Policy = PermissionPolicy.empty,
   subagents?: string,
-  options?: { readonly includeSubagentList?: boolean },
+  options?: { readonly includeSubagentList?: boolean; readonly side?: boolean },
 ): Effect.fn.Return<Selection | undefined> {
   const registered = yield* tools.list()
   const hidden = new Set(registered.map((tool) => tool.id).filter(isExcludedTool))
+  if (!options?.side) hidden.add("handoff")
   const snapshot = yield* tools.snapshot(policy, { tools: { hidden, direct: DIRECT_TOOL_NAMES }, foreground: true })
   const definitions = snapshot.definitions
     .filter((item) => !isExcludedTool(item.name) && (item.name !== "subagent" || subagents !== undefined))
@@ -432,7 +421,7 @@ function permissionErrorMessage(error: unknown): string | undefined {
   return undefined
 }
 
-function toolCallErrorMessage(error: unknown): string {
+export function toolCallErrorMessage(error: unknown): string {
   const permission = permissionErrorMessage(error)
   if (permission) return permission
   if (isRecord(error)) {

@@ -56,6 +56,7 @@ export const Plugin = {
     if (environment.id !== Environment.localID) return
     const config = yield* Config.Service
     const automations = yield* Automation.Service
+    const permission = yield* Permission.Service
     const sessions = yield* Session.Service
     // Internal plugins are not re-run on config changes, so reload the tools and the command instead.
     const loaded = yield* ConfigEntryObserver.observe(
@@ -91,7 +92,7 @@ export const Plugin = {
         editor.namespace({
           name: "automation",
           description:
-            "Schedule recurring or one-off jobs (cron jobs, timers, reminders). Each one runs a prompt or Code Mode action at a time, every interval, on a cron or when a connected MCP server pushes an event. Use these when the user asks you to schedule, remind, repeat or check back on something, instead of waiting, sleeping or polling.",
+            "Schedule recurring or one-off jobs (cron jobs, timers, reminders). Each one runs a prompt or Code Mode action at a time, every interval, on a cron or when a connected MCP server sends an event. Use these when the user asks you to schedule, remind, repeat or check back on something, instead of waiting, sleeping or polling.",
         })
         editor.add({
           name: "create",
@@ -101,9 +102,19 @@ export const Plugin = {
           output: View,
           options: { namespace: "automation", codemode: true },
           execute: (input, context) =>
-            automations
-              .create({ ...input, sessionID: context.sessionID }, Permission.invocation(context))
-              .pipe(Effect.map(changed("Created")), Effect.mapError(failure)),
+            permission
+              .assert({
+                action: "automation_create",
+                resources: [input.name],
+                save: ["*"],
+                metadata: { input },
+                ...Permission.invocation(context),
+              })
+              .pipe(
+                Effect.andThen(automations.create({ ...input, sessionID: context.sessionID }, Permission.invocation(context))),
+                Effect.map(changed("Created")),
+                Effect.mapError(failure),
+              ),
         })
         editor.add({
           name: "update",
@@ -113,7 +124,24 @@ export const Plugin = {
           options: { namespace: "automation", codemode: true },
           execute: ({ id, ...changes }, context) =>
             owned(id, context.sessionID).pipe(
-              Effect.andThen(automations.update({ id, ...changes }, Permission.invocation(context))),
+              // Decoding drops unknown keys, so a call like `{ id, prompt }` would otherwise save nothing and report success.
+              Effect.andThen(
+                Object.values(changes).some((value) => value !== undefined)
+                  ? permission
+                      .assert({
+                        action: "automation_update",
+                        resources: [id],
+                        save: ["*"],
+                        metadata: { id, changes },
+                        ...Permission.invocation(context),
+                      })
+                      .pipe(Effect.andThen(automations.update({ id, ...changes }, Permission.invocation(context))))
+                  : Effect.fail(
+                      new Automation.InvalidError({
+                        reason: `No changes given. Pass at least one of ${Object.keys(Automation.Update.fields).join(", ")}; a prompt goes under action, like { type: "prompt", prompt }.`,
+                      }),
+                    ),
+              ),
               Effect.map(changed("Updated")),
               Effect.mapError(failure),
             ),
@@ -126,6 +154,13 @@ export const Plugin = {
           options: { namespace: "automation", codemode: { idempotent: true } },
           execute: (_, context) =>
             Effect.gen(function* () {
+              yield* permission.assert({
+                action: "automation_list",
+                resources: ["*"],
+                save: ["*"],
+                metadata: {},
+                ...Permission.invocation(context),
+              })
               const session = yield* caller(context.sessionID)
               const now = DateTime.formatIso(yield* DateTime.now)
               const list = (yield* automations.list({ projectID: session.projectID })).map(toView)
@@ -143,7 +178,17 @@ export const Plugin = {
           options: { namespace: "automation", codemode: true },
           execute: (input, context) =>
             owned(input.id, context.sessionID).pipe(
-              Effect.andThen(automations.pause(input.id)),
+              Effect.andThen(
+                permission
+                  .assert({
+                    action: "automation_pause",
+                    resources: [input.id],
+                    save: ["*"],
+                    metadata: { id: input.id },
+                    ...Permission.invocation(context),
+                  })
+                  .pipe(Effect.andThen(automations.pause(input.id))),
+              ),
               Effect.map(changed("Paused")),
               Effect.mapError(failure),
             ),
@@ -157,7 +202,17 @@ export const Plugin = {
           options: { namespace: "automation", codemode: true },
           execute: (input, context) =>
             owned(input.id, context.sessionID).pipe(
-              Effect.andThen(automations.resume(input.id)),
+              Effect.andThen(
+                permission
+                  .assert({
+                    action: "automation_resume",
+                    resources: [input.id],
+                    save: ["*"],
+                    metadata: { id: input.id },
+                    ...Permission.invocation(context),
+                  })
+                  .pipe(Effect.andThen(automations.resume(input.id))),
+              ),
               Effect.map(changed("Resumed")),
               Effect.mapError(failure),
             ),
@@ -169,11 +224,18 @@ export const Plugin = {
           output: RemoveOutput,
           options: { namespace: "automation", codemode: true },
           execute: (input, context) =>
-            owned(input.id, context.sessionID).pipe(
-              Effect.andThen(automations.remove(input.id)),
-              Effect.as({ output: { id: input.id, removed: true }, content: `Deleted automation ${input.id}.` }),
-              Effect.mapError(failure),
-            ),
+            Effect.gen(function* () {
+              yield* owned(input.id, context.sessionID)
+              yield* permission.assert({
+                action: "automation_delete",
+                resources: [input.id],
+                save: ["*"],
+                metadata: { id: input.id },
+                ...Permission.invocation(context),
+              })
+              yield* automations.remove(input.id)
+              return { output: { id: input.id, removed: true }, content: `Deleted automation ${input.id}.` }
+            }).pipe(Effect.mapError(failure)),
         })
       })
       .pipe(Effect.orDie)

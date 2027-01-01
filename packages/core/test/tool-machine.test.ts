@@ -51,7 +51,11 @@ const workspaceDriver = () => {
   })
 }
 
-const makeGraph = (options?: { readonly environment?: Environment.Interface; readonly directory?: string }) =>
+const makeGraph = (options?: {
+  readonly environment?: Environment.Interface
+  readonly directory?: string
+  readonly denyAction?: string
+}) =>
   AppNodeBuilder.build(
     LayerNode.group([
       Environment.node,
@@ -64,7 +68,24 @@ const makeGraph = (options?: { readonly environment?: Environment.Interface; rea
       Workspace.node,
     ]),
     [
-      ...toolNodeReplacements(permissionLayer({ assert: (input) => Effect.sync(() => void assertions.push(input)) })),
+      ...toolNodeReplacements(
+        permissionLayer({
+          assert: (input) =>
+            Effect.sync(() => void assertions.push(input)).pipe(
+              Effect.andThen(
+                options?.denyAction === input.action
+                  ? Effect.fail(
+                      new Permission.BlockedError({
+                        rules: [],
+                        permission: input.action,
+                        resources: input.resources,
+                      }),
+                    )
+                  : Effect.void,
+              ),
+            ),
+        }),
+      ),
       WorkspaceDriver.node.replace(WorkspaceDriver.registryNode({ fake: workspaceDriver() })),
       ...(options?.environment
         ? [Environment.node.replace(Layer.succeed(Environment.Service, options.environment))]
@@ -82,6 +103,9 @@ const graph = makeGraph()
 const it = testEffect(graph)
 // The file tools read machine paths only while the flag is on where they run.
 const on = testEffect(Layer.succeed(Flag.Overrides, "machines"))
+const deniedUnforward = testEffect(
+  Layer.merge(Layer.succeed(Flag.Overrides, "machines"), makeGraph({ denyAction: "machine_unforward" })),
+)
 
 const setup = (overrides: string) =>
   Effect.gen(function* () {
@@ -330,6 +354,52 @@ describe("MachineTools", () => {
       expect(peers.forwards.size).toBe(0)
       expect(peers.allows.size).toBe(0)
     }).pipe(Effect.provide(graph)),
+  )
+
+  on.effect("asserts machine_list and machine_unforward permissions", () =>
+    Effect.gen(function* () {
+      const registry = yield* setup("machines")
+      const machines = yield* Machines.Service
+      const peers = makePeers()
+      yield* paired(machines, "gpu", peers)
+      yield* paired(machines, "pro", peers)
+
+      assertions.length = 0
+      yield* list(registry)
+      expect(assertions.map((input) => input.action)).toEqual(["machine_list"])
+
+      const { id } = JSON.parse(
+        yield* run(
+          registry,
+          `return await tools.machine.forward({ from: { machine: "pro", port: 3000 }, to: { machine: "gpu", port: 8000 } })`,
+        ),
+      )
+      assertions.length = 0
+      yield* run(registry, `return await tools.machine.unforward({ id: ${JSON.stringify(id)} })`)
+      expect(assertions.map((input) => input.action)).toEqual(["machine_unforward"])
+      expect(assertions[0]?.resources).toEqual([id])
+    }).pipe(Effect.provide(graph)),
+  )
+
+  deniedUnforward.effect("blocks a denied machine.unforward before removing the forward", () =>
+    Effect.gen(function* () {
+      const registry = yield* setup("machines")
+      const machines = yield* Machines.Service
+      const peers = makePeers()
+      yield* paired(machines, "gpu", peers)
+      yield* paired(machines, "pro", peers)
+      const { id } = JSON.parse(
+        yield* run(
+          registry,
+          `return await tools.machine.forward({ from: { machine: "pro", port: 3000 }, to: { machine: "gpu", port: 8000 } })`,
+        ),
+      )
+      assertions.length = 0
+      const result = yield* run(registry, `return await tools.machine.unforward({ id: ${JSON.stringify(id)} })`)
+      expect(result).toContain("Permission denied: machine_unforward")
+      expect(assertions.map((input) => input.action)).toEqual(["machine_unforward"])
+      expect(peers.forwards.size).toBe(1)
+    }),
   )
 
   on.effect("rejects wildcard or reserved machine names in machine.forward before asking permission", () =>

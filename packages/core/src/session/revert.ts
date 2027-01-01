@@ -21,10 +21,16 @@ interface BoundaryInput {
   readonly files?: boolean
 }
 
+const AcpSteerFileRange = Schema.Struct({
+  messageID: Schema.String,
+  start: Snapshot.ID,
+  snapshot: Snapshot.ID,
+})
 const AcpFileBoundary = Schema.Struct({
   ambiguous: Schema.Literal(true),
   runStartMessageID: Schema.optional(Schema.String),
   unattributedSteers: Schema.optional(Schema.Array(Schema.String)),
+  steers: Schema.optional(Schema.Array(AcpSteerFileRange)),
 })
 const decodeFileBoundary = Schema.decodeUnknownOption(AcpFileBoundary)
 
@@ -129,18 +135,36 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
     .orderBy(asc(SessionMessageTable.seq))
     .all()
     .pipe(Effect.orDie)
-  const assistants = rows
-    .map((row) => SessionHistory.decodeMessageRowSync(row))
-    .filter((message): message is SessionMessage.Assistant => message.type === "assistant")
+  const assistantRows = rows
+    .map((row) => ({
+      seq: row.seq,
+      message: SessionHistory.decodeMessageRowSync(row),
+    }))
+    .filter(
+      (row): row is { readonly seq: number; readonly message: SessionMessage.Assistant } => row.message.type === "assistant",
+    )
   const files = new Map<RelativePath, Snapshot.ID>()
+  const fileOrders = new Map<RelativePath, number>()
+  const addFile = (file: RelativePath, start: Snapshot.ID, order: number) => {
+    const current = fileOrders.get(file)
+    if (current !== undefined && current <= order) return
+    files.set(file, start)
+    fileOrders.set(file, order)
+  }
   const overlappingRunStarts = new Set<string>()
-  for (const message of assistants) {
+  const steerRanges: Array<{ readonly start: Snapshot.ID; readonly snapshot: Snapshot.ID }> = []
+  const collectSteerRanges = (raw: unknown) => {
+    const marker = decodeFileBoundary(raw)
+    if (marker._tag !== "Some") return
+    if (marker.value.runStartMessageID) overlappingRunStarts.add(marker.value.runStartMessageID)
+    for (const range of marker.value.steers ?? []) {
+      if (range.messageID === input.messageID) steerRanges.push({ start: range.start, snapshot: range.snapshot })
+    }
+  }
+  for (const { seq: assistantSeq, message } of assistantRows) {
     {
       for (const raw of [message.native?.acpFileBoundary, message.metadata?.acpFileBoundary]) {
-        const marker = decodeFileBoundary(raw)
-        if (marker._tag === "Some" && marker.value.runStartMessageID) {
-          overlappingRunStarts.add(marker.value.runStartMessageID)
-        }
+        collectSteerRanges(raw)
       }
     }
     const decodedRanges = [message.native?.acpFileRanges, message.metadata?.acpFileRanges]
@@ -195,7 +219,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       message.metadata?.acpFileBoundary !== undefined
     if (!isAcpAssistant) {
       if (message.snapshot?.files !== undefined)
-        for (const file of message.snapshot.files) if (!files.has(file)) files.set(file, messageStart)
+        for (const file of message.snapshot.files) addFile(file, messageStart, assistantSeq)
       continue
     }
     const ranges = [
@@ -211,7 +235,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
               "Cannot restore files across an interrupted or incomplete turn whose file boundary was not recorded; pass files: false",
           })
         }
-        for (const file of range.files) if (!files.has(file)) files.set(file, range.start)
+        for (const file of range.files) addFile(file, range.start, assistantSeq)
         continue
       }
       // Every attempt owns only its own [dispatch start, terminal end] tree. A retry's fresh dispatch
@@ -225,7 +249,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       }
       if (range.snapshot === range.start) continue
       const bounded = yield* snapshot.files({ from: range.start, to: range.snapshot })
-      for (const file of bounded) if (!files.has(file)) files.set(file, range.start)
+      for (const file of bounded) addFile(file, range.start, assistantSeq)
     }
     const ownedRanges = ranges.filter(
       (range): range is { readonly start: Snapshot.ID; readonly snapshot: Snapshot.ID } =>
@@ -309,6 +333,7 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
       const message = SessionHistory.decodeMessageRowSync(row)
       if (message.type !== "assistant") continue
       for (const raw of [message.native?.acpFileBoundary, message.metadata?.acpFileBoundary]) {
+        collectSteerRanges(raw)
         const marker = decodeFileBoundary(raw)
         if (marker._tag === "Some" && marker.value.unattributedSteers) {
           for (const id of marker.value.unattributedSteers) unattributed.add(id)
@@ -334,6 +359,15 @@ const plan = Effect.fn("SessionRevert.plan")(function* (
             "Cannot restore files at this mid-turn steer boundary because the steered ACP turn did not establish a separable file boundary; revert to an earlier turn or pass files: false",
         })
       }
+    }
+    // A steered turn that never rolled into its own assistant message still owns the files
+    // changed between its pre-write snapshot and this turn's end snapshot.
+    for (const range of steerRanges) {
+      if (range.snapshot === range.start) continue
+      const bounded = yield* snapshot.files({ from: range.start, to: range.snapshot })
+      // The boundary message's steer effect happens immediately after that message, before any
+      // later assistant step, so its pre-write snapshot is the earliest state to restore.
+      for (const file of bounded) addFile(file, range.start, boundary.seq)
     }
   }
   return files

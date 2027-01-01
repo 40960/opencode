@@ -24,6 +24,7 @@ export interface LaunchContext {
   readonly agent?: Agent.ID
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly bridgeTools?: ReadonlySet<string>
+  readonly originalToolNames?: ReadonlySet<string>
   readonly subagentLimitReached?: boolean
 }
 
@@ -48,7 +49,11 @@ export type Peer = Omit<
   readonly embeddedContext?: boolean
   readonly selectTextMode?: () => Promise<void>
   readonly legacy?: boolean
-  readonly select?: (id: string) => Promise<void>
+  readonly select?: (
+    id: string,
+    effort?: string,
+    options?: { readonly probe?: boolean },
+  ) => Promise<void>
   // Only peers that can mirror the OpenCode agent's mode implement this.
   readonly selectAgent?: (agent: Agent.ID, policy?: PermissionPolicy.Policy) => Promise<void>
   // Only peers that accept a concurrent `session/prompt` to redirect an active turn implement this.
@@ -66,6 +71,7 @@ export type Account = {
 
 type Target = {
   readonly modelID?: string
+  readonly effort?: string
   readonly limit?: Model.Info["limit"]
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
 }
@@ -83,6 +89,12 @@ export interface Descriptor {
     run: (profile: { command: Descriptor["command"]; cwd: string; env?: NodeJS.ProcessEnv }) => Promise<string>,
   ) => Promise<string>
   readonly flag?: Flag.Key
+  /**
+   * Whether session/fork genuinely excludes turns after a messageId and has been verified against
+   * the real agent. Leave unset for agents (including agy 1.6.6) that ignore the fork point and
+   * copy the full source session.
+   */
+  readonly perTurnFork?: boolean
   /** Deterministic identity of the managed launch profile for this context, when the backend uses one. */
   readonly launchKey?: (context: LaunchContext) => string
   readonly connect: (...args: [...Parameters<typeof connect>, context?: LaunchContext]) => Promise<Peer>
@@ -98,6 +110,8 @@ export interface Descriptor {
   /** Recognizes a backend failure banner emitted as plain output with stopReason "end_turn". */
   readonly noticePrefix?: string
   readonly detectQuotaBanner?: (text: string) => QuotaBanner | undefined
+  /** Whether trailing text could still become a quota banner; optional fast path for streaming. */
+  readonly quotaBannerCandidate?: (text: string) => boolean
 }
 
 export type QuotaBanner = string | { readonly message: string; readonly retryAfterMs?: number }

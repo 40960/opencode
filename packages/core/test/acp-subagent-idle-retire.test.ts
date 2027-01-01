@@ -1,6 +1,6 @@
 import { describe, expect } from "bun:test"
 import { DateTime, Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../ai/test/lib/testing"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { LayerNodePlatform } from "@opencode/core/effect/app-node-platform"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -553,12 +553,14 @@ describe("ACP subagent idle retirement", () => {
         expect(fake.peers).toHaveLength(1)
         expect(fake.peers[0]!.prompts).toHaveLength(1)
         expect(fake.peers[0]!.closeCalls).toBe(1)
-        expect(settledEvents).toBe(1)
+        // The cancelled child job settles once, then its held subagent report clears once (subagent join is always on).
+        yield* waitTick()
+        expect(settledEvents).toBe(2)
 
         // Repeating bulk cancellation on an empty session emits no extra settlement event.
         yield* jobs.cancelSession(child.id)
         yield* waitTick()
-        expect(settledEvents).toBe(1)
+        expect(settledEvents).toBe(2)
       }),
     ),
   )

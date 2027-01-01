@@ -71,12 +71,15 @@ export const Plugin = {
               "Source and destination must be on different machines (or one on this server); use the shell tool to copy or move files within one machine.",
           })
         yield* access.authorizeExternal([source, target], context)
-        yield* permission.assert({
-          action: "read",
-          resources: [source.resource],
-          save: [FileAccess.always(source)],
-          ...Permission.invocation(context),
-        })
+        yield* permission.assert(
+          {
+            action: "read",
+            resources: [source.resource],
+            save: [FileAccess.always(source)],
+            ...Permission.invocation(context),
+          },
+          { aliases: FileAccess.aliases([source]) },
+        )
         yield* fileWrite.authorize(target, context)
         if (move) yield* fileWrite.authorize(source, context)
         const result = {
@@ -202,7 +205,16 @@ export const Plugin = {
           input: Schema.Struct({}),
           output: ListOutput,
           options: { namespace: "machine", codemode: { idempotent: true } },
-          execute: () => Effect.map(machines.list(), (list) => ({ output: { machines: list } })),
+          execute: (_, context) =>
+            Effect.gen(function* () {
+              yield* permission.assert({
+                action: "machine_list",
+                resources: ["*"],
+                save: ["*"],
+                ...Permission.invocation(context),
+              })
+              return { output: { machines: yield* machines.list() } }
+            }).pipe(Effect.mapError((error) => new ToolFailure({ message: "Unable to list machines", error }))),
         })
         editor.add({
           name: "copy",
@@ -252,7 +264,17 @@ export const Plugin = {
           input: UnforwardInput,
           output: UnforwardOutput,
           options: { namespace: "machine", codemode: true },
-          execute: (input) => Effect.map(machines.unforward(input.id), (removed) => ({ output: { removed } })),
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              yield* permission.assert({
+                action: "machine_unforward",
+                resources: [input.id],
+                save: [input.id],
+                metadata: { id: input.id },
+                ...Permission.invocation(context),
+              })
+              return { output: { removed: yield* machines.unforward(input.id) } }
+            }).pipe(Effect.mapError((error) => new ToolFailure({ message: "Unable to end the port forward", error }))),
         })
       })
       .pipe(Effect.orDie)

@@ -11,6 +11,7 @@ import { State } from "./state.js"
 
 export const Info = Command.Info
 export type Info = Command.Info
+export type AdvertisedCommand = Command.AdvertisedCommand
 export { Event } from "@opencode/schema/command"
 
 export interface Invocation {
@@ -100,13 +101,16 @@ export const node = makeLocationNode({
   deps: [Bus.node],
 })
 
-/** Splits a command's argument text on whitespace, keeping quoted strings and `[Image N]` placeholders whole. */
+/**
+ * Splits a command's argument text on whitespace, keeping quoted strings and `[Image N]` placeholders whole.
+ * A quote only groups words when it opens and closes a whole argument, so apostrophes inside words stay literal.
+ */
 export function parseArguments(input: string) {
-  return (input.match(argsRegex) ?? []).map((argument) => argument.replace(quoteTrimRegex, ""))
+  return (input.match(argsRegex) ?? []).map((argument) => argument.replace(quotedRegex, "$2"))
 }
 
-const argsRegex = /(?:\[Image\s+\d+\]|"[^"]*"|'[^']*'|[^\s"']+)/gi
-const quoteTrimRegex = /^["']|["']$/g
+const argsRegex = /\[Image\s+\d+\]|(?<!\S)"[^"]*"(?!\S)|(?<!\S)'[^']*'(?!\S)|\S+/gi
+const quotedRegex = /^(["'])([^]*)\1$/
 
 function errorMessage(error: unknown) {
   if (error instanceof Error) return error.message

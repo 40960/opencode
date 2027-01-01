@@ -82,33 +82,44 @@ The plugin skips registration where opencode cannot start local processes
 
 ## Model Catalog
 
-- `agy` publishes exact model/thinking-level combinations in legacy `models.availableModels`.
-  OpenCode dynamically groups legacy choices whose IDs end in `-low`, `-medium`, `-high`, or
-  `-xhigh` with matching display suffixes (` (Low)`, ` (Medium)`, ` (High)`, ` (XHigh)`) into
-  variants of a single model when at least two effort levels exist and no ungrouped base model
-  with that ID is already present. Standalone entries retain their own IDs, and a native-only
-  model list is not rewritten as legacy IDs.
-- A grouped model's default selects the published High ID when available. OpenCode
-  continues accepting each exact old ID for dispatch without listing it as a second
-  model. Clients that store exact model IDs and resolve them only from the visible
-  catalog can find the default via `modelID`, but need alias-aware migration for
-  their other saved favorites.
-- During model discovery, OpenCode listens for `usage_update.size` from `session/new`
-  and does a best-effort probe of each grouped catalog model's representative ID with
-  `session/set_model` (without sending any prompt, bounded by a 5-second total probing
-  timeout so a slow or hung selection never blocks model discovery). Because ACP
-  `usage_update` carries no `modelId`, probed limits are stored separately as
-  best-effort defaults (`antigravity:probed-limits`) and refreshed on subsequent
-  discoveries, while limits observed during real turns (`antigravity:context-limit:<modelID>`)
-  remain authoritative per model and are never overwritten by discovery probing or concurrent projects. Models start at
-  0 if the agent does not emit `usage_update` during setup. Because `agy acp` reports the
-  underlying model's physical window (for example 1M) rather than Antigravity's active
-  compaction ceiling, published `limit.context` values are capped to known effective ceilings
-  (512K for Gemini 4 and Orchestrator models, 840K for Claude 5.5) while keeping raw observed
-  sizes in storage so explicit `opencode.json` overrides still win. The provider publishes no
-  prices. Input is text, plus images only when the agent advertises image prompts.
-  Model-level tool calling is marked unsupported because OpenCode does not run the
-  native LLM tool loop for ACP. Eligible host tools use the ACP tool bridge instead.
+- OpenCode prefers `agy`'s modern `configOptions` model/thought-level selectors when both
+  are advertised, while remaining compatible with legacy `models.availableModels`.
+  Legacy-only choices whose IDs end in `-none`, `-low`, `-medium`, `-high`, `-xhigh`, or
+  `-max` with matching display suffixes are grouped into variants of a single model when at
+  least two effort levels exist and no ungrouped base model with that ID is present. With
+  modern configOptions, base models come from the model selector and supported effort
+  variants come from the advertised thought-level options and matching legacy combinations;
+  only efforts a model actually supports are exposed, never as duplicate Max/None model rows.
+  Standalone entries retain their own IDs, and a native-only model list is not rewritten as
+  legacy IDs.
+- A model's default selection (no variant or `#default`) sends its base model family without
+  an explicit effort, so agy chooses its own server default or user-saved per-family effort
+  (agy >= 1.5.31 semantics). Only an explicit variant such as `#high` or `#max` pins that
+  effort. Older agents without base-family selection fall back to a non-High exact legacy
+  variant. OpenCode continues accepting each exact old ID for dispatch without listing it as a
+  second model. Clients that store exact model IDs and resolve them only from the visible
+  catalog can find the default via `modelID`, but need alias-aware migration for their other
+  saved favorites.
+- During model discovery, OpenCode listens for `usage_update.size` and does a best-effort probe
+  of each catalog model's representative ID with its model selector (without sending any prompt,
+  bounded by a 5-second total probing timeout so a slow or hung selection never blocks model
+  discovery). Each probe records a limit only when a fresh `usage_update` arrives for that
+  select; stale, timed-out, or delayed notifications are drained and never copied onto another
+  model. Because ACP `usage_update` carries no `modelId`, probed limits are stored separately
+  as best-effort defaults (`antigravity:probed-limits`) and refreshed on subsequent discoveries,
+  while limits observed during real turns (`antigravity:context-limit:<modelID>`) remain
+  authoritative per model and are never overwritten by discovery probing or concurrent projects.
+  Models start at 0 if the agent reports no usage update for them. Because `agy acp` reports the
+  underlying model's physical window in `usage_update.size` (for example 1M) rather than
+  Antigravity's active compaction ceiling, published `limit.context` values are capped to known
+  effective ceilings (512K for Gemini 4 and Orchestrator models, 840K for Claude 5.5) from the
+  reported value (a real turn when available, otherwise the discovery probe), while keeping raw
+  observed sizes in storage so explicit `opencode.json`
+  `providers.antigravity.models.<id>.limit.context` overrides still win. The provider publishes no prices. Published capabilities reflect negotiated prompts: `tools: true`, text always,
+  `image` and `audio` when advertised, and `pdf`/`video` when embedded resource prompts are
+  advertised. Output limit uses OpenCode's conventional default (32,000 tokens) because agy
+  exposes no per-model output ceiling. Capability fields are persisted with the cached catalog;
+  older cached catalogs missing audio/embedded-context fields decode with those capabilities off.
 - `provider.list` keeps the provider registered even when discovery fails, with an
   empty model list. The error is logged with the `agy` hint.
 
@@ -169,15 +180,15 @@ The plugin skips registration where opencode cannot start local processes
   injected when the ACP conversation starts or is rebuilt, and updated or removed
   on live and resumed sessions whenever their content hash changes. A bare leading slash
   command that agy advertised keeps its original prompt blocks.
-- When agy offers both `plan` and `default`, OpenCode selects `plan` for its Plan
-  agent and agents whose effective permission policy denies all edits, and
-  `default` otherwise. It uses agy's advertised mode
-  config option, or the legacy mode method when only legacy modes support both
-  values. The current OpenCode selection applies before user prompts and background
-  results, including after resume. OpenCode still evaluates permissions with its
-  own policy. Older peers without those modes receive the agent instructions only.
-  If a previously mode-capable peer omits its selector after resume, OpenCode
-  starts a fresh ACP conversation from its transcript before prompting.
+- Every Antigravity session explicitly selects a safe mode: OpenCode's Plan agent maps to
+  agy `plan`; all other agents (including custom agents whose permissions deny edits) use agy
+  `default`. Fine-grained edit/shell permissions stay with OpenCode's permission policy and
+  tool bridge instead of turning the whole session into Plan. It uses agy's advertised mode
+  config option, or the legacy `session/set_mode` method when only legacy modes are offered,
+  verifying every modern mode acknowledgement. A peer that lacks a mode selector or does not
+  offer the required default/plan mode fails connection setup closed instead of inheriting
+  agy's Auto mode; the current selection applies before user prompts and background results,
+  including after resume.
 - **Step semantics (intentional exception to native one-LLM-call-per-Step):** Because an
   ACP agent owns its internal multi-step tool loop, OpenCode records one `Step` per
   completed ACP turn rather than per internal model call—except when `acp_tool_batch_split`
@@ -193,8 +204,8 @@ The plugin skips registration where opencode cannot start local processes
   `edit`, `write`, `grep`, `glob`, `webfetch`, `websearch`). Mapped calls store
   native input fields; unmapped calls retain their ACP input.
 - **Tool-batch assistant message splitting (`acp_tool_batch_split`):** Gated by the
-  standard flag `acp_tool_batch_split` (on by default in local and dev builds, off in
-  release builds), an ACP turn conditionally rolls over to a new assistant message when
+  standard flag `acp_tool_batch_split` (on by default in local and dev builds and following
+  `antigravity` in release builds), an ACP turn conditionally rolls over to a new assistant message when
   a completed tool batch is followed by visible non-whitespace assistant text. OpenCode
   protectively skips splitting when the current segment has a start snapshot and boundary
   snapshot capture fails, or when a new tool frame arrives during boundary snapshot
@@ -226,16 +237,40 @@ tool calls while an interactive ACP prompt is active.
   the tool hands out (such as interactive form or secret-request call IDs) match
   the entry. The metadata the tool returns before the agent reports the call
   finished is added to the entry, such as the `shellID` clients use to recognize
-  a background command or structured `question` answers. When no eligible entry
-  matches uniquely, the call runs under its own ID and the entry keeps the
-  agent's report alone. An unpaired `question` still opens a form and returns
+  a background command or structured `question` answers. When several
+  eligible entries match the same tool and arguments, the earliest unclaimed
+  entry is paired FIFO. When no eligible entry matches, the call runs under its
+  own ID and the entry keeps the agent's report alone. An unpaired `question` still opens a form and returns
   the answer to the caller over MCP. Its transcript entry does not show the
   structured answers. Boot recovery does not settle a paired foreground command
   as backgrounded; it stops it like any bridged foreground command.
 - The bridge follows OpenCode's Code Mode tool policy. When `execute` is
   available, it runs in the foreground in plain mode, with no direct filesystem
   or shell access. Denying `execute` exposes eligible tools directly instead.
-  A failed script returns its error text with MCP's `isError` flag.
+  A failed script returns its error text with MCP's `isError` flag. A bridged
+  tool result marked as an error is recorded as failed even if the agent
+  reports the tool call completed.
+- OpenCode's host-only tools are bridged alongside eligible MCP and plugin
+  tools: session tools (`opencode.session.move`, `opencode.session.rename`,
+  `opencode.session.create`, `opencode.session.prompt`, `opencode.session.interrupt`,
+  `opencode.session.search`, `opencode.session.read`), worktree tools (`opencode.worktree_*`),
+  `opencode.models`, MCP resource/event tools (`opencode.list_mcp_resources`,
+  `opencode.read_mcp_resource`, `opencode.list_mcp_events`), `opencode.artifact_*`,
+  `automation_*`, `machine_*`, and `browser_*`. Only the exact native harness
+  conflicts stay excluded (`read`, `edit`, `write`, `patch`, `apply_patch`,
+  `bash`, `cd`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `todo`,
+  `todowrite`, `todoread`, `task`, `cancel`, `classify`); there is no
+  prefix-wide exclusion.
+- `opencode.session.move` (or direct `opencode_session_move` when `execute` is
+  denied) is available during an ACP turn. The tool runs the normal
+  `opencode_session_move` and external-directory permission checks, admits a
+  steered move, and returns; the active ACP turn finishes safely, the runner
+  applies the move at the next safe boundary, closes the old peer, and the next
+  turn resumes in the destination with its instructions, permissions, and the
+  preserved conversation context. Permission denials and invalid destinations
+  return explicit errors without moving the session, and cancelling the turn
+  keeps a pending move recoverable for the next turn. The host worktree-move
+  context hint is no longer suppressed for ACP models.
 - OpenCode passes along instructions for MCP servers whose tools the agent can
   reach through the bridge. A fresh session gets the current instructions; a
   resumed session gets an update when they change or are removed.
@@ -243,6 +278,23 @@ tool calls while an interactive ACP prompt is active.
   tool guidance changes. If an advertised slash command can be sent without
   other framing, OpenCode sends it as entered and saves the update for the next
   ordinary prompt.
+- OpenCode's own `generate_image` and `generate_video` tools are bridged like other eligible
+  tools when configured media models and the session permission policy make them available,
+  and are omitted when no model is configured or the corresponding action is denied. When the
+  bridge exposes `generate_image`, managed Antigravity sessions drop agy's same-named native
+  tool from the managed agent definition so the model sees one capability governed by
+  OpenCode's model selection and permissions; if OpenCode does not expose it and policy allows
+  it, agy's native tool remains.
+- Advertised ACP slash commands are tracked per active session from
+  `available_commands_update` notifications (name, description, input hint and `_meta`),
+  replaced or cleared on later updates, and removed when the peer closes or the session is
+  deleted. `GET /api/experimental/session/:sessionID/commands` exposes the current list
+  read-only to clients; the TUI slash autocomplete merges it with local commands while local
+  OpenCode commands keep priority on name collisions. `session.command` executes local
+  commands normally and forwards an advertised ACP-only command's arguments verbatim as the
+  raw `/<name>` prompt through normal prompt admission (permissions, delivery, files, skills),
+  never as a local shell action. ACP command advertisements are live-connection state and are
+  not persisted across process restarts until the agent announces them again.
 - The bridge also offers OpenCode's `shell`, always as a direct tool with
   `background` and `timeout`, and `subagent` whenever the session has not
   reached `experimental.subagent_depth` (default `2`). Subagents can inherit the
@@ -290,6 +342,9 @@ tool calls while an interactive ACP prompt is active.
   ACP session only gets the conversation it missed plus the new request. The
   history JSON keeps roles, order, tool calls, and tool results, and marks them as
   context so they are not treated as instructions to replay.
+- A native fork/revert uses the agent's own session context instead of replaying
+  bounded history, preserving full long-context turns, tool results, and media that
+  the 32 KB JSON handoff would otherwise truncate.
 - Switching back to a normal model leaves the ACP reply and tool results in the same
   transcript, so the next model sees them. Provider-executed tool results are lowered
   to portable text so foreign tool call IDs are never replayed to another provider.
@@ -313,12 +368,84 @@ tool calls while an interactive ACP prompt is active.
 - Compaction reuses the active ACP session when valid and can rebuild from bounded
   history if restoration fails before dispatch. It denies ACP permission requests
   and publishes `Compaction.Ended` only for a nonempty summary with an `end_turn`
-  response. A failed request is not automatically retried; the previous history stays
-  available, and the peer is closed and its mapping retired in either case. When
-  automatic compaction fails with a recoverable ACP error (such as peer disconnect,
-  timeout, or a truncated/empty summary), OpenCode records `Compaction.Failed` and
-  continues promoting the waiting user prompt onto a fresh peer using bounded-history
-  rebuild; user cancellation and persistence/write failures still stop the turn.
+  response. Quota banners, non-`end_turn` quota responses, and JSON-RPC errors carrying
+  a quota banner classify as `provider.quota` with `retryAfterMs`; they are offered to
+  the `session.retry` hook (up to two retries) so an account switch can retry compaction
+  without losing the session. A failed, timed-out, cancelled, or final quota-rejected
+  request must not destroy the active conversation: the previous mapping, checkpoint,
+  and live session (or a safely resumable session after a bounded cancel
+  confirmation) stay available, and the next user turn continues with the full native
+  context. Only a successful compaction clears the mapping and closes the peer so the
+  next turn starts from the compacted summary. When automatic compaction fails with a
+  recoverable ACP error (such as peer disconnect, timeout, or a truncated/empty
+  summary), OpenCode records `Compaction.Failed` and continues promoting the waiting
+  user prompt on the preserved/recovered native session; user cancellation, final
+  quota errors, and persistence/write failures still stop the turn.
+
+## Quota detection, failover retries, and account cooldowns
+
+- Quota recognition covers the whole turn path, not only an `end_turn` banner as the
+  first output. A trailing standalone banner after visible text, reasoning, tool calls,
+  a bridge tool, or a plan is withheld from assistant output and title generation and
+  classified as `provider.quota`. Multi-line banners and leading/trailing whitespace
+  are parsed after newline normalization, and reset durations become `retryAfterMs`.
+  Ordinary warning text (such as `⚠ Rate limit handling in ACP` or a sentence that
+  mentions quotas) stays visible text. Non-`end_turn` stop reasons and JSON-RPC errors
+  whose message or structured data carries a recognized banner map to the same
+  `provider.quota` error; shared ACP text generation uses the same detection.
+- When a provider failure is eligible for the plugin `session.retry` hook, the hook is
+  still called after text or bridge tools were already published. Without visible output
+  and without bridge tools, retry keeps the existing rollback boundary (same assistant
+  message, file-range ownership, revert safety, and config-change cancellation during
+  backoff). Once output or a bridge tool exists, the completed partial assistant is
+  committed as its own step and the local recovery/checkpoint mapping is cleared for
+  non-external sessions; the runner starts a fresh retry step with a synthetic
+  continuation instruction instead of replaying the turn. The new ACP session receives
+  the bounded prior conversation (including completed tool calls/results) as context,
+  so completed tools execute once and existing text is not repeated. Credential switch
+  events still rebuild the peer under the new account key; checkpoints and recovery
+  records never resume another account's ACP session under the wrong account.
+- A retry hook may switch credentials (`credential.activate`) or change the session
+  model (for example a fallback model through `session.switchModel`). A model or agent
+  change made inside the hook is treated as an intentional handoff: the partial step
+  is committed, a synthetic continuation is recorded, and the runner re-resolves the
+  new model/backend for the next step (ACP or ordinary LLM). Configuration changes made
+  during backoff after a scheduled retry still cancel the retry as before.
+  `Credential.Event.Switched` and `ProviderRefresh` continue to trigger Antigravity
+  discovery refresh; OpenChamber's limit-failover managed plugin listens to
+  `session.retry` and can activate another credential or switch its fallback model.
+  OpenCode never switches accounts silently on its own: retry decisions and account
+  selection remain under user/plugin control.
+- Cooldown state is recorded in the global KV under
+  `antigravity:quota:cooldown:<credentialID>` as
+  `{ since, until, reason: "provider.quota", scope: "account" }` whenever an ACP turn,
+  ACP compaction, or shared text generation returns a `provider.quota` error with a
+  `retryAfterMs` and the active Antigravity account key is a credential ID. Records
+  expire automatically and are cleared when the usage query reports available capacity
+  (any bucket above 0%). The service exposes them as per-account `cooldown`/`resetAt`
+  and `status: "cooling"`; errors carry `status: "error"`. The first implementation
+  records and displays cooldown state but does not preemptively block model sends,
+  because an account can hold different model-family quota pools and a false block
+  would prevent requests that could still succeed.
+- Multi-account usage is exposed at
+  `GET /api/experimental/usage/antigravity` (OpenAPI identifier
+  `experimental.usage.antigravity`; listed in `CodeModeApi.allowed` and generated
+  clients). The `Location`-wrapped success payload is
+  `UsageLimits.AntigravityUsage`: `{ fetchedAt, accounts: [{ credentialID, label?,
+  active, status: "available"|"cooling"|"error", groups: [{ name?, description?,
+  buckets: [{ id?, name?, window?, description?, remainingPercent, usedPercent?,
+  resetAt? }] }], fetchedAt, error?, resetAt?, cooldown? }] }`. `refresh=true` bypasses
+  the cache. Each stored Antigravity credential is queried with `agy usage --json`
+  under its own profile environment (reusing the existing profile/env resolution; no
+  model call and no ACP session is created), with a 12 second
+  timeout, bounded output, stdin closed, and process-group cleanup. Results are cached
+  per credential for 60 seconds, concurrent requests share one in-flight query, and
+  credential update/switch events invalidate the cache. A missing CLI, unsupported
+  command, invalid JSON, failed command, missing/invalid profile, or timeout becomes
+  that account's `error` without failing the other accounts or the endpoint. Parsed
+  output keeps only structured quota numbers, reset times, and sanitized group/bucket
+  labels; tokens, homes, paths, and full email addresses are never returned or logged,
+  and the tabular `response` fallback is parsed into the same schema.
 
 ## Session Mapping and Recovery
 
@@ -330,7 +457,13 @@ the assistant's native metadata:
 - the fingerprint of the history before that turn,
 - the fingerprint of the reply content,
 - the working directory and whether the agent used the legacy model list,
-- the active account key (`accountKey`, omitted only when no Antigravity credential is selected and ambient default `HOME` is used as the source profile for a derived isolated ACP profile; an explicit external profile credential with an empty path uses the same derived isolated profile source but records its credential ID as `accountKey`).
+- the active account key (`accountKey`, omitted only when no Antigravity credential is selected and ambient default `HOME` is used as the source profile for a derived isolated ACP profile; an explicit external profile credential with an empty path uses the same derived isolated profile source but records its credential ID as `accountKey`),
+- the agent-issued message ID anchoring the completed turn for native per-turn forks (when the agent emits one).
+
+Each assistant segment also records its own `native.acpMessageId` when the agent supplies
+a step `messageId` on message/thought chunks, so split segments, failed turns, and copied
+fork boundaries retain their agent-side turn anchor without changing the checkpoint hash
+schemas for older sessions.
 
 A separate KV entry per backend and OpenCode session remembers the latest mapping (including `accountKey`).
 Antigravity retains the existing `antigravity:<session>` key and can read checkpoints
@@ -338,19 +471,96 @@ written before backend identity was recorded. KV is outside the transcript, so
 rewinding does not make an older checkpoint look current. Switching ACP backends
 closes the previous connection without discarding its valid mapping. Session deletion
 clears all ACP mappings, including those for a backend that is no longer registered.
+A same-prefix KV continuation marker (`$resume:<backend>`) records a dispatched turn's
+new ACP session and transcript anchor before the peer reports success; it lets a failed,
+cancelled, or crashed turn resume the same native session instead of rebuilding from
+bounded JSON history, and is cleared whenever a successful turn replaces the mapping.
+A `$revert` marker set when a revert commits forces the next ACP turn to resolve a
+native fork boundary (or safely rebuild) instead of resuming a session that still holds
+the reverted turns.
+
+Checkpoint lookup matches the mapped assistant by its cursor even when later failed or
+cancelled turns were appended, so one failed or cancelled turn does not invalidate the
+last successful native session. Only successful settlement replaces the latest mapping;
+failure, cancellation, compaction failure, or a crash keeps the prior mapping and/or
+continuation marker instead of invalidating context before dispatch. A different working
+directory, an account switch, capability changes, refusal, or a rewind still forces a
+safe rebuild or native fork as described below.
 
 The assistant records its backend identity when it starts, and successful, failed,
 and interrupted turns retain it independently of the registry. This lets history
 conversion preserve external tool results as portable text after a backend is removed.
 
-For ordinary OpenCode sessions, reuse requires the same backend, working directory,
-and `accountKey`, a matching transcript prefix and reply hash, and a KV cursor that
-matches the checkpoint. Then OpenCode resumes the agent's session and sends only the
-turns it missed. A different working directory, an account switch, provider capability
-changes, a failed turn, a rewind, or a rejected resume forces a clean rebuild from
-bounded OpenCode history. Before dispatch, OpenCode invalidates the previous mapping.
-Only successful settlement replaces it, so an interrupted or crashed turn cannot make
-an older checkpoint resume a session that saw the failed prompt.
+For ordinary OpenCode sessions, reuse requires the same backend and `accountKey`, a
+matching transcript prefix and reply hash, and a KV cursor that matches the checkpoint (or a
+valid same-prefix continuation marker). When a session moves to a new directory with the same
+account and workspace, ordinary sessions resume the same ACP session with the new `cwd`
+through `session/resume` or `session/load`, re-applying OpenCode's permissions, snapshot
+boundary, bridge cwd, managed-agent/instructions and workspace ownership for the new directory;
+if the agent rejects the cross-directory resume, OpenCode falls back to rebuilding from bounded
+history. An account switch, workspace change, provider capability change, refusal, rejected
+resume, or unmappable rewind forces a clean rebuild or native fork as described below.
+Before dispatch, OpenCode no longer invalidates the previous mapping: the new
+continuation marker is written only after the prompt frame is written, and only a
+confirmed successful settlement replaces the mapping. A failed, cancelled, stopped,
+or crashed turn therefore keeps the prior mapping/checkpoint (or its successful
+continuation marker) so the next turn continues the same ACP session instead of
+falling back to the 32 KB transcript handoff. On user cancellation OpenCode sends
+`session/cancel` and waits a bounded interval for the prompt RPC to settle before
+closing a peer that did not confirm; a confirmed cancellation can reuse the peer and
+an unconfirmed one is closed so the next turn reconnects/resumes without overlapping a
+busy session.
+
+### Native Fork and Revert
+
+- OpenCode `Session.fork` checks the copied transcript for the latest surviving
+  assistant checkpoint (after the last completed compaction) and, when the parent's
+  backend/account/cwd/workspace match and the parent has no external binding mismatch,
+  asks the ACP agent to fork natively during the child's first turn. The runtime
+  checks the negotiated `sessionCapabilities.fork` capability rather than a version
+  number; an unsupported agent, rejected fork, or unknown turn ID falls back to the
+  ordinary bounded-history rebuild before any prompt is sent.
+- A persisted agent `messageId` alone is not proof that per-turn native fork works.
+  OpenCode calls ACP `session/fork` with `_meta.jetbrains.air.fork.messageId` only for
+  a backend that explicitly declares verified `perTurnFork` support. Antigravity 1.6.6
+  does not honor the fork point (it copies the full source session), so it leaves
+  `perTurnFork` unset and mid-history forks or reverts rebuild from the retained
+  truncated history instead. A full `session/fork` without turn metadata is used only
+  when the parent transcript still ends exactly at that checkpoint with no staged or
+  unresolved revert or later conversation, and no ancestor fork still has a revert this
+  backend has not resolved. On success the child binds its own
+  mapping/continuation marker to the new forked ACP sessionId and sends only its new
+  request; the parent mapping and session stay untouched.
+- Forked history copies the parent's assistant checkpoints and message IDs so later
+  forks/reverts can anchor on them, but resets ACP occupancy/usage-reporting metadata
+  (`native.acp.contextUsed`, `native.acp.contextSize`, and `native.usageReported`) on
+  copied assistant messages. The child therefore starts with zero stale usage and cannot trigger
+  immediate auto-compaction before its new ACP session reports real occupancy.
+- A committed revert records a `$revert` marker and clears per-backend
+  acknowledgements. The next ACP turn for a backend must resolve the last surviving ACP
+  assistant (never crossing a completed compaction) and either use native per-turn fork
+  when that backend has verified support or clear the stale mapping and rebuild from the
+  surviving bounded history, rebinding the session safely so reverted turns are never
+  carried into the next session. A fork child of such a parent also refuses to reuse the
+  parent's native session until every ancestor's revert marker for that backend is
+  resolved. File snapshot recovery uses the per-segment and steered-turn file ownership
+  rules above; forked sessions remap steered command IDs and boundary markers to the
+  copied message IDs.
+- Mid-turn steer file recovery attributes each assistant segment from its own start/end
+  snapshots. If a steer is written while pre-steer tools are active, the rollover boundary
+  after those tools settle remains a clean attribution point and its files stay with the
+  pre-steer turn; only post-steer work accepted onto the old segment while it is still busy
+  marks that boundary ambiguous and declines a file revert there with the existing clear
+  `Snapshot.Error` guidance. When a steered turn produces no separate assistant segment, its
+  files are tracked from the clean pre-write snapshot to the turn-end snapshot keyed by the
+  steered message ID (remapped on fork), so reverting that message restores its own files
+  without disturbing earlier or later turns. Failed steered turns still keep the conservative
+  ambiguity guard.
+- Externally attached sessions keep fail-closed strict binding semantics: OpenCode
+  does not replace an external binding with a forked session, and a fork child of an
+  external parent only uses native fork when the parent binding's backend, cwd,
+  workspace, account and reverse target ownership all match. Existing external session
+  tests continue to cover the strict missing/corrupt/account/cwd rejection paths.
 
 Externally attached ACP sessions (gated by `acp_external_sessions`, stored under
 `acp-external:<sessionID>` and `metadata.acpExternal`) follow stricter rules: unlike
@@ -425,14 +635,22 @@ database, so an opencode restart can restore the same ACP session.
 
 - One reusable ACP turn peer per OpenCode session, owned by a backend. Different
   sessions run independently; catalog discovery and title generation use separate peers.
-- The process is closed after 10 idle minutes and after a turn failure or interrupt; finished
+- The process is closed after 10 idle minutes and after a turn failure or interrupt (unless a
+  compaction failure/timeout leaves a healthy peer whose next turn can continue on it); finished
   subagent sessions (`parentID` set) with no outstanding background work retire their idle peer
-  immediately while keeping the saved checkpoint for the normal restoration path (resume when
-  advertised, otherwise load or rebuild). The next turn restores or rebuilds as above.
+  immediately while keeping the saved checkpoint/continuation marker for the
+  normal restoration path (resume when advertised, otherwise load or rebuild). The next turn
+  restores or rebuilds as above, preserving the native session across failures and cancellations.
 - Each connection or model-selection attempt has a 60 second cap, including on retry.
   Compaction has a 15 minute total cap; interactive turns have
   no wall-clock cap (bounded by user cancellation and child-process exit).
 - Deleting a session removes its KV mapping and closes its live peer.
+- Closing an active peer calls ACP `session/close` first when the agent advertises
+  `sessionCapabilities.close`, bounded to a short timeout, best-effort, idempotent and safe under
+  concurrent calls. Success, timeout, an advertised error, or an unsupported agent all proceed to
+  the existing stdio teardown and process-group termination, preserving the original close/idle
+  eviction/reset behavior and avoiding orphan processes. Discovery, title and restricted text
+  profile peers use the same close path.
 
 ## Prompt diagnostics
 
@@ -467,9 +685,11 @@ results, remote ACP session IDs, raw peer errors, or credentials.
 
 ## Not Implemented
 
-- OpenCode's built-in file tools (`read`, `write`, `edit`, `patch`, `grep`, `glob`, `list`) are
-  not forwarded to the agent; the agent uses its own harness for those operations, and reaches
-  OpenCode's `shell`, `subagent`, `question`, and `skill` tools through the authenticated
+- OpenCode's built-in file and harness tools (`read`, `write`, `edit`, `patch`, `grep`, `glob`,
+  `list`, and the other exact exclusions listed under OpenCode Tool Bridge) are not forwarded to
+  the agent; the agent uses its own harness for those operations, and reaches OpenCode's `shell`,
+  `subagent`, `question`, `skill`, and host-only tools (session/worktree management, artifacts,
+  automations, machines, browser, MCP resources/events) through the authenticated
   `opencode-<8hex>` HTTP MCP bridge. Managed `agy acp` launches use an isolated profile and write a
   deterministic content-hash agent definition at
   `<profile>/.gemini/config/agents/opencode-acp-<hash>/agent.md` with `mainAgent: true`,
@@ -478,7 +698,8 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   `.agents/plugins/*/mcp_config.json`) for managed sessions and trims native tools replaced by OpenCode
   bridges or denied by the active policy (for example `run_command` when the bridge exposes `shell`,
   native subagent tools when `subagent` is bridged, write/edit tools for read-only agents, and always
-  `ask_question`/`swarm`). Agent definitions are written atomically (temp file + rename) using
+  `ask_question`/`swarm`), while retaining native `read_url_content` when OpenCode's `webfetch`
+  policy allows it and mapping its permission requests through `webfetch`. Agent definitions are written atomically (temp file + rename) using
   Node-compatible filesystem APIs, and hash-derived names keep concurrent sessions with different tool
   sets from overwriting each other. If the installed `agy` does not support `--agent` or `inheritMcp: false`
   (verified with `agy 1.6.3`), startup fails closed with an explicit diagnostic error and never silently
@@ -508,23 +729,25 @@ results, remote ACP session IDs, raw peer errors, or credentials.
 - Filesystem and terminal client capabilities are not advertised to ACP.
 - No automatic cross-agent scheduling: the user selects the model for each turn.
 - History attachments are passed by name; images are inlined when the agent
-  advertises image prompts, text/code attachments are decoded inline, and local
-  binary attachments (such as PDFs) pass their path so the agent can inspect them
-  on demand.
+  advertises image prompts, audio is inlined as ACP audio when audio prompts are
+  advertised, text/code attachments are decoded inline, and non-image/audio binary
+  attachments (PDFs, videos) are sent as embedded resource blobs when embedded context is
+  advertised, otherwise passing their path so the agent can inspect them on demand.
 - Prices are unknown (no prices are published). Context windows are unknown (0) until
   the agent reports `usage_update.size`, after which the raw observed window is persisted
   in plugin storage so restarts keep it until updated again, while published `limit.context`
   applies known effective compaction ceilings (512K for Gemini 4 / Orchestrator, 840K for
   Claude 5.5) and explicit `opencode.json` `providers.antigravity.models.<id>.limit.context`
-  overrides still win. In release builds, `antigravity`, `acp_external_sessions`,
-  `acp_mid_turn_steer`, and `acp_tool_batch_split` default to off (with `acp_generate_text`
-  following `antigravity`) unless explicitly enabled via `OPENCODE_FLAGS` or `experimental.*`.
+  overrides still win. In release builds, `antigravity` defaults to off unless explicitly
+  enabled via `OPENCODE_FLAGS` or `experimental.antigravity`; `acp_generate_text`,
+  `acp_external_sessions`, `acp_mid_turn_steer`, and `acp_tool_batch_split` follow
+  `antigravity` by default, with explicit overrides still winning.
 - Background precomputed compaction is not run for ACP turns; automatic compaction
   runs at the turn boundary once `usage_update` reaches the configured ceiling.
 - Generic ACP v1 has no standard mid-turn steer RPC, so non-steering ACP backends queue
   mid-turn input until the active prompt finishes or is cancelled. Mid-turn steering is
   gated by the standard flag `acp_mid_turn_steer` (on by default in local and dev builds,
-  off by default in release builds; override via `OPENCODE_FLAGS` or
+  following `antigravity` in release builds; override via `OPENCODE_FLAGS` or
   `experimental.acp_mid_turn_steer`; disabling it via configuration takes effect from
   subsequent turns and does not disable steering for an already-running turn). Even when
   enabled, the peer must advertise steering support: if `agentCapabilities._meta.antigravity.midTurnSteer`
@@ -548,13 +771,17 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   if attribution is ambiguous or no post-steer output arrives, OpenCode keeps all output,
   preserves latest context occupancy for compaction, and leaves the resume cursor invalid
   so the next turn rebuilds cleanly from OpenCode history.
-- ACP elicitation (`clientCapabilities.elicitation`) is not advertised yet, and `agy`'s
-  built-in `ask_question` tool has no ACP v1 reply channel and fails when called. Instead,
-  OpenCode exposes its own `question` tool through the HTTP MCP bridge (marked
-  `antigravity/alwaysLoad`) and instructs the agent via runtime instructions to call the
-  bridged `question` tool when available, or fall back to plain chat text when `question`
-  is unavailable (for example in non-interactive or child sessions). Any unmapped
-  permission requests fail closed (`cancelled`).
+- Native ACP form elicitation is advertised (`clientCapabilities.elicitation.form`) and
+  handled through OpenCode's `Form` service, mapping ACP string/number/integer/boolean/multiselect
+  schemas (titles, descriptions, required flags, options, ranges, formats, defaults) to native
+  forms bound to the active session and turn. Accepted answers return ACP `accept` content,
+  user cancellation or turn abort returns `cancel`, and unsupported modes/schemas decline.
+  Elicitations participate in the turn's pending-interaction fence and are canceled on session
+  move/interrupt/abort. The bridged `question` tool remains available (marked
+  `antigravity/alwaysLoad`) and runtime instructions prefer it while avoiding duplicate prompts
+  from both the bridged tool and a built-in `ask_question`; on older agents without elicitation,
+  plain-chat clarification remains the fallback. Any unmapped permission requests fail closed
+  (`cancelled`).
 - There are two distinct subagent paths:
   - **OpenCode bridged `subagent`** (preferred): exposed via the HTTP MCP bridge while below
     `experimental.subagent_depth` (default `2`). Runs real OpenCode child sessions (which can
@@ -725,11 +952,25 @@ tool terminal updates, concurrent session isolation, session deletion, missing m
 and ordinary provider turns. The same HTTP test switches from Antigravity to a
 fixed-model fixture and back. Both peers deliberately report the same remote session
 ID; their checkpoint cursors and restored state remain separate.
+`packages/core/test/acp-close.test.ts` covers graceful `session/close` before teardown, timeouts,
+close errors, unsupported agents, and idempotent concurrent closes;
 `packages/core/test/acp-history.test.ts` covers bounded handoff and legacy checkpoints,
 `packages/core/test/acp-output.test.ts` covers tool output formatting and empty-output failure fallbacks,
 `packages/core/test/acp-mid-turn-steer.test.ts` covers mid-turn steering eligibility and rollover,
+steered-turn file attribution/revert granularity, and advertised ACP command tracking/fallback,
+`packages/core/test/acp-bridge.test.ts` covers bridge filtering including image/video generation tools,
+`packages/core/test/acp-discovery.test.ts` covers capped published context limits and raw stored observations for the 512K/840K ceilings,
 `packages/core/test/acp-tool-batch-split.test.ts` covers tool-batch assistant message splitting and file ownership,
-and `packages/core/test/acp-shutdown-recovery.test.ts` covers shutdown claim preservation and recovery.
+`packages/core/test/acp-shutdown-recovery.test.ts` covers shutdown claim preservation and recovery,
+and `packages/core/test/acp-context-preservation.test.ts` covers failed/cancelled turn continuity,
+compaction-failure retention, native per-turn fork/fallback, fork occupancy reset, revert fork
+resolution, and ACP `session/fork` capability negotiation.
+`packages/core/test/acp-provider-retry.test.ts` covers failover after partial output and bridge
+tools without replaying work, credential/model switching inside `session.retry`, quota classification
+for non-`end_turn` and JSON-RPC errors, compaction quota retry, and cooldown recording;
+`packages/core/test/antigravity-usage.test.ts` covers usage parsing (structured and response
+fallback), per-account command execution with cache/coalescing/refresh/errors/timeout, and cooldown
+record clearing; `packages/server/test/usage.test.ts` covers the new usage HTTP route.
 Real-agent checks are separate from the synthetic backend test.
 
 ## Launcher and account trust boundaries

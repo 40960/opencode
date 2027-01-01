@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test"
+import type { Client } from "@agentclientprotocol/sdk"
 import { Context, Effect, Exit, Layer, Logger, Scope } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../ai/test/lib/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Credential } from "@opencode/core/credential"
@@ -19,6 +20,7 @@ import { PersistentPty } from "@opencode/core/persistent-pty"
 import { Plugin } from "@opencode/core/plugin"
 import { PluginHooks } from "@opencode/core/plugin/hooks"
 import { Provider } from "@opencode/core/provider"
+import { Flag } from "@opencode/core/flag"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { AcpBackend } from "@opencode/core/session/acp/backend"
@@ -246,6 +248,63 @@ it.effect(
       expect(logs.match(/opencode-acp-text-test/g)).toHaveLength(2)
       expect(logs).not.toContain("private")
     }),
+)
+
+it.effect("maps non-end_turn and JSON-RPC quota failures from shared text generation to QuotaError", () =>
+  Effect.gen(function* () {
+    const run = (
+      prompt: (client: Client) => Promise<{ readonly stopReason: "end_turn" | "max_tokens" }>,
+    ) =>
+      generateText({
+        backend: {
+          ...antigravityBackend,
+          withTextProfile: async (command, _account, _warn, request) => request({ command, cwd: "/mock" }),
+          connect: async (_command, _cwd, client) => ({
+            sessionId: "text",
+            image: false,
+            mcpServers: [],
+            closed: Promise.resolve(),
+            cancel: async () => {},
+            close: async () => {},
+            prompt: async (_blocks, written) => {
+              written?.()
+              return prompt(client)
+            },
+          }),
+        },
+        cwd: "/mock",
+        prompt: "private prompt",
+      })
+    const nonEnd = yield* Effect.flip(
+      run(async (client) => {
+        await client.sessionUpdate({
+          sessionId: "text",
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: "⚠ Usage limit reached. Resets in 30m." },
+          },
+        } as never)
+        return { stopReason: "max_tokens" as const }
+      }),
+    )
+    expect(nonEnd).toBeInstanceOf(QuotaError)
+    expect(nonEnd).toMatchObject({
+      message: "⚠ Usage limit reached. Resets in 30m.",
+      retryAfterMs: 1_800_000,
+    })
+    const rpc = yield* Effect.flip(
+      run(async () => {
+        throw Object.assign(new Error("session/prompt failed"), {
+          data: { error: { message: "⚠ Allocation quota reached. Resets in 10m." } },
+        })
+      }),
+    )
+    expect(rpc).toBeInstanceOf(QuotaError)
+    expect(rpc).toMatchObject({
+      message: "⚠ Allocation quota reached. Resets in 10m.",
+      retryAfterMs: 600_000,
+    })
+  }),
 )
 
 test("a second process contends on the same sibling lock and its atomic replacement survives both cleanups", async () => {
@@ -828,6 +887,7 @@ withGlobal.live(
             Environment.node.replace(recordingEnvironmentLayer(spawns)),
             Permission.node.replace(permissionLayer()),
             Watcher.node.replace(Watcher.configured({ enabled: false })),
+            Flag.node.replace(Flag.testLayer([], { overrides: "antigravity" })),
             AcpBackend.node.replace(AcpBackend.layer([backend])),
             offlineModels,
           ],
@@ -898,10 +958,7 @@ withGlobal.live(
       const compaction = afterCompact.findLast((message) => message.type === "compaction")
       expect(compaction).toMatchObject({
         type: "compaction",
-        error: {
-          type: "compaction.failed",
-          message: `Antigravity: ${expectedMessage}`,
-        },
+        error: expectedError,
       })
       if (compaction?.type === "compaction") {
         expect("summary" in compaction).toBe(false)
@@ -920,7 +977,7 @@ withGlobal.live(
         expect(recovered.error).toBeUndefined()
         expect(JSON.stringify(recovered.content)).toContain("Recovered reply")
       }
-      expect(promptTexts.at(-1)).toContain(existingSummary)
+      expect(promptTexts.at(-1)).toContain("follow-up after failed compaction")
       expect(promptTexts.at(-1)).not.toContain("Third-party quota reached")
     }),
 )

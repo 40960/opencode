@@ -3,7 +3,7 @@ import path from "node:path"
 import { Context, Effect, Exit, Layer, Scope } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI } from "@opencode/ai/effect"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../ai/test/lib/testing"
 import { Model } from "@opencode/schema/model"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
@@ -206,7 +206,8 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
       expect(prompts[2].text).toContain("LIVE_API_RULE_V1")
       expect(prompts[2].text).toContain("They replace any OpenCode project instructions")
 
-      // Turn 4: dynamic cwd move outside original location rebuilds peer at new cwd and injects core/cwd-instructions.
+      // Turn 4: dynamic cwd move outside original location reuses the ACP session with the new cwd
+      // and injects core/cwd-instructions for the new directory.
       const db = Context.get(database, Database.Service).db
       yield* SessionCwd.write(db, session.id, {
         absolute: AbsolutePath.make(externalCwd),
@@ -216,7 +217,7 @@ describe("ACP instructions parity (global, project, cwd, live update/removal, co
       yield* sessions.wait(session.id)
       expect(prompts).toHaveLength(4)
       expect(prompts[3].cwd).toBe(externalCwd)
-      expect(prompts[3].sessionId).not.toBe(prompts[0].sessionId)
+      expect(prompts[3].sessionId).toBe(prompts[0].sessionId)
       expect(prompts[3].text).toContain("DYNAMIC_CWD_AGENTS_MARKER")
 
       // Turn 5: removing cwd AGENTS.md and API instruction pushes updated instructions without removed entries.

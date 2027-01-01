@@ -1,11 +1,13 @@
 import type { Client } from "@agentclientprotocol/sdk"
 import { Effect } from "effect"
 import type { AcpBackend } from "./backend.js"
+import { detectQuotaBannerInText, detectQuotaInError, quotaErrorText } from "./quota.js"
 
 export interface Target {
   backend: AcpBackend.Descriptor
   cwd: string
   modelID?: string
+  effort?: string
   account?: AcpBackend.Account
 }
 
@@ -81,6 +83,7 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
     }
     const client: Client = {
       requestPermission: block,
+      createElicitation: async () => ({ action: "decline" }),
       sessionUpdate: ({ sessionId, update }) => {
         if (active.aborted) return
         if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
@@ -116,7 +119,7 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
       if (input.modelID !== undefined) {
         stage = "model selection"
         if (!peer.select) throw new Error("ACP agent does not provide model selection")
-        await peer.select(input.modelID)
+        await peer.select(input.modelID, input.effort)
       }
       active.throwIfAborted()
       stage = "permission mode selection"
@@ -131,19 +134,24 @@ export const generateText = Effect.fn("SessionAcpTurn.generateText")(function* (
       )
       active.throwIfAborted()
       stage = "response"
-      if (response.stopReason !== "end_turn") throw new Error(`ACP generation stopped: ${response.stopReason}`)
-      const quota = input.backend.detectQuotaBanner?.(outputText)
+      const quota = detectQuotaBannerInText(input.backend, outputText)
       if (quota) {
         throw new QuotaError(
           typeof quota === "string" ? quota : quota.message,
           typeof quota === "string" ? undefined : quota.retryAfterMs,
         )
       }
+      if (response.stopReason !== "end_turn") throw new Error(`ACP generation stopped: ${response.stopReason}`)
       if (!outputText.trim()) throw new Error("ACP returned no text")
       return outputText
     } catch (cause) {
       if (controller.signal.aborted) throw denied
       if (cause instanceof QuotaError) throw cause
+      const detected = detectQuotaInError(input.backend, cause)
+      if (detected) {
+        const quota = quotaErrorText(detected)
+        throw new QuotaError(quota.message, quota.retryAfterMs)
+      }
       const rpc = cause instanceof Error && cause.cause instanceof Error ? cause.cause : cause
       if (rpc instanceof Error && "code" in rpc && rpc.code === -32000)
         throw new AuthenticationError("ACP authentication required")

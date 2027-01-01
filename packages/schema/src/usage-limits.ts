@@ -74,3 +74,53 @@ export const Info = Schema.Struct({
   go: Go.pipe(optional),
   budgets: Schema.Array(Budget),
 }).annotate({ identifier: "UsageLimits.Info" })
+
+/** One remaining allowance window of a Google Antigravity account. */
+export interface AntigravityBucket extends Schema.Schema.Type<typeof AntigravityBucket> {}
+export const AntigravityBucket = Schema.Struct({
+  id: Schema.String.pipe(optional),
+  name: Schema.String.pipe(optional),
+  window: Schema.String.pipe(optional),
+  description: Schema.String.pipe(optional),
+  remainingPercent: Percent,
+  usedPercent: Percent.pipe(optional),
+  resetAt: Instant.pipe(optional),
+}).annotate({ identifier: "UsageLimits.AntigravityBucket" })
+
+/** A group of models sharing Antigravity allowance buckets. */
+export interface AntigravityGroup extends Schema.Schema.Type<typeof AntigravityGroup> {}
+export const AntigravityGroup = Schema.Struct({
+  name: Schema.String.pipe(optional),
+  description: Schema.String.pipe(optional),
+  buckets: Schema.Array(AntigravityBucket),
+}).annotate({ identifier: "UsageLimits.AntigravityGroup" })
+
+/** A recorded provider.quota stay for an account, cleared once it expires or usage reports capacity. */
+export interface AntigravityCooldown extends Schema.Schema.Type<typeof AntigravityCooldown> {}
+export const AntigravityCooldown = Schema.Struct({
+  since: Instant,
+  until: Instant,
+  reason: Schema.String,
+  scope: Schema.Literals(["account"]),
+}).annotate({ identifier: "UsageLimits.AntigravityCooldown" })
+
+/** Quota, cooldown, and availability for one stored Antigravity credential. */
+export interface AntigravityAccount extends Schema.Schema.Type<typeof AntigravityAccount> {}
+export const AntigravityAccount = Schema.Struct({
+  credentialID: Schema.String,
+  label: Schema.String.pipe(optional),
+  active: Schema.Boolean,
+  status: Schema.Literals(["available", "cooling", "error"]),
+  groups: Schema.Array(AntigravityGroup),
+  fetchedAt: Instant,
+  error: Schema.String.pipe(optional),
+  resetAt: Instant.pipe(optional),
+  cooldown: AntigravityCooldown.pipe(optional),
+}).annotate({ identifier: "UsageLimits.AntigravityAccount" })
+
+/** Quota of every stored Google Antigravity account on this machine. */
+export interface AntigravityUsage extends Schema.Schema.Type<typeof AntigravityUsage> {}
+export const AntigravityUsage = Schema.Struct({
+  accounts: Schema.Array(AntigravityAccount),
+  fetchedAt: Instant,
+}).annotate({ identifier: "UsageLimits.AntigravityUsage" })

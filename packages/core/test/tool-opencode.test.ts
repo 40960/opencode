@@ -24,7 +24,7 @@ import { Effect, Layer } from "effect"
 import { initRepo } from "./fixture/git"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { testEffect } from "./lib/effect"
-import { permissionLayer } from "./lib/permission"
+import { permissionLayer, policyPermissionLayer, type PolicyPermissionState } from "./lib/permission"
 import { codeModeListings, executeTool, toolIdentity } from "./lib/tool"
 import { makePluginTestLayer, PluginTestLayer } from "./plugin/fixture"
 
@@ -159,18 +159,72 @@ it.effect("groups available models by provider with paging", () =>
   }),
 )
 
-const approvals = { assertions: [] as Permission.AssertInput[], rejectEdit: false }
+const approvals = {
+  assertions: [] as Permission.AssertInput[],
+  rejectEdit: false,
+  denyAction: undefined as string | undefined,
+  askAction: undefined as string | undefined,
+}
+const moveApprovals = { assertions: [] as Permission.AssertInput[], deny: undefined as string | undefined }
+const moveIt = testEffect(
+  makePluginTestLayer(
+    permissionLayer({
+      assert: (input) =>
+        Effect.sync(() => void moveApprovals.assertions.push(input)).pipe(
+          Effect.andThen(
+            moveApprovals.deny === input.action
+              ? Effect.fail(
+                  new Permission.BlockedError({ rules: [], permission: input.action, resources: input.resources }),
+                )
+              : Effect.void,
+          ),
+        ),
+    }),
+  ),
+)
+const moveLive = process.platform === "win32" ? moveIt.live.skip : moveIt.live
+const moveAliasState: PolicyPermissionState = { rules: [], assertions: [] }
+const moveAliasIt = testEffect(makePluginTestLayer(policyPermissionLayer(moveAliasState)))
+const moveAliasLive = process.platform === "win32" ? moveAliasIt.live.skip : moveAliasIt.live
+const seedMoveProject = Effect.gen(function* () {
+  const location = yield* Location.Service
+  const db = (yield* Database.Service).db
+  yield* db
+    .insert(ProjectTable)
+    .values({
+      id: location.project.id,
+      worktree: location.directory,
+      sandboxes: [],
+      time_created: 1,
+      time_updated: 1,
+    })
+    .onConflictDoUpdate({ target: ProjectTable.id, set: { worktree: location.directory } })
+    .run()
+    .pipe(Effect.orDie)
+})
+
 const worktreeIt = testEffect(
   makePluginTestLayer(
     permissionLayer({
       assert: (input) =>
-        Effect.sync(() => approvals.assertions.push(input)).pipe(
-          Effect.andThen(
-            approvals.rejectEdit && input.action === "edit"
-              ? Effect.fail(new Permission.CorrectedError({ feedback: "Keep this worktree" }))
-              : Effect.void,
-          ),
-        ),
+        Effect.gen(function* () {
+          approvals.assertions.push(input)
+          if (approvals.denyAction === input.action)
+            return yield* new Permission.BlockedError({
+              rules: [],
+              permission: input.action,
+              resources: input.resources,
+            })
+          if (approvals.askAction === input.action)
+            return yield* new Permission.BlockedError({
+              rules: [],
+              permission: input.action,
+              resources: input.resources,
+              reason: `Permission requires approval: ${input.action}`,
+            })
+          if (approvals.rejectEdit && input.action === "edit")
+            return yield* new Permission.CorrectedError({ feedback: "Keep this worktree" })
+        }),
     }),
   ),
 )
@@ -223,6 +277,11 @@ worktreeIt.live("creates, lists, and removes worktrees for the plugin's project"
     expect(yield* run("worktree_create", { name: " task " })).toEqual({ directory })
     expect(yield* Effect.promise(() => fs.stat(directory).then((stat) => stat.isDirectory()))).toBe(true)
     expect((yield* run("worktree_list", {})).worktrees).toContainEqual({ directory, strategy: "git" })
+    expect(
+      approvals.assertions.some(
+        (item) => item.action === "opencode_worktree_list" && item.resources[0] === "*" && item.save?.[0] === "*",
+      ),
+    ).toBe(true)
 
     // The project checkout is not a removable worktree.
     expect(yield* call("worktree_remove", { directory: location.directory })).toMatchObject({
@@ -273,7 +332,7 @@ worktreeIt.live("creates, lists, and removes worktrees for the plugin's project"
     expect(yield* Effect.promise(() => Bun.file(path.join(directory, ".git")).exists())).toBe(false)
     // Permission resources always use forward slashes, including on Windows.
     const resource = directory.replaceAll("\\", "/")
-    expect(approvals.assertions).toMatchObject([
+    expect(approvals.assertions.filter((item) => item.action === "edit")).toMatchObject([
       { action: "edit", resources: [resource], save: ["*"], sessionID: session.id },
       { action: "edit", resources: [resource], save: ["*"], sessionID: session.id },
       { action: "edit", resources: [resource], save: ["*"], sessionID: session.id },
@@ -290,16 +349,66 @@ worktreeIt.live("creates, lists, and removes worktrees for the plugin's project"
   }),
 )
 
+worktreeIt.effect("checks opencode_worktree_list permission before listing", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    yield* OpenCodeTools.Plugin.effect(yield* PluginHost.make(plugins, "test"))
+    const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+    const registry = yield* Tool.Service
+    const list = () =>
+      executeTool(registry, {
+        sessionID: session.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call",
+          id: "call-worktree-list-permission",
+          name: "execute",
+          input: { code: "return await tools.opencode.worktree_list({})" },
+        },
+      })
+    approvals.assertions.length = 0
+    approvals.askAction = "opencode_worktree_list"
+    const asked = yield* list()
+    expect(asked.metadata?.error).toBe(true)
+    expect(asked.content?.[0]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("Permission requires approval: opencode_worktree_list"),
+    })
+
+    approvals.askAction = undefined
+    approvals.denyAction = "opencode_worktree_list"
+    const denied = yield* list()
+    expect(denied.metadata?.error).toBe(true)
+    expect(denied.content?.[0]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("Permission denied: opencode_worktree_list"),
+    })
+    approvals.denyAction = undefined
+    expect(approvals.assertions.map((item) => item.action)).toEqual([
+      "opencode_worktree_list",
+      "opencode_worktree_list",
+    ])
+    expect(approvals.assertions[0]).toMatchObject({ resources: ["*"], save: ["*"], sessionID: session.id })
+  }),
+)
+
 it.effect("adapts the worktree session_move hint to execute, direct tools, or neither", () =>
   Effect.gen(function* () {
     const plugins = yield* Plugin.Service
     const hooks = yield* PluginHooks.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
     yield* OpenCodeTools.Plugin.effect(yield* PluginHost.make(plugins, "test"))
     const model = Model.Ref.make({ providerID: Provider.ID.make("test"), id: Model.ID.make("alpha") })
-    const trigger = (tools: Record<string, { description: string; input: Record<string, never> }>) =>
+    const trigger = (
+      tools: Record<string, { description: string; input: Record<string, never> }>,
+      sessionID = Session.ID.make("ses_opencode_hint"),
+    ) =>
       hooks
         .trigger("session", "context", {
-          sessionID: Session.ID.make("ses_opencode_hint"),
+          sessionID,
           agent: toolIdentity.agent,
           model,
           system: [],
@@ -316,6 +425,13 @@ it.effect("adapts the worktree session_move hint to execute, direct tools, or ne
       "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider calling `opencode_session_move` to make the worktree the session's working directory.",
     ])
     expect(yield* trigger({ read: { description: "read", input: {} } })).toEqual([])
+
+    const denied = yield* sessions.create({
+      location: Location.Ref.make({ directory: location.directory }),
+      permissions: [{ action: "opencode_session_move", resource: "*", effect: "deny" }],
+    })
+    expect(yield* trigger({ execute: { description: "execute", input: {} } }, denied.id)).toEqual([])
+    expect(yield* trigger({ opencode_session_move: { description: "move", input: {} } }, denied.id)).toEqual([])
   }),
 )
 
@@ -370,6 +486,212 @@ confined.effect("withholds session moves and worktrees from a confined workspace
       options: {},
     })
     expect(event.system).toEqual([])
+  }),
+)
+
+moveLive("requires external_directory approval for a session move through a symlink escaping the project", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    yield* OpenCodeTools.Plugin.effect(yield* PluginHost.make(plugins, "test"))
+    yield* seedMoveProject
+    const outside = (yield* tmpdirScoped()).path
+    const outsideReal = yield* Effect.promise(() => fs.realpath(outside))
+    yield* Effect.promise(() => fs.mkdir(path.join(outside, "existing"), { recursive: true }))
+    yield* Effect.promise(() => fs.symlink(path.join(outside, "existing"), path.join(location.directory, "escape")))
+    yield* Effect.promise(() =>
+      fs.symlink(path.join(outside, "missing"), path.join(location.directory, "escape-missing")),
+    )
+    const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+    const registry = yield* Tool.Service
+    const move = (directory: string) =>
+      executeTool(registry, {
+        sessionID: session.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call",
+          id: `call-move-${directory}`,
+          name: "execute",
+          input: { code: `return await tools.opencode.session.move({ directory: ${JSON.stringify(directory)} })` },
+        },
+      })
+    moveApprovals.assertions.length = 0
+    moveApprovals.deny = "external_directory"
+    const existing = yield* move("escape")
+    expect(existing.content?.[0]).toMatchObject({ type: "text", text: expect.stringContaining("Permission denied: external_directory") })
+    const external = moveApprovals.assertions.filter((input) => input.action === "external_directory")
+    expect(external).toHaveLength(1)
+    expect(external[0]!.resources.some((resource) => resource.startsWith(outsideReal))).toBe(true)
+    expect((yield* sessions.get(session.id)).location.directory).toBe(location.directory)
+
+    moveApprovals.assertions.length = 0
+    const missing = yield* move("escape-missing")
+    expect(missing.content?.[0]).toMatchObject({ type: "text", text: expect.stringContaining("Permission denied: external_directory") })
+    expect(missing.content?.[0]).not.toMatchObject({ text: expect.stringContaining("does not exist") })
+    expect(moveApprovals.assertions.some((input) => input.action === "external_directory")).toBe(true)
+    expect((yield* sessions.get(session.id)).location.directory).toBe(location.directory)
+
+    // A symlink inside a project worktree that escapes the worktree also needs external_directory approval.
+    const worktree = path.join(outside, "worktree")
+    yield* Effect.promise(() => fs.mkdir(worktree, { recursive: true }))
+    yield* Effect.promise(() => fs.symlink(path.join(outside, "existing"), path.join(worktree, "link")))
+    const db = (yield* Database.Service).db
+    yield* db
+      .insert(WorktreeTable)
+      .values({ project_id: location.project.id, directory: AbsolutePath.make(worktree) })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+    moveApprovals.assertions.length = 0
+    const escapedWorktree = yield* move(path.join(worktree, "link"))
+    expect(escapedWorktree.content?.[0]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("Permission denied: external_directory"),
+    })
+    expect(moveApprovals.assertions.filter((input) => input.action === "external_directory")).toHaveLength(1)
+    expect((yield* sessions.get(session.id)).location.directory).toBe(location.directory)
+    moveApprovals.deny = undefined
+  }),
+)
+
+moveLive("does not ask external_directory for a session move through a project-internal symlink", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    yield* seedMoveProject
+    yield* OpenCodeTools.Plugin.effect(yield* PluginHost.make(plugins, "test"))
+    const target = path.join(location.directory, "real-target")
+    yield* Effect.promise(() => fs.mkdir(target, { recursive: true }))
+    yield* Effect.promise(() => fs.symlink(target, path.join(location.directory, "inside-link")))
+    const realTarget = yield* Effect.promise(() => fs.realpath(target))
+    const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+    const registry = yield* Tool.Service
+    moveApprovals.assertions.length = 0
+    moveApprovals.deny = undefined
+    const result = yield* executeTool(registry, {
+      sessionID: session.id,
+      ...toolIdentity,
+      call: {
+        type: "tool-call",
+        id: "call-move-inside-link",
+        name: "execute",
+        input: { code: 'return await tools.opencode.session.move({ directory: "inside-link" })' },
+      },
+    })
+    expect(result.metadata?.error).not.toBe(true)
+    expect(moveApprovals.assertions.some((input) => input.action === "external_directory")).toBe(false)
+    expect(moveApprovals.assertions.some((input) => input.action === "opencode_session_move")).toBe(true)
+    expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(realTarget))
+  }),
+)
+
+moveAliasLive("matches external_directory and session move rules written against a symlink alias", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    yield* seedMoveProject
+    yield* OpenCodeTools.Plugin.effect(yield* PluginHost.make(plugins, "test"))
+    const outside = (yield* tmpdirScoped()).path
+    const real = path.join(outside, "private-tmp")
+    const alias = path.join(outside, "tmp")
+    const child = path.join(real, "child")
+    yield* Effect.promise(() => fs.mkdir(child, { recursive: true }))
+    yield* Effect.promise(() => fs.symlink(real, alias))
+    const realChild = yield* Effect.promise(() => fs.realpath(child))
+    const aliasChild = path.join(alias, "child")
+    const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+    const registry = yield* Tool.Service
+    const move = (directory: string) =>
+      executeTool(registry, {
+        sessionID: session.id,
+        ...toolIdentity,
+        call: {
+          type: "tool-call",
+          id: `call-move-alias-${directory}`,
+          name: "execute",
+          input: { code: `return await tools.opencode.session.move({ directory: ${JSON.stringify(directory)} })` },
+        },
+      })
+
+    moveAliasState.rules = [
+      { action: "external_directory", resource: `${alias}/*`, effect: "deny" },
+      { action: "opencode_session_move", resource: "*", effect: "allow" },
+    ]
+    moveAliasState.assertions.length = 0
+    const deniedExternal = yield* move(aliasChild)
+    expect(deniedExternal.content?.[0]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("Permission denied: external_directory"),
+    })
+    expect((yield* sessions.get(session.id)).location.directory).toBe(location.directory)
+
+    moveAliasState.rules = [
+      { action: "external_directory", resource: `${alias}/*`, effect: "allow" },
+      { action: "opencode_session_move", resource: `${alias}/*`, effect: "deny" },
+    ]
+    const deniedMove = yield* move(aliasChild)
+    expect(deniedMove.content?.[0]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("Permission denied: opencode_session_move"),
+    })
+    expect((yield* sessions.get(session.id)).location.directory).toBe(location.directory)
+
+    moveAliasState.rules = [
+      { action: "external_directory", resource: `${alias}/*`, effect: "allow" },
+      { action: "opencode_session_move", resource: `${alias}/*`, effect: "allow" },
+    ]
+    moveAliasState.assertions.length = 0
+    const moved = yield* move(aliasChild)
+    expect(moved.metadata?.error).not.toBe(true)
+    expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(realChild))
+    const external = moveAliasState.assertions.find(({ input }) => input.action === "external_directory")
+    expect(external?.input.resources).toEqual([`${realChild}/*`])
+    expect(external?.options?.aliases?.[`${realChild}/*`]).toEqual([`${aliasChild}/*`])
+    const moveAssertion = moveAliasState.assertions.find(({ input }) => input.action === "opencode_session_move")
+    expect(moveAssertion?.options?.aliases?.[realChild]).toEqual([aliasChild])
+  }),
+)
+
+moveAliasLive("does not let an in-project symlink escape borrow a project rule for session move", () =>
+  Effect.gen(function* () {
+    const plugins = yield* Plugin.Service
+    const sessions = yield* Session.Service
+    const location = yield* Location.Service
+    yield* seedMoveProject
+    yield* OpenCodeTools.Plugin.effect(yield* PluginHost.make(plugins, "test"))
+    const outside = (yield* tmpdirScoped()).path
+    const existing = path.join(outside, "existing")
+    yield* Effect.promise(() => fs.mkdir(existing, { recursive: true }))
+    const outsideReal = yield* Effect.promise(() => fs.realpath(existing))
+    yield* Effect.promise(() => fs.symlink(existing, path.join(location.directory, "escape-rule")))
+    const session = yield* sessions.create({ location: Location.Ref.make({ directory: location.directory }) })
+    const registry = yield* Tool.Service
+    moveAliasState.rules = [
+      { action: "external_directory", resource: `${location.directory}/*`, effect: "allow" },
+      { action: "opencode_session_move", resource: "*", effect: "allow" },
+    ]
+    moveAliasState.assertions.length = 0
+    const result = yield* executeTool(registry, {
+      sessionID: session.id,
+      ...toolIdentity,
+      call: {
+        type: "tool-call",
+        id: "call-move-escaping-rule",
+        name: "execute",
+        input: { code: 'return await tools.opencode.session.move({ directory: "escape-rule" })' },
+      },
+    })
+    expect(result.content?.[0]).toMatchObject({
+      type: "text",
+      text: expect.stringContaining("Permission requires approval: external_directory"),
+    })
+    expect((yield* sessions.get(session.id)).location.directory).toBe(location.directory)
+    const external = moveAliasState.assertions.find(({ input }) => input.action === "external_directory")
+    expect(external?.input.resources).toEqual([`${outsideReal}/*`])
+    expect(external?.options?.aliases?.[`${outsideReal}/*`]).toBeUndefined()
   }),
 )
 

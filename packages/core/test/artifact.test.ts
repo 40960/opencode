@@ -202,6 +202,11 @@ describe("experimental.artifacts service and tools", () => {
         const snap = yield* registry.snapshot()
         const listings = snap.codeModeCatalog ? codeModeListings(snap.codeModeCatalog) : []
         expect(listings.map((item) => item.path)).toEqual(expect.arrayContaining(toolPaths))
+        for (const name of ["opencode.artifact_create", "opencode.artifact_update"]) {
+          expect(listings.find((item) => item.path === name)?.line).toContain(
+            "Link the artifact in your reply as [title](url).",
+          )
+        }
         const rawTools = yield* registry.list()
         const createTool = rawTools.find((item) => item.id === "opencode_artifact_create")
         expect(createTool?.description).toContain(
@@ -844,6 +849,38 @@ describe("experimental.artifacts service and tools", () => {
           buildLayer(true, dir, asserted, (input) => input.resources.some((item) => item.endsWith("credentials.json"))),
         ),
       )
+    }),
+  )
+  it.live("requires artifact_read and artifact_delete permissions", () =>
+    Effect.gen(function* () {
+      const dir = (yield* tmpdirScoped("opencode-artifact-permissions-")).path
+      const asserted: Permission.AssertInput[] = []
+      let denyAction = ""
+      yield* Effect.gen(function* () {
+        const artifacts = yield* Artifact.Service
+        const registry = yield* Tool.Service
+        const sessions = yield* Session.Service
+        const session = yield* sessions.create({
+          location: Location.Ref.make({ directory: AbsolutePath.make(dir) }),
+        })
+        yield* registerToolPlugin(ArtifactTools.Plugin, { event: { subscribe: () => Stream.never } })
+        const created = yield* artifacts.create({
+          title: "Permissions",
+          files: { "index.html": "<h1>ok</h1>" },
+        })
+        asserted.length = 0
+        yield* callCodeMode(registry, session.id, "artifact_read", { id: created.id })
+        expect(asserted.find((input) => input.action === "artifact_read")?.resources).toEqual([created.id])
+
+        denyAction = "artifact_delete"
+        const blocked = yield* failCodeMode(registry, session.id, "artifact_delete", { id: created.id })
+        expect(blocked).toContain("Permission denied: artifact_delete")
+        expect((yield* artifacts.get(created.id)).info.id).toBe(created.id)
+
+        denyAction = ""
+        yield* callCodeMode(registry, session.id, "artifact_delete", { id: created.id })
+        expect(asserted.find((input) => input.action === "artifact_delete")?.resources).toEqual([created.id])
+      }).pipe(Effect.provide(buildLayer(true, dir, asserted, (input) => input.action === denyAction)))
     }),
   )
 })

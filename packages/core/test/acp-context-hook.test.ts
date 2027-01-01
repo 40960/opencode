@@ -1,6 +1,8 @@
 import { describe, expect } from "bun:test"
+import fs from "node:fs/promises"
+import path from "node:path"
 import { SystemPart } from "@opencode/ai/effect"
-import { TestLLM } from "@opencode/ai/testing"
+import { TestLLM } from "../../ai/test/lib/testing"
 import { Agent } from "@opencode/core/agent"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
@@ -85,6 +87,8 @@ async function bridgeRpc(
 
 type FakePeerRecord = {
   readonly sessionId: string
+  readonly cwd: string
+  readonly resume?: { readonly sessionId: string }
   readonly mcpServers: ReadonlyArray<{
     readonly type?: string
     readonly name: string
@@ -104,9 +108,12 @@ type FakePeerRecord = {
   readonly callResults: Array<RpcResponse>
 }
 
+type FakeToolCall = { readonly name: string; readonly arguments?: Record<string, unknown> }
+
 interface FakeBackendOptions {
   readonly callTool?: string
-  readonly callTools?: ReadonlyArray<{ readonly name: string; readonly arguments?: Record<string, unknown> }>
+  readonly callTools?: ReadonlyArray<FakeToolCall> | (() => ReadonlyArray<FakeToolCall>)
+  readonly reportBridgeCalls?: boolean | "empty"
   readonly commands?: ReadonlyArray<string>
   readonly externalSessions?: ReadonlyArray<{ readonly sessionId: string; readonly title?: string }>
   readonly enableSteer?: boolean
@@ -152,7 +159,7 @@ function makeFakeBackend(options?: FakeBackendOptions) {
       if (!found) return undefined
       return { model: ref, modelID: ref.id }
     },
-    connect: async (_command, _cwd, client, _signal, resume, mcpServers) => {
+    connect: async (_command, cwd, client, _signal, resume, mcpServers) => {
       const sessionId = resume?.sessionId ?? `acp_peer_${++seq}`
       const attached = (mcpServers ?? []) as FakePeerRecord["mcpServers"]
       let markClosed!: () => void
@@ -161,6 +168,8 @@ function makeFakeBackend(options?: FakeBackendOptions) {
       })
       const record: FakePeerRecord = {
         sessionId,
+        cwd,
+        ...(resume ? { resume } : {}),
         mcpServers: attached,
         prompts: [],
         steers: [],
@@ -194,15 +203,50 @@ function makeFakeBackend(options?: FakeBackendOptions) {
           if (httpServer) {
             const listed = await bridgeRpc(httpServer, { jsonrpc: "2.0", id: 1, method: "tools/list" })
             record.listedPerTurn.push(listed.result?.tools ?? [])
-            const calls = options?.callTools ?? (options?.callTool ? [{ name: options.callTool }] : [])
+            const calls =
+              (typeof options?.callTools === "function" ? options.callTools() : options?.callTools) ??
+              (options?.callTool ? [{ name: options.callTool }] : [])
             for (const [index, call] of calls.entries()) {
+              const toolCallId = `bridge_${record.prompts.length}_${index}`
+              const argumentsValue = call.arguments ?? {}
+              if (options?.reportBridgeCalls) {
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "tool_call",
+                    toolCallId,
+                    name: `mcp_${httpServer.name}_${call.name}`,
+                    title: call.name,
+                    kind: "other",
+                    status: "pending",
+                    rawInput: argumentsValue,
+                  },
+                })
+              }
               const called = await bridgeRpc(httpServer, {
                 jsonrpc: "2.0",
                 id: 2 + index,
                 method: "tools/call",
-                params: { name: call.name, arguments: call.arguments ?? {} },
+                params: { name: call.name, arguments: argumentsValue },
               })
               record.callResults.push(called)
+              if (options?.reportBridgeCalls) {
+                const resultText = (called.result?.content ?? [])
+                  .flatMap((part) => (part.type === "text" && typeof part.text === "string" ? [part.text] : []))
+                  .join("\n")
+                // Simulate an agent that reports a completed call even when MCP returned isError.
+                await client.sessionUpdate({
+                  sessionId,
+                  update: {
+                    sessionUpdate: "tool_call_update",
+                    toolCallId,
+                    status: "completed",
+                    ...(options.reportBridgeCalls === "empty"
+                      ? { content: [] }
+                      : { content: [{ type: "content", content: { type: "text", text: resultText } }] }),
+                  },
+                })
+              }
             }
           } else {
             record.listedPerTurn.push([])
@@ -920,7 +964,7 @@ describe("ACP session.hook('context') parity", () => {
     }),
   )
 
-  it.live("keeps tool guidance consistent with actual bridged tools: omits excluded opencode_session_move, advertises aliases, calls original tools by alias, and uses renamed execute in MCP instructions", () =>
+  it.live("keeps tool guidance consistent with actual bridged tools: includes opencode_session_move, advertises aliases, calls original tools by alias, and uses renamed execute in MCP instructions", () =>
     withHarness(
       ({ dir, fake, inLocation, sendTurn }) =>
         Effect.gen(function* () {
@@ -986,9 +1030,8 @@ describe("ACP session.hook('context') parity", () => {
           const peer = fake.peers[0]!
           const promptText = peer.prompts[0]!
 
-          // Built-in opencode.tools hook must not recommend excluded opencode_session_move on ACP turns.
-          expect(promptText).not.toContain("tools.opencode.session.move")
-          expect(promptText).not.toContain("opencode_session_move")
+          // Built-in opencode.tools hook recommends bridged opencode_session_move on ACP turns too.
+          expect(promptText).toContain("tools.opencode.session.move")
 
           // MCP instructions and runtime instructions must use the renamed `run_js` tool, not hardcoded `execute`.
           expect(promptText).toContain("Use tools from this server through `run_js`")
@@ -1264,7 +1307,7 @@ describe("ACP session.hook('context') parity", () => {
     )
   })
 
-  it.live("same-provider mixed routing keeps opencode worktree move guidance for native API models while omitting it for ACP models", () => {
+  it.live("same-provider mixed routing keeps opencode worktree move guidance for both native API and ACP models", () => {
     const nativeModelID = Model.ID.make("native-api-model")
     const nativeModelInfo = Model.Info.make({
       ...Model.Info.default(providerID, nativeModelID),
@@ -1309,7 +1352,7 @@ describe("ACP session.hook('context') parity", () => {
           yield* sendTurn(nativeSession, "native turn")
 
           expect(fake.peers).toHaveLength(1)
-          expect(fake.peers[0]!.prompts[0]).not.toContain("tools.opencode.session.move")
+          expect(fake.peers[0]!.prompts[0]).toContain("tools.opencode.session.move")
           expect(nativeSawMoveGuidance).toBe(true)
         }),
       {
@@ -1492,4 +1535,486 @@ describe("ACP session.hook('context') parity", () => {
         },
       ),
   )
+
+  it.live("runs opencode_session_move from an ACP turn through the bridge and moves the next turn to the destination directory", () => {
+    let calls: FakeToolCall[] = []
+    return withHarness(
+      ({ dir, fake, inLocation, sendTurn }) =>
+        Effect.gen(function* () {
+          const destination = path.join(dir, "moved-destination")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(destination, { recursive: true })
+            await fs.writeFile(path.join(destination, "AGENTS.md"), "DESTINATION_ONLY_INSTRUCTION")
+          })
+          const sessions = yield* Session.Service
+          const store = yield* SessionStore.Service
+          // Boot the destination location and register the fake ACP provider there.
+          const destinationSeed = yield* sessions.create({
+            location: { directory: AbsolutePath.make(destination) },
+            title: "Destination seed",
+          })
+          yield* inLocation(
+            destinationSeed,
+            Effect.gen(function* () {
+              const providers = yield* Provider.Service
+              yield* providers.transform((editor) => {
+                editor.add({
+                  info: { id: providerID, name: "Fake ACP", activation: "enabled", package: "" },
+                  models: [Model.Info.default(providerID, modelID)],
+                })
+              })
+            }),
+          )
+
+          const session = yield* sessions.create({
+            location: { directory: AbsolutePath.make(dir) },
+            title: "ACP bridge move",
+            agent: Agent.ID.make("build"),
+            model: acpModel,
+            permissions: [{ action: "opencode_session_move", resource: "*", effect: "allow" }],
+          })
+          calls = [
+            {
+              name: "execute",
+              arguments: {
+                code: `return await tools.opencode.session.move({ directory: ${JSON.stringify(destination)} })`,
+              },
+            },
+          ]
+
+          yield* sendTurn(session, "move this session to the destination")
+          expect(fake.peers).toHaveLength(1)
+          expect(fake.peers[0]!.cwd).toBe(dir)
+          expect(fake.peers[0]!.callResults[0]?.result?.isError).not.toBe(true)
+          expect(fake.peers[0]!.callResults[0]?.result?.content?.[0]?.text).toContain(destination)
+          const moved = yield* sessions.get(session.id)
+          expect(moved.location.directory).toBe(AbsolutePath.make(destination))
+          expect(moved.permissions).toEqual([{ action: "opencode_session_move", resource: "*", effect: "allow" }])
+
+          // The ACP turn's transcript is preserved in the moved session.
+          const beforeNext = yield* store.context(session.id, "local")
+          expect(beforeNext.some((message) => message.type === "user" && message.text.includes("move this session"))).toBe(
+            true,
+          )
+          const firstAssistant = beforeNext.find((message) => message.type === "assistant")!
+          const firstTool =
+            firstAssistant.type === "assistant"
+              ? firstAssistant.content.find((part) => part.type === "tool")
+              : undefined
+          expect(firstTool?.type === "tool" && firstTool.state.status).toBe("completed")
+
+          calls = []
+          yield* sendTurn(session, "after move turn")
+          expect(fake.peers).toHaveLength(2)
+          expect(fake.peers[1]!.cwd).toBe(destination)
+          expect(fake.peers[1]!.prompts[0]).toContain("DESTINATION_ONLY_INSTRUCTION")
+          expect(fake.peers[1]!.prompts[0]).toContain("after move turn")
+          const after = yield* sessions.get(session.id)
+          expect(after.location.directory).toBe(AbsolutePath.make(destination))
+        }),
+      { callTools: () => calls, reportBridgeCalls: true },
+    )
+  })
+
+  it.live("returns explicit errors for invalid move targets and permission denials from ACP bridge calls", () =>
+    Effect.gen(function* () {
+      const external = (yield* tmpdirScoped()).path
+      const externalCall = {
+        name: "execute",
+        arguments: {
+          code: `return await tools.opencode.session.move({ directory: ${JSON.stringify(external)} })`,
+        },
+      }
+      yield* withHarness(
+        ({ dir, fake, sendTurn }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "ACP move external denied",
+              agent: Agent.ID.make("build"),
+              model: acpModel,
+              permissions: [
+                { action: "external_directory", resource: "*", effect: "deny" },
+                { action: "opencode_session_move", resource: "*", effect: "allow" },
+              ],
+            })
+            yield* sendTurn(session, "try an external move")
+            const result = fake.peers[0]!.callResults[0]
+            expect(result?.result?.isError).toBe(true)
+            expect(result?.result?.content?.[0]?.text).toMatch(/Permission .*external_directory|Permission denied/)
+            expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(dir))
+            const messages = yield* sessions.context(session.id)
+            const tool = messages
+              .find((message) => message.type === "assistant")!
+              .content.find((part) => part.type === "tool")
+            expect(tool?.type === "tool" && tool.state.status).toBe("error")
+            expect(
+              tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "",
+            ).toContain("external_directory")
+          }),
+        { callTools: () => [externalCall], reportBridgeCalls: true },
+      )
+
+      yield* withHarness(
+        ({ dir, fake, inLocation, sendTurn }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const bus = yield* Bus.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "ACP external move rejected",
+              agent: Agent.ID.make("build"),
+              model: acpModel,
+              permissions: [
+                { action: "external_directory", resource: "*", effect: "ask" },
+                { action: "opencode_session_move", resource: "*", effect: "allow" },
+              ],
+            })
+            const permission = yield* inLocation(session, Permission.Service)
+            let asked = 0
+            const unlisten = yield* bus.listen((event) => {
+              if (event.type !== Permission.Event.Asked.type) return Effect.void
+              const data = event.data as {
+                readonly id: Permission.ID
+                readonly sessionID: Session.ID
+                readonly action: string
+              }
+              if (data.sessionID !== session.id || data.action !== "external_directory") return Effect.void
+              asked += 1
+              return permission.reply({ requestID: data.id, reply: "reject" }).pipe(Effect.ignore)
+            })
+            yield* Effect.addFinalizer(() => unlisten)
+            yield* sendTurn(session, "try an externally rejected move")
+            expect(asked).toBe(1)
+            const result = fake.peers[0]!.callResults[0]
+            expect(result?.result?.isError).toBe(true)
+            expect(result?.result?.content?.[0]?.text).toContain("Permission declined by user.")
+            expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(dir))
+          }),
+        { callTools: () => [externalCall], reportBridgeCalls: true },
+      )
+
+      yield* withHarness(
+        ({ dir, fake, sendTurn }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "ACP move denied by policy",
+              agent: Agent.ID.make("build"),
+              model: acpModel,
+              permissions: [{ action: "opencode_session_move", resource: "*", effect: "deny" }],
+            })
+            yield* sendTurn(session, "try a policy-denied move")
+            const result = fake.peers[0]!.callResults[0]
+            expect(result?.result?.isError).toBe(true)
+            expect(result?.result?.content?.[0]?.text).toContain("Unknown tool 'opencode.session.move'")
+            expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(dir))
+          }),
+        {
+          callTools: () => [
+            { name: "execute", arguments: { code: 'return await tools.opencode.session.move({ directory: "sub" })' } },
+          ],
+          reportBridgeCalls: true,
+        },
+      )
+
+      yield* withHarness(
+        ({ dir, fake, inLocation, sendTurn }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const bus = yield* Bus.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "ACP move rejected",
+              agent: Agent.ID.make("build"),
+              model: acpModel,
+              permissions: [{ action: "opencode_session_move", resource: "*", effect: "ask" }],
+            })
+            const permission = yield* inLocation(session, Permission.Service)
+            let asked = 0
+            const unlisten = yield* bus.listen((event) => {
+              if (event.type !== Permission.Event.Asked.type) return Effect.void
+              const data = event.data as {
+                readonly id: Permission.ID
+                readonly sessionID: Session.ID
+                readonly action: string
+              }
+              if (data.sessionID !== session.id || data.action !== "opencode_session_move") return Effect.void
+              asked += 1
+              return permission.reply({ requestID: data.id, reply: "reject" }).pipe(Effect.ignore)
+            })
+            yield* Effect.addFinalizer(() => unlisten)
+            yield* sendTurn(session, "try a rejected move")
+            expect(asked).toBe(1)
+            const result = fake.peers[0]!.callResults[0]
+            expect(result?.result?.isError).toBe(true)
+            expect(result?.result?.content?.[0]?.text).toContain("Permission declined by user.")
+            expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(dir))
+            const messages = yield* sessions.context(session.id)
+            const tool = messages
+              .find((message) => message.type === "assistant")!
+              .content.find((part) => part.type === "tool")
+            expect(tool?.type === "tool" && tool.state.status).toBe("error")
+            expect(
+              tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "",
+            ).toContain("Permission declined by user.")
+          }),
+        {
+          callTools: () => [
+            {
+              name: "execute",
+              arguments: { code: 'return await tools.opencode.session.move({ directory: "sub" })' },
+            },
+          ],
+          reportBridgeCalls: true,
+        },
+      )
+
+      yield* withHarness(
+        ({ dir, fake, inLocation, sendTurn }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const bus = yield* Bus.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "ACP direct move rejected",
+              agent: Agent.ID.make("build"),
+              model: acpModel,
+              permissions: [
+                { action: "execute", resource: "*", effect: "deny" },
+                { action: "opencode_session_move", resource: "*", effect: "ask" },
+              ],
+            })
+            const permission = yield* inLocation(session, Permission.Service)
+            let asked = 0
+            const unlisten = yield* bus.listen((event) => {
+              if (event.type !== Permission.Event.Asked.type) return Effect.void
+              const data = event.data as {
+                readonly id: Permission.ID
+                readonly sessionID: Session.ID
+                readonly action: string
+              }
+              if (data.sessionID !== session.id || data.action !== "opencode_session_move") return Effect.void
+              asked += 1
+              return permission.reply({ requestID: data.id, reply: "reject" }).pipe(Effect.ignore)
+            })
+            yield* Effect.addFinalizer(() => unlisten)
+            yield* sendTurn(session, "try a direct rejected move")
+            expect(asked).toBe(1)
+            const result = fake.peers[0]!.callResults[0]
+            expect(result?.result?.isError).toBe(true)
+            expect(result?.result?.content?.[0]?.text).toContain("Permission declined by user.")
+            expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(dir))
+            const messages = yield* sessions.context(session.id)
+            const tool = messages
+              .find((message) => message.type === "assistant")!
+              .content.find((part) => part.type === "tool")
+            expect(tool?.type === "tool" && tool.state.status).toBe("error")
+            expect(
+              tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "",
+            ).toBe("Permission declined by user.")
+          }),
+        {
+          callTools: () => [{ name: "opencode_session_move", arguments: { directory: "sub" } }],
+          reportBridgeCalls: "empty",
+        },
+      )
+    }),
+  )
+
+  it.live("preserves Code Mode error text when the agent reports a failed bridge call as completed with empty output", () =>
+    withHarness(
+      ({ dir, fake, sendTurn }) =>
+        Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const session = yield* sessions.create({
+            location: { directory: AbsolutePath.make(dir) },
+            title: "ACP bridge codemode failure",
+            agent: Agent.ID.make("build"),
+            model: acpModel,
+          })
+          yield* sendTurn(session, "run failing code")
+          const result = fake.peers[0]!.callResults[0]
+          expect(result?.result?.isError).toBe(true)
+          expect(result?.result?.content?.[0]?.text).toContain("codemode boom")
+          const messages = yield* sessions.context(session.id)
+          const tool = messages
+            .find((message) => message.type === "assistant")!
+            .content.find((part) => part.type === "tool")
+          expect(tool?.type === "tool" && tool.state.status).toBe("error")
+          const message = tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : ""
+          expect(message).toContain("codemode boom")
+          expect(message).not.toContain("Tool execution failed without returning output.")
+        }),
+      {
+        callTools: () => [{ name: "execute", arguments: { code: 'throw new Error("codemode boom")' } }],
+        reportBridgeCalls: "empty",
+      },
+    ),
+  )
+
+  it.live("runs a direct opencode_session_move when execute is denied and moves the next turn to the destination", () => {
+    let calls: FakeToolCall[] = []
+    return withHarness(
+      ({ dir, fake, inLocation, sendTurn }) =>
+        Effect.gen(function* () {
+          const destination = path.join(dir, "direct-move-destination")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(destination, { recursive: true })
+            await fs.writeFile(path.join(destination, "AGENTS.md"), "DIRECT_MOVE_DESTINATION_RULE")
+          })
+          const sessions = yield* Session.Service
+          const destinationSeed = yield* sessions.create({
+            location: { directory: AbsolutePath.make(destination) },
+            title: "Direct move destination seed",
+          })
+          yield* inLocation(
+            destinationSeed,
+            Effect.gen(function* () {
+              const providers = yield* Provider.Service
+              yield* providers.transform((editor) => {
+                editor.add({
+                  info: { id: providerID, name: "Fake ACP", activation: "enabled", package: "" },
+                  models: [Model.Info.default(providerID, modelID)],
+                })
+              })
+            }),
+          )
+          const session = yield* sessions.create({
+            location: { directory: AbsolutePath.make(dir) },
+            title: "ACP direct move",
+            agent: Agent.ID.make("build"),
+            model: acpModel,
+            permissions: [
+              { action: "execute", resource: "*", effect: "deny" },
+              { action: "opencode_session_move", resource: "*", effect: "allow" },
+            ],
+          })
+          calls = [{ name: "opencode_session_move", arguments: { directory: destination } }]
+
+          yield* sendTurn(session, "move directly")
+          expect(fake.peers[0]!.listedPerTurn[0]?.map((tool) => tool.name)).toContain("opencode_session_move")
+          expect(fake.peers[0]!.listedPerTurn[0]?.map((tool) => tool.name)).not.toContain("execute")
+          expect(fake.peers[0]!.callResults[0]?.result?.isError).not.toBe(true)
+          expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(destination))
+
+          calls = []
+          yield* sendTurn(session, "after direct move")
+          expect(fake.peers).toHaveLength(2)
+          expect(fake.peers[1]!.cwd).toBe(destination)
+          expect(fake.peers[1]!.prompts[0]).toContain("DIRECT_MOVE_DESTINATION_RULE")
+          expect(fake.peers[1]!.prompts[0]).toContain("after direct move")
+        }),
+      { callTools: () => calls },
+    )
+  })
+
+  it.live("fails an opencode_session_move to a missing destination with a clear error and leaves the session in place", () =>
+    withHarness(
+      ({ dir, fake, sendTurn }) =>
+        Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const session = yield* sessions.create({
+            location: { directory: AbsolutePath.make(dir) },
+            title: "ACP move missing destination",
+            agent: Agent.ID.make("build"),
+            model: acpModel,
+            permissions: [{ action: "opencode_session_move", resource: "*", effect: "allow" }],
+          })
+          yield* sendTurn(session, "try moving to a missing directory")
+          const result = fake.peers[0]!.callResults[0]
+          expect(result?.result?.isError).toBe(true)
+          expect(result?.result?.content?.[0]?.text).toContain("destination directory does not exist")
+          expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(dir))
+          const messages = yield* sessions.context(session.id)
+          const tool = messages
+            .find((message) => message.type === "assistant")!
+            .content.find((part) => part.type === "tool")
+          expect(tool?.type === "tool" && tool.state.status).toBe("error")
+          expect(
+            tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "",
+          ).toContain("destination directory does not exist")
+        }),
+      {
+        callTools: () => [
+          {
+            name: "execute",
+            arguments: { code: 'return await tools.opencode.session.move({ directory: "missing-dir" })' },
+          },
+        ],
+        reportBridgeCalls: true,
+      },
+    ),
+  )
+
+  it.live("keeps a pending ACP bridge move recoverable when the turn is cancelled, moving on the next turn", () => {
+    const heldStarted = Promise.withResolvers<void>()
+    const heldRelease = Promise.withResolvers<void>()
+    let calls: FakeToolCall[] = []
+    return withHarness(
+      ({ dir, fake, inLocation }) =>
+        Effect.gen(function* () {
+          const destination = path.join(dir, "cancelled-move-destination")
+          yield* Effect.promise(async () => {
+            await fs.mkdir(destination, { recursive: true })
+            await fs.writeFile(path.join(destination, "AGENTS.md"), "CANCELLED_MOVE_DESTINATION_RULE")
+          })
+          const sessions = yield* Session.Service
+          const destinationSeed = yield* sessions.create({
+            location: { directory: AbsolutePath.make(destination) },
+            title: "Cancelled move destination seed",
+          })
+          yield* inLocation(
+            destinationSeed,
+            Effect.gen(function* () {
+              const providers = yield* Provider.Service
+              yield* providers.transform((editor) => {
+                editor.add({
+                  info: { id: providerID, name: "Fake ACP", activation: "enabled", package: "" },
+                  models: [Model.Info.default(providerID, modelID)],
+                })
+              })
+            }),
+          )
+          const session = yield* sessions.create({
+            location: { directory: AbsolutePath.make(dir) },
+            title: "ACP bridge move cancelled",
+            agent: Agent.ID.make("build"),
+            model: acpModel,
+            permissions: [{ action: "opencode_session_move", resource: "*", effect: "allow" }],
+          })
+          calls = [
+            {
+              name: "execute",
+              arguments: {
+                code: `return await tools.opencode.session.move({ directory: ${JSON.stringify(destination)} })`,
+              },
+            },
+          ]
+          yield* sessions.prompt({ sessionID: session.id, text: "start a move then cancel" })
+          yield* Effect.promise(() => heldStarted.promise)
+          expect(fake.peers[0]!.callResults[0]?.result?.isError).not.toBe(true)
+          yield* sessions.interrupt(session.id)
+          heldRelease.resolve()
+          yield* sessions.wait(session.id)
+          // The interrupted turn did not corrupt or lose the session or apply the move unsafely.
+          expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(dir))
+
+          calls = []
+          yield* sessions.prompt({ sessionID: session.id, text: "after cancelled move" })
+          yield* sessions.wait(session.id)
+          expect((yield* sessions.get(session.id)).location.directory).toBe(AbsolutePath.make(destination))
+          expect(fake.peers).toHaveLength(2)
+          expect(fake.peers[1]!.cwd).toBe(destination)
+          expect(fake.peers[1]!.prompts[0]).toContain("CANCELLED_MOVE_DESTINATION_RULE")
+          expect(fake.peers[1]!.prompts[0]).toContain("after cancelled move")
+        }),
+      {
+        callTools: () => calls,
+        holdFirstPrompt: { started: () => heldStarted.resolve(), release: heldRelease.promise },
+      },
+    )
+  })
 })

@@ -18,6 +18,7 @@ export const ANTIGRAVITY_NATIVE_TOOLS = [
   "define_subagent",
   "manage_subagents",
   "search_web",
+  "read_url_content",
   "run_workflow",
   "generate_image",
 ] as const
@@ -35,6 +36,7 @@ const TOOL_POLICY_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   define_subagent: ["subagent"],
   manage_subagents: ["subagent"],
   search_web: ["websearch"],
+  read_url_content: ["webfetch"],
   run_workflow: ["run_workflow"],
   generate_image: ["generate_image", "edit"],
 }
@@ -46,6 +48,7 @@ export interface ManagedAgentOptions {
   readonly purpose?: "session" | "text" | "restricted"
   readonly toolPolicy?: PermissionPolicy.Policy
   readonly bridgeTools?: ReadonlySet<string>
+  readonly originalToolNames?: ReadonlySet<string>
   readonly subagentLimitReached?: boolean
 }
 
@@ -75,9 +78,13 @@ function selectTools(options: ManagedAgentOptions): string[] {
   if ((options.purpose ?? "session") !== "session") return []
   const denied = (action: string) =>
     options.toolPolicy !== undefined && PermissionPolicy.isActionDenied(options.toolPolicy, action)
-  const hasBridgeTool = (name: string) => options.bridgeTools?.has(name) === true
+  const hasBridgeTool = (name: string) =>
+    options.bridgeTools?.has(name) === true || options.originalToolNames?.has(name) === true
   return ANTIGRAVITY_NATIVE_TOOLS.filter((tool) => {
     if (tool === "run_command" && (hasBridgeTool("shell") || hasBridgeTool("execute"))) return false
+    // When OpenCode's image tool is bridged, let the model call it once with OpenCode's model and
+    // permission checks instead of keeping agy's same-named native tool beside it.
+    if (tool === "generate_image" && (hasBridgeTool("generate_image") || hasBridgeTool("image_generate"))) return false
     if (
       (tool === "invoke_subagent" || tool === "define_subagent" || tool === "manage_subagents") &&
       (hasBridgeTool("subagent") || options.subagentLimitReached === true)

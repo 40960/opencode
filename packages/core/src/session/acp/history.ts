@@ -9,7 +9,7 @@ import { toLLMMessages } from "../runner/to-llm-message.js"
 import { Mime } from "../../mime.js"
 import { ImageGenerateTool } from "../../tool/plugin/image-generate.js"
 import { VideoGenerateTool } from "../../tool/plugin/video-generate.js"
-import { backendOf, Checkpoint, type Mapping } from "./mapping.js"
+import { backendOf, Checkpoint, ResumeCheckpoint, type Mapping } from "./mapping.js"
 export type Checkpoint = typeof Checkpoint.Type
 
 export const fingerprint = (messages: readonly unknown[]) =>
@@ -22,18 +22,66 @@ export function checkpoint(
   sessionID: string,
   expected: Mapping | undefined,
   accountKey?: string,
+  options?: { readonly allowCwdChange?: boolean },
 ) {
   if (!expected) return
-  const index = messages.findLastIndex((message) => message.type === "assistant" && backendOf(message) === backendID)
+  // Locate the mapped assistant directly rather than requiring it to be the latest assistant:
+  // a later failed, cancelled, or reverted turn must not discard the last successful checkpoint.
+  const index = messages.findIndex(
+    (message) => message.id === expected.cursor && message.type === "assistant" && backendOf(message) === backendID,
+  )
   const reply = messages[index]
   if (reply?.type !== "assistant" || reply.error || !reply.finish) return
   const value = Option.getOrUndefined(Schema.decodeUnknownOption(Checkpoint)(reply.native?.acp))
-  if (!value || value.openCodeSessionID !== sessionID || value.cwd !== cwd || value.cursor !== reply.id) return
+  if (
+    !value ||
+    value.openCodeSessionID !== sessionID ||
+    (value.cwd !== cwd && options?.allowCwdChange !== true) ||
+    value.cursor !== reply.id
+  )
+    return
   if (expected.cursor !== reply.id || expected.sessionId !== value.sessionId) return
   if ((value.accountKey ?? undefined) !== accountKey || (expected.accountKey ?? undefined) !== accountKey) return
   if (value.prefix !== fingerprint(messages.slice(0, index))) return
   if (value.reply !== fingerprint(reply.content)) return
   return { value, offset: index + 1, targetKey: expected.targetKey }
+}
+
+/**
+ * Validates a KV-stored continuation marker against the current transcript. The anchor may be a
+ * failed or cancelled assistant, so its stored reply hash is optional; the prefix and session
+ * identity still fail closed after a revert, account/cwd change, or transcript rewrite.
+ */
+export function resumeCheckpoint(
+  messages: readonly SessionMessage.Info[],
+  backendID: string,
+  cwd: string,
+  sessionID: string,
+  raw: unknown,
+  accountKey?: string,
+  options?: { readonly allowCwdChange?: boolean },
+) {
+  if (raw === undefined) return
+  const value = Option.getOrUndefined(Schema.decodeUnknownOption(ResumeCheckpoint)(raw))
+  if (
+    !value ||
+    value.openCodeSessionID !== sessionID ||
+    (value.cwd !== cwd && options?.allowCwdChange !== true)
+  )
+    return
+  if ((value.accountKey ?? undefined) !== accountKey) return
+  const index = messages.findIndex((message) => message.id === value.cursor)
+  const anchor = messages[index]
+  if (index < 0 || anchor?.type !== "assistant" || backendOf(anchor) !== backendID) return
+  if (value.prefix !== fingerprint(messages.slice(0, index))) return
+  const reply = fingerprint(anchor.content)
+  if (value.reply !== undefined && value.reply !== reply) return
+  const { targetKey, ...fields } = value
+  return {
+    value: { ...fields, reply },
+    offset: index + 1,
+    targetKey,
+  }
 }
 
 // Model/agent selectors and idle markers do not belong to the conversation sent to the peer.
@@ -296,19 +344,21 @@ function historyEntry(
 export function runtimeInstructions(options: {
   readonly bridgeName?: string
   readonly bridgeTools?: ReadonlySet<string>
+  readonly originalBridgeTools?: ReadonlySet<string>
   readonly executeTool?: string
   readonly routingOffered?: boolean
   readonly subagentLimitReached?: boolean
 }) {
   const bridgeName = options.bridgeName
-  const hasQuestion = bridgeName !== undefined && options.bridgeTools?.has("question") === true
+  const originalBridgeTools = options.originalBridgeTools ?? options.bridgeTools
+  const hasQuestion = bridgeName !== undefined && originalBridgeTools?.has("question") === true
   const nativeTools = [
     "file read/write/edit",
     "search",
-    ...(!options.routingOffered || !options.bridgeTools?.has("shell") ? ["shell commands"] : []),
+    ...(!options.routingOffered || !originalBridgeTools?.has("shell") ? ["shell commands"] : []),
     "web fetch/search",
     "planning steps",
-    ...(!options.subagentLimitReached && (!options.routingOffered || !options.bridgeTools?.has("subagent"))
+    ...(!options.subagentLimitReached && (!options.routingOffered || !originalBridgeTools?.has("subagent"))
       ? ["your own subagents"]
       : []),
   ]
@@ -319,8 +369,8 @@ export function runtimeInstructions(options: {
     "",
     `- Keep using your own built-in tools for local coding work (${nativeTools.join(", ")}).`,
     hasQuestion
-      ? `- Do not call your built-in \`ask_question\` tool: ACP v1 has no reply channel for it and it will fail. When you need to ask the user structured questions, call the \`question\` tool exposed by the \`${bridgeName}\` MCP server instead (unless host instructions specify another interactive tool such as \`openchamber_render\`).`
-      : "- Do not call your built-in `ask_question` tool: ACP v1 has no reply channel for it and it will fail. Ask clarifying questions directly in plain text instead (unless host instructions specify another interactive tool).",
+      ? `- When you need to ask the user structured questions, call the \`question\` tool exposed by the \`${bridgeName}\` MCP server (unless host instructions specify another interactive tool such as \`openchamber_render\`). Native ACP elicitation is also supported; do not call both the bridged \`question\` tool and your built-in \`ask_question\` tool for the same question.`
+      : "- When you need to ask the user structured questions, use your built-in `ask_question` tool when it is available through ACP elicitation; on older agents where it is unavailable, ask clarifying questions directly in plain text (unless host instructions specify another interactive tool).",
   ]
   if (bridgeName) {
     const examples = ["question", "skill", options.executeTool ?? "execute"]
@@ -335,8 +385,8 @@ export function runtimeInstructions(options: {
       `- OpenCode host, plugin, and bridged MCP tools are exposed only through the active trusted \`${bridgeName}\` MCP server. When OpenCode or client instructions refer to those tools${exampleText}, invoke them via \`${bridgeName}\`; do not retry rejected native or workspace MCP tools or assume another same-named MCP server is OpenCode's bridge.`,
     )
     if (!options.routingOffered) {
-      const hasShell = options.bridgeTools?.has("shell") === true
-      const hasSubagent = options.bridgeTools?.has("subagent") === true && !options.subagentLimitReached
+      const hasShell = originalBridgeTools?.has("shell") === true
+      const hasSubagent = originalBridgeTools?.has("subagent") === true && !options.subagentLimitReached
       const bridgedCompat = [...(hasShell ? ["shell"] : []), ...(hasSubagent ? ["subagent"] : [])]
       if (bridgedCompat.length > 0) {
         const nativeNames = [...(hasShell ? ["`run_command`"] : []), ...(hasSubagent ? ["`invoke_subagent`"] : [])]

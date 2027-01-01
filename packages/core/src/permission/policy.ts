@@ -3,7 +3,7 @@ export * as PermissionPolicy from "./policy.js"
 import { Machine } from "@opencode/schema/machine"
 import type { Permission } from "@opencode/schema/permission"
 import { Workspace } from "@opencode/schema/workspace"
-import { Schema } from "effect"
+import { Data, Schema } from "effect"
 import { Wildcard } from "../util/wildcard.js"
 
 /** Actions whose resources are file paths. */
@@ -14,6 +14,8 @@ export interface EvaluateOptions {
   readonly caseInsensitive?: boolean
   /** Whether file paths on a paired machine ignore case by default, when known from its worker's hello. */
   readonly machineCaseInsensitive?: (machine: string) => boolean | undefined
+  /** Additional forms of a resource matched alongside it, such as an absolute path for a relative file resource. */
+  readonly aliases?: (resource: string) => readonly string[]
   /** Equivalent spellings for one resource, such as a symlinked path and its real path. */
   readonly resourceVariants?: (action: string, resource: string) => readonly string[]
 }
@@ -25,16 +27,14 @@ export function ignoresCase(action: string, resource?: string, options?: Evaluat
     // Windows paths ignore case on any host: local server paths (`C:/…`, `//server/…`, `\\server\…`),
     // machine/local-prefixed paths (`win:C:/…`, `win:\\server\…`, `win://server/…`, `local:C:/…`), and `wrk_…:C:/…`.
     if (WINDOWS_REST.test(resource)) return true
-    const colon = resource.indexOf(":")
-    if (colon > 1) {
-      const prefix = resource.slice(0, colon)
-      const rest = resource.slice(colon + 1)
-      if ((prefix === "local" || isMachineName(prefix) || isWorkspaceID(prefix)) && WINDOWS_REST.test(rest)) return true
+    const prefixed = splitEnvironment(resource)
+    if (prefixed) {
+      if (WINDOWS_REST.test(prefixed.rest)) return true
       // POSIX workspace sandboxes (`wrk_…:/…`, after `WINDOWS_REST` handled `wrk_…:C:/…`) are case-sensitive on every host.
-      if (isWorkspaceID(prefix)) return false
-      if (isMachineName(prefix) && MACHINE_REST.test(rest))
+      if (isWorkspaceID(prefixed.prefix)) return false
+      if (isMachineName(prefixed.prefix) && MACHINE_REST.test(prefixed.rest))
         return (
-          options?.machineCaseInsensitive?.(prefix) ??
+          options?.machineCaseInsensitive?.(prefixed.prefix) ??
           options?.caseInsensitive ??
           (process.platform === "darwin" || process.platform === "win32")
         )
@@ -49,6 +49,33 @@ const isWorkspaceID = Schema.is(Workspace.ID)
 const WINDOWS_REST = /^(?:[A-Za-z]:[\\/]|\/\/|\\\\)/
 const MACHINE_REST = /^(?:\/(?!\/)|~|[A-Za-z]:[\\/]|\\|\*$)/
 
+function splitEnvironment(resource: string) {
+  const colon = resource.indexOf(":")
+  if (colon <= 1) return undefined
+  const prefix = resource.slice(0, colon)
+  if (prefix !== "local" && !isMachineName(prefix) && !isWorkspaceID(prefix)) return undefined
+  return { prefix, rest: resource.slice(colon + 1) }
+}
+
+/** True when `resource` has a `local:`, `wrk_…:`, or machine-name prefix followed by a rooted Windows or UNC path. */
+export function isWindowsEnvironmentResource(resource: string): boolean {
+  const prefixed = splitEnvironment(resource)
+  return prefixed !== undefined && WINDOWS_REST.test(prefixed.rest)
+}
+
+/** Resource and any configured aliases paired with each candidate's case-sensitivity setting. */
+export function candidates(action: string, resource: string, options?: EvaluateOptions) {
+  const values = new Set([
+    resource,
+    ...(options?.aliases?.(resource) ?? []),
+    ...(options?.resourceVariants?.(action, resource) ?? []),
+  ])
+  return [...values].map((value) => ({
+    value,
+    ignoreCase: ignoresCase(action, value, options),
+  }))
+}
+
 /**
  * True when `pattern` matches every possible string under `Wildcard.match`:
  * one or more `*`, optionally followed by trailing ` *` (which compiles to `( .*)?`).
@@ -61,7 +88,7 @@ export function isUniversalPattern(pattern: string): boolean {
  * Actions only an allow rule naming them grants, such as one saved by "Allow always". A blanket allow, like
  * `"permission": "allow"`, asks for them instead; a deny or ask by any pattern still applies.
  */
-export const explicitActions = ["artifact_publish"]
+const explicitActions = ["artifact_publish", "handoff"]
 
 function matchesAction(rule: Permission.Rule, action: string) {
   if (rule.effect === "allow" && rule.action !== action && explicitActions.includes(action)) return false
@@ -73,34 +100,36 @@ function matchesAction(rule: Permission.Rule, action: string) {
  * - `override`: ordered last-match-wins layers (defaults -> agent -> session)
  * - `fallback`: ask-settling layers (e.g. saved approvals), never overrides `deny` or `allow`
  */
-export type Policy =
-  | { readonly _tag: "rules"; readonly rules: Permission.Ruleset }
-  | { readonly _tag: "override"; readonly base: Policy; readonly next: Permission.Ruleset }
-  | { readonly _tag: "fallback"; readonly base: Policy; readonly secondary: Policy }
+export type Policy = Data.TaggedEnum<{
+  rules: { readonly rules: Permission.Ruleset }
+  override: { readonly base: Policy; readonly next: Permission.Ruleset }
+  fallback: { readonly base: Policy; readonly secondary: Policy }
+}>
+const Policy = Data.taggedEnum<Policy>()
 
-export const empty: Policy = { _tag: "rules", rules: [] }
+export const empty: Policy = Policy.rules({ rules: [] })
 
 function isEmpty(policy: Policy): boolean {
   return policy._tag === "rules" && policy.rules.length === 0
 }
 
 export function fromRules(...rulesets: Permission.Ruleset[]): Policy {
-  return { _tag: "rules", rules: rulesets.flat() }
+  return Policy.rules({ rules: rulesets.flat() })
 }
 
 /** Last-match-wins layer on top of `base`. */
 export function override(base: Policy, ...rulesets: Permission.Ruleset[]): Policy {
   const next = rulesets.flat()
   if (next.length === 0) return base
-  if (base._tag === "rules") return { _tag: "rules", rules: [...base.rules, ...next] }
-  return { _tag: "override", base, next }
+  if (base._tag === "rules") return Policy.rules({ rules: [...base.rules, ...next] })
+  return Policy.override({ base, next })
 }
 
 /** Settles `ask` results using `secondary`; `deny` and `allow` from `base` are preserved unchanged. */
 export function fallback(base: Policy, secondary: Policy): Policy {
   if (isEmpty(base)) return secondary
   if (isEmpty(secondary)) return base
-  return { _tag: "fallback", base, secondary }
+  return Policy.fallback({ base, secondary })
 }
 
 interface InternalEvaluateOptions extends EvaluateOptions {
@@ -113,13 +142,12 @@ function matchLast(
   resource: string,
   options?: InternalEvaluateOptions,
 ): Permission.Rule | undefined {
-  const ignoreCase = ignoresCase(action, resource, options)
-  const requestVariants = options?.resourceVariants?.(action, resource) ?? [resource]
+  const values = candidates(action, resource, options)
   return rules.findLast((rule) => {
     if (!matchesAction(rule, action)) return false
     const patterns = [rule.resource, ...(options?.ruleVariants?.(action, rule.resource) ?? [])]
-    return requestVariants.some((request) =>
-      patterns.some((pattern) => Wildcard.match(request, pattern, ignoreCase)),
+    return values.some((candidate) =>
+      patterns.some((pattern) => Wildcard.match(candidate.value, pattern, candidate.ignoreCase)),
     )
   })
 }

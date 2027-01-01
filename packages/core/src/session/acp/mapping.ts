@@ -107,6 +107,20 @@ export const Checkpoint = Schema.Struct({
   accountKey: Schema.optionalKey(Schema.String),
   // Absent on checkpoints written before peers could mirror OpenCode's agent mode.
   agentMode: Schema.optionalKey(Schema.Boolean),
+  /** Agent-issued message id anchoring the completed turn when a verified backend supports per-turn fork. */
+  messageId: Schema.optionalKey(Schema.String),
+})
+
+/**
+ * KV-stored continuation checkpoint used when the aligned transcript anchor is not a normal
+ * completed-turn checkpoint (for example after a failed/cancelled dispatched turn or a native
+ * fork/revert). Its anchor may be an assistant message whose own native metadata still names
+ * an ancestor session, so validation checks the stored session and transcript prefix here.
+ */
+export const ResumeCheckpoint = Schema.Struct({
+  ...Checkpoint.fields,
+  reply: Schema.optionalKey(Schema.String),
+  targetKey: Schema.optionalKey(Schema.String),
 })
 
 export const backendOf = (message: SessionMessage.Assistant) => {
@@ -125,6 +139,17 @@ export const mappingKey = (sessionID: string, backend: string) =>
 
 // Uses the same prefix so deleting a session removes any pending ACP recovery marker automatically.
 export const pendingKey = (sessionID: string) => `${mappingPrefix(sessionID)}$pending`
+
+// Out-of-transcript continuation marker; preferred over the message checkpoint while valid.
+export const resumeKey = (sessionID: string, backend: string) => `${mappingPrefix(sessionID)}$resume:${backend}`
+
+// Set when a revert commits, so every ACP backend resets its own native session before resuming.
+// The shared marker stays set until a subsequent revert rewrites it; each backend records its own
+// acknowledgement so handling one backend never makes another backend's old mapping look safe.
+export const revertKey = (sessionID: string) => `${mappingPrefix(sessionID)}$revert`
+export const revertHandledKey = (sessionID: string, backend: string) =>
+  `${mappingPrefix(sessionID)}$revert-handled:${backend}`
+export const revertHandledPrefix = (sessionID: string) => `${mappingPrefix(sessionID)}$revert-handled:`
 
 // Tracks wire-confirmed plugin context state for an external ACP session independently of local recovery cursors.
 export const externalContextKey = (sessionID: string, backend: string) =>

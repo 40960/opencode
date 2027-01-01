@@ -20,7 +20,7 @@ test("the prompt keeps pasted control characters and drops escape sequences", as
   expect(setup.renderer.currentFocusedEditor?.plainText).toBe("xa\fbc\0d")
 })
 
-async function promptApp(seed?: PromptInfo) {
+async function promptApp(seed?: PromptInfo, selectedModel = model("Paste Model")) {
   const sessionID = `ses_paste_${crypto.randomUUID()}`
   const prompted = Promise.withResolvers<any>()
   if (seed) saveDraft(sessionID, { prompt: seed, cursor: Infinity })
@@ -29,7 +29,7 @@ async function promptApp(seed?: PromptInfo) {
     fetch: async (url, request) => {
       const location = { directory }
       if (url.pathname === "/api/agent") return json({ location, data: [agent("build")] })
-      if (url.pathname === "/api/model") return json({ location, data: [model("Paste Model")] })
+      if (url.pathname === "/api/model") return json({ location, data: [selectedModel] })
       if (url.pathname === `/api/session/${sessionID}`) return json({ data: session(sessionID) })
       if (url.pathname.endsWith("/message") || url.pathname.endsWith("/inbox")) return json({ data: [], cursor: {} })
       if (url.pathname.endsWith("/prompt")) {
@@ -39,7 +39,7 @@ async function promptApp(seed?: PromptInfo) {
     },
   })
   await setup.ready
-  await setup.waitForFrame((frame) => frame.includes("Paste Model"))
+  await setup.waitForFrame((frame) => frame.includes(selectedModel.name))
   return { setup, prompted: prompted.promise, text: () => setup.renderer.currentFocusedEditor?.plainText }
 }
 
@@ -124,4 +124,40 @@ test.each([
   await setup.waitFor(() => text() === `see ${part.mention.text} `)
   setup.mockInput.pressEnter()
   expect((await prompted)[kind]).toEqual([part])
+})
+
+test("pastes audio and model-supported video attachments but keeps unsupported audio as text", async () => {
+  await using tmp = await tmpdir()
+  const audio = path.join(tmp.path, "clip.mp3")
+  const video = path.join(tmp.path, "clip.mp4")
+  await Promise.all([Bun.write(audio, new Uint8Array([1, 2, 3])), Bun.write(video, new Uint8Array([4, 5, 6]))])
+
+  const multimodal = {
+    ...model("Multimodal Model"),
+    capabilities: { input: ["text", "audio", "video"], output: ["text"], tools: true },
+  }
+  const allowed = await promptApp(undefined, multimodal)
+  try {
+    await allowed.setup.mockInput.pasteBracketedText(audio)
+    await allowed.setup.waitFor(() => allowed.text() === "[Audio 1] ")
+    await allowed.setup.mockInput.pasteBracketedText(video)
+    await allowed.setup.waitFor(() => allowed.text() === "[Audio 1] [Video 1] ")
+    allowed.setup.mockInput.pressEnter()
+    const payload = await allowed.prompted
+    expect(payload.files).toHaveLength(2)
+    expect(payload.files[0]).toMatchObject({ name: "clip.mp3", uri: "data:audio/mpeg;base64,AQID" })
+    expect(payload.files[1]).toMatchObject({ name: "clip.mp4" })
+    expect(payload.files[1].uri).toMatch(/^(?:data:video\/mp4;base64,BAUG|file:.*clip\.mp4)$/)
+  } finally {
+    await allowed.setup[Symbol.asyncDispose]()
+  }
+
+  const textOnly = await promptApp()
+  try {
+    await textOnly.setup.mockInput.pasteBracketedText(audio)
+    await textOnly.setup.waitFor(() => textOnly.text()?.includes("clip.mp3") === true)
+    expect(textOnly.text()).not.toContain("[Audio")
+  } finally {
+    await textOnly.setup[Symbol.asyncDispose]()
+  }
 })

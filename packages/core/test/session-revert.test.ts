@@ -199,6 +199,91 @@ describe("Session.revert files", () => {
     }),
   )
 
+  it.live("restores a file to the pre-steer snapshot when a later assistant changed it again", () =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      const directory = path.join(tmp.path, "project")
+      const file = path.join(directory, "a.txt")
+      yield* Effect.promise(async () => {
+        await initGit(directory)
+        await Bun.write(file, "a0\n")
+        await $`git -c core.fsmonitor=false add .`.cwd(directory).quiet()
+      })
+      const session = yield* Session.Service
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const created = yield* session.create({ location: { directory: AbsolutePath.make(directory) } })
+      const u1 = yield* session.prompt({ sessionID: created.id, text: "U1", resume: false })
+      yield* SessionInbox.promote(database.db, bus, created.id, "steer")
+
+      yield* Effect.gen(function* () {
+        const plugins = yield* Plugin.Service
+        yield* plugins.awaitActivation
+        const snapshot = yield* Snapshot.Service
+        const s0 = yield* snapshot.capture()
+        if (!s0) throw new Error("Initial snapshot missing")
+        const a1 = SessionMessage.ID.create()
+        yield* bus.publish(SessionEvent.Step.Started, {
+          sessionID: created.id,
+          assistantMessageID: a1,
+          agent: Agent.defaultID,
+          model: { id: Model.ID.make("test-model"), providerID: Provider.ID.make("test-provider") },
+          snapshot: s0,
+          started: 0,
+        })
+        const u2 = yield* session.prompt({ sessionID: created.id, text: "U2", resume: false })
+        yield* SessionInbox.promote(database.db, bus, created.id, "steer")
+        yield* Effect.promise(() => Bun.write(file, "a1\n"))
+        const s1 = yield* snapshot.capture()
+        if (!s1) throw new Error("Steer snapshot missing")
+        yield* bus.publish(SessionEvent.Step.Ended, {
+          sessionID: created.id,
+          assistantMessageID: a1,
+          finish: "stop",
+          cost: Money.USD.zero,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          snapshot: s1,
+          files: yield* snapshot.files({ from: s0, to: s1 }),
+          native: {
+            acpBackend: "antigravity",
+            acpFileBoundary: {
+              ambiguous: true,
+              steers: [{ messageID: u2.id, start: s0, snapshot: s1 }],
+            },
+          },
+        })
+        const u3 = yield* session.prompt({ sessionID: created.id, text: "U3", resume: false })
+        yield* SessionInbox.promote(database.db, bus, created.id, "steer")
+        const a3 = SessionMessage.ID.create()
+        yield* bus.publish(SessionEvent.Step.Started, {
+          sessionID: created.id,
+          assistantMessageID: a3,
+          agent: Agent.defaultID,
+          model: { id: Model.ID.make("test-model"), providerID: Provider.ID.make("test-provider") },
+          snapshot: s1,
+          started: 1,
+        })
+        yield* Effect.promise(() => Bun.write(file, "a2\n"))
+        const s2 = yield* snapshot.capture()
+        if (!s2) throw new Error("Later snapshot missing")
+        yield* bus.publish(SessionEvent.Step.Ended, {
+          sessionID: created.id,
+          assistantMessageID: a3,
+          finish: "stop",
+          cost: Money.USD.zero,
+          tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+          snapshot: s2,
+          files: yield* snapshot.files({ from: s1, to: s2 }),
+          native: { acpBackend: "antigravity", acpStartSnapshot: s1 },
+        })
+        expect(u1.type).toBe("user")
+        expect(u3.type).toBe("user")
+        yield* session.revert.stage({ sessionID: created.id, messageID: u2.id, files: true })
+        expect(yield* Effect.promise(() => Bun.file(file).text())).toBe("a0\n")
+      }).pipe(Effect.provide(LocationServiceMap.Service.get(created.location)))
+    }),
+  )
+
   it.live(
     "cancels user-backgrounded and directly backgrounded REPL jobs on revert without touching non-REPL jobs",
     () =>

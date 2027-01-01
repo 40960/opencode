@@ -34,6 +34,19 @@ export type ToolFailure = {
 
 export type PermissionRejection = Extract<PermissionDenial, { readonly kind: "declined" | "corrected" }>
 
+/** Adds readable error text from a failed bridge result when metadata only carries `error: true`. */
+export function bridgeResultMetadata(
+  metadata: Record<string, unknown> | undefined,
+  content: ReadonlyArray<{ readonly type: string; readonly text?: string }> | undefined,
+): Record<string, unknown> | undefined {
+  if (metadata?.error !== true) return metadata
+  const text = (content ?? [])
+    .flatMap((part) => (part.type === "text" && typeof part.text === "string" ? [part.text] : []))
+    .join("\n")
+    .trim()
+  return { ...metadata, error: text || "Tool execution failed without returning an error message." }
+}
+
 export type AskDecision =
   | boolean
   | { readonly allowed: true }
@@ -279,7 +292,7 @@ function capProgressOutput(text: string | undefined): string | undefined {
 
 export function output(
   adapter: ToolAdapter,
-  emit: (event: StreamEvent) => void,
+  emitEvent: (event: StreamEvent) => void,
   ask: Ask,
   progress: (
     id: string,
@@ -291,6 +304,7 @@ export function output(
   signal: AbortSignal,
   options?: {
     noticePrefix?: string
+    quotaBannerCandidate?: (text: string) => boolean
     cwd?: string
     complete?: Complete
     fail?: Fail
@@ -300,6 +314,12 @@ export function output(
 ) {
   const permSignal = options?.permissionSignal ?? signal
   const cwd = options?.cwd ?? "."
+  let beforeEmitHook: ((event: StreamEvent) => void) | undefined
+  const emit = (event: StreamEvent) => {
+    const hook = beforeEmitHook
+    if (hook) hook(event)
+    emitEvent(event)
+  }
   type Entry = NormalizedTool & {
     id: string
     settled: boolean
@@ -323,9 +343,21 @@ export function output(
   const tools = new Map<string, Entry>()
   const unsupported = new Set<string>()
   const denials = new Map<string, PermissionDenial>()
-  // Only a short, standalone text response can be a provider notice.
+  // A trailing, short, standalone text block can be a provider quota banner; hold it until we know
+  // whether it matched, so an earlier reply or tool call never publishes the banner as assistant text.
   const prefix = options?.noticePrefix
-  let notice = prefix ? "" : undefined
+  const bannerCandidate =
+    options?.quotaBannerCandidate ??
+    (prefix
+      ? (text: string) => {
+          const trimmed = text.trimStart()
+          if (!prefix || !trimmed) return true
+          return trimmed.startsWith(prefix[0]!) && text.trim().length <= 1024
+        }
+      : undefined)
+  let pendingBanner: string | undefined
+  let streamLineStart = true
+  let streamMessageId: string | undefined
   let active: { type: "text" | "reasoning"; id: string } | undefined
   let wrote = false
   let wroteText = false
@@ -346,8 +378,15 @@ export function output(
     emit(active.type === "text" ? StreamEvent.textEnd({ id: active.id }) : StreamEvent.reasoningEnd({ id: active.id }))
     active = undefined
   }
+  const updateLineStart = (text: string) => {
+    for (const char of text) {
+      if (char === "\n" || char === "\r" || char === "\u2028" || char === "\u2029") streamLineStart = true
+      else if (streamLineStart && char !== " " && char !== "\t" && char !== "\uFEFF") streamLineStart = false
+    }
+  }
   const write = (type: "text" | "reasoning", text: string) => {
     wrote = true
+    if (type === "text") updateLineStart(text)
     if (type === "text" && text.trim().length > 0) wroteText = true
     if (active?.type !== type) {
       endActive()
@@ -357,9 +396,52 @@ export function output(
     const delta = { id: active.id, text }
     emit(type === "text" ? StreamEvent.textDelta(delta) : StreamEvent.reasoningDelta(delta))
   }
-  const flushNotice = () => {
-    if (notice) write("text", notice)
-    notice = undefined
+  const flushBanner = () => {
+    if (pendingBanner) write("text", pendingBanner)
+    pendingBanner = undefined
+  }
+  const findBannerSuffix = (text: string, lineStart: boolean) => {
+    if (!prefix || !bannerCandidate) return undefined
+    const marker = prefix[0]!
+    let atLineStart = lineStart
+    for (let index = 0; index < text.length; index++) {
+      const char = text[index]!
+      if (char === "\n" || char === "\r" || char === "\u2028" || char === "\u2029") {
+        atLineStart = true
+        continue
+      }
+      if (!atLineStart) continue
+      if (char === " " || char === "\t" || char === "\uFEFF") continue
+      if (char !== marker) {
+        atLineStart = false
+        continue
+      }
+      const suffix = text.slice(index)
+      if (bannerCandidate(suffix)) return { index, suffix }
+      atLineStart = false
+    }
+    return undefined
+  }
+  const writeStreamText = (text: string) => {
+    if (!prefix || !bannerCandidate) {
+      write("text", text)
+      return
+    }
+    const combined = pendingBanner === undefined ? text : pendingBanner + text
+    const startsLine = pendingBanner === undefined ? streamLineStart : true
+    pendingBanner = undefined
+    const split = findBannerSuffix(combined, startsLine)
+    if (!split) {
+      write("text", combined)
+      return
+    }
+    const leading = combined.slice(0, split.index)
+    if (leading.trim() === "") {
+      pendingBanner = leading + split.suffix
+      return
+    }
+    write("text", leading)
+    pendingBanner = split.suffix
   }
   const tool = (update: ToolCallUpdate, request = false) => {
     wrote = true
@@ -433,9 +515,13 @@ export function output(
         }
       : rawResult
     const denial = denials.get(entry.id)
-    const failed = entry.update.status === "failed" || denial !== undefined
+    const bridgeErrorValue = entry.bridgeMetadata?.error
+    const bridgeErrorText =
+      typeof bridgeErrorValue === "string" && bridgeErrorValue.trim() ? bridgeErrorValue.trim() : undefined
+    const bridgeError = bridgeErrorValue === true || bridgeErrorText !== undefined
+    const failed = entry.update.status === "failed" || denial !== undefined || bridgeError
     const resultWithStatus =
-      failed && denial && result.metadata?.status === "completed"
+      failed && result.metadata?.status === "completed"
         ? { ...result, metadata: { ...result.metadata, status: "failed" } }
         : result
     const notices = [
@@ -449,19 +535,29 @@ export function output(
             text: [resultWithStatus.text.trim() ? resultWithStatus.text : "", ...notices].filter(Boolean).join("\n"),
           }
         : resultWithStatus
-    const diagnostic =
-      failed && !withNotice.text.trim() ? failureDiagnostic(entry.update, resultWithStatus.metadata) : undefined
-    const formatted =
-      failed && !withNotice.text.trim()
+    const preferred =
+      failed &&
+      bridgeErrorText !== undefined &&
+      entry.update.status !== "failed" &&
+      bridgeErrorText !== withNotice.text.trim()
         ? {
             ...withNotice,
+            text: [bridgeErrorText, ...notices.filter((note) => !bridgeErrorText.includes(note))].join("\n"),
+          }
+        : withNotice
+    const diagnostic =
+      failed && !preferred.text.trim() ? failureDiagnostic(entry.update, resultWithStatus.metadata) : undefined
+    const formatted =
+      failed && !preferred.text.trim()
+        ? {
+            ...preferred,
             text:
               diagnostic ??
               (entry.name === "shell"
                 ? "Shell command failed without returning output."
                 : "Tool execution failed without returning output."),
           }
-        : withNotice
+        : preferred
     if (failed) {
       if (!options?.fail) {
         emit(
@@ -516,9 +612,10 @@ export function output(
             adapter.bridgeArgumentsMatch?.(entry.publishedUpdate ?? entry.update, entry.input, args) === true)
         )
       })
-      if (matches.length !== 1) return
-      matches[0].claimed = true
-      return matches[0].id
+      const first = matches[0]
+      if (!first) return
+      first.claimed = true
+      return first.id
     },
     bridgeProgress(id: string, metadata: Record<string, unknown>) {
       if (ended || signal.aborted) return
@@ -567,27 +664,26 @@ export function output(
     },
     update(update: SessionUpdate) {
       if (signal.aborted) return
-      if (prefix && notice !== undefined && update.sessionUpdate === "agent_message_chunk") {
-        if (update.content.type === "text" && notice.length + update.content.text.length <= 1024) {
-          const next = notice + update.content.text
-          if (!next.trimStart() || next.trimStart().startsWith(prefix)) {
-            notice = next
-            return
-          }
-        }
-        flushNotice()
-      }
-      if (update.sessionUpdate === "agent_thought_chunk" && notice) flushNotice()
       if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-        flushNotice()
-        tool(update)
+        let prepared = false
+        beforeEmitHook = (event) => {
+          if (prepared || (event.type !== "tool-call" && event.type !== "tool-result")) return
+          prepared = true
+          flushBanner()
+          streamLineStart = true
+        }
+        try {
+          tool(update)
+        } finally {
+          beforeEmitHook = undefined
+        }
         return
       }
       if (update.sessionUpdate === "plan") {
-        // A plan is visible output, but a later quota banner can still be the peer's only text.
-        if (notice) flushNotice()
         const todos = parseTodos(update.entries)
         if (!todos) return
+        flushBanner()
+        streamLineStart = true
         wrote = true
         endActive()
         const id = crypto.randomUUID()
@@ -609,8 +705,24 @@ export function output(
       }
       if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") return
       if (update.content.type !== "text" || !update.content.text) return
-      const type = update.sessionUpdate === "agent_message_chunk" ? "text" : "reasoning"
-      write(type, update.content.text)
+      if (update.sessionUpdate === "agent_message_chunk") {
+        const messageId =
+          "messageId" in update && typeof update.messageId === "string" && update.messageId ? update.messageId : undefined
+        if (messageId !== undefined) {
+          if (streamMessageId === undefined) {
+            streamMessageId = messageId
+          } else if (messageId !== streamMessageId) {
+            if (pendingBanner !== undefined) flushBanner()
+            streamMessageId = messageId
+            streamLineStart = true
+          }
+        }
+        writeStreamText(update.content.text)
+      } else {
+        flushBanner()
+        streamLineStart = true
+        write("reasoning", update.content.text)
+      }
     },
     async permission(request: RequestPermissionRequest): Promise<RequestPermissionResponse> {
       if (permSignal.aborted) return cancelled()
@@ -708,9 +820,9 @@ export function output(
     },
     end<T = string>(detect?: (text: string) => T | undefined): T | undefined {
       ended = true
-      const quota = notice ? detect?.(notice) : undefined
-      if (quota) notice = undefined
-      flushNotice()
+      const quota = pendingBanner !== undefined ? detect?.(pendingBanner) : undefined
+      if (quota) pendingBanner = undefined
+      else flushBanner()
       endActive()
       for (const entry of tools.values()) {
         if (entry.published || entry.settled) continue
