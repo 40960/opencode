@@ -187,6 +187,12 @@ describe("SessionStats", () => {
         tokens: { input: 1, output: 1, reasoning: 1, cache: { read: 1, write: 1 } },
       })
       yield* bus.publish(SessionEvent.UsageRecorded, {
+        sessionID,
+        source: "generate",
+        cost: Money.USD.make(0.75),
+        tokens: { input: 5, output: 4, reasoning: 3, cache: { read: 2, write: 1 } },
+      })
+      yield* bus.publish(SessionEvent.UsageRecorded, {
         sessionID: usageOnlyID,
         source: "compaction",
         cost: Money.USD.make(0.25),
@@ -204,8 +210,8 @@ describe("SessionStats", () => {
       expect(stats.subagents).toBe(1)
       expect(stats.prompts).toBe(1)
       expect(stats.steps).toBe(3)
-      expect(stats.tokens).toEqual({ input: 42, output: 22, reasoning: 10, cache: { read: 18, write: 6 } })
-      expect(stats.cost).toBe(Money.USD.make(6.25))
+      expect(stats.tokens).toEqual({ input: 47, output: 26, reasoning: 13, cache: { read: 20, write: 7 } })
+      expect(stats.cost).toBe(Money.USD.make(7))
       expect(stats.tools).toMatchObject({
         mode: "detail",
         totals: { calls: 3, succeeded: 1, failed: 1, unfinished: 1 },

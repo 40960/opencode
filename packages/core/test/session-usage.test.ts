@@ -107,3 +107,25 @@ test("records billed-accurate cost while storing context-sized tokens for fallba
   })
   expect(longContext.cost).toBeCloseTo(0.3825, 10)
 })
+
+test("can conservatively price cumulative usage at the base tier when no single-request context is known", () => {
+  const tiered = [
+    {
+      input: Money.USDPerMillionTokens.make(3),
+      output: Money.USDPerMillionTokens.make(15),
+      cache: { read: Money.USDPerMillionTokens.make(0.3), write: Money.USDPerMillionTokens.make(3.75) },
+    },
+    {
+      tier: { type: "context" as const, size: 200_000 },
+      input: Money.USDPerMillionTokens.make(6),
+      output: Money.USDPerMillionTokens.make(22.5),
+      cache: { read: Money.USDPerMillionTokens.make(0.6), write: Money.USDPerMillionTokens.make(7.5) },
+    },
+  ]
+  const cumulative = { input: 250_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } }
+  expect(SessionUsage.calculateCost(tiered, cumulative, undefined, { missingContext: "base" })).toBeCloseTo(0.765, 10)
+  expect(SessionUsage.calculateCost(tiered, cumulative, 150_000, { missingContext: "base" })).toBeCloseTo(0.765, 10)
+  expect(SessionUsage.calculateCost(tiered, cumulative, 250_000, { missingContext: "base" })).toBeCloseTo(1.5225, 10)
+  // The default keeps native behavior: billed input alone still selects a tier when contextTokens is absent.
+  expect(SessionUsage.calculateCost(tiered, cumulative)).toBeCloseTo(1.5225, 10)
+})

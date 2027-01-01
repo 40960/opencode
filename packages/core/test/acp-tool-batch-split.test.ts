@@ -26,6 +26,7 @@ import { Provider } from "@opencode/core/provider"
 import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
+import { SessionStats } from "@opencode/core/session/stats"
 import { SessionMessage } from "@opencode/core/session/message"
 import { AcpBackend, type Peer } from "@opencode/core/session/acp/backend"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
@@ -67,6 +68,7 @@ type WorldOptions = {
   readonly git?: boolean
   readonly flagOverrides?: string
   readonly modelCost?: Model.Info["cost"]
+  readonly persistEvents?: boolean
   readonly wrapCapture?: (capture: Snapshot.Interface["capture"]) => Snapshot.Interface["capture"]
 }
 
@@ -110,6 +112,7 @@ const makeWorld = (options?: WorldOptions) =>
           [
             Global.node.replace(global),
             Database.node.replace(Layer.succeedContext(database)),
+            ...(options?.persistEvents ? [Bus.node.replace(Bus.configured({ persist: true }))] : []),
             LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
             PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
             Environment.node.replace(recordingEnvironmentLayer(spawns)),
@@ -144,7 +147,7 @@ const makeWorld = (options?: WorldOptions) =>
         ),
         scope,
       )
-    return { project, server, codeModeAgents: Deferred.await(codeModeAgents) }
+    return { project, server, database, codeModeAgents: Deferred.await(codeModeAgents) }
   })
 
 type PromptContext = {
@@ -175,7 +178,7 @@ const runScenario = (
   },
 ) =>
   Effect.gen(function* () {
-    const { project, server, codeModeAgents } = yield* makeWorld(options)
+    const { project, server, database, codeModeAgents } = yield* makeWorld(options)
     let connects = 0
     let callIndex = 0
     let steerIndex = 0
@@ -239,6 +242,7 @@ const runScenario = (
     return {
       project,
       built,
+      database,
       services,
       sessions,
       session,
@@ -534,14 +538,28 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
     }),
   )
 
-  it.live("splits cleanly when a failed tool is followed by explanatory text", () =>
+  it.live("prices a failed tool turn after explanation text", () =>
     Effect.gen(function* () {
-      const { sessions, session } = yield* runScenario(async ({ emit }) => {
-        emit(toolStart("t1", "Failing tool"))
-        emit(toolEnd("t1", "failed", "permission denied"))
-        emit(textChunk("The tool failed because of permissions."))
-        return { stopReason: "end_turn" }
-      })
+      const { sessions, session } = yield* runScenario(
+        async ({ emit }) => {
+          emit(toolStart("t1", "Failing tool"))
+          emit(toolEnd("t1", "failed", "permission denied"))
+          emit(textChunk("The tool failed because of permissions."))
+          return {
+            stopReason: "end_turn",
+            usage: { totalTokens: 160, inputTokens: 100, outputTokens: 20, thoughtTokens: 10, cachedReadTokens: 30 },
+          }
+        },
+        {
+          modelCost: [
+            {
+              input: Money.USDPerMillionTokens.make(1),
+              output: Money.USDPerMillionTokens.make(2),
+              cache: { read: Money.USDPerMillionTokens.make(0.5), write: Money.USDPerMillionTokens.zero },
+            },
+          ],
+        },
+      )
 
       yield* sessions.prompt({ sessionID: session.id, text: "try" })
       yield* sessions.wait(session.id)
@@ -550,9 +568,81 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       expect(assistants).toHaveLength(2)
       expect(assistants[0]!.finish).toBe("tool-calls")
       expect(toolParts(assistants[0]!)).toHaveLength(1)
+      expect(toolParts(assistants[0]!)[0]!.state.status).toBe("error")
+      expect(assistants[0]!.cost).toBeUndefined()
       expect(assistants[1]!.finish).toBe("stop")
       expect(toolParts(assistants[1]!)).toHaveLength(0)
       expect(textParts(assistants[1]!)).toEqual(["The tool failed because of permissions."])
+      expect(assistants[1]!.cost).toBeCloseTo(0.000175, 10)
+      expect((yield* sessions.get(session.id)).cost).toBeCloseTo(0.000175, 10)
+    }),
+  )
+
+  it.live("prices simple retry usage once through UsageRecorded and real stats", () =>
+    Effect.gen(function* () {
+      const { database, services, sessions, session } = yield* runScenario(
+        async ({ emit, callIndex }) => {
+          if (callIndex === 1) {
+            emit(textChunk("⚠ quota reached"))
+            return {
+              stopReason: "end_turn",
+              usage: { totalTokens: 150, inputTokens: 100, outputTokens: 20, thoughtTokens: 10, cachedReadTokens: 30 },
+            }
+          }
+          emit(textChunk("Retry succeeded."))
+          return {
+            stopReason: "end_turn",
+            usage: { totalTokens: 80, inputTokens: 50, outputTokens: 10, thoughtTokens: 5, cachedReadTokens: 20 },
+          }
+        },
+        {
+          persistEvents: true,
+          modelCost: [
+            {
+              input: Money.USDPerMillionTokens.make(1),
+              output: Money.USDPerMillionTokens.make(2),
+              cache: { read: Money.USDPerMillionTokens.make(0.5), write: Money.USDPerMillionTokens.zero },
+            },
+          ],
+          noticePrefix: "⚠",
+          detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
+        },
+      )
+      const retries: string[] = []
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            retries.push(event.error.type)
+            event.decision = { retry: true, delay: 0 }
+          }),
+        )
+      }).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "simple retry usage" })
+      yield* sessions.wait(session.id)
+      expect(retries).toEqual(["provider.quota"])
+      const assistants = assistantsOf(yield* sessions.context(session.id))
+      expect(assistants).toHaveLength(1)
+      expect(assistants[0]!.cost).toBeCloseTo(0.00009, 10)
+      expect(assistants[0]!.tokens).toEqual({
+        input: 50,
+        output: 10,
+        reasoning: 5,
+        cache: { read: 20, write: 0 },
+      })
+      const info = yield* sessions.get(session.id)
+      expect(info.cost).toBeCloseTo(0.000265, 10)
+      const stats = yield* SessionStats.get({ from: 0, to: Date.now() + 60_000, tools: "none" }).pipe(
+        Effect.provide(database),
+      )
+      expect(stats.cost).toBeCloseTo(0.000265, 10)
+      expect(stats.tokens).toEqual({
+        input: 150,
+        output: 30,
+        reasoning: 15,
+        cache: { read: 50, write: 0 },
+      })
     }),
   )
 

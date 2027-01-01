@@ -632,12 +632,21 @@ database, so an opencode restart can restore the same ACP session.
 - Pricing reuses `SessionUsage.calculateCost` with the model's resolved `cost` and the raw
   `PromptResponse.usage` totals (fresh input, visible output + thought/reasoning at the
   output price, cache read and cache write), never the context-scaled occupancy tokens.
-  Turns that report only `usage_update` occupancy are not priced and keep cost 0; unmatched
-  or explicitly zero-priced models also report cost 0. Segment splits, steered RPCs, late
-  RPC/primary usage, retries, refusals, cancellations/failures, and manual/automatic
-  compaction each account their reported usage once using the same raw totals, without
-  double counting. The published cost/tokens are exposed through standard session message,
-  compaction, session info/stat, and `session.usage.recorded` API consumers and are
+  Context pricing tiers are selected from a reliable single-request occupancy snapshot
+  (`usage_update.used` attributed to that turn/segment, or an attributable compaction
+  `usage_update`), never from the cumulative multi-step input sum; when no reliable
+  snapshot exists the base catalog tier is used conservatively, which may underestimate a
+  tier price near a threshold. Because `usage_update.used` includes that request's
+  generated output, the tier boundary is an estimate rather than an exact prompt-token
+  bill. Turns that report only `usage_update` occupancy are not priced and keep cost 0;
+  unmatched or explicitly zero-priced models also report cost 0. Segment splits, steered
+  RPCs, late RPC/primary usage, retries, refusals, cancellations/failures, and
+  manual/automatic compaction each account their reported usage once using the same raw
+  totals, without double counting. The published cost/tokens are exposed through standard
+  session message, compaction, session info/stat, and `session.usage.recorded` API
+  consumers; stats include assistant rows plus `compaction` and `generate`
+  `UsageRecorded` events (native stateless generation and supplemental ACP usage) once
+  without duplicating assistant-step rows, while title usage remains excluded. These are
   catalog list-price reference estimates, not Antigravity subscription billing or charged
   amounts. When the agent reports nothing, counters are 0, `usageReported: false`, and
   cost is 0. `usage_update` names neither a model nor a request, so a turn records one
@@ -752,8 +761,10 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   attachments (PDFs, videos) are sent as embedded resource blobs when embedded context is
   advertised, otherwise passing their path so the agent can inspect them on demand.
 - Prices come only from exact same-ID official Google/Anthropic models.dev catalog entries
-  (unknown models stay unpriced; explicit config cost, including zero, wins) and reported
-  costs are API reference estimates, not billing. Context windows are unknown (0) until
+  for the built-in Antigravity provider (unknown models stay unpriced; explicit config
+  cost, including zero, wins; configured non-Antigravity local ACP providers are out of
+  scope and remain unpriced with unchanged behavior) and reported costs are API reference
+  estimates, not billing. Context windows are unknown (0) until
   the agent reports `usage_update.size`, after which the raw observed window is persisted
   in plugin storage so restarts keep it until updated again, while published `limit.context`
   applies known effective compaction ceilings (512K for Gemini 4 / Orchestrator, 840K for

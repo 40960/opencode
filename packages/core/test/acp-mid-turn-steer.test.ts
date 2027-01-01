@@ -42,6 +42,7 @@ import { Snapshot } from "@opencode/core/snapshot"
 import { connectAntigravity } from "@opencode/core/plugin/provider/antigravity/connection"
 import { antigravityTools } from "@opencode/core/plugin/provider/antigravity/tools"
 import { SessionEvent } from "@opencode/core/session/event"
+import { SessionStats } from "@opencode/core/session/stats"
 import { shouldAutoCompactAcp } from "@opencode/core/session/runner/llm"
 import { offlineModels } from "./fixture/models"
 import { tmpdirScoped } from "./fixture/tmpdir"
@@ -201,6 +202,7 @@ const makeRuntime = (
   machines = false,
   steerFlag: boolean | "default" = true,
   channel?: string,
+  persistEvents = false,
 ) => {
   const llm = TestLLM.layer({ fallback: TestLLM.text("ok", "ok") })
   const flagOverrides = [
@@ -246,6 +248,7 @@ const makeRuntime = (
           }),
         ),
         LayerNodePlatform.aiClient.replace(llm),
+        ...(persistEvents ? [Bus.node.replace(Bus.configured({ persist: true }))] : []),
         AcpBackend.node.replace(
           Layer.succeed(AcpBackend.Service, {
             get: (id) => Effect.succeed(id === backend.providerID ? backend : undefined),
@@ -278,6 +281,7 @@ const withFakeAcp = <A, E, R>(
     readonly machines?: boolean
     readonly steerFlag?: boolean | "default"
     readonly channel?: string
+    readonly persistEvents?: boolean
   },
 ) =>
   Effect.scoped(
@@ -300,6 +304,7 @@ const withFakeAcp = <A, E, R>(
         options?.machines === true,
         options?.steerFlag ?? true,
         options?.channel,
+        options?.persistEvents === true,
       )
       return yield* Effect.gen(function* () {
         const instances = yield* Instance.Service
@@ -6356,8 +6361,14 @@ describe("ACP usage pricing", () => {
         },
       )
 
-      // Unknown models and explicit zero prices both stay at zero while keeping raw reported tokens.
-      for (const modelCost of [[] as Model.Info["cost"], priced(0, 0, 0, 0)]) {
+      // Custom non-Antigravity ACP backends (no modelCost), unknown prices, and explicit zero prices all stay at
+      // zero while keeping raw reported tokens.
+      const unpricedModels: Array<Model.Info["cost"] | undefined> = [
+        undefined,
+        [],
+        priced(0, 0, 0, 0),
+      ]
+      for (const modelCost of unpricedModels) {
         yield* withFakeAcp(
           ({ dir }) =>
             Effect.gen(function* () {
@@ -6382,7 +6393,7 @@ describe("ACP usage pricing", () => {
               expect((yield* sessions.get(session.id)).cost).toBe(Money.USD.zero)
             }),
           {
-            modelCost,
+            ...(modelCost === undefined ? {} : { modelCost }),
             onCall: (peer, call) => {
               call.notifyWritten()
               peer.client.sessionUpdate({
@@ -6640,6 +6651,375 @@ describe("ACP usage pricing", () => {
                   }
                 : { stopReason: "end_turn" },
             )
+          },
+        },
+      )
+    }),
+  )
+})
+
+const tieredPricing = (
+  base: readonly [number, number, number, number],
+  tier: readonly [number, number, number, number],
+  size = 200_000,
+): Model.Info["cost"] => [
+  {
+    input: Money.USDPerMillionTokens.make(base[0]),
+    output: Money.USDPerMillionTokens.make(base[1]),
+    cache: {
+      read: Money.USDPerMillionTokens.make(base[2]),
+      write: Money.USDPerMillionTokens.make(base[3]),
+    },
+  },
+  {
+    tier: { type: "context", size },
+    input: Money.USDPerMillionTokens.make(tier[0]),
+    output: Money.USDPerMillionTokens.make(tier[1]),
+    cache: {
+      read: Money.USDPerMillionTokens.make(tier[2]),
+      write: Money.USDPerMillionTokens.make(tier[3]),
+    },
+  },
+]
+
+describe("ACP usage pricing context tiers and stats", () => {
+  it.live("chooses context tiers from single-request occupancy and conservatively uses the base tier when it is missing", () =>
+    Effect.gen(function* () {
+      const modelCost = tieredPricing([1, 2, 0.5, 1], [2, 4, 1, 2])
+
+      // Subcase A: cumulative multi-step input crosses 200k, but the single-request occupancy stays below it.
+      yield* withFakeAcp(
+        ({ dir }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Cumulative over base tier",
+              model: acpModel,
+            })
+            yield* sessions.prompt({ sessionID: session.id, text: "cumulative threshold" })
+            yield* sessions.wait(session.id)
+            const assistant = (yield* store.context(session.id, "local")).find((m) => m.type === "assistant")!
+            expect(assistant.cost).toBeCloseTo(0.173, 10)
+          }),
+        {
+          modelCost,
+          onCall: (peer, call) => {
+            call.notifyWritten()
+            peer.client.sessionUpdate({
+              sessionId: peer.sessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cumulative" } } as never,
+            })
+            peer.client.sessionUpdate({
+              sessionId: peer.sessionId,
+              update: { sessionUpdate: "usage_update", used: 150_000, size: 1_000_000 } as never,
+            })
+            call.resolve({
+              stopReason: "end_turn",
+              usage: {
+                totalTokens: 221_000,
+                inputTokens: 120_000,
+                cachedReadTokens: 100_000,
+                outputTokens: 1_000,
+                thoughtTokens: 500,
+              },
+            })
+          },
+        },
+      )
+
+      // Subcase B: the reliable single-request occupancy crosses 200k, so the tier applies to the raw billed tokens.
+      yield* withFakeAcp(
+        ({ dir }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Actual over tier",
+              model: acpModel,
+            })
+            yield* sessions.prompt({ sessionID: session.id, text: "actual threshold" })
+            yield* sessions.wait(session.id)
+            const assistant = (yield* store.context(session.id, "local")).find((m) => m.type === "assistant")!
+            expect(assistant.cost).toBeCloseTo(0.136, 10)
+          }),
+        {
+          modelCost,
+          onCall: (peer, call) => {
+            call.notifyWritten()
+            peer.client.sessionUpdate({
+              sessionId: peer.sessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "actual" } } as never,
+            })
+            peer.client.sessionUpdate({
+              sessionId: peer.sessionId,
+              update: { sessionUpdate: "usage_update", used: 250_000, size: 1_000_000 } as never,
+            })
+            call.resolve({
+              stopReason: "end_turn",
+              usage: {
+                totalTokens: 81_000,
+                inputTokens: 50_000,
+                cachedReadTokens: 30_000,
+                outputTokens: 1_000,
+                thoughtTokens: 500,
+              },
+            })
+          },
+        },
+      )
+
+      // Subcase C: no single-request occupancy snapshot; cumulative raw input above 200k must not trigger the tier.
+      yield* withFakeAcp(
+        ({ dir }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Missing context base fallback",
+              model: acpModel,
+            })
+            yield* sessions.prompt({ sessionID: session.id, text: "missing context" })
+            yield* sessions.wait(session.id)
+            const assistant = (yield* store.context(session.id, "local")).find((m) => m.type === "assistant")!
+            expect(assistant.cost).toBeCloseTo(0.278, 10)
+          }),
+        {
+          modelCost,
+          onCall: (peer, call) => {
+            call.notifyWritten()
+            peer.client.sessionUpdate({
+              sessionId: peer.sessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "missing" } } as never,
+            })
+            call.resolve({
+              stopReason: "end_turn",
+              usage: {
+                totalTokens: 301_000,
+                inputTokens: 250_000,
+                cachedReadTokens: 50_000,
+                outputTokens: 1_000,
+                thoughtTokens: 500,
+              },
+            })
+          },
+        },
+      )
+    }),
+  )
+
+  it.live("uses each steered segment's own occupancy snapshot for tier selection", () =>
+    Effect.gen(function* () {
+      const modelCost = tieredPricing([1, 2, 0.5, 1], [2, 4, 1, 2], 20_000)
+      const p1Started = yield* Deferred.make<FakePromptCall>()
+      const p2Started = yield* Deferred.make<FakePromptCall>()
+      let peer: FakePeerRecord | undefined
+      yield* withFakeAcp(
+        ({ dir }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Steered tier snapshots",
+              model: acpModel,
+            })
+            yield* sessions.prompt({ sessionID: session.id, text: "Tier P1" })
+            const p1 = yield* Deferred.await(p1Started)
+            const active = peer!
+            active.client.sessionUpdate({
+              sessionId: active.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "tier-1",
+                content: { type: "text", text: "T1" },
+              } as never,
+            })
+            active.client.sessionUpdate({
+              sessionId: active.sessionId,
+              update: { sessionUpdate: "usage_update", used: 50_000, size: 1_000_000 } as never,
+            })
+            yield* waitTick(30)
+            yield* sessions.prompt({ sessionID: session.id, text: "Tier U2", delivery: "steer" })
+            const p2 = yield* Deferred.await(p2Started)
+            active.client.sessionUpdate({
+              sessionId: active.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                messageId: "tier-2",
+                content: { type: "text", text: "T2" },
+              } as never,
+            })
+            active.client.sessionUpdate({
+              sessionId: active.sessionId,
+              update: { sessionUpdate: "usage_update", used: 15_000, size: 1_000_000 } as never,
+            })
+            yield* waitTick(30)
+            p1.resolve({
+              stopReason: "end_turn",
+              usage: { totalTokens: 1_600, inputTokens: 1_000, cachedReadTokens: 500, outputTokens: 100 },
+            })
+            yield* waitTick(30)
+            p2.resolve({
+              stopReason: "end_turn",
+              usage: { totalTokens: 1_600, inputTokens: 1_000, cachedReadTokens: 500, outputTokens: 100 },
+            })
+            yield* sessions.wait(session.id)
+            const assistants = (yield* store.context(session.id, "local")).filter((m) => m.type === "assistant")
+            expect(assistants).toHaveLength(2)
+            expect(assistants[0]!.cost).toBeCloseTo(0.0029, 10)
+            expect(assistants[1]!.cost).toBeCloseTo(0.00145, 10)
+          }),
+        {
+          modelCost,
+          onConnect: (p) => {
+            peer = p
+          },
+          onCall: (_peer, call) => {
+            call.notifyWritten()
+            if (call.text.includes("Tier U2")) Effect.runSync(Deferred.succeed(p2Started, call))
+            else if (call.text.includes("Tier P1")) Effect.runSync(Deferred.succeed(p1Started, call))
+          },
+        },
+      )
+    }),
+  )
+
+  it.live("prices compaction tiers from its own occupancy snapshot and includes the usage once in real stats", () =>
+    Effect.gen(function* () {
+      const modelCost = tieredPricing([1, 2, 0.5, 1], [2, 4, 1, 2])
+      yield* withFakeAcp(
+        ({ dir }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Tiered compaction",
+              model: acpModel,
+            })
+            yield* sessions.prompt({ sessionID: session.id, text: "seed" })
+            yield* sessions.wait(session.id)
+            yield* sessions.compact({ sessionID: session.id })
+            yield* sessions.wait(session.id)
+            const compaction = (yield* store.context(session.id, "local")).findLast(
+              (m) => m.type === "compaction",
+            )
+            expect(compaction?.type === "compaction" && compaction.status).toBe("completed")
+            const cost =
+              compaction?.type === "compaction" && compaction.status === "completed" ? compaction.cost : undefined
+            expect(cost).toBeCloseTo(0.124, 10)
+            const info = yield* sessions.get(session.id)
+            expect(info.cost).toBeCloseTo(0.124, 10)
+            const stats = yield* SessionStats.get({ from: 0, to: Date.now() + 60_000, tools: "none" })
+            expect(stats.cost).toBeCloseTo(0.124, 10)
+            expect(stats.tokens).toEqual({ input: 50_000, output: 1_000, reasoning: 0, cache: { read: 20_000, write: 0 } })
+          }),
+        {
+          modelCost,
+          persistEvents: true,
+          onCall: (peer, call) => {
+            call.notifyWritten()
+            const compact = call.text.includes("Output only the summary.")
+            peer.client.sessionUpdate({
+              sessionId: peer.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: compact ? "Tiered summary" : "seed reply" },
+              } as never,
+            })
+            if (compact) {
+              peer.client.sessionUpdate({
+                sessionId: peer.sessionId,
+                update: { sessionUpdate: "usage_update", used: 250_000, size: 1_000_000 } as never,
+              })
+              call.resolve({
+                stopReason: "end_turn",
+                usage: {
+                  totalTokens: 71_000,
+                  inputTokens: 50_000,
+                  cachedReadTokens: 20_000,
+                  outputTokens: 1_000,
+                },
+              })
+              return
+            }
+            call.resolve({ stopReason: "end_turn" })
+          },
+        },
+      )
+    }),
+  )
+
+  it.live("includes late UsageRecorded generate usage exactly once in real stats totals", () =>
+    Effect.gen(function* () {
+      const p1Started = yield* Deferred.make<FakePromptCall>()
+      const p2Started = yield* Deferred.make<FakePromptCall>()
+      let peer: FakePeerRecord | undefined
+      yield* withFakeAcp(
+        ({ dir }) =>
+          Effect.gen(function* () {
+            const sessions = yield* Session.Service
+            const store = yield* SessionStore.Service
+            const session = yield* sessions.create({
+              location: { directory: AbsolutePath.make(dir) },
+              title: "Late usage stats",
+              model: acpModel,
+            })
+            yield* sessions.prompt({ sessionID: session.id, text: "LateStats P1" })
+            const p1 = yield* Deferred.await(p1Started)
+            const active = peer!
+            active.client.sessionUpdate({
+              sessionId: active.sessionId,
+              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "A1" } } as never,
+            })
+            yield* sessions.prompt({ sessionID: session.id, text: "LateStats U2", delivery: "steer" })
+            const p2 = yield* Deferred.await(p2Started)
+            p2.resolve({
+              stopReason: "end_turn",
+              usage: {
+                totalTokens: 75,
+                inputTokens: 50,
+                outputTokens: 15,
+                thoughtTokens: 5,
+                cachedReadTokens: 10,
+              },
+            })
+            yield* sessions.wait(session.id)
+            p1.resolve({
+              stopReason: "end_turn",
+              usage: {
+                totalTokens: 150,
+                inputTokens: 100,
+                outputTokens: 20,
+                thoughtTokens: 10,
+                cachedReadTokens: 30,
+              },
+            })
+            yield* waitTick(100)
+            const assistants = (yield* store.context(session.id, "local")).filter((m) => m.type === "assistant")
+            expect(assistants).toHaveLength(1)
+            expect(assistants[0]!.cost).toBeCloseTo(0.000095, 10)
+            const info = yield* sessions.get(session.id)
+            expect(info.cost).toBeCloseTo(0.00027, 10)
+            expect(info.tokens).toEqual({ input: 150, output: 35, reasoning: 15, cache: { read: 40, write: 0 } })
+            const stats = yield* SessionStats.get({ from: 0, to: Date.now() + 60_000, tools: "none" })
+            expect(stats.cost).toBeCloseTo(0.00027, 10)
+            expect(stats.tokens).toEqual({ input: 150, output: 35, reasoning: 15, cache: { read: 40, write: 0 } })
+          }),
+        {
+          modelCost: priced(1, 2, 0.5, 1.5),
+          persistEvents: true,
+          onConnect: (p) => {
+            peer = p
+          },
+          onCall: (_peer, call) => {
+            call.notifyWritten()
+            if (call.text.includes("LateStats U2")) Effect.runSync(Deferred.succeed(p2Started, call))
+            else if (call.text.includes("LateStats P1")) Effect.runSync(Deferred.succeed(p1Started, call))
           },
         },
       )
