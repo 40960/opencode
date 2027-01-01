@@ -181,22 +181,26 @@ export const Plugin = {
                   return yield* new ToolFailure({
                     message: `Unable to move session ${sessionID}: a session in a workspace environment cannot change directories.`,
                   })
-                const { directory } = yield* SessionDirectory.resolve({
+                const { directory, aliases } = yield* SessionDirectory.resolve({
                   access,
                   fs,
                   base: AbsolutePath.make(session.location.directory),
                   requested: AbsolutePath.make(FileAccess.resolvePath(session.location.directory, input.directory.trim())),
                   environmentID: environment.id,
                   context,
+                  project: ctx.location.project,
                   worktrees: () => ctx.worktree.list({ projectID: ctx.location.project.id }),
                 })
-                yield* permission.assert({
-                  action: "opencode_session_move",
-                  resources: [directory],
-                  save: ["*"],
-                  metadata: { input: { sessionID, directory } },
-                  ...Permission.invocation(context),
-                })
+                yield* permission.assert(
+                  {
+                    action: "opencode_session_move",
+                    resources: [directory],
+                    save: ["*"],
+                    metadata: { input: { sessionID, directory } },
+                    ...Permission.invocation(context),
+                  },
+                  { aliases },
+                )
                 yield* ctx.session.move({
                   sessionID,
                   directory,
@@ -237,14 +241,19 @@ export const Plugin = {
             input: Schema.Struct({}),
             output: Schema.Struct({ worktrees: Worktree.List }),
             options: { namespace: "opencode", codemode: { pinned: true, idempotent: true } },
-            execute: () => {
-              const projectID = ctx.location.project.id
-              return ctx.worktree.refresh({ projectID }).pipe(
-                Effect.flatMap(() => ctx.worktree.list({ projectID })),
-                Effect.map((worktrees) => ({ output: { worktrees } })),
-                Effect.mapError((error) => new ToolFailure({ message: "Unable to list worktrees", error })),
-              )
-            },
+            execute: (_, context) =>
+              Effect.gen(function* () {
+                yield* permission.assert({
+                  action: "opencode_worktree_list",
+                  resources: ["*"],
+                  save: ["*"],
+                  metadata: {},
+                  ...Permission.invocation(context),
+                })
+                const projectID = ctx.location.project.id
+                yield* ctx.worktree.refresh({ projectID })
+                return { output: { worktrees: yield* ctx.worktree.list({ projectID }) } }
+              }).pipe(Effect.mapError((error) => new ToolFailure({ message: "Unable to list worktrees", error }))),
           })
           draft.add({
             name: "worktree_remove",

@@ -5,7 +5,12 @@ import { mkdir, symlink, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { Effect, Layer } from "effect"
 import { Image } from "../src/image.js"
-import { formatPermissionDenialSummary, output, type AskDecision } from "../src/session/acp/output.js"
+import {
+  bridgeResultMetadata,
+  formatPermissionDenialSummary,
+  output,
+  type AskDecision,
+} from "../src/session/acp/output.js"
 import { standardTools, unmappedTools } from "../src/session/acp/tool.js"
 import { normalizeImages } from "../src/tool.js"
 import type { ToolCall, ToolCallUpdate } from "@agentclientprotocol/sdk"
@@ -3744,6 +3749,19 @@ describe("ACP output translation", () => {
       expect(item.metadata).toMatchObject({ error: "Permission declined by user." })
       expect(item.metadata?.status).not.toBe("completed")
     }
+  })
+
+  test("adds readable error text to boolean bridge error metadata", () => {
+    const content = [{ type: "text", text: "Error: codemode boom" }]
+    expect(bridgeResultMetadata({ error: true, toolCalls: [] }, content)).toEqual({
+      error: "Error: codemode boom",
+      toolCalls: [],
+    })
+    expect(bridgeResultMetadata({ error: "already set" }, content)).toEqual({ error: "already set" })
+    expect(bridgeResultMetadata({ toolCalls: [] }, content)).toEqual({ toolCalls: [] })
+    expect(bridgeResultMetadata({ error: true }, [])).toEqual({
+      error: "Tool execution failed without returning an error message.",
+    })
   })
 
   test("preserves raw output diagnostics and bridge errors instead of generic empty failure text", async () => {

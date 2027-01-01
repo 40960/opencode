@@ -42,6 +42,11 @@ const canonicalPath = (
 /** Resolves every symlink it can see without requiring the final destination to exist. */
 export const canonical = (fs: FSUtil.Interface, input: AbsolutePath) => canonicalPath(fs, input, 0)
 
+const slash = (value: string) => value.replaceAll("\\", "/")
+
+const containedIn = (roots: readonly string[], target: string) =>
+  roots.some((root) => FSUtil.contains(root, target))
+
 /** Resolves a session destination and authorizes leaving the project before any existence or type check. */
 export const resolve = <E>(
   input: {
@@ -51,6 +56,7 @@ export const resolve = <E>(
     readonly requested: AbsolutePath
     readonly environmentID: Environment.ID
     readonly context: FileAccess.Invocation
+    readonly project: { readonly directory: AbsolutePath; readonly canonical: AbsolutePath }
     readonly worktrees: () => Effect.Effect<ReadonlyArray<{ readonly directory: AbsolutePath }>, E>
   },
 ) =>
@@ -62,13 +68,37 @@ export const resolve = <E>(
       kind: "directory",
       base: { absolute: base, environment: { id: input.environmentID } },
     })
+    const aliases: Record<string, readonly string[]> =
+      input.requested === directory ? {} : { [directory]: [input.requested] }
     if (target.externalDirectory) {
       const worktrees = yield* input.worktrees()
       const canonicalWorktrees = yield* Effect.forEach(worktrees, (worktree) =>
         canonical(input.fs, worktree.directory),
       )
-      if (!canonicalWorktrees.some((worktree) => FSUtil.contains(worktree, directory)))
-        yield* input.access.authorizeExternal([target], input.context)
+      if (!canonicalWorktrees.some((worktree) => FSUtil.contains(worktree, directory))) {
+        const externalAliases: Record<string, readonly string[]> = {}
+        // A symlink inside the project that escapes it must not borrow a project-wide rule through its original path.
+        const roots = [
+          input.base,
+          base,
+          input.project.directory,
+          input.project.canonical,
+          ...worktrees.map((worktree) => worktree.directory),
+          ...canonicalWorktrees,
+        ]
+        if (input.requested !== directory && !containedIn(roots, input.requested)) {
+          const canonicalBase = slash(directory)
+          const resource = target.externalDirectory.resource
+          if (resource.startsWith(canonicalBase)) {
+            const alias = `${slash(input.requested)}${resource.slice(canonicalBase.length)}`
+            if (alias !== resource) externalAliases[resource] = [alias]
+          }
+        }
+        const externalOptions =
+          Object.keys(externalAliases).length === 0 ? undefined : { aliases: externalAliases }
+        yield* input.access.authorizeExternal([target], input.context, undefined, externalOptions)
+        Object.assign(aliases, externalAliases)
+      }
     }
-    return { directory, target }
+    return { directory, target, aliases }
   })

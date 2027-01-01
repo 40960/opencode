@@ -1879,6 +1879,32 @@ describe("Permission path rules", () => {
     }),
   )
 
+  posix.effect("applies explicit aliases to external_directory and session tool permissions", () =>
+    Effect.gen(function* () {
+      yield* setup([
+        { action: "external_directory", resource: "/tmp/allowed/*", effect: "allow" },
+        { action: "external_directory", resource: "/tmp/blocked/*", effect: "deny" },
+        { action: "opencode_session_move", resource: "/tmp/allowed/*", effect: "allow" },
+        { action: "opencode_session_move", resource: "/tmp/blocked/*", effect: "deny" },
+        { action: "opencode_session_create", resource: "/tmp/allowed/*", effect: "allow" },
+        { action: "opencode_session_create", resource: "/tmp/blocked/*", effect: "deny" },
+      ])
+      const service = yield* Permission.Service
+      const ask = (action: string, resource: string, alias?: string) => {
+        const input = assertion({ id: Permission.ID.create(), action, resources: [resource] })
+        return service.ask(
+          input,
+          alias === undefined ? undefined : { aliases: { [resource]: [alias] } },
+        )
+      }
+      for (const action of ["external_directory", "opencode_session_move", "opencode_session_create"]) {
+        expect(yield* ask(action, "/private/tmp/allowed/sub", "/tmp/allowed/sub")).toMatchObject({ effect: "allow" })
+        expect(yield* ask(action, "/private/tmp/blocked/sub", "/tmp/blocked/sub")).toMatchObject({ effect: "deny" })
+        expect(yield* service.allows(assertion({ action, resources: ["/private/tmp/allowed/sub"] }))).toBe(false)
+      }
+    }),
+  )
+
   posix.effect("keeps original save patterns when re-evaluating pending requests under save policies", () =>
     Effect.gen(function* () {
       yield* setup()

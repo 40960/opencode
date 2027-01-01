@@ -154,6 +154,13 @@ export const Plugin = {
           options: { namespace: "automation", codemode: { idempotent: true } },
           execute: (_, context) =>
             Effect.gen(function* () {
+              yield* permission.assert({
+                action: "automation_list",
+                resources: ["*"],
+                save: ["*"],
+                metadata: {},
+                ...Permission.invocation(context),
+              })
               const session = yield* caller(context.sessionID)
               const now = DateTime.formatIso(yield* DateTime.now)
               const list = (yield* automations.list({ projectID: session.projectID })).map(toView)

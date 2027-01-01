@@ -101,7 +101,7 @@ export const Plugin = {
           execute: (input, context) =>
             Effect.gen(function* () {
               const from = yield* caller(context.sessionID)
-              const { directory } = yield* SessionDirectory.resolve({
+              const { directory, aliases } = yield* SessionDirectory.resolve({
                 access,
                 fs,
                 base: AbsolutePath.make(from.location.directory),
@@ -110,23 +110,27 @@ export const Plugin = {
                 ),
                 environmentID: environment.id,
                 context,
+                project: ctx.location.project,
                 worktrees: () => ctx.worktree.list({ projectID: ctx.location.project.id }),
               })
-              yield* permission.assert({
-                action: "opencode_session_create",
-                resources: [directory],
-                save: ["*"],
-                metadata: {
-                  input: {
-                    directory,
-                    ...(input.title === undefined ? {} : { title: input.title }),
-                    ...(input.agent === undefined ? {} : { agent: input.agent }),
-                    ...(input.model === undefined ? {} : { model: input.model }),
-                    ...(input.prompt === undefined ? {} : { prompt: input.prompt }),
+              yield* permission.assert(
+                {
+                  action: "opencode_session_create",
+                  resources: [directory],
+                  save: ["*"],
+                  metadata: {
+                    input: {
+                      directory,
+                      ...(input.title === undefined ? {} : { title: input.title }),
+                      ...(input.agent === undefined ? {} : { agent: input.agent }),
+                      ...(input.model === undefined ? {} : { model: input.model }),
+                      ...(input.prompt === undefined ? {} : { prompt: input.prompt }),
+                    },
                   },
+                  ...Permission.invocation(context),
                 },
-                ...Permission.invocation(context),
-              })
+                { aliases },
+              )
               if (!(yield* fs.isDir(directory)))
                 return yield* new ToolFailure({ message: `Directory does not exist: ${directory}` })
               const agent = yield* agents.resolve(input.agent)
@@ -138,7 +142,17 @@ export const Plugin = {
                   : yield* Model.resolveRef(models, input.model).pipe(
                       Effect.mapError((error) => new ToolFailure({ message: error.reason })),
                     )
+              const sessionID = Session.ID.create()
+              if (input.prompt !== undefined)
+                yield* permission.assert({
+                  action: "opencode_session_prompt",
+                  resources: [sessionID],
+                  save: ["*"],
+                  metadata: { input: { sessionID, text: input.prompt } },
+                  ...Permission.invocation(context),
+                })
               const session = yield* sessions.create({
+                id: sessionID,
                 location: Location.Ref.make({ directory }),
                 agent: agent.id,
                 ...(input.title === undefined ? {} : { title: input.title }),

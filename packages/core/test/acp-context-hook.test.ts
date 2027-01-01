@@ -1824,6 +1824,37 @@ describe("ACP session.hook('context') parity", () => {
     }),
   )
 
+  it.live("preserves Code Mode error text when the agent reports a failed bridge call as completed with empty output", () =>
+    withHarness(
+      ({ dir, fake, sendTurn }) =>
+        Effect.gen(function* () {
+          const sessions = yield* Session.Service
+          const session = yield* sessions.create({
+            location: { directory: AbsolutePath.make(dir) },
+            title: "ACP bridge codemode failure",
+            agent: Agent.ID.make("build"),
+            model: acpModel,
+          })
+          yield* sendTurn(session, "run failing code")
+          const result = fake.peers[0]!.callResults[0]
+          expect(result?.result?.isError).toBe(true)
+          expect(result?.result?.content?.[0]?.text).toContain("codemode boom")
+          const messages = yield* sessions.context(session.id)
+          const tool = messages
+            .find((message) => message.type === "assistant")!
+            .content.find((part) => part.type === "tool")
+          expect(tool?.type === "tool" && tool.state.status).toBe("error")
+          const message = tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : ""
+          expect(message).toContain("codemode boom")
+          expect(message).not.toContain("Tool execution failed without returning output.")
+        }),
+      {
+        callTools: () => [{ name: "execute", arguments: { code: 'throw new Error("codemode boom")' } }],
+        reportBridgeCalls: "empty",
+      },
+    ),
+  )
+
   it.live("runs a direct opencode_session_move when execute is denied and moves the next turn to the destination", () => {
     let calls: FakeToolCall[] = []
     return withHarness(

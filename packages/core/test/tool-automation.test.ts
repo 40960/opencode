@@ -123,7 +123,7 @@ const setup = (automationsEnabled?: boolean) =>
     const commands: CommandDefinition[] = []
     const prompts: unknown[] = []
     const asserted: Permission.AssertInput[] = []
-    const state = { deny: undefined as string | undefined }
+    const state = { deny: undefined as string | undefined, ask: undefined as string | undefined }
     yield* registerToolPlugin(AutomationTools.Plugin, {
       event: { subscribe: () => Stream.never },
       command: {
@@ -155,7 +155,16 @@ const setup = (automationsEnabled?: boolean) =>
                         resources: input.resources,
                       }),
                     )
-                  : Effect.void,
+                  : state.ask === input.action
+                    ? Effect.fail(
+                        new Permission.BlockedError({
+                          rules: [],
+                          permission: input.action,
+                          resources: input.resources,
+                          reason: `Permission requires approval: ${input.action}`,
+                        }),
+                      )
+                    : Effect.void,
               ),
             ),
         }),
@@ -525,9 +534,35 @@ describe("AutomationTools", () => {
     }),
   )
 
-  it.effect("asserts permissions for create, update, pause, resume and delete", () =>
+  it.effect("asserts permissions for list, create, update, pause, resume and delete", () =>
     Effect.gen(function* () {
       const { registry, rows, asserted, state } = yield* setup()
+      yield* run(registry, "automation_list", {})
+      expect(asserted.find((input) => input.action === "automation_list")).toMatchObject({
+        resources: ["*"],
+        save: ["*"],
+        sessionID,
+      })
+
+      state.ask = "automation_list"
+      const asked = yield* call(registry, "automation_list", {})
+      expect(asked.metadata?.error).toBe(true)
+      expect(asked.content?.[0]).toMatchObject({
+        type: "text",
+        text: expect.stringContaining("Permission requires approval: automation_list"),
+      })
+      state.ask = undefined
+
+      state.deny = "automation_list"
+      const deniedList = yield* call(registry, "automation_list", {})
+      expect(deniedList.metadata?.error).toBe(true)
+      expect(deniedList.content?.[0]).toMatchObject({
+        type: "text",
+        text: expect.stringContaining("Permission denied: automation_list"),
+      })
+      state.deny = undefined
+
+      asserted.length = 0
       yield* run(registry, "automation_create", {
         name: "prompt",
         trigger: { type: "every", every: "1 hour" },

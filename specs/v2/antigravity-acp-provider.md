@@ -251,8 +251,9 @@ tool calls while an interactive ACP prompt is active.
   tool result marked as an error is recorded as failed even if the agent
   reports the tool call completed.
 - OpenCode's host-only tools are bridged alongside eligible MCP and plugin
-  tools: session tools (`opencode.session.move`, `rename`, `create`, `prompt`,
-  `interrupt`, `search`, `read`), worktree tools (`opencode.worktree_*`),
+  tools: session tools (`opencode.session.move`, `opencode.session.rename`,
+  `opencode.session.create`, `opencode.session.prompt`, `opencode.session.interrupt`,
+  `opencode.session.search`, `opencode.session.read`), worktree tools (`opencode.worktree_*`),
   `opencode.models`, MCP resource/event tools (`opencode.list_mcp_resources`,
   `opencode.read_mcp_resource`, `opencode.list_mcp_events`), `opencode.artifact_*`,
   `automation_*`, `machine_*`, and `browser_*`. Only the exact native harness

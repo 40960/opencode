@@ -82,6 +82,7 @@ import {
   unsentSteerKey,
 } from "./mapping.js"
 import {
+  bridgeResultMetadata,
   cancelled,
   formatPermissionDenialSummary,
   output,
@@ -3084,7 +3085,11 @@ export const make = Effect.gen(function* () {
                             ),
                           { signal: callSignal },
                         )
-                        if (claimed) owner.output?.bridgeResult(claimed, outcome.metadata)
+                        if (claimed)
+                          owner.output?.bridgeResult(
+                            claimed,
+                            bridgeResultMetadata(outcome.metadata, outcome.content),
+                          )
                         return outcome
                       } catch (error) {
                         if (claimed) owner.output?.bridgeResult(claimed, { error: AcpToolBridge.toolCallErrorMessage(error) })

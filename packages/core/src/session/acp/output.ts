@@ -34,6 +34,19 @@ export type ToolFailure = {
 
 export type PermissionRejection = Extract<PermissionDenial, { readonly kind: "declined" | "corrected" }>
 
+/** Adds readable error text from a failed bridge result when metadata only carries `error: true`. */
+export function bridgeResultMetadata(
+  metadata: Record<string, unknown> | undefined,
+  content: ReadonlyArray<{ readonly type: string; readonly text?: string }> | undefined,
+): Record<string, unknown> | undefined {
+  if (metadata?.error !== true) return metadata
+  const text = (content ?? [])
+    .flatMap((part) => (part.type === "text" && typeof part.text === "string" ? [part.text] : []))
+    .join("\n")
+    .trim()
+  return { ...metadata, error: text || "Tool execution failed without returning an error message." }
+}
+
 export type AskDecision =
   | boolean
   | { readonly allowed: true }
