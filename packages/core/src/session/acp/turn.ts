@@ -102,6 +102,7 @@ import { generateTitle } from "./title.js"
 import { workspaceMcpServerNames } from "./workspace-mcp.js"
 import { detectQuotaBannerInText, detectQuotaInError, quotaErrorText } from "./quota.js"
 import { recordAntigravityQuotaCooldown } from "../../plugin/provider/antigravity/usage.js"
+import { SessionUsage } from "../usage.js"
 
 export { generateTitle } from "./title.js"
 
@@ -112,6 +113,7 @@ type Input = {
   readonly agent: Agent.ID
   readonly model: Model.Ref
   readonly modelID?: string
+  readonly modelCost?: Model.Info["cost"]
   readonly effort?: string
   readonly account?: AcpBackend.Account
   readonly accountEpoch?: number
@@ -171,6 +173,7 @@ type CompactInput = {
   readonly sessionID: SessionSchema.ID
   readonly model: Model.Ref
   readonly modelID?: string
+  readonly modelCost?: Model.Info["cost"]
   readonly effort?: string
   readonly account?: AcpBackend.Account
   readonly accountEpoch?: number
@@ -279,6 +282,30 @@ function contextTokens(usage: Awaited<ReturnType<Peer["prompt"]>>["usage"], snap
     reasoning,
     cache: { read: rawRead, write: rawWrite },
   }
+}
+
+function rawUsageTokens(usage: PromptUsage) {
+  if (!usage) return undefined
+  const count = (value: number | null | undefined) => {
+    const numeric = value ?? 0
+    return Number.isFinite(numeric) ? Math.max(0, numeric) : 0
+  }
+  return {
+    input: count(usage.inputTokens),
+    output: count(usage.outputTokens),
+    reasoning: count(usage.thoughtTokens),
+    cache: {
+      read: count(usage.cachedReadTokens),
+      write: count(usage.cachedWriteTokens),
+    },
+  }
+}
+
+// Price the provider's raw turn totals; occupancy-only snapshots have no raw usage and stay unpriced.
+function usageCost(usage: PromptUsage, costs: Model.Info["cost"] | undefined) {
+  const tokens = rawUsageTokens(usage)
+  if (!tokens || !costs?.length) return Money.USD.zero
+  return SessionUsage.calculateCost(costs, tokens)
 }
 
 type TitleInput = {
@@ -1572,6 +1599,19 @@ export const make = Effect.gen(function* () {
         if (from === to) return []
         return yield* snapshots.files({ from, to }).pipe(Effect.orElseSucceed(() => undefined))
       })
+    type RpcRecord = {
+      readonly seq: number
+      owner: Segment | undefined
+      settled: boolean
+      written: boolean
+      usage?: PromptUsage
+      refused?: boolean
+    }
+    const rpcRecords = new Map<number, RpcRecord>([
+      [1, { seq: 1, owner: initialSegment, settled: false, written: true }],
+    ])
+    let recoveredPrimaryUsage: PromptUsage
+    let failureUsageFinalized = false
     let task:
       | Promise<{
           peer: Peer
@@ -2090,17 +2130,6 @@ export const make = Effect.gen(function* () {
                 const toolOwner = new Map<string, Segment>()
                 let toolFrameVersion = 0
                 const messageIdOwner = new Map<string, { segment: Segment; readonly rpcSeq: number }>()
-                type RpcRecord = {
-                  readonly seq: number
-                  owner: Segment | undefined
-                  settled: boolean
-                  written: boolean
-                  usage?: PromptUsage
-                  refused?: boolean
-                }
-                const rpcRecords = new Map<number, RpcRecord>([
-                  [1, { seq: 1, owner: initialSegment, settled: false, written: true }],
-                ])
                 const pendingPromptRpcs = new Set<Promise<PromptResponse>>()
                 const trackPromptRpc = (promise: Promise<PromptResponse>) => {
                   pendingPromptRpcs.add(promise)
@@ -2395,6 +2424,7 @@ export const make = Effect.gen(function* () {
                         : useOccupancyFallback
                           ? contextTokens(undefined, seg.usageUpdate)
                           : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+                      const segCost = usageCost(segUsage, input.modelCost)
                       const segRanges = publishedRetryRanges(seg)
                       const segUnverifiedStart = seg === initialSegment && retryStartUnverified
                       const segNative = {
@@ -2430,7 +2460,7 @@ export const make = Effect.gen(function* () {
                               finish: "content-filter",
                               rawFinish: rawFinish ?? "refusal",
                               native: segNative,
-                              cost: Money.USD.zero,
+                              cost: segCost,
                               tokens: segTokens,
                               snapshot: boundarySnapshot,
                               files: prevFiles,
@@ -2455,7 +2485,7 @@ export const make = Effect.gen(function* () {
                               finish: resolvedFinish,
                               rawFinish: resolvedRawFinish,
                               native: segNative,
-                              cost: Money.USD.zero,
+                              cost: segCost,
                               tokens: segTokens,
                               snapshot: boundarySnapshot,
                               files: prevFiles,
@@ -3121,7 +3151,7 @@ export const make = Effect.gen(function* () {
                       if (seq !== rpcSeq) {
                         if (owner) {
                           if (response.usage) {
-                            if (!owner.usageFinalized) {
+                            if (!owner.usageFinalized && !failureUsageFinalized) {
                               owner.rpcUsage = addUsage(owner.rpcUsage, response.usage)
                             } else {
                               // Late RPC usage delta arriving during or after its segment's Step.Ended is
@@ -3130,7 +3160,7 @@ export const make = Effect.gen(function* () {
                                 bus.publish(SessionEvent.UsageRecorded, {
                                   sessionID: input.sessionID,
                                   source: "generate",
-                                  cost: Money.USD.zero,
+                                  cost: usageCost(response.usage, input.modelCost),
                                   tokens: contextTokens(response.usage, owner.usageUpdate),
                                 }),
                               )
@@ -3203,7 +3233,20 @@ export const make = Effect.gen(function* () {
                         } else if (record) {
                           // Steered RPC settled before its segment rolled over: keep usage and refusal on
                           // the RPC record so its incoming segment (never A1) inherits them.
-                          if (response.usage) record.usage = addUsage(record.usage, response.usage)
+                          if (response.usage) {
+                            if (failureUsageFinalized) {
+                              enqueue(
+                                bus.publish(SessionEvent.UsageRecorded, {
+                                  sessionID: input.sessionID,
+                                  source: "generate",
+                                  cost: usageCost(response.usage, input.modelCost),
+                                  tokens: contextTokens(response.usage, currentSegment.usageUpdate),
+                                }),
+                              )
+                            } else {
+                              record.usage = addUsage(record.usage, response.usage)
+                            }
+                          }
                           if (response.stopReason === "refusal") {
                             record.refused = true
                             orderReconcilable = false
@@ -3216,6 +3259,23 @@ export const make = Effect.gen(function* () {
                           ) {
                             peerCancelled = true
                             finishTurn({ ok: false, error: new AgentCancelledError() })
+                          }
+                        }
+                        return
+                      }
+                      if (turnSettled) {
+                        if (response.usage) {
+                          if (failureUsageFinalized) {
+                            enqueue(
+                              bus.publish(SessionEvent.UsageRecorded, {
+                                sessionID: input.sessionID,
+                                source: "generate",
+                                cost: usageCost(response.usage, input.modelCost),
+                                tokens: contextTokens(response.usage, currentSegment.usageUpdate),
+                              }),
+                            )
+                          } else {
+                            recoveredPrimaryUsage = addUsage(recoveredPrimaryUsage, response.usage)
                           }
                         }
                         return
@@ -3880,6 +3940,7 @@ export const make = Effect.gen(function* () {
                   }))
                   watchRpc(rpcSeq, initialRpc)
                   const response = await turnDone.promise
+                  if (response.usage) recoveredPrimaryUsage = addUsage(recoveredPrimaryUsage, response.usage)
                   trace?.("peer.response", {
                     stopReason: stopReasons.has(response.stopReason) ? response.stopReason : "unknown",
                     usageReported: response.usage != null,
@@ -3964,6 +4025,7 @@ export const make = Effect.gen(function* () {
                   const finalUsage = addUsage(currentSegment.rpcUsage, response.usage)
                   currentSegment.rpcUsage = undefined
                   currentSegment.usageFinalized = true
+                  recoveredPrimaryUsage = undefined
                   const finalMessageId =
                     currentSegment.lastMessageId ??
                     [...openSegments]
@@ -4352,6 +4414,16 @@ export const make = Effect.gen(function* () {
                   },
                   { commit: () => kv.set(retryKey, boundary) },
                 )
+                if (recoveredPrimaryUsage) {
+                  const recoveredUsage = recoveredPrimaryUsage
+                  recoveredPrimaryUsage = undefined
+                  yield* bus.publish(SessionEvent.UsageRecorded, {
+                    sessionID: input.sessionID,
+                    source: "generate",
+                    cost: usageCost(recoveredUsage, input.modelCost),
+                    tokens: contextTokens(recoveredUsage, currentSegment.usageUpdate),
+                  })
+                }
                 scheduledRetry = boundary
                 return {
                   retry: decision.delay ?? 0,
@@ -4367,12 +4439,14 @@ export const make = Effect.gen(function* () {
                   type: "tool.result-missing",
                   message: "The ACP agent started this tool but the response stopped before reporting whether it finished.",
                 })
-                const segUsage = currentSegment.rpcUsage
+                const segUsage = addUsage(currentSegment.rpcUsage, recoveredPrimaryUsage)
                 currentSegment.rpcUsage = undefined
+                recoveredPrimaryUsage = undefined
                 currentSegment.usageFinalized = true
                 const segTokens = segUsage
                   ? contextTokens(segUsage, currentSegment.usageUpdate)
                   : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+                const segCost = usageCost(segUsage, input.modelCost)
                 const segFinish =
                   currentSegment.output?.hasTools() || currentSegment.hadBridgeTool ? ("tool-calls" as const) : ("stop" as const)
                 const segNative = {
@@ -4397,7 +4471,7 @@ export const make = Effect.gen(function* () {
                     finish: segFinish,
                     rawFinish: segFinish === "tool-calls" ? "tool_calls" : "end_turn",
                     native: segNative,
-                    cost: Money.USD.zero,
+                    cost: segCost,
                     tokens: segTokens,
                     snapshot: end,
                     files,
@@ -4425,6 +4499,28 @@ export const make = Effect.gen(function* () {
               }
             }
           }
+          failureUsageFinalized = true
+          const failureUsageParts: PromptUsage[] = []
+          if (!currentSegment.usageFinalized) {
+            if (currentSegment.rpcUsage) failureUsageParts.push(currentSegment.rpcUsage)
+            currentSegment.rpcUsage = undefined
+          }
+          if (recoveredPrimaryUsage) failureUsageParts.push(recoveredPrimaryUsage)
+          recoveredPrimaryUsage = undefined
+          for (const record of rpcRecords.values()) {
+            if (record.owner === undefined && record.usage) {
+              failureUsageParts.push(record.usage)
+              record.usage = undefined
+            }
+          }
+          const failureUsage = failureUsageParts.reduce<PromptUsage | undefined>(
+            (total, part) => (total ? addUsage(total, part) : part),
+            undefined,
+          )
+          const attachFailureUsage = failureUsage !== undefined && !currentSegment.ended && !currentSegment.usageFinalized
+          if (failureUsage && !currentSegment.usageFinalized) currentSegment.usageFinalized = true
+          const failureTokens = failureUsage ? contextTokens(failureUsage, currentSegment.usageUpdate) : undefined
+          const failureCost = failureUsage ? usageCost(failureUsage, input.modelCost) : undefined
           const unsentDetail = aborted
             ? "Mid-turn steer was not sent because the turn was interrupted"
             : `Mid-turn steer was not sent because the active ACP turn failed: ${error.message}`
@@ -4450,6 +4546,7 @@ export const make = Effect.gen(function* () {
                   error,
                   native: {
                     acpBackend: input.backend.id,
+                    ...(attachFailureUsage ? { usageReported: true } : {}),
                     ...(currentSegment.lastMessageId === undefined
                       ? {}
                       : { acpMessageId: currentSegment.lastMessageId }),
@@ -4466,6 +4563,7 @@ export const make = Effect.gen(function* () {
                     ...(settledSnapshot && settledSnapshot !== end ? { acpSettledSnapshot: settledSnapshot } : {}),
                     ...(settledSnapshotUnverified ? { acpSettledSnapshotUnverified: true } : {}),
                   },
+                  ...(attachFailureUsage ? { cost: failureCost, tokens: failureTokens } : {}),
                   snapshot: end,
                   files,
                 },
@@ -4502,6 +4600,14 @@ export const make = Effect.gen(function* () {
             yield* clearAttemptCommit()
           }
           if (!shuttingDown && rejectedSteers.length > 0) yield* settleRejectedSteers
+          if (failureUsage && !attachFailureUsage) {
+            yield* bus.publish(SessionEvent.UsageRecorded, {
+              sessionID: input.sessionID,
+              source: "generate",
+              cost: failureCost!,
+              tokens: failureTokens!,
+            })
+          }
           if (aborted) return yield* Effect.interrupt
           return yield* new StepFailedError({ error })
         }
@@ -4541,6 +4647,7 @@ export const make = Effect.gen(function* () {
           : useFinalOccupancyFallback
             ? contextTokens(undefined, segmentUsageUpdate)
             : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+        const cost = usageCost(usage, input.modelCost)
         const fileBoundary = combineFileBoundary(
           didSteer && finalSteeredWithoutRollover ? unattributedSteers : [],
           end,
@@ -4579,7 +4686,7 @@ export const make = Effect.gen(function* () {
                     ? { acpStartSnapshotUnverified: true }
                     : {}),
                 },
-                cost: Money.USD.zero,
+                cost,
                 tokens,
                 snapshot: end,
                 files,
@@ -4710,7 +4817,7 @@ export const make = Effect.gen(function* () {
                 // usage contributes nothing to accounting; the native marker distinguishes unknown.
                 usageReported: usage != null || useFinalOccupancyFallback,
               },
-              cost: Money.USD.zero,
+              cost,
               tokens,
               snapshot: end,
               files,
@@ -5061,11 +5168,22 @@ export const make = Effect.gen(function* () {
         }
         if (Exit.isFailure(result)) {
           if (Exit.hasInterrupts(result)) {
+            const tokens = compactionUsage != null ? contextTokens(compactionUsage, undefined) : undefined
+            const cost = compactionUsage != null ? usageCost(compactionUsage, input.modelCost) : Money.USD.zero
             if (input.reason === "auto") {
               yield* bus.publish(SessionEvent.Compaction.Failed, {
                 sessionID: input.sessionID,
                 reason: "auto",
                 error: { type: "aborted", message: "Compaction cancelled" },
+                ...(tokens ? { cost, tokens } : {}),
+              })
+            }
+            if (tokens) {
+              yield* bus.publish(SessionEvent.UsageRecorded, {
+                sessionID: input.sessionID,
+                source: "compaction",
+                cost,
+                tokens,
               })
             }
             return yield* Effect.interrupt
@@ -5104,24 +5222,26 @@ export const make = Effect.gen(function* () {
                 }`,
               }
           const tokens = compactionUsage != null ? contextTokens(compactionUsage, undefined) : undefined
+          const cost = compactionUsage != null ? usageCost(compactionUsage, input.modelCost) : Money.USD.zero
           yield* bus.publish(SessionEvent.Compaction.Failed, {
             sessionID: input.sessionID,
             reason: input.reason,
             inputID: input.inputID,
             error,
-            ...(tokens ? { cost: Money.USD.zero, tokens } : {}),
+            ...(tokens ? { cost, tokens } : {}),
           })
           if (tokens) {
             yield* bus.publish(SessionEvent.UsageRecorded, {
               sessionID: input.sessionID,
               source: "compaction",
-              cost: Money.USD.zero,
+              cost,
               tokens,
             })
           }
           return { status: "failed" as const, error, recoverable }
         }
         const tokens = contextTokens(result.value.response.usage, undefined)
+        const cost = usageCost(result.value.response.usage, input.modelCost)
         const lists = jobs
           ? {
               subagents: yield* SessionCompactionSubagents.collect(store, jobs, input.sessionID),
@@ -5137,7 +5257,7 @@ export const make = Effect.gen(function* () {
             reason: input.reason,
             model: input.model,
             text: result.value.text,
-            cost: Money.USD.zero,
+            cost,
             tokens,
           },
           {
@@ -5154,7 +5274,7 @@ export const make = Effect.gen(function* () {
           yield* bus.publish(SessionEvent.UsageRecorded, {
             sessionID: input.sessionID,
             source: "compaction",
-            cost: Money.USD.zero,
+            cost,
             tokens,
           })
         }

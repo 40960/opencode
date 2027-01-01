@@ -73,6 +73,7 @@ type Target = {
   readonly modelID?: string
   readonly effort?: string
   readonly limit?: Model.Info["limit"]
+  readonly modelCost?: Model.Info["cost"]
   readonly onContextLimit?: (size: number) => Effect.Effect<void>
 }
 

@@ -115,7 +115,7 @@ The plugin skips registration where opencode cannot start local processes
   effective ceilings (512K for Gemini 4 and Orchestrator models, 840K for Claude 5.5) from the
   reported value (a real turn when available, otherwise the discovery probe), while keeping raw
   observed sizes in storage so explicit `opencode.json`
-  `providers.antigravity.models.<id>.limit.context` overrides still win. The provider publishes no prices. Published capabilities reflect negotiated prompts: `tools: true`, text always,
+  `providers.antigravity.models.<id>.limit.context` overrides still win. Model `cost` is copied from the exact same-ID entry in the local models.dev official `google` (Gemini/Gemma) or `anthropic` (Claude) catalog when available; unknown or unpriced entries stay `cost: []` instead of being guessed, and explicit `providers.antigravity.models.<id>.cost` overrides (including zero) still win. Published capabilities reflect negotiated prompts: `tools: true`, text always,
   `image` and `audio` when advertised, and `pdf`/`video` when embedded resource prompts are
   advertised. Output limit uses OpenCode's conventional default (32,000 tokens) because agy
   exposes no per-model output ceiling. Capability fields are persisted with the cached catalog;
@@ -195,9 +195,10 @@ The plugin skips registration where opencode cannot start local processes
   splits a turn at completed tool-batch boundaries, in which case each split assistant
   segment is recorded as its own `Step` (with usage and tokens attributed to the final
   segment). For ACP turns, step duration spans the external turn or segment (including
-  internal tool calls and permission waits), and recorded `tokens` reflect the turn's
+  internal tool calls and permission waits), recorded `tokens` reflect the turn's
   reported usage (with `usage_update.used` capping prompt occupancy to current context
-  window size when available).
+  window size when available), and `cost` prices the raw reported usage totals separately
+  from that occupancy scaling.
 - ACP tools are stored with `executed: true` (provider-executed), so opencode shows
   them and does not try to run them again. Common file/shell/search/web ACP tools are
   translated into opencode's native tool names and input fields (`read`, `shell`,
@@ -614,22 +615,39 @@ database, so an opencode restart can restore the same ACP session.
   records a fallback error message (`Shell command failed without returning output.` for tools
   normalized as `shell`, and `Tool execution failed without returning output.` for other tools)
   instead of leaving an empty error body.
-- Usage is recorded only from what the agent reports. When `usage_update` reports the
-  current context occupancy (`used`) and window (`size`), the raw `size` is persisted in
+- Usage is recorded only from what the agent reports. Verified against real `agy` 1.6.7
+  ACP: `PromptResponse.usage` carries raw cumulative turn totals across internal tool-loop
+  steps where `inputTokens` is non-cached input, `cachedReadTokens` and
+  `cachedWriteTokens` are separate cache components, `thoughtTokens` is separate
+  reasoning, and `totalTokens` equals input + cached read/write + visible output while
+  excluding thought tokens. `usage_update.used` reports current context occupancy (the
+  final step's context size, not the multi-step sum) and `size` reports the physical
+  window. When `usage_update` reports `used` and `size`, the raw `size` is persisted in
   plugin storage (`antigravity:context-limit:<modelID>`), the published `limit.context`
   is updated using `effectiveContextLimit` (applying the 512K Gemini 4 / Orchestrator and
   840K Claude 5.5 ceilings unless overridden in `opencode.json`), and cumulative multi-step
-  turn prompt tokens are scaled to `used` (preserving cache hit ratio) so context meters
-  reflect real occupancy. When
-  the agent reports nothing, counters are 0 and `usageReported: false`; cost is 0
-  because opencode has no billing data. `usage_update` names neither a model nor a
-  request, so a turn records one only after its `session/prompt` frame was written and
-  the agent already produced output (text, reasoning, a tool call, or a plan); a setup
-  or resume notification that trails the write is dropped instead of being charged to
-  the selected model. A setup notification that arrives only after the first output
-  cannot be told apart and may still be attributed, until a later observation for that
-  model replaces it. The conservative cost is that an agent which reports usage before
-  producing anything has that report ignored for the turn.
+  turn prompt tokens in the message `tokens` field are scaled to `used` (preserving cache
+  hit ratio) so context meters reflect real occupancy. Compaction and context-limit
+  semantics remain unchanged.
+- Pricing reuses `SessionUsage.calculateCost` with the model's resolved `cost` and the raw
+  `PromptResponse.usage` totals (fresh input, visible output + thought/reasoning at the
+  output price, cache read and cache write), never the context-scaled occupancy tokens.
+  Turns that report only `usage_update` occupancy are not priced and keep cost 0; unmatched
+  or explicitly zero-priced models also report cost 0. Segment splits, steered RPCs, late
+  RPC/primary usage, retries, refusals, cancellations/failures, and manual/automatic
+  compaction each account their reported usage once using the same raw totals, without
+  double counting. The published cost/tokens are exposed through standard session message,
+  compaction, session info/stat, and `session.usage.recorded` API consumers and are
+  catalog list-price reference estimates, not Antigravity subscription billing or charged
+  amounts. When the agent reports nothing, counters are 0, `usageReported: false`, and
+  cost is 0. `usage_update` names neither a model nor a request, so a turn records one
+  only after its `session/prompt` frame was written and the agent already produced output
+  (text, reasoning, a tool call, or a plan); a setup or resume notification that trails
+  the write is dropped instead of being charged to the selected model. A setup notification
+  that arrives only after the first output cannot be told apart and may still be
+  attributed, until a later observation for that model replaces it. The conservative cost
+  is that an agent which reports usage before producing anything has that report ignored
+  for the turn.
 
 ## Lifecycle
 
@@ -733,7 +751,9 @@ results, remote ACP session IDs, raw peer errors, or credentials.
   advertised, text/code attachments are decoded inline, and non-image/audio binary
   attachments (PDFs, videos) are sent as embedded resource blobs when embedded context is
   advertised, otherwise passing their path so the agent can inspect them on demand.
-- Prices are unknown (no prices are published). Context windows are unknown (0) until
+- Prices come only from exact same-ID official Google/Anthropic models.dev catalog entries
+  (unknown models stay unpriced; explicit config cost, including zero, wins) and reported
+  costs are API reference estimates, not billing. Context windows are unknown (0) until
   the agent reports `usage_update.size`, after which the raw observed window is persisted
   in plugin storage so restarts keep it until updated again, while published `limit.context`
   applies known effective compaction ceilings (512K for Gemini 4 / Orchestrator, 840K for

@@ -79,6 +79,24 @@ export function effectiveContextLimit(modelID: string, reported: number) {
   return cap ? Math.min(Math.floor(reported), cap) : Math.floor(reported)
 }
 
+/** Official models.dev provider for an Antigravity model ID, or undefined when it is not an exact Google/Anthropic family. */
+export function officialPricingProvider(modelID: string): "google" | "anthropic" | undefined {
+  if (modelID.startsWith("claude-")) return "anthropic"
+  if (modelID.startsWith("gemini-") || modelID.startsWith("gemma-")) return "google"
+  return undefined
+}
+
+/** Copy the exact official catalog price for a model, leaving unknown or unpriced models unpriced instead of guessing. */
+export function officialCatalogCost(
+  modelID: string,
+  lookup: (providerID: "google" | "anthropic", modelID: string) => Model.Info["cost"] | undefined,
+): Model.Info["cost"] {
+  const providerID = officialPricingProvider(modelID)
+  if (!providerID) return []
+  const cost = lookup(providerID, modelID)
+  return cost ? structuredClone(cost) : []
+}
+
 export const EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"] as const
 export type Effort = (typeof EFFORTS)[number]
 

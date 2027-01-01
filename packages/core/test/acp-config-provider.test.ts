@@ -5,6 +5,7 @@ import { ConfigProvider } from "@opencode/schema/config/provider"
 import { Credential as CredentialSchema } from "@opencode/schema/credential"
 import { IntegrationID } from "@opencode/schema/integration-id"
 import { Model as ModelSchema } from "@opencode/schema/model"
+import { Money } from "@opencode/schema/money"
 import { Provider as ProviderSchema } from "@opencode/schema/provider"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
@@ -44,6 +45,75 @@ import { PluginTestLayer } from "./plugin/fixture.js"
 const pluginIt = testEffect(PluginTestLayer)
 
 describe("Config-driven ACP provider trust boundaries and availability", () => {
+  pluginIt.effect("preserves explicit Antigravity model cost overrides including zero", () =>
+    Effect.gen(function* () {
+      const providers = yield* Provider.Service
+      const plugin = yield* Plugin.Service
+      const host = yield* PluginHost.make(plugin, "test")
+      const price = (value: number) => Money.USDPerMillionTokens.make(value)
+      const official = [
+        {
+          input: price(3),
+          output: price(15),
+          cache: { read: price(0.15), write: price(0) },
+        },
+      ]
+      yield* providers.transform((editor) =>
+        editor.add({
+          info: {
+            id: ProviderSchema.ID.antigravity,
+            name: "Google Antigravity",
+            activation: "enabled",
+            package: "",
+          },
+          models: [
+            {
+              ...ModelSchema.Info.default(ProviderSchema.ID.antigravity, ModelSchema.ID.make("gemini-4-neon")),
+              cost: official,
+            },
+            {
+              ...ModelSchema.Info.default(ProviderSchema.ID.antigravity, ModelSchema.ID.make("gemini-4-carbon")),
+              cost: official,
+            },
+            {
+              ...ModelSchema.Info.default(ProviderSchema.ID.antigravity, ModelSchema.ID.make("gemini-pro-orchestrator")),
+              cost: [],
+            },
+          ],
+        }),
+      )
+      const document = new Document({
+        type: "document",
+        info: new Info({
+          providers: {
+            antigravity: new ConfigProvider.Info({
+              models: {
+                "gemini-4-neon": { cost: { input: 0, output: 0 } } as never,
+                "gemini-4-carbon": { name: "Renamed Carbon" } as never,
+              },
+            }),
+          },
+        }),
+      })
+      const configLayer = Config.testLayer([document])
+      yield* ConfigProviderPlugin.Plugin.effect(host).pipe(Effect.provide(configLayer))
+      const models = yield* Model.Service
+      expect((yield* models.get(ProviderSchema.ID.antigravity, ModelSchema.ID.make("gemini-4-neon")))?.cost).toEqual([
+        {
+          input: price(0),
+          output: price(0),
+          cache: { read: price(0), write: price(0) },
+        },
+      ])
+      expect((yield* models.get(ProviderSchema.ID.antigravity, ModelSchema.ID.make("gemini-4-carbon")))?.cost).toEqual(
+        official,
+      )
+      expect((yield* models.get(ProviderSchema.ID.antigravity, ModelSchema.ID.make("gemini-pro-orchestrator")))?.cost).toEqual(
+        [],
+      )
+    }),
+  )
+
   test("rejects only the provider IDs reserved for session recovery", () => {
     const provider = new ConfigProvider.Info({ acp: { command: ["custom-acp"] } })
     const providers = {

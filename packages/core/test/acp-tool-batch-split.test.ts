@@ -36,6 +36,7 @@ import { Shell } from "@opencode/core/shell"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Tool } from "@opencode/core/tool"
 import { CallID } from "@opencode/schema/tool"
+import { Money } from "@opencode/schema/money"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { recordingEnvironmentLayer } from "./fixture/environment"
@@ -65,6 +66,7 @@ const registerAcpModel = (services: ReturnType<LocationServiceMap.Interface["get
 type WorldOptions = {
   readonly git?: boolean
   readonly flagOverrides?: string
+  readonly modelCost?: Model.Info["cost"]
   readonly wrapCapture?: (capture: Snapshot.Interface["capture"]) => Snapshot.Interface["capture"]
 }
 
@@ -183,7 +185,8 @@ const runScenario = (
       providerID: PROVIDER_ID,
       command: ["test-acp-split"],
       loadTools: async () => unmappedTools,
-      resolve: () => ({}),
+      resolve: () =>
+        options?.modelCost === undefined ? {} : { modelCost: options.modelCost },
       ...(options?.noticePrefix ? { noticePrefix: options.noticePrefix } : {}),
       ...(options?.detectQuotaBanner ? { detectQuotaBanner: options.detectQuotaBanner } : {}),
       connect: async (_command, _cwd, client: Client, _signal, resume, mcpServers) => {
@@ -971,6 +974,74 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       expect(promptCalls).toBe(6)
       expect(retries).toEqual(["provider.quota:1", "provider.quota:2", "provider.quota:1"])
       expect(textParts(assistantsOf(yield* sessions.context(session.id)).at(-1)!)).toEqual(["Final success."])
+    }),
+  )
+
+  it.live("prices raw usage from quota retries once per attempt without double counting", () =>
+    Effect.gen(function* () {
+      const priced = (input: number, output: number, read = 0) => [
+        {
+          input: Money.USDPerMillionTokens.make(input),
+          output: Money.USDPerMillionTokens.make(output),
+          cache: {
+            read: Money.USDPerMillionTokens.make(read),
+            write: Money.USDPerMillionTokens.make(0),
+          },
+        },
+      ]
+      const { services, sessions, session } = yield* runScenario(
+        async ({ emit, callIndex }) => {
+          if (callIndex === 1) {
+            emit({
+              sessionUpdate: "plan",
+              entries: [{ content: "Step 1", status: "in_progress", priority: "medium" }],
+            } as SessionUpdate)
+            emit(textChunk("⚠ quota reached"))
+            return {
+              stopReason: "end_turn",
+              usage: {
+                totalTokens: 150,
+                inputTokens: 100,
+                outputTokens: 20,
+                thoughtTokens: 10,
+                cachedReadTokens: 30,
+              },
+            }
+          }
+          emit(textChunk("Retry succeeded."))
+          return {
+            stopReason: "end_turn",
+            usage: {
+              totalTokens: 80,
+              inputTokens: 50,
+              outputTokens: 10,
+              thoughtTokens: 5,
+              cachedReadTokens: 20,
+            },
+          }
+        },
+        {
+          modelCost: priced(1, 2, 0.5),
+          noticePrefix: "⚠",
+          detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
+        },
+      )
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            event.decision = { retry: true, delay: 0 }
+          }),
+        )
+      }).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "quota retry usage" })
+      yield* sessions.wait(session.id)
+      const assistants = assistantsOf(yield* sessions.context(session.id))
+      expect(assistants).toHaveLength(2)
+      expect(assistants[0]!.cost).toBeCloseTo(0.000175, 10)
+      expect(assistants[1]!.cost).toBeCloseTo(0.00009, 10)
+      expect((yield* sessions.get(session.id)).cost).toBeCloseTo(0.000265, 10)
     }),
   )
 
