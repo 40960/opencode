@@ -102,7 +102,6 @@ import { generateTitle } from "./title.js"
 import { workspaceMcpServerNames } from "./workspace-mcp.js"
 import { detectQuotaBannerInText, detectQuotaInError, quotaErrorText } from "./quota.js"
 import { recordAntigravityQuotaCooldown } from "../../plugin/provider/antigravity/usage.js"
-import { SessionUsage } from "../usage.js"
 
 export { generateTitle } from "./title.js"
 
@@ -113,7 +112,6 @@ type Input = {
   readonly agent: Agent.ID
   readonly model: Model.Ref
   readonly modelID?: string
-  readonly modelCost?: Model.Info["cost"]
   readonly effort?: string
   readonly account?: AcpBackend.Account
   readonly accountEpoch?: number
@@ -173,7 +171,6 @@ type CompactInput = {
   readonly sessionID: SessionSchema.ID
   readonly model: Model.Ref
   readonly modelID?: string
-  readonly modelCost?: Model.Info["cost"]
   readonly effort?: string
   readonly account?: AcpBackend.Account
   readonly accountEpoch?: number
@@ -282,41 +279,6 @@ function contextTokens(usage: Awaited<ReturnType<Peer["prompt"]>>["usage"], snap
     reasoning,
     cache: { read: rawRead, write: rawWrite },
   }
-}
-
-function rawUsageTokens(usage: PromptUsage) {
-  if (!usage) return undefined
-  const count = (value: number | null | undefined) => {
-    const numeric = value ?? 0
-    return Number.isFinite(numeric) ? Math.max(0, numeric) : 0
-  }
-  return {
-    input: count(usage.inputTokens),
-    output: count(usage.outputTokens),
-    reasoning: count(usage.thoughtTokens),
-    cache: {
-      read: count(usage.cachedReadTokens),
-      write: count(usage.cachedWriteTokens),
-    },
-  }
-}
-
-// ACP PromptResponse.usage may sum several internal requests, so only the attributed usage_update occupancy is a
-// reliable single-request context for context tiers. Without one, conservatively use the base catalog price.
-function requestContextTokens(snapshot: UsageSnapshot | undefined) {
-  if (!snapshot || !Number.isFinite(snapshot.used) || snapshot.used < 0) return undefined
-  return Math.floor(snapshot.used)
-}
-
-// Price the provider's raw turn totals; occupancy-only snapshots have no raw usage and stay unpriced.
-function usageCost(
-  usage: PromptUsage,
-  costs: Model.Info["cost"] | undefined,
-  snapshot?: UsageSnapshot,
-) {
-  const tokens = rawUsageTokens(usage)
-  if (!tokens || !costs?.length) return Money.USD.zero
-  return SessionUsage.calculateCost(costs, tokens, requestContextTokens(snapshot), { missingContext: "base" })
 }
 
 type TitleInput = {
@@ -2435,7 +2397,7 @@ export const make = Effect.gen(function* () {
                         : useOccupancyFallback
                           ? contextTokens(undefined, seg.usageUpdate)
                           : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
-                      const segCost = usageCost(segUsage, input.modelCost, seg.usageUpdate)
+                      const segCost = Money.USD.zero
                       const segRanges = publishedRetryRanges(seg)
                       const segUnverifiedStart = seg === initialSegment && retryStartUnverified
                       const segNative = {
@@ -3171,7 +3133,7 @@ export const make = Effect.gen(function* () {
                                 bus.publish(SessionEvent.UsageRecorded, {
                                   sessionID: input.sessionID,
                                   source: "generate",
-                                  cost: usageCost(response.usage, input.modelCost, owner.usageUpdate),
+                                  cost: Money.USD.zero,
                                   tokens: contextTokens(response.usage, owner.usageUpdate),
                                 }),
                               )
@@ -3250,7 +3212,7 @@ export const make = Effect.gen(function* () {
                                 bus.publish(SessionEvent.UsageRecorded, {
                                   sessionID: input.sessionID,
                                   source: "generate",
-                                  cost: usageCost(response.usage, input.modelCost, currentSegment.usageUpdate),
+                                  cost: Money.USD.zero,
                                   tokens: contextTokens(response.usage, currentSegment.usageUpdate),
                                 }),
                               )
@@ -3281,7 +3243,7 @@ export const make = Effect.gen(function* () {
                               bus.publish(SessionEvent.UsageRecorded, {
                                 sessionID: input.sessionID,
                                 source: "generate",
-                                cost: usageCost(response.usage, input.modelCost, currentSegment.usageUpdate),
+                                cost: Money.USD.zero,
                                 tokens: contextTokens(response.usage, currentSegment.usageUpdate),
                               }),
                             )
@@ -4431,7 +4393,7 @@ export const make = Effect.gen(function* () {
                   yield* bus.publish(SessionEvent.UsageRecorded, {
                     sessionID: input.sessionID,
                     source: "generate",
-                    cost: usageCost(recoveredUsage, input.modelCost, currentSegment.usageUpdate),
+                    cost: Money.USD.zero,
                     tokens: contextTokens(recoveredUsage, currentSegment.usageUpdate),
                   })
                 }
@@ -4457,7 +4419,7 @@ export const make = Effect.gen(function* () {
                 const segTokens = segUsage
                   ? contextTokens(segUsage, currentSegment.usageUpdate)
                   : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
-                const segCost = usageCost(segUsage, input.modelCost, currentSegment.usageUpdate)
+                const segCost = Money.USD.zero
                 const segFinish =
                   currentSegment.output?.hasTools() || currentSegment.hadBridgeTool ? ("tool-calls" as const) : ("stop" as const)
                 const segNative = {
@@ -4531,9 +4493,7 @@ export const make = Effect.gen(function* () {
           const attachFailureUsage = failureUsage !== undefined && !currentSegment.ended && !currentSegment.usageFinalized
           if (failureUsage && !currentSegment.usageFinalized) currentSegment.usageFinalized = true
           const failureTokens = failureUsage ? contextTokens(failureUsage, currentSegment.usageUpdate) : undefined
-          const failureCost = failureUsage
-            ? usageCost(failureUsage, input.modelCost, currentSegment.usageUpdate)
-            : undefined
+          const failureCost = failureUsage ? Money.USD.zero : undefined
           const unsentDetail = aborted
             ? "Mid-turn steer was not sent because the turn was interrupted"
             : `Mid-turn steer was not sent because the active ACP turn failed: ${error.message}`
@@ -4660,7 +4620,7 @@ export const make = Effect.gen(function* () {
           : useFinalOccupancyFallback
             ? contextTokens(undefined, segmentUsageUpdate)
             : { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
-        const cost = usageCost(usage, input.modelCost, segmentUsageUpdate)
+        const cost = Money.USD.zero
         const fileBoundary = combineFileBoundary(
           didSteer && finalSteeredWithoutRollover ? unattributedSteers : [],
           end,
@@ -4971,9 +4931,6 @@ export const make = Effect.gen(function* () {
     let compactionOwner: SessionOwner | undefined
     let compactionPrompt: Promise<Awaited<ReturnType<Peer["prompt"]>>> | undefined
     let compactionSummary = ""
-    let compactionUsageUpdate: UsageSnapshot | undefined
-    let compactionPromptWritten = false
-    let compactionProduced = false
 
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -5050,9 +5007,6 @@ export const make = Effect.gen(function* () {
                 try {
                   const peer = owner.peer
                   compactionSummary = ""
-                  compactionUsageUpdate = undefined
-                  compactionPromptWritten = false
-                  compactionProduced = false
                   let publishedLength = 0
                   const publishSummary = (final: boolean) => {
                     if (publishedLength >= compactionSummary.length) return
@@ -5084,17 +5038,8 @@ export const make = Effect.gen(function* () {
                   owner.client.createElicitation = cancelElicitation
                   owner.client.sessionUpdate = ({ sessionId, update }) => {
                     if (signal.aborted || sessionId !== peer.sessionId) return
-                    if (update.sessionUpdate === "usage_update") {
-                      if (!compactionPromptWritten || !compactionProduced) return
-                      if (!Number.isFinite(update.used) || update.used < 0) return
-                      compactionUsageUpdate = { used: update.used, size: update.size }
-                      return
-                    }
-                    if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk")
-                      return
-                    if (update.content.type !== "text" || !update.content.text) return
-                    compactionProduced = true
                     if (update.sessionUpdate !== "agent_message_chunk") return
+                    if (update.content.type !== "text" || !update.content.text) return
                     compactionSummary += update.content.text
                     publishSummary(false)
                   }
@@ -5123,9 +5068,7 @@ export const make = Effect.gen(function* () {
                     throw new Error(`Active ${input.backend.name} account changed`)
                   }
                   // A failed request may already have run tools, even if the agent never streamed text.
-                  const rpc = peer.prompt([...priorBlocks, { type: "text", text: instruction }], () => {
-                    compactionPromptWritten = true
-                  })
+                  const rpc = peer.prompt([...priorBlocks, { type: "text", text: instruction }])
                   compactionPrompt = rpc
                   const response = await rpc
                   compactionPrompt = undefined
@@ -5199,10 +5142,7 @@ export const make = Effect.gen(function* () {
         if (Exit.isFailure(result)) {
           if (Exit.hasInterrupts(result)) {
             const tokens = compactionUsage != null ? contextTokens(compactionUsage, undefined) : undefined
-            const cost =
-              compactionUsage != null
-                ? usageCost(compactionUsage, input.modelCost, compactionUsageUpdate)
-                : Money.USD.zero
+            const cost = Money.USD.zero
             if (input.reason === "auto") {
               yield* bus.publish(SessionEvent.Compaction.Failed, {
                 sessionID: input.sessionID,
@@ -5255,10 +5195,7 @@ export const make = Effect.gen(function* () {
                 }`,
               }
           const tokens = compactionUsage != null ? contextTokens(compactionUsage, undefined) : undefined
-          const cost =
-            compactionUsage != null
-              ? usageCost(compactionUsage, input.modelCost, compactionUsageUpdate)
-              : Money.USD.zero
+          const cost = Money.USD.zero
           yield* bus.publish(SessionEvent.Compaction.Failed, {
             sessionID: input.sessionID,
             reason: input.reason,
@@ -5277,7 +5214,7 @@ export const make = Effect.gen(function* () {
           return { status: "failed" as const, error, recoverable }
         }
         const tokens = contextTokens(result.value.response.usage, undefined)
-        const cost = usageCost(result.value.response.usage, input.modelCost, compactionUsageUpdate)
+        const cost = Money.USD.zero
         const lists = jobs
           ? {
               subagents: yield* SessionCompactionSubagents.collect(store, jobs, input.sessionID),

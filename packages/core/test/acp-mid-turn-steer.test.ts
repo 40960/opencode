@@ -80,7 +80,6 @@ type FakePeerRecord = {
 
 function makeFakeBackend(options?: {
   readonly supportsSteer?: boolean
-  readonly modelCost?: Model.Info["cost"]
   readonly onConnect?: (peer: FakePeerRecord) => void
   readonly onCall?: (peer: FakePeerRecord, call: FakePromptCall) => void
   readonly onSelect?: (peer: FakePeerRecord, modelID: string) => Promise<void> | void
@@ -99,7 +98,6 @@ function makeFakeBackend(options?: {
       return {
         model: ref,
         modelID: ref.id,
-        ...(options?.modelCost === undefined ? {} : { modelCost: options.modelCost }),
       }
     },
     connect: async (_command, _cwd, client, _signal, resume) => {
@@ -328,8 +326,34 @@ const withFakeAcp = <A, E, R>(
                   package: "",
                 },
                 models: [
-                  { ...Model.Info.default(providerID, modelID), limit: { context: 100_000, output: 8_000 } },
-                  { ...Model.Info.default(providerID, altModelID), limit: { context: 100_000, output: 8_000 } },
+                  {
+                    ...Model.Info.default(providerID, modelID),
+                    limit: { context: 100_000, output: 8_000 },
+                    cost: [
+                      {
+                        input: Money.USDPerMillionTokens.make(3),
+                        output: Money.USDPerMillionTokens.make(15),
+                        cache: {
+                          read: Money.USDPerMillionTokens.make(0.15),
+                          write: Money.USDPerMillionTokens.make(3.75),
+                        },
+                      },
+                    ],
+                  },
+                  {
+                    ...Model.Info.default(providerID, altModelID),
+                    limit: { context: 100_000, output: 8_000 },
+                    cost: [
+                      {
+                        input: Money.USDPerMillionTokens.make(3),
+                        output: Money.USDPerMillionTokens.make(15),
+                        cache: {
+                          read: Money.USDPerMillionTokens.make(0.15),
+                          write: Money.USDPerMillionTokens.make(3.75),
+                        },
+                      },
+                    ],
+                  },
                 ],
               })
             })
@@ -6250,19 +6274,8 @@ rl.on("line", (line) => {
   )
 })
 
-const priced = (input: number, output: number, read = 0, write = 0): Model.Info["cost"] => [
-  {
-    input: Money.USDPerMillionTokens.make(input),
-    output: Money.USDPerMillionTokens.make(output),
-    cache: {
-      read: Money.USDPerMillionTokens.make(read),
-      write: Money.USDPerMillionTokens.make(write),
-    },
-  },
-]
-
-describe("ACP usage pricing", () => {
-  it.live("prices raw ACP usage totals instead of context-scaled occupancy for standard session APIs", () =>
+describe("ACP usage accounting", () => {
+  it.live("records raw ACP usage totals with zero billed cost even when the model catalog has a list price", () =>
     Effect.gen(function* () {
       yield* withFakeAcp(
         ({ dir }) =>
@@ -6271,10 +6284,10 @@ describe("ACP usage pricing", () => {
             const store = yield* SessionStore.Service
             const session = yield* sessions.create({
               location: { directory: AbsolutePath.make(dir) },
-              title: "Raw priced usage",
+              title: "Raw zero-cost usage",
               model: acpModel,
             })
-            yield* sessions.prompt({ sessionID: session.id, text: "Price raw usage" })
+            yield* sessions.prompt({ sessionID: session.id, text: "Record raw usage" })
             yield* sessions.wait(session.id)
             const assistants = (yield* store.context(session.id, "local")).filter((m) => m.type === "assistant")
             expect(assistants).toHaveLength(1)
@@ -6284,19 +6297,18 @@ describe("ACP usage pricing", () => {
             expect(assistant.tokens?.reasoning).toBe(71)
             expect(assistant.native?.acp).toMatchObject({ contextSize: 1048576, contextUsed: 12620 })
             expect(assistant.native?.usageReported).toBe(true)
-            expect(assistant.cost).toBeCloseTo(0.05243175, 10)
+            expect(assistant.cost).toBe(Money.USD.zero)
             const info = yield* sessions.get(session.id)
-            expect(info.cost).toBeCloseTo(0.05243175, 10)
+            expect(info.cost).toBe(Money.USD.zero)
           }),
         {
-          modelCost: priced(3, 15, 0.15, 3.75),
           onCall: (peer, call) => {
             call.notifyWritten()
             peer.client.sessionUpdate({
               sessionId: peer.sessionId,
               update: {
                 sessionUpdate: "agent_message_chunk",
-                content: { type: "text", text: "priced reply" },
+                content: { type: "text", text: "recorded reply" },
               } as never,
             })
             peer.client.sessionUpdate({
@@ -6320,9 +6332,8 @@ describe("ACP usage pricing", () => {
     }),
   )
 
-  it.live("does not estimate a price from occupancy alone, unknown models, or explicit zero prices", () =>
+  it.live("records occupancy-only turns with zero billed cost", () =>
     Effect.gen(function* () {
-      // Occupancy-only updates keep their context tokens but must never be priced.
       yield* withFakeAcp(
         ({ dir }) =>
           Effect.gen(function* () {
@@ -6330,7 +6341,7 @@ describe("ACP usage pricing", () => {
             const store = yield* SessionStore.Service
             const session = yield* sessions.create({
               location: { directory: AbsolutePath.make(dir) },
-              title: "Occupancy only price",
+              title: "Occupancy only zero cost",
               model: acpModel,
             })
             yield* sessions.prompt({ sessionID: session.id, text: "Occupancy only" })
@@ -6342,7 +6353,6 @@ describe("ACP usage pricing", () => {
             expect((yield* sessions.get(session.id)).cost).toBe(Money.USD.zero)
           }),
         {
-          modelCost: priced(3, 15, 0.15, 3.75),
           onCall: (peer, call) => {
             call.notifyWritten()
             peer.client.sessionUpdate({
@@ -6360,68 +6370,10 @@ describe("ACP usage pricing", () => {
           },
         },
       )
-
-      // Custom non-Antigravity ACP backends (no modelCost), unknown prices, and explicit zero prices all stay at
-      // zero while keeping raw reported tokens.
-      const unpricedModels: Array<Model.Info["cost"] | undefined> = [
-        undefined,
-        [],
-        priced(0, 0, 0, 0),
-      ]
-      for (const modelCost of unpricedModels) {
-        yield* withFakeAcp(
-          ({ dir }) =>
-            Effect.gen(function* () {
-              const sessions = yield* Session.Service
-              const store = yield* SessionStore.Service
-              const session = yield* sessions.create({
-                location: { directory: AbsolutePath.make(dir) },
-                title: "Zero priced usage",
-                model: acpModel,
-              })
-              yield* sessions.prompt({ sessionID: session.id, text: "Zero price" })
-              yield* sessions.wait(session.id)
-              const assistant = (yield* store.context(session.id, "local")).find((m) => m.type === "assistant")!
-              expect(assistant.tokens).toEqual({
-                input: 100,
-                output: 20,
-                reasoning: 5,
-                cache: { read: 30, write: 10 },
-              })
-              expect(assistant.native?.usageReported).toBe(true)
-              expect(assistant.cost).toBe(Money.USD.zero)
-              expect((yield* sessions.get(session.id)).cost).toBe(Money.USD.zero)
-            }),
-          {
-            ...(modelCost === undefined ? {} : { modelCost }),
-            onCall: (peer, call) => {
-              call.notifyWritten()
-              peer.client.sessionUpdate({
-                sessionId: peer.sessionId,
-                update: {
-                  sessionUpdate: "agent_message_chunk",
-                  content: { type: "text", text: "zero reply" },
-                } as never,
-              })
-              call.resolve({
-                stopReason: "end_turn",
-                usage: {
-                  totalTokens: 160,
-                  inputTokens: 100,
-                  outputTokens: 20,
-                  thoughtTokens: 5,
-                  cachedReadTokens: 30,
-                  cachedWriteTokens: 10,
-                },
-              })
-            },
-          },
-        )
-      }
     }),
   )
 
-  it.live("prices steered segments and late primary usage exactly once", () =>
+  it.live("attributes steered segment and late primary usage exactly once with zero billed cost", () =>
     Effect.gen(function* () {
       const aP1 = yield* Deferred.make<FakePromptCall>()
       const aP2 = yield* Deferred.make<FakePromptCall>()
@@ -6433,27 +6385,27 @@ describe("ACP usage pricing", () => {
             const store = yield* SessionStore.Service
             const session = yield* sessions.create({
               location: { directory: AbsolutePath.make(dir) },
-              title: "Priced late usage",
+              title: "Zero-cost late usage",
               model: acpModel,
             })
-            yield* sessions.prompt({ sessionID: session.id, text: "PricedLate P1" })
+            yield* sessions.prompt({ sessionID: session.id, text: "ZeroLate P1" })
             const p1 = yield* Deferred.await(aP1)
             const peer = aPeer!
             peer.client.sessionUpdate({
               sessionId: peer.sessionId,
               update: {
                 sessionUpdate: "agent_message_chunk",
-                messageId: "priced-1",
+                messageId: "zero-1",
                 content: { type: "text", text: "A1" },
               } as never,
             })
-            yield* sessions.prompt({ sessionID: session.id, text: "PricedLate U2", delivery: "steer" })
+            yield* sessions.prompt({ sessionID: session.id, text: "ZeroLate U2", delivery: "steer" })
             const p2 = yield* Deferred.await(aP2)
             peer.client.sessionUpdate({
               sessionId: peer.sessionId,
               update: {
                 sessionUpdate: "agent_message_chunk",
-                messageId: "priced-2",
+                messageId: "zero-2",
                 content: { type: "text", text: "A2" },
               } as never,
             })
@@ -6485,26 +6437,25 @@ describe("ACP usage pricing", () => {
             expect(assistants).toHaveLength(2)
             expect([assistants[0]!.tokens?.input, assistants[0]!.tokens?.output]).toEqual([100, 20])
             expect([assistants[1]!.tokens?.input, assistants[1]!.tokens?.output]).toEqual([50, 15])
-            expect(assistants[0]!.cost).toBeCloseTo(0.000175, 10)
-            expect(assistants[1]!.cost).toBeCloseTo(0.000095, 10)
-            expect((yield* sessions.get(session.id)).cost).toBeCloseTo(0.00027, 10)
+            expect(assistants[0]!.cost).toBe(Money.USD.zero)
+            expect(assistants[1]!.cost).toBe(Money.USD.zero)
+            expect((yield* sessions.get(session.id)).cost).toBe(Money.USD.zero)
           }),
         {
-          modelCost: priced(1, 2, 0.5, 1.5),
           onConnect: (peer) => {
             aPeer = peer
           },
           onCall: (_peer, call) => {
             call.notifyWritten()
-            if (call.text.includes("PricedLate U2")) Effect.runSync(Deferred.succeed(aP2, call))
-            else if (call.text.includes("PricedLate P1")) Effect.runSync(Deferred.succeed(aP1, call))
+            if (call.text.includes("ZeroLate U2")) Effect.runSync(Deferred.succeed(aP2, call))
+            else if (call.text.includes("ZeroLate P1")) Effect.runSync(Deferred.succeed(aP1, call))
           },
         },
       )
     }),
   )
 
-  it.live("prices refusal failures and cancelled turns from reported raw usage", () =>
+  it.live("reports zero billed cost for refusal failures and cancelled turns while recording tokens", () =>
     Effect.gen(function* () {
       yield* withFakeAcp(
         ({ dir }) =>
@@ -6513,19 +6464,24 @@ describe("ACP usage pricing", () => {
             const store = yield* SessionStore.Service
             const session = yield* sessions.create({
               location: { directory: AbsolutePath.make(dir) },
-              title: "Priced refusal",
+              title: "Zero-cost refusal",
               model: acpModel,
             })
-            yield* sessions.prompt({ sessionID: session.id, text: "Priced refusal" })
+            yield* sessions.prompt({ sessionID: session.id, text: "Zero-cost refusal" })
             yield* sessions.wait(session.id).pipe(Effect.ignore)
             const assistant = (yield* store.context(session.id, "local")).findLast((m) => m.type === "assistant")!
             expect(assistant.finish).toBe("content-filter")
             expect(assistant.error?.type).toBe("provider.content-filter")
-            expect(assistant.cost).toBeCloseTo(0.000175, 10)
-            expect((yield* sessions.get(session.id)).cost).toBeCloseTo(0.000175, 10)
+            expect(assistant.tokens).toEqual({
+              input: 100,
+              output: 20,
+              reasoning: 10,
+              cache: { read: 30, write: 0 },
+            })
+            expect(assistant.cost).toBe(Money.USD.zero)
+            expect((yield* sessions.get(session.id)).cost).toBe(Money.USD.zero)
           }),
         {
-          modelCost: priced(1, 2, 0.5, 1.5),
           onCall: (peer, call) => {
             call.notifyWritten()
             peer.client.sessionUpdate({
@@ -6557,21 +6513,26 @@ describe("ACP usage pricing", () => {
             const store = yield* SessionStore.Service
             const session = yield* sessions.create({
               location: { directory: AbsolutePath.make(dir) },
-              title: "Priced cancellation",
+              title: "Zero-cost cancellation",
               model: acpModel,
             })
-            yield* sessions.prompt({ sessionID: session.id, text: "Priced cancel" })
+            yield* sessions.prompt({ sessionID: session.id, text: "Zero-cost cancel" })
             yield* Deferred.await(started)
             yield* sessions.interrupt(session.id)
             yield* sessions.wait(session.id).pipe(Effect.ignore)
             yield* waitTick(50)
             const assistant = (yield* store.context(session.id, "local")).findLast((m) => m.type === "assistant")!
             expect(assistant.error?.type).toBe("aborted")
-            expect(assistant.cost).toBeCloseTo(0.000175, 10)
-            expect((yield* sessions.get(session.id)).cost).toBeCloseTo(0.000175, 10)
+            expect(assistant.tokens).toEqual({
+              input: 100,
+              output: 20,
+              reasoning: 10,
+              cache: { read: 30, write: 0 },
+            })
+            expect(assistant.cost).toBe(Money.USD.zero)
+            expect((yield* sessions.get(session.id)).cost).toBe(Money.USD.zero)
           }),
         {
-          modelCost: priced(1, 2, 0.5, 1.5),
           onCall: (peer, call) => {
             call.notifyWritten()
             peer.client.sessionUpdate({
@@ -6600,7 +6561,7 @@ describe("ACP usage pricing", () => {
     }),
   )
 
-  it.live("prices completed ACP compaction usage once", () =>
+  it.live("records completed ACP compaction usage with zero billed cost", () =>
     Effect.gen(function* () {
       yield* withFakeAcp(
         ({ dir }) =>
@@ -6609,7 +6570,7 @@ describe("ACP usage pricing", () => {
             const store = yield* SessionStore.Service
             const session = yield* sessions.create({
               location: { directory: AbsolutePath.make(dir) },
-              title: "Priced compaction",
+              title: "Zero-cost compaction",
               model: acpModel,
             })
             yield* sessions.prompt({ sessionID: session.id, text: "seed conversation" })
@@ -6622,11 +6583,10 @@ describe("ACP usage pricing", () => {
             expect(compaction?.type === "compaction" && compaction.status).toBe("completed")
             const compactionCost =
               compaction?.type === "compaction" && compaction.status === "completed" ? compaction.cost : undefined
-            expect(compactionCost).toBeCloseTo(0.000305, 10)
-            expect((yield* sessions.get(session.id)).cost).toBeCloseTo(0.000305, 10)
+            expect(compactionCost).toBe(Money.USD.zero)
+            expect((yield* sessions.get(session.id)).cost).toBe(Money.USD.zero)
           }),
         {
-          modelCost: priced(1, 2, 0.5, 1.5),
           onCall: (peer, call) => {
             call.notifyWritten()
             const compact = call.text.includes("Output only the summary.")
@@ -6656,38 +6616,9 @@ describe("ACP usage pricing", () => {
       )
     }),
   )
-})
 
-const tieredPricing = (
-  base: readonly [number, number, number, number],
-  tier: readonly [number, number, number, number],
-  size = 200_000,
-): Model.Info["cost"] => [
-  {
-    input: Money.USDPerMillionTokens.make(base[0]),
-    output: Money.USDPerMillionTokens.make(base[1]),
-    cache: {
-      read: Money.USDPerMillionTokens.make(base[2]),
-      write: Money.USDPerMillionTokens.make(base[3]),
-    },
-  },
-  {
-    tier: { type: "context", size },
-    input: Money.USDPerMillionTokens.make(tier[0]),
-    output: Money.USDPerMillionTokens.make(tier[1]),
-    cache: {
-      read: Money.USDPerMillionTokens.make(tier[2]),
-      write: Money.USDPerMillionTokens.make(tier[3]),
-    },
-  },
-]
-
-describe("ACP usage pricing context tiers and stats", () => {
-  it.live("chooses context tiers from single-request occupancy and conservatively uses the base tier when it is missing", () =>
+  it.live("includes compaction usage once in real stats with zero cost", () =>
     Effect.gen(function* () {
-      const modelCost = tieredPricing([1, 2, 0.5, 1], [2, 4, 1, 2])
-
-      // Subcase A: cumulative multi-step input crosses 200k, but the single-request occupancy stays below it.
       yield* withFakeAcp(
         ({ dir }) =>
           Effect.gen(function* () {
@@ -6695,210 +6626,7 @@ describe("ACP usage pricing context tiers and stats", () => {
             const store = yield* SessionStore.Service
             const session = yield* sessions.create({
               location: { directory: AbsolutePath.make(dir) },
-              title: "Cumulative over base tier",
-              model: acpModel,
-            })
-            yield* sessions.prompt({ sessionID: session.id, text: "cumulative threshold" })
-            yield* sessions.wait(session.id)
-            const assistant = (yield* store.context(session.id, "local")).find((m) => m.type === "assistant")!
-            expect(assistant.cost).toBeCloseTo(0.173, 10)
-          }),
-        {
-          modelCost,
-          onCall: (peer, call) => {
-            call.notifyWritten()
-            peer.client.sessionUpdate({
-              sessionId: peer.sessionId,
-              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "cumulative" } } as never,
-            })
-            peer.client.sessionUpdate({
-              sessionId: peer.sessionId,
-              update: { sessionUpdate: "usage_update", used: 150_000, size: 1_000_000 } as never,
-            })
-            call.resolve({
-              stopReason: "end_turn",
-              usage: {
-                totalTokens: 221_000,
-                inputTokens: 120_000,
-                cachedReadTokens: 100_000,
-                outputTokens: 1_000,
-                thoughtTokens: 500,
-              },
-            })
-          },
-        },
-      )
-
-      // Subcase B: the reliable single-request occupancy crosses 200k, so the tier applies to the raw billed tokens.
-      yield* withFakeAcp(
-        ({ dir }) =>
-          Effect.gen(function* () {
-            const sessions = yield* Session.Service
-            const store = yield* SessionStore.Service
-            const session = yield* sessions.create({
-              location: { directory: AbsolutePath.make(dir) },
-              title: "Actual over tier",
-              model: acpModel,
-            })
-            yield* sessions.prompt({ sessionID: session.id, text: "actual threshold" })
-            yield* sessions.wait(session.id)
-            const assistant = (yield* store.context(session.id, "local")).find((m) => m.type === "assistant")!
-            expect(assistant.cost).toBeCloseTo(0.136, 10)
-          }),
-        {
-          modelCost,
-          onCall: (peer, call) => {
-            call.notifyWritten()
-            peer.client.sessionUpdate({
-              sessionId: peer.sessionId,
-              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "actual" } } as never,
-            })
-            peer.client.sessionUpdate({
-              sessionId: peer.sessionId,
-              update: { sessionUpdate: "usage_update", used: 250_000, size: 1_000_000 } as never,
-            })
-            call.resolve({
-              stopReason: "end_turn",
-              usage: {
-                totalTokens: 81_000,
-                inputTokens: 50_000,
-                cachedReadTokens: 30_000,
-                outputTokens: 1_000,
-                thoughtTokens: 500,
-              },
-            })
-          },
-        },
-      )
-
-      // Subcase C: no single-request occupancy snapshot; cumulative raw input above 200k must not trigger the tier.
-      yield* withFakeAcp(
-        ({ dir }) =>
-          Effect.gen(function* () {
-            const sessions = yield* Session.Service
-            const store = yield* SessionStore.Service
-            const session = yield* sessions.create({
-              location: { directory: AbsolutePath.make(dir) },
-              title: "Missing context base fallback",
-              model: acpModel,
-            })
-            yield* sessions.prompt({ sessionID: session.id, text: "missing context" })
-            yield* sessions.wait(session.id)
-            const assistant = (yield* store.context(session.id, "local")).find((m) => m.type === "assistant")!
-            expect(assistant.cost).toBeCloseTo(0.278, 10)
-          }),
-        {
-          modelCost,
-          onCall: (peer, call) => {
-            call.notifyWritten()
-            peer.client.sessionUpdate({
-              sessionId: peer.sessionId,
-              update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "missing" } } as never,
-            })
-            call.resolve({
-              stopReason: "end_turn",
-              usage: {
-                totalTokens: 301_000,
-                inputTokens: 250_000,
-                cachedReadTokens: 50_000,
-                outputTokens: 1_000,
-                thoughtTokens: 500,
-              },
-            })
-          },
-        },
-      )
-    }),
-  )
-
-  it.live("uses each steered segment's own occupancy snapshot for tier selection", () =>
-    Effect.gen(function* () {
-      const modelCost = tieredPricing([1, 2, 0.5, 1], [2, 4, 1, 2], 20_000)
-      const p1Started = yield* Deferred.make<FakePromptCall>()
-      const p2Started = yield* Deferred.make<FakePromptCall>()
-      let peer: FakePeerRecord | undefined
-      yield* withFakeAcp(
-        ({ dir }) =>
-          Effect.gen(function* () {
-            const sessions = yield* Session.Service
-            const store = yield* SessionStore.Service
-            const session = yield* sessions.create({
-              location: { directory: AbsolutePath.make(dir) },
-              title: "Steered tier snapshots",
-              model: acpModel,
-            })
-            yield* sessions.prompt({ sessionID: session.id, text: "Tier P1" })
-            const p1 = yield* Deferred.await(p1Started)
-            const active = peer!
-            active.client.sessionUpdate({
-              sessionId: active.sessionId,
-              update: {
-                sessionUpdate: "agent_message_chunk",
-                messageId: "tier-1",
-                content: { type: "text", text: "T1" },
-              } as never,
-            })
-            active.client.sessionUpdate({
-              sessionId: active.sessionId,
-              update: { sessionUpdate: "usage_update", used: 50_000, size: 1_000_000 } as never,
-            })
-            yield* waitTick(30)
-            yield* sessions.prompt({ sessionID: session.id, text: "Tier U2", delivery: "steer" })
-            const p2 = yield* Deferred.await(p2Started)
-            active.client.sessionUpdate({
-              sessionId: active.sessionId,
-              update: {
-                sessionUpdate: "agent_message_chunk",
-                messageId: "tier-2",
-                content: { type: "text", text: "T2" },
-              } as never,
-            })
-            active.client.sessionUpdate({
-              sessionId: active.sessionId,
-              update: { sessionUpdate: "usage_update", used: 15_000, size: 1_000_000 } as never,
-            })
-            yield* waitTick(30)
-            p1.resolve({
-              stopReason: "end_turn",
-              usage: { totalTokens: 1_600, inputTokens: 1_000, cachedReadTokens: 500, outputTokens: 100 },
-            })
-            yield* waitTick(30)
-            p2.resolve({
-              stopReason: "end_turn",
-              usage: { totalTokens: 1_600, inputTokens: 1_000, cachedReadTokens: 500, outputTokens: 100 },
-            })
-            yield* sessions.wait(session.id)
-            const assistants = (yield* store.context(session.id, "local")).filter((m) => m.type === "assistant")
-            expect(assistants).toHaveLength(2)
-            expect(assistants[0]!.cost).toBeCloseTo(0.0029, 10)
-            expect(assistants[1]!.cost).toBeCloseTo(0.00145, 10)
-          }),
-        {
-          modelCost,
-          onConnect: (p) => {
-            peer = p
-          },
-          onCall: (_peer, call) => {
-            call.notifyWritten()
-            if (call.text.includes("Tier U2")) Effect.runSync(Deferred.succeed(p2Started, call))
-            else if (call.text.includes("Tier P1")) Effect.runSync(Deferred.succeed(p1Started, call))
-          },
-        },
-      )
-    }),
-  )
-
-  it.live("prices compaction tiers from its own occupancy snapshot and includes the usage once in real stats", () =>
-    Effect.gen(function* () {
-      const modelCost = tieredPricing([1, 2, 0.5, 1], [2, 4, 1, 2])
-      yield* withFakeAcp(
-        ({ dir }) =>
-          Effect.gen(function* () {
-            const sessions = yield* Session.Service
-            const store = yield* SessionStore.Service
-            const session = yield* sessions.create({
-              location: { directory: AbsolutePath.make(dir) },
-              title: "Tiered compaction",
+              title: "Zero-cost compaction stats",
               model: acpModel,
             })
             yield* sessions.prompt({ sessionID: session.id, text: "seed" })
@@ -6911,15 +6639,14 @@ describe("ACP usage pricing context tiers and stats", () => {
             expect(compaction?.type === "compaction" && compaction.status).toBe("completed")
             const cost =
               compaction?.type === "compaction" && compaction.status === "completed" ? compaction.cost : undefined
-            expect(cost).toBeCloseTo(0.124, 10)
+            expect(cost).toBe(Money.USD.zero)
             const info = yield* sessions.get(session.id)
-            expect(info.cost).toBeCloseTo(0.124, 10)
+            expect(info.cost).toBe(Money.USD.zero)
             const stats = yield* SessionStats.get({ from: 0, to: Date.now() + 60_000, tools: "none" })
-            expect(stats.cost).toBeCloseTo(0.124, 10)
+            expect(stats.cost).toBe(Money.USD.zero)
             expect(stats.tokens).toEqual({ input: 50_000, output: 1_000, reasoning: 0, cache: { read: 20_000, write: 0 } })
           }),
         {
-          modelCost,
           persistEvents: true,
           onCall: (peer, call) => {
             call.notifyWritten()
@@ -6928,14 +6655,10 @@ describe("ACP usage pricing context tiers and stats", () => {
               sessionId: peer.sessionId,
               update: {
                 sessionUpdate: "agent_message_chunk",
-                content: { type: "text", text: compact ? "Tiered summary" : "seed reply" },
+                content: { type: "text", text: compact ? "Summary" : "seed reply" },
               } as never,
             })
             if (compact) {
-              peer.client.sessionUpdate({
-                sessionId: peer.sessionId,
-                update: { sessionUpdate: "usage_update", used: 250_000, size: 1_000_000 } as never,
-              })
               call.resolve({
                 stopReason: "end_turn",
                 usage: {
@@ -6954,7 +6677,7 @@ describe("ACP usage pricing context tiers and stats", () => {
     }),
   )
 
-  it.live("includes late UsageRecorded generate usage exactly once in real stats totals", () =>
+  it.live("includes late UsageRecorded generate usage exactly once in real stats totals with zero cost", () =>
     Effect.gen(function* () {
       const p1Started = yield* Deferred.make<FakePromptCall>()
       const p2Started = yield* Deferred.make<FakePromptCall>()
@@ -6966,17 +6689,17 @@ describe("ACP usage pricing context tiers and stats", () => {
             const store = yield* SessionStore.Service
             const session = yield* sessions.create({
               location: { directory: AbsolutePath.make(dir) },
-              title: "Late usage stats",
+              title: "Late zero-cost usage stats",
               model: acpModel,
             })
-            yield* sessions.prompt({ sessionID: session.id, text: "LateStats P1" })
+            yield* sessions.prompt({ sessionID: session.id, text: "ZeroLateStats P1" })
             const p1 = yield* Deferred.await(p1Started)
             const active = peer!
             active.client.sessionUpdate({
               sessionId: active.sessionId,
               update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "A1" } } as never,
             })
-            yield* sessions.prompt({ sessionID: session.id, text: "LateStats U2", delivery: "steer" })
+            yield* sessions.prompt({ sessionID: session.id, text: "ZeroLateStats U2", delivery: "steer" })
             const p2 = yield* Deferred.await(p2Started)
             p2.resolve({
               stopReason: "end_turn",
@@ -7002,24 +6725,23 @@ describe("ACP usage pricing context tiers and stats", () => {
             yield* waitTick(100)
             const assistants = (yield* store.context(session.id, "local")).filter((m) => m.type === "assistant")
             expect(assistants).toHaveLength(1)
-            expect(assistants[0]!.cost).toBeCloseTo(0.000095, 10)
+            expect(assistants[0]!.cost).toBe(Money.USD.zero)
             const info = yield* sessions.get(session.id)
-            expect(info.cost).toBeCloseTo(0.00027, 10)
+            expect(info.cost).toBe(Money.USD.zero)
             expect(info.tokens).toEqual({ input: 150, output: 35, reasoning: 15, cache: { read: 40, write: 0 } })
             const stats = yield* SessionStats.get({ from: 0, to: Date.now() + 60_000, tools: "none" })
-            expect(stats.cost).toBeCloseTo(0.00027, 10)
+            expect(stats.cost).toBe(Money.USD.zero)
             expect(stats.tokens).toEqual({ input: 150, output: 35, reasoning: 15, cache: { read: 40, write: 0 } })
           }),
         {
-          modelCost: priced(1, 2, 0.5, 1.5),
           persistEvents: true,
           onConnect: (p) => {
             peer = p
           },
           onCall: (_peer, call) => {
             call.notifyWritten()
-            if (call.text.includes("LateStats U2")) Effect.runSync(Deferred.succeed(p2Started, call))
-            else if (call.text.includes("LateStats P1")) Effect.runSync(Deferred.succeed(p1Started, call))
+            if (call.text.includes("ZeroLateStats U2")) Effect.runSync(Deferred.succeed(p2Started, call))
+            else if (call.text.includes("ZeroLateStats P1")) Effect.runSync(Deferred.succeed(p1Started, call))
           },
         },
       )

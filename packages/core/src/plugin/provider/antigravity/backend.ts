@@ -252,7 +252,6 @@ export const antigravityBackend: AcpBackend.Descriptor = {
       modelID: routed.modelID,
       ...(routed.effort === undefined ? {} : { effort: routed.effort }),
       limit: info?.limit,
-      ...(info ? { modelCost: info.cost } : {}),
       onContextLimit: (size) => recordContextLimit(directory, routed.catalogModelID, size),
     }
   },
