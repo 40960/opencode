@@ -3087,7 +3087,7 @@ export const make = Effect.gen(function* () {
                         if (claimed) owner.output?.bridgeResult(claimed, outcome.metadata)
                         return outcome
                       } catch (error) {
-                        if (claimed) owner.output?.bridgeResult(claimed, { error: true })
+                        if (claimed) owner.output?.bridgeResult(claimed, { error: AcpToolBridge.toolCallErrorMessage(error) })
                         throw error
                       } finally {
                         owner.activeBridgeCalls.delete(callID)

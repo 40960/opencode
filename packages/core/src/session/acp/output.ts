@@ -502,7 +502,10 @@ export function output(
         }
       : rawResult
     const denial = denials.get(entry.id)
-    const bridgeError = entry.bridgeMetadata?.error === true
+    const bridgeErrorValue = entry.bridgeMetadata?.error
+    const bridgeErrorText =
+      typeof bridgeErrorValue === "string" && bridgeErrorValue.trim() ? bridgeErrorValue.trim() : undefined
+    const bridgeError = bridgeErrorValue === true || bridgeErrorText !== undefined
     const failed = entry.update.status === "failed" || denial !== undefined || bridgeError
     const resultWithStatus =
       failed && result.metadata?.status === "completed"
@@ -519,19 +522,29 @@ export function output(
             text: [resultWithStatus.text.trim() ? resultWithStatus.text : "", ...notices].filter(Boolean).join("\n"),
           }
         : resultWithStatus
-    const diagnostic =
-      failed && !withNotice.text.trim() ? failureDiagnostic(entry.update, resultWithStatus.metadata) : undefined
-    const formatted =
-      failed && !withNotice.text.trim()
+    const preferred =
+      failed &&
+      bridgeErrorText !== undefined &&
+      entry.update.status !== "failed" &&
+      bridgeErrorText !== withNotice.text.trim()
         ? {
             ...withNotice,
+            text: [bridgeErrorText, ...notices.filter((note) => !bridgeErrorText.includes(note))].join("\n"),
+          }
+        : withNotice
+    const diagnostic =
+      failed && !preferred.text.trim() ? failureDiagnostic(entry.update, resultWithStatus.metadata) : undefined
+    const formatted =
+      failed && !preferred.text.trim()
+        ? {
+            ...preferred,
             text:
               diagnostic ??
               (entry.name === "shell"
                 ? "Shell command failed without returning output."
                 : "Tool execution failed without returning output."),
           }
-        : withNotice
+        : preferred
     if (failed) {
       if (!options?.fail) {
         emit(
@@ -586,9 +599,10 @@ export function output(
             adapter.bridgeArgumentsMatch?.(entry.publishedUpdate ?? entry.update, entry.input, args) === true)
         )
       })
-      if (matches.length !== 1) return
-      matches[0].claimed = true
-      return matches[0].id
+      const first = matches[0]
+      if (!first) return
+      first.claimed = true
+      return first.id
     },
     bridgeProgress(id: string, metadata: Record<string, unknown>) {
       if (ended || signal.aborted) return

@@ -421,7 +421,7 @@ function permissionErrorMessage(error: unknown): string | undefined {
   return undefined
 }
 
-function toolCallErrorMessage(error: unknown): string {
+export function toolCallErrorMessage(error: unknown): string {
   const permission = permissionErrorMessage(error)
   if (permission) return permission
   if (isRecord(error)) {

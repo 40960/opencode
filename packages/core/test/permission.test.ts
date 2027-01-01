@@ -189,6 +189,10 @@ test("grants artifact_publish only through an allow that names it", () => {
   expect(Permission.evaluate("read", "src/index.ts", [all]).effect).toBe("allow")
 })
 
+test("Permission.DeclinedError exposes its default user-facing message", () => {
+  expect(new Permission.DeclinedError().message).toBe("Permission declined by user.")
+})
+
 test("leaves artifact_publish out of the rules a blanket allow scopes", () => {
   const policy = Permission.Policy.fromRules([{ action: "*", resource: "console:*", effect: "allow" }])
   expect(Permission.Policy.scopedRules(policy, "artifact_publish")).toEqual([])

@@ -805,6 +805,48 @@ describe("Automation", () => {
     }),
   )
 
+  it.effect("authorizes prompt automation targets on create and when an update changes them", () =>
+    Effect.gen(function* () {
+      const automations = yield* setup()
+      yield* insertSession(otherID, enabledDirectory)
+      const map = yield* LocationServiceMap.Service
+      const ref = Location.Ref.make({ directory: AbsolutePath.make(enabledDirectory) })
+      const automation = yield* automations.create(
+        { sessionID, name: "prompt", trigger: every("1 minute"), action: { type: "prompt", prompt: "hi" } },
+        invocation,
+      )
+
+      agentRules = [
+        { action: "*", resource: "*", effect: "allow" },
+        { action: "opencode_session_prompt", resource: "*", effect: "deny" },
+      ]
+      yield* map.invalidate(ref)
+      expect(
+        yield* Effect.flip(
+          automations.create(
+            { sessionID, name: "denied", trigger: every("1 minute"), action: { type: "prompt", prompt: "hi" } },
+            invocation,
+          ),
+        ),
+      ).toMatchObject({ _tag: "Permission.BlockedError", permission: "opencode_session_prompt" })
+      expect(
+        yield* Effect.flip(
+          automations.update(
+            {
+              id: automation.id,
+              action: { type: "prompt", prompt: "other", to: { session: otherID } },
+            },
+            invocation,
+          ),
+        ),
+      ).toMatchObject({ _tag: "Permission.BlockedError", permission: "opencode_session_prompt" })
+      // Changing only metadata keeps the already-authorized prompt target.
+      expect(yield* automations.update({ id: automation.id, name: "renamed" }, invocation)).toMatchObject({
+        name: "renamed",
+      })
+    }),
+  )
+
   it.effect("starts a child of the creating Session with the agent on each run, without waking the parent", () =>
     Effect.gen(function* () {
       const automations = yield* setup()

@@ -5,6 +5,7 @@ import { Automation } from "@opencode/core/automation"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Config } from "@opencode/core/config"
 import { Environment } from "@opencode/core/environment/index"
+import { Permission } from "@opencode/core/permission"
 import { PermissionPolicy } from "@opencode/core/permission/policy"
 import { Project } from "@opencode/core/project"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -121,6 +122,8 @@ const setup = (automationsEnabled?: boolean) =>
     const automations = memory()
     const commands: CommandDefinition[] = []
     const prompts: unknown[] = []
+    const asserted: Permission.AssertInput[] = []
+    const state = { deny: undefined as string | undefined }
     yield* registerToolPlugin(AutomationTools.Plugin, {
       event: { subscribe: () => Stream.never },
       command: {
@@ -139,10 +142,27 @@ const setup = (automationsEnabled?: boolean) =>
       ),
       Effect.provide(Layer.succeed(Automation.Service, automations.service)),
       Effect.provide(sessions),
-      Effect.provide(permissionLayer({ assert: () => Effect.void })),
+      Effect.provide(
+        permissionLayer({
+          assert: (input) =>
+            Effect.sync(() => void asserted.push(input)).pipe(
+              Effect.andThen(
+                state.deny === input.action
+                  ? Effect.fail(
+                      new Permission.BlockedError({
+                        rules: [],
+                        permission: input.action,
+                        resources: input.resources,
+                      }),
+                    )
+                  : Effect.void,
+              ),
+            ),
+        }),
+      ),
       Effect.provide(localEnvironment),
     )
-    return { registry: yield* Tool.Service, ...automations, commands, prompts }
+    return { registry: yield* Tool.Service, ...automations, commands, prompts, asserted, state }
   })
 
 /** Runs one Code Mode call, the way the model reaches these tools. */
@@ -466,6 +486,7 @@ describe("AutomationTools", () => {
         Effect.provide(Config.testLayer()),
         Effect.provide(Layer.succeed(Automation.Service, memory().service)),
         Effect.provide(sessions),
+        Effect.provide(permissionLayer({ assert: () => Effect.void })),
         Effect.provide(
           Layer.succeed(
             Environment.Service,
@@ -496,10 +517,50 @@ describe("AutomationTools", () => {
         Effect.provide(Config.testLayer()),
         Effect.provide(Layer.succeed(Automation.Service, memory().service)),
         Effect.provide(sessions),
+        Effect.provide(permissionLayer({ assert: () => Effect.void })),
         Effect.provide(Layer.succeed(Environment.Service, Environment.bare())),
       )
       expect(yield* paths(yield* Tool.Service)).toContain("automation.create")
       expect(commands.map((command) => command.name)).toContain("automation")
+    }),
+  )
+
+  it.effect("asserts permissions for create, update, pause, resume and delete", () =>
+    Effect.gen(function* () {
+      const { registry, rows, asserted, state } = yield* setup()
+      yield* run(registry, "automation_create", {
+        name: "prompt",
+        trigger: { type: "every", every: "1 hour" },
+        action: { type: "prompt", prompt: "first" },
+      })
+      expect(asserted.map((input) => input.action)).toContain("automation_create")
+
+      asserted.length = 0
+      yield* run(registry, "automation_update", {
+        id: "aut_1",
+        action: { type: "prompt", prompt: "second" },
+      })
+      expect(asserted.find((input) => input.action === "automation_update")?.resources).toEqual(["aut_1"])
+
+      asserted.length = 0
+      yield* run(registry, "automation_pause", { id: "aut_1" })
+      yield* run(registry, "automation_resume", { id: "aut_1" })
+      expect(asserted.map((input) => input.action)).toEqual(["automation_pause", "automation_resume"])
+      expect(asserted.every((input) => input.resources[0] === "aut_1")).toBe(true)
+
+      state.deny = "automation_delete"
+      const blocked = yield* call(registry, "automation_delete", { id: "aut_1" })
+      expect(blocked.metadata?.error).toBe(true)
+      expect(blocked.content?.[0]).toMatchObject({
+        type: "text",
+        text: expect.stringContaining("Permission denied: automation_delete"),
+      })
+      expect(rows.has(Automation.ID.make("aut_1"))).toBe(true)
+
+      state.deny = undefined
+      asserted.length = 0
+      yield* run(registry, "automation_delete", { id: "aut_1" })
+      expect(asserted.find((input) => input.action === "automation_delete")?.resources).toEqual(["aut_1"])
     }),
   )
 

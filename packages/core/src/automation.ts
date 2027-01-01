@@ -1434,8 +1434,23 @@ const layer = Layer.effect(
           if (to === undefined)
             return yield* new InvalidError({ reason: "A prompt action needs `to` when there is no session" })
           // Another project's Session is out of reach, as it is for the automation tools.
-          if (to.session !== undefined && (yield* sessions.get(to.session)).projectID !== projectID)
-            return yield* new InvalidError({ reason: `Session ${to.session} is in another project` })
+          if (to.session !== undefined) {
+            const target = yield* sessions.get(to.session)
+            if (target.projectID !== projectID)
+              return yield* new InvalidError({ reason: `Session ${to.session} is in another project` })
+            if (invocation && retained === undefined) {
+              const authorize = Effect.gen(function* () {
+                const permission = yield* Permission.Service
+                yield* permission.assert({
+                  action: "opencode_session_prompt",
+                  resources: [to.session],
+                  metadata: { automation: input.name, trigger },
+                  ...invocation,
+                })
+              })
+              yield* owner ? authorize.pipe(instances.provide(owner)) : authorize.pipe(inDirectory(directory))
+            }
+          }
           if (to.subagent !== undefined) {
             // The child of each run hangs off the creating Session.
             if (owner === undefined)

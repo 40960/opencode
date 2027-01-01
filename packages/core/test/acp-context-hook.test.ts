@@ -113,7 +113,7 @@ type FakeToolCall = { readonly name: string; readonly arguments?: Record<string,
 interface FakeBackendOptions {
   readonly callTool?: string
   readonly callTools?: ReadonlyArray<FakeToolCall> | (() => ReadonlyArray<FakeToolCall>)
-  readonly reportBridgeCalls?: boolean
+  readonly reportBridgeCalls?: boolean | "empty"
   readonly commands?: ReadonlyArray<string>
   readonly externalSessions?: ReadonlyArray<{ readonly sessionId: string; readonly title?: string }>
   readonly enableSteer?: boolean
@@ -241,7 +241,9 @@ function makeFakeBackend(options?: FakeBackendOptions) {
                     sessionUpdate: "tool_call_update",
                     toolCallId,
                     status: "completed",
-                    content: [{ type: "content", content: { type: "text", text: resultText } }],
+                    ...(options.reportBridgeCalls === "empty"
+                      ? { content: [] }
+                      : { content: [{ type: "content", content: { type: "text", text: resultText } }] }),
                   },
                 })
               }
@@ -1812,11 +1814,11 @@ describe("ACP session.hook('context') parity", () => {
             expect(tool?.type === "tool" && tool.state.status).toBe("error")
             expect(
               tool?.type === "tool" && tool.state.status === "error" ? tool.state.error.message : "",
-            ).toContain("Permission declined by user.")
+            ).toBe("Permission declined by user.")
           }),
         {
           callTools: () => [{ name: "opencode_session_move", arguments: { directory: "sub" } }],
-          reportBridgeCalls: true,
+          reportBridgeCalls: "empty",
         },
       )
     }),

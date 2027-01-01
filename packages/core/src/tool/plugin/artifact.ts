@@ -251,19 +251,24 @@ export const Plugin = {
           input: ReadToolInput,
           output: Artifact.Content,
           options: { namespace: "opencode", codemode: { idempotent: true } },
-          execute: (input) =>
-            artifacts.get(input.id).pipe(
-              Effect.map((content) => {
-                const omitted = Object.entries(content.omitted)
-                  .map(([filePath, bytes]) => `${filePath} (${bytes} bytes)`)
-                  .join(", ")
-                return {
-                  output: content,
-                  content: `${content.info.title} (${content.info.id} · ${Object.keys(content.files).length} files)${omitted ? `; omitted: ${omitted}` : ""}`,
-                }
-              }),
-              Effect.mapError(failure),
-            ),
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              yield* permission.assert({
+                action: "artifact_read",
+                resources: [input.id],
+                save: [input.id],
+                metadata: { id: input.id },
+                ...Permission.invocation(context),
+              })
+              const content = yield* artifacts.get(input.id)
+              const omitted = Object.entries(content.omitted)
+                .map(([filePath, bytes]) => `${filePath} (${bytes} bytes)`)
+                .join(", ")
+              return {
+                output: content,
+                content: `${content.info.title} (${content.info.id} · ${Object.keys(content.files).length} files)${omitted ? `; omitted: ${omitted}` : ""}`,
+              }
+            }).pipe(Effect.mapError(failure)),
         })
 
         editor.add({
@@ -299,14 +304,21 @@ export const Plugin = {
           input: DeleteToolInput,
           output: DeleteToolOutput,
           options: { namespace: "opencode", codemode: true },
-          execute: (input) =>
-            artifacts.remove(input.id).pipe(
-              Effect.map(() => ({
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              yield* permission.assert({
+                action: "artifact_delete",
+                resources: [input.id],
+                save: [input.id],
+                metadata: { id: input.id },
+                ...Permission.invocation(context),
+              })
+              yield* artifacts.remove(input.id)
+              return {
                 output: { id: input.id, deleted: true },
                 content: `Deleted ${input.id}`,
-              })),
-              Effect.mapError(failure),
-            ),
+              }
+            }).pipe(Effect.mapError(failure)),
         })
       })
       .pipe(Effect.orDie)

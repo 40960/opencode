@@ -13,9 +13,11 @@ import { Environment } from "../../environment/index.js"
 import { FileAccess } from "../../file-access.js"
 import { Git } from "../../git.js"
 import { Permission } from "../../permission.js"
+import { PermissionPolicy } from "../../permission/policy.js"
 import { SessionErrors } from "../../session/error.js"
 import { SessionMove } from "../../session/move.js"
 import { Worktree } from "../../worktree.js"
+import { SessionDirectory } from "./session-directory.js"
 
 export const RenameInput = Schema.Struct({
   sessionID: Schema.optionalKey(Session.ID).annotate({ description: "Omit to rename the current session." }),
@@ -102,18 +104,26 @@ export const Plugin = {
   id: "opencode.tools",
   effect: Effect.fn("OpenCodeTools.Plugin")(function* (ctx: Context) {
     const access = yield* FileAccess.Service
+    const fs = yield* FSUtil.Service
     const permission = yield* Permission.Service
     const environment = yield* Environment.Service
     const hook = (event: SessionHooks["context"]) =>
       Effect.gen(function* () {
         if (!environment.local) return
-        const text =
-          "execute" in event.tools
-            ? "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory."
-            : "opencode_session_move" in event.tools
-              ? "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider calling `opencode_session_move` to make the worktree the session's working directory."
-              : undefined
-        if (text) event.system.push(SystemPart.make(text))
+        const viaExecute = "execute" in event.tools
+        const direct = "opencode_session_move" in event.tools
+        if (!viaExecute && !direct) return
+        const denied = yield* Effect.gen(function* () {
+          const session = yield* ctx.session.get({ sessionID: event.sessionID })
+          const agent = yield* ctx.agent.get({ agentID: event.agent }).pipe(Effect.catch(() => Effect.undefined))
+          const policy = PermissionPolicy.fromRules(agent?.data.permissions ?? [], session.permissions ?? [])
+          return PermissionPolicy.isActionDenied(policy, "opencode_session_move")
+        }).pipe(Effect.catch(() => Effect.succeed(false)))
+        if (denied) return
+        const text = viaExecute
+          ? "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory."
+          : "When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider calling `opencode_session_move` to make the worktree the session's working directory."
+        event.system.push(SystemPart.make(text))
       })
     yield* ctx.session.hook("context", hook)
     yield* ctx.session.hook("compaction", hook)
@@ -171,17 +181,15 @@ export const Plugin = {
                   return yield* new ToolFailure({
                     message: `Unable to move session ${sessionID}: a session in a workspace environment cannot change directories.`,
                   })
-                const directory = AbsolutePath.make(
-                  FileAccess.resolvePath(session.location.directory, input.directory.trim()),
-                )
-                // The destination becomes the session's internal directory, so leaving the project
-                // needs the same approval as reaching outside it. The project's own worktrees don't.
-                const target = yield* access.resolve({ path: directory, kind: "directory" })
-                const worktrees = target.externalDirectory
-                  ? yield* ctx.worktree.list({ projectID: ctx.location.project.id })
-                  : []
-                if (!worktrees.some((worktree) => FSUtil.contains(worktree.directory, directory)))
-                  yield* access.authorizeExternal([target], context)
+                const { directory } = yield* SessionDirectory.resolve({
+                  access,
+                  fs,
+                  base: AbsolutePath.make(session.location.directory),
+                  requested: AbsolutePath.make(FileAccess.resolvePath(session.location.directory, input.directory.trim())),
+                  environmentID: environment.id,
+                  context,
+                  worktrees: () => ctx.worktree.list({ projectID: ctx.location.project.id }),
+                })
                 yield* permission.assert({
                   action: "opencode_session_move",
                   resources: [directory],

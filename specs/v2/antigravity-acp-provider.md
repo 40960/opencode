@@ -237,9 +237,10 @@ tool calls while an interactive ACP prompt is active.
   the tool hands out (such as interactive form or secret-request call IDs) match
   the entry. The metadata the tool returns before the agent reports the call
   finished is added to the entry, such as the `shellID` clients use to recognize
-  a background command or structured `question` answers. When no eligible entry
-  matches uniquely, the call runs under its own ID and the entry keeps the
-  agent's report alone. An unpaired `question` still opens a form and returns
+  a background command or structured `question` answers. When several
+  eligible entries match the same tool and arguments, the earliest unclaimed
+  entry is paired FIFO. When no eligible entry matches, the call runs under its
+  own ID and the entry keeps the agent's report alone. An unpaired `question` still opens a form and returns
   the answer to the caller over MCP. Its transcript entry does not show the
   structured answers. Boot recovery does not settle a paired foreground command
   as backgrounded; it stops it like any bridged foreground command.

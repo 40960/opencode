@@ -928,11 +928,12 @@ describe("ACP output translation", () => {
     expect(completed[0]?.metadata).toEqual(expect.objectContaining({ openchamber: { ok: true } }))
   })
 
-  test("does not claim ambiguous bridged calls", async () => {
+  test("claims identical bridged calls FIFO", async () => {
+    const events: StreamEvent[] = []
     const completed: Array<{ metadata?: Record<string, unknown> }> = []
     const turn = output(
       antigravityTools,
-      () => {},
+      (event) => events.push(event),
       async () => true,
       () => {},
       new AbortController().signal,
@@ -953,10 +954,15 @@ describe("ACP output translation", () => {
       turn.update(call)
       await approveBridge(turn, call)
     }
+    const calls = () => events.filter((item) => item.type === "tool-call")
+    const first = turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })
+    const second = turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })
+    expect(first).toBe(calls()[0]?.id)
+    expect(second).toBe(calls()[1]?.id)
+    expect(first).not.toBe(second)
     expect(turn.claimBridge(bridgeServer, "shell", { command: "sleep 60", background: true })).toBeUndefined()
     for (const id of ["a", "b"]) turn.update({ sessionUpdate: "tool_call_update", toolCallId: id, status: "completed" })
     expect(completed).toHaveLength(2)
-    expect(completed.every((item) => item.metadata?.shellID === undefined)).toBe(true)
   })
 
   test("does not claim native agent commands", () => {
@@ -1118,7 +1124,7 @@ describe("ACP output translation", () => {
     })
     expect(turn.claimBridge(bridgeServer, "shell", argsA)).toBe(toolEvents()[2]?.id)
 
-    // Two unsettled identical auto-approved calls are ambiguous and refuse to claim.
+    // Two unsettled identical auto-approved calls claim FIFO, then stop when both are claimed.
     for (const toolCallId of ["ambig-1", "ambig-2"]) {
       turn.update({
         sessionUpdate: "tool_call",
@@ -1130,6 +1136,8 @@ describe("ACP output translation", () => {
         rawInput: { command: "echo dup" },
       })
     }
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "echo dup" })).toBe(toolEvents()[3]?.id)
+    expect(turn.claimBridge(bridgeServer, "shell", { command: "echo dup" })).toBe(toolEvents()[4]?.id)
     expect(turn.claimBridge(bridgeServer, "shell", { command: "echo dup" })).toBeUndefined()
   })
 
@@ -3683,6 +3691,59 @@ describe("ACP output translation", () => {
     expect(failed[0]?.text).toContain("Permission declined by user.")
     expect(failed[0]?.metadata).toMatchObject({ error: true })
     expect(failed[0]?.metadata?.status).not.toBe("completed")
+  })
+
+  test("prefers bridge error text for concurrent identical calls completed with empty or generic output", async () => {
+    const failed: Array<{ id?: string; text: string; metadata?: Record<string, unknown> }> = []
+    const completed: string[] = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (id) => completed.push(id),
+        fail: (id, _name, result) => failed.push({ id, text: result.text, metadata: result.metadata }),
+      },
+    )
+    const args = { code: 'return await tools.opencode.session.move({ directory: "sub" })' }
+    for (const toolCallId of ["dup-error-1", "dup-error-2"]) {
+      turn.update({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        name: `mcp_${bridgeServer}_execute`,
+        title: "execute",
+        kind: "other",
+        status: "pending",
+        rawInput: args,
+      })
+    }
+    const first = turn.claimBridge(bridgeServer, "execute", args)
+    const second = turn.claimBridge(bridgeServer, "execute", args)
+    expect(first).toBeDefined()
+    expect(second).toBeDefined()
+    expect(first).not.toBe(second)
+    for (const id of [first!, second!]) turn.bridgeResult(id, { error: "Permission declined by user." })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "dup-error-1",
+      status: "completed",
+      content: [],
+    })
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "dup-error-2",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "Completed" } }],
+    })
+    expect(completed).toEqual([])
+    expect(failed).toHaveLength(2)
+    expect(failed.map((item) => item.text)).toEqual(["Permission declined by user.", "Permission declined by user."])
+    for (const item of failed) {
+      expect(item.metadata).toMatchObject({ error: "Permission declined by user." })
+      expect(item.metadata?.status).not.toBe("completed")
+    }
   })
 
   test("preserves raw output diagnostics and bridge errors instead of generic empty failure text", async () => {

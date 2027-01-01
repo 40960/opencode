@@ -16,6 +16,7 @@ import { Permission } from "../../permission.js"
 import { Session } from "../../session.js"
 import { SubagentDepth } from "../../session/subagent-depth.js"
 import { toolFailure } from "../runtime.js"
+import { SessionDirectory } from "./session-directory.js"
 
 /** Message metadata key naming the session a prompt was sent from. */
 export const originKey = "sessionOrigin"
@@ -100,21 +101,17 @@ export const Plugin = {
           execute: (input, context) =>
             Effect.gen(function* () {
               const from = yield* caller(context.sessionID)
-              const directory = AbsolutePath.make(
-                FileAccess.resolvePath(from.location.directory, input.directory?.trim() ?? "."),
-              )
-              // The destination becomes the new session's internal directory, so authorize leaving the project
-              // before checking whether it exists. Project worktrees are exempt.
-              const target = yield* access.resolve({
-                path: directory,
-                kind: "directory",
-                base: { absolute: from.location.directory, environment: { id: environment.id } },
+              const { directory } = yield* SessionDirectory.resolve({
+                access,
+                fs,
+                base: AbsolutePath.make(from.location.directory),
+                requested: AbsolutePath.make(
+                  FileAccess.resolvePath(from.location.directory, input.directory?.trim() ?? "."),
+                ),
+                environmentID: environment.id,
+                context,
+                worktrees: () => ctx.worktree.list({ projectID: ctx.location.project.id }),
               })
-              if (target.externalDirectory) {
-                const worktrees = yield* ctx.worktree.list({ projectID: ctx.location.project.id })
-                if (!worktrees.some((worktree) => FSUtil.contains(worktree.directory, directory)))
-                  yield* access.authorizeExternal([target], context)
-              }
               yield* permission.assert({
                 action: "opencode_session_create",
                 resources: [directory],
