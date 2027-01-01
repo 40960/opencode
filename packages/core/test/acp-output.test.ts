@@ -3643,6 +3643,48 @@ describe("ACP output translation", () => {
     )
   })
 
+  test("fails a bridged call reported completed when bridge metadata marks an error", async () => {
+    const failed: Array<{ text: string; metadata?: Record<string, unknown> }> = []
+    const completed: string[] = []
+    const turn = output(
+      antigravityTools,
+      () => {},
+      async () => true,
+      () => {},
+      new AbortController().signal,
+      {
+        complete: (id) => completed.push(id),
+        fail: (_id, _name, result) => failed.push({ text: result.text, metadata: result.metadata }),
+      },
+    )
+    const args = { code: 'return await tools.opencode.session.move({ directory: "sub" })' }
+    const call = {
+      sessionUpdate: "tool_call",
+      toolCallId: "bridge-error-completed",
+      name: `mcp_${bridgeServer}_execute`,
+      title: "execute",
+      kind: "other",
+      status: "pending",
+      rawInput: args,
+    } as const
+    turn.update(call)
+    const id = turn.claimBridge(bridgeServer, "execute", args)
+    expect(id).toBeDefined()
+    turn.bridgeResult(id!, { error: true })
+    // Even if the agent reports the call completed, an error bridge result must record a failure.
+    turn.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "bridge-error-completed",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "Error: Permission declined by user." } }],
+    })
+    expect(completed).toEqual([])
+    expect(failed).toHaveLength(1)
+    expect(failed[0]?.text).toContain("Permission declined by user.")
+    expect(failed[0]?.metadata).toMatchObject({ error: true })
+    expect(failed[0]?.metadata?.status).not.toBe("completed")
+  })
+
   test("preserves raw output diagnostics and bridge errors instead of generic empty failure text", async () => {
     const failed: Array<{ text: string; metadata?: Record<string, unknown> }> = []
     const turn = output(

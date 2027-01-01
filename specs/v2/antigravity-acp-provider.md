@@ -246,7 +246,29 @@ tool calls while an interactive ACP prompt is active.
 - The bridge follows OpenCode's Code Mode tool policy. When `execute` is
   available, it runs in the foreground in plain mode, with no direct filesystem
   or shell access. Denying `execute` exposes eligible tools directly instead.
-  A failed script returns its error text with MCP's `isError` flag.
+  A failed script returns its error text with MCP's `isError` flag. A bridged
+  tool result marked as an error is recorded as failed even if the agent
+  reports the tool call completed.
+- OpenCode's host-only tools are bridged alongside eligible MCP and plugin
+  tools: session tools (`opencode.session.move`, `rename`, `create`, `prompt`,
+  `interrupt`, `search`, `read`), worktree tools (`opencode.worktree_*`),
+  `opencode.models`, MCP resource/event tools (`opencode.list_mcp_resources`,
+  `opencode.read_mcp_resource`, `opencode.list_mcp_events`), `opencode.artifact_*`,
+  `automation_*`, `machine_*`, and `browser_*`. Only the exact native harness
+  conflicts stay excluded (`read`, `edit`, `write`, `patch`, `apply_patch`,
+  `bash`, `cd`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `todo`,
+  `todowrite`, `todoread`, `task`, `cancel`, `classify`); there is no
+  prefix-wide exclusion.
+- `opencode.session.move` (or direct `opencode_session_move` when `execute` is
+  denied) is available during an ACP turn. The tool runs the normal
+  `opencode_session_move` and external-directory permission checks, admits a
+  steered move, and returns; the active ACP turn finishes safely, the runner
+  applies the move at the next safe boundary, closes the old peer, and the next
+  turn resumes in the destination with its instructions, permissions, and the
+  preserved conversation context. Permission denials and invalid destinations
+  return explicit errors without moving the session, and cancelling the turn
+  keeps a pending move recoverable for the next turn. The host worktree-move
+  context hint is no longer suppressed for ACP models.
 - OpenCode passes along instructions for MCP servers whose tools the agent can
   reach through the bridge. A fresh session gets the current instructions; a
   resumed session gets an update when they change or are removed.
@@ -661,9 +683,11 @@ results, remote ACP session IDs, raw peer errors, or credentials.
 
 ## Not Implemented
 
-- OpenCode's built-in file tools (`read`, `write`, `edit`, `patch`, `grep`, `glob`, `list`) are
-  not forwarded to the agent; the agent uses its own harness for those operations, and reaches
-  OpenCode's `shell`, `subagent`, `question`, and `skill` tools through the authenticated
+- OpenCode's built-in file and harness tools (`read`, `write`, `edit`, `patch`, `grep`, `glob`,
+  `list`, and the other exact exclusions listed under OpenCode Tool Bridge) are not forwarded to
+  the agent; the agent uses its own harness for those operations, and reaches OpenCode's `shell`,
+  `subagent`, `question`, `skill`, and host-only tools (session/worktree management, artifacts,
+  automations, machines, browser, MCP resources/events) through the authenticated
   `opencode-<8hex>` HTTP MCP bridge. Managed `agy acp` launches use an isolated profile and write a
   deterministic content-hash agent definition at
   `<profile>/.gemini/config/agents/opencode-acp-<hash>/agent.md` with `mainAgent: true`,

@@ -89,7 +89,11 @@ export const Unattended = Context.Reference<Permission.Ruleset | undefined>("@op
   defaultValue: () => undefined,
 })
 
-export class DeclinedError extends Schema.TaggedError<DeclinedError>()("Permission.DeclinedError", {}) {}
+export class DeclinedError extends Schema.TaggedError<DeclinedError>()("Permission.DeclinedError", {}) {
+  override get message() {
+    return "Permission declined by user."
+  }
+}
 
 export class CancelledError extends Schema.TaggedError<CancelledError>()("Permission.CancelledError", {}) {
   override get message() {

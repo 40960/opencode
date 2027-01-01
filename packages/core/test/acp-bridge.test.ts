@@ -255,33 +255,87 @@ describe("AcpToolBridge", () => {
     expect({ code: await child.exited, stderr }).toEqual({ code: 0, stderr: "" })
   })
 
-  test("excludes OpenCode built-in harness tools and keeps MCP and plugin tools", () => {
-    expect(AcpToolBridge.isExcludedTool("read")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("shell")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("execute")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("question")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("subagent")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("generate_image")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("generate_video")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("image_generate")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("video_generate")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("opencode_session_search")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("opencode_session_read")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("opencode_session_rename")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("opencode_models")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("opencode_session_move")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("opencode_session_interrupt")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("opencode_artifact_create")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("opencode_rename")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("session_search")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("automation_create")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("machine_copy")).toBe(true)
-    expect(AcpToolBridge.isExcludedTool("browser_click")).toBe(true)
+  test("excludes only exact native harness conflicts and keeps OpenCode host, MCP, and plugin tools", () => {
+    for (const name of [
+      "read",
+      "edit",
+      "write",
+      "patch",
+      "apply_patch",
+      "bash",
+      "cd",
+      "grep",
+      "glob",
+      "list",
+      "webfetch",
+      "websearch",
+      "todo",
+      "todowrite",
+      "todoread",
+      "task",
+      "cancel",
+      "classify",
+    ])
+      expect(AcpToolBridge.isExcludedTool(name)).toBe(true)
 
-    expect(AcpToolBridge.isExcludedTool("openchamber_render")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("openchamber_workflow")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("github_list_issues")).toBe(false)
-    expect(AcpToolBridge.isExcludedTool("linear_create_issue")).toBe(false)
+    for (const name of [
+      "shell",
+      "execute",
+      "question",
+      "subagent",
+      "skill",
+      "generate_image",
+      "generate_video",
+      "image_generate",
+      "video_generate",
+      "opencode_session_search",
+      "opencode_session_read",
+      "opencode_session_rename",
+      "opencode_session_move",
+      "opencode_session_create",
+      "opencode_session_prompt",
+      "opencode_session_interrupt",
+      "opencode_worktree_create",
+      "opencode_worktree_list",
+      "opencode_worktree_remove",
+      "opencode_models",
+      "opencode_list_mcp_resources",
+      "opencode_read_mcp_resource",
+      "opencode_list_mcp_events",
+      "opencode_artifact_create",
+      "opencode_artifact_read",
+      "opencode_artifact_update",
+      "opencode_artifact_delete",
+      "automation_create",
+      "automation_update",
+      "automation_list",
+      "automation_pause",
+      "automation_resume",
+      "automation_delete",
+      "machine_list",
+      "machine_copy",
+      "machine_move",
+      "machine_forward",
+      "machine_unforward",
+      "browser_tabs_list",
+      "browser_tabs_open",
+      "browser_click",
+      "browser_evaluate",
+      "browser_screenshot",
+      "browser_files_upload",
+      "browser_network_list",
+      "browser_trace_start",
+      "browser_lighthouse",
+      "openchamber_render",
+      "openchamber_workflow",
+      "github_list_issues",
+      "linear_create_issue",
+    ])
+      expect(AcpToolBridge.isExcludedTool(name)).toBe(false)
+
+    // No blanket prefix filter: unregistered names and future host/plugin tools are not hidden.
+    for (const name of ["opencode_rename", "session_search", "artifact_create", "opencode_future_tool"])
+      expect(AcpToolBridge.isExcludedTool(name)).toBe(false)
   })
 
   test("bridges OpenCode image and video generators only when registered and allowed", async () => {
@@ -552,9 +606,31 @@ describe("AcpToolBridge", () => {
   })
 
   test("select returns undefined when only built-ins exist and respects permission denies", async () => {
-    const builtinsOnly = makeToolRegistry([{ id: "read" }, { id: "bash" }, { id: "opencode_session_move" }])
+    const builtinsOnly = makeToolRegistry([{ id: "read" }, { id: "bash" }, { id: "grep" }])
     const none = await Effect.runPromise(AcpToolBridge.select(builtinsOnly))
     expect(none).toBeUndefined()
+
+    // OpenCode host tools across former prefix groups are bridged now.
+    const hostTools = makeToolRegistry([
+      { id: "read" },
+      { id: "opencode_session_move", description: "Move session" },
+      { id: "opencode_session_create", description: "Create session" },
+      { id: "opencode_worktree_list", description: "List worktrees" },
+      { id: "opencode_artifact_create", description: "Publish artifact" },
+      { id: "automation_list", description: "List automations" },
+      { id: "machine_list", description: "List machines" },
+      { id: "browser_tabs_list", description: "List tabs" },
+    ])
+    const hostSelection = await Effect.runPromise(AcpToolBridge.select(hostTools))
+    expect(hostSelection?.definitions.map((item) => item.name)).toEqual([
+      "opencode_session_move",
+      "opencode_session_create",
+      "opencode_worktree_list",
+      "opencode_artifact_create",
+      "automation_list",
+      "machine_list",
+      "browser_tabs_list",
+    ])
 
     const mixed = makeToolRegistry([
       { id: "read" },

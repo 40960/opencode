@@ -3086,6 +3086,9 @@ export const make = Effect.gen(function* () {
                         )
                         if (claimed) owner.output?.bridgeResult(claimed, outcome.metadata)
                         return outcome
+                      } catch (error) {
+                        if (claimed) owner.output?.bridgeResult(claimed, { error: true })
+                        throw error
                       } finally {
                         owner.activeBridgeCalls.delete(callID)
                       }

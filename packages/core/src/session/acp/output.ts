@@ -502,9 +502,10 @@ export function output(
         }
       : rawResult
     const denial = denials.get(entry.id)
-    const failed = entry.update.status === "failed" || denial !== undefined
+    const bridgeError = entry.bridgeMetadata?.error === true
+    const failed = entry.update.status === "failed" || denial !== undefined || bridgeError
     const resultWithStatus =
-      failed && denial && result.metadata?.status === "completed"
+      failed && result.metadata?.status === "completed"
         ? { ...result, metadata: { ...result.metadata, status: "failed" } }
         : result
     const notices = [
