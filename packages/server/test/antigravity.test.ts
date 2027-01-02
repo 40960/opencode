@@ -272,7 +272,7 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(neon).toMatchObject({
         modelID: "gemini-4-neon",
         variants: [{ id: "low" }, { id: "medium" }, { id: "high" }, { id: "xhigh" }],
-        cost: [],
+        cost: [{ input: 3, output: 15, cache: { read: 0.15, write: 0 } }],
         capabilities: {
           tools: true,
           input: ["text", "image", "audio", "pdf", "video"],
@@ -283,6 +283,7 @@ test("switches providers through the session API and preserves ACP context", () 
       expect(antigravityModels.find((model) => model.id === "new-model")).toMatchObject({
         modelID: "new-model",
         variants: [{ id: "low" }, { id: "high" }],
+        cost: [],
         limit: { context: 1000000, output: 32000 },
       })
       expect(antigravityModels.find((model) => model.id === "gemini-unavailable")?.limit).toEqual({

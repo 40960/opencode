@@ -330,7 +330,10 @@ export const get = Effect.fn("SessionStats.get")(function* (input: Input = {}) {
               EventTable.type,
               Event.versionedType(SessionEvent.UsageRecorded.type, SessionEvent.UsageRecorded.durable.version),
             ),
-            sql`json_extract(${EventTable.data}, '$.source') = 'compaction'`,
+            // Assistant rows already carry their step usage. Compaction messages and stateless
+            // generate calls (including supplemental ACP usage) have no assistant row, so their
+            // UsageRecorded events are the only accounting record. Title usage stays excluded.
+            sql`json_extract(${EventTable.data}, '$.source') IN ('compaction', 'generate')`,
             gte(EventTable.created, from),
             lt(EventTable.created, to),
           ),

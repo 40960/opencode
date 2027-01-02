@@ -16,6 +16,7 @@ import {
   catalogFromSource,
   effectiveContextLimit,
   hydrateContextLimit,
+  officialCatalogCost,
   registerContextLimitReloader,
 } from "./models.js"
 import {
@@ -384,6 +385,7 @@ export const AntigravityPlugin = define({
             ],
             output: ["text"],
           },
+          cost: officialCatalogCost(model.id, (providerID, id) => editor.get(providerID)?.models.get(id)?.cost),
         })),
       })
     })

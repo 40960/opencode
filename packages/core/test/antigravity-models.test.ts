@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test"
 import { Model } from "@opencode/schema/model"
+import { Money } from "@opencode/schema/money"
 import { Provider } from "@opencode/schema/provider"
 import {
   antigravityRoute,
   catalog,
   catalogFromSource,
+  officialCatalogCost,
+  officialPricingProvider,
   type CatalogSource,
 } from "../src/plugin/provider/antigravity/models.js"
 
@@ -161,6 +164,49 @@ describe("Antigravity model catalog and effort routing", () => {
       modelID: "legacy-model-high",
       catalogModelID: Model.ID.make("legacy-model"),
     })
+  })
+})
+
+const price = (value: number) => Money.USDPerMillionTokens.make(value)
+const catalogCost = (input: number, output: number, read: number, write: number): Model.Info["cost"] => [
+  {
+    input: price(input),
+    output: price(output),
+    cache: { read: price(read), write: price(write) },
+  },
+]
+
+describe("Antigravity official catalog pricing", () => {
+  test("matches only exact Google and Anthropic catalog IDs", () => {
+    const google = catalogCost(3, 15, 0.15, 0)
+    const anthropic = catalogCost(4, 20, 0.2, 5)
+    const calls: Array<[string, string]> = []
+    const lookup = (providerID: "google" | "anthropic", id: string) => {
+      calls.push([providerID, id])
+      if (providerID === "google" && id === "gemini-4-neon") return google
+      if (providerID === "anthropic" && id === "claude-opus-5-5") return anthropic
+      if (providerID === "google" && id === "gemini-unpriced") return []
+      return undefined
+    }
+    expect(officialPricingProvider("gemini-4-neon")).toBe("google")
+    expect(officialPricingProvider("gemma-4-31b-it")).toBe("google")
+    expect(officialPricingProvider("claude-sonnet-5-5")).toBe("anthropic")
+    expect(officialPricingProvider("custom-model")).toBeUndefined()
+    expect(officialCatalogCost("gemini-4-neon", lookup)).toEqual(google)
+    expect(officialCatalogCost("claude-opus-5-5", lookup)).toEqual(anthropic)
+    expect(officialCatalogCost("gemini-unpriced", lookup)).toEqual([])
+    expect(officialCatalogCost("gemini-pro-orchestrator", lookup)).toEqual([])
+    expect(officialCatalogCost("gemini-4-neon-high", lookup)).toEqual([])
+    expect(officialCatalogCost("custom-model", lookup)).toEqual([])
+    expect(officialCatalogCost("claude-opus-5-5", lookup)).not.toBe(anthropic)
+    expect(calls).toEqual([
+      ["google", "gemini-4-neon"],
+      ["anthropic", "claude-opus-5-5"],
+      ["google", "gemini-unpriced"],
+      ["google", "gemini-pro-orchestrator"],
+      ["google", "gemini-4-neon-high"],
+      ["anthropic", "claude-opus-5-5"],
+    ])
   })
 })
 

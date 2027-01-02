@@ -19,11 +19,26 @@ export const tokens = (usage: Usage | undefined): TokenUsage.Info => ({
 })
 
 // Catalog pricing is the fallback for endpoints that don't report what they charged (`Usage.cost`).
-export function calculateCost(costs: Model.Info["cost"], usage: TokenUsage.Info, contextTokens?: number) {
-  const context = contextTokens === undefined ? usage.input + usage.cache.read + usage.cache.write : safe(contextTokens)
-  const tier = costs
-    .filter((cost) => cost.tier?.type === "context" && context > cost.tier.size)
-    .toSorted((a, b) => (b.tier?.size ?? 0) - (a.tier?.size ?? 0))[0]
+// Callers that only have cumulative billed tokens across several requests can pass missingContext: "base" to avoid
+// guessing a context tier from their sum when no reliable single-request context is available.
+export function calculateCost(
+  costs: Model.Info["cost"],
+  usage: TokenUsage.Info,
+  contextTokens?: number,
+  options?: { readonly missingContext?: "billed" | "base" },
+) {
+  const context =
+    contextTokens !== undefined
+      ? safe(contextTokens)
+      : options?.missingContext === "base"
+        ? undefined
+        : usage.input + usage.cache.read + usage.cache.write
+  const tier =
+    context === undefined
+      ? undefined
+      : costs
+          .filter((cost) => cost.tier?.type === "context" && context > cost.tier.size)
+          .toSorted((a, b) => (b.tier?.size ?? 0) - (a.tier?.size ?? 0))[0]
   const cost = tier ?? costs.find((cost) => cost.tier === undefined)
   if (!cost) return Money.USD.zero
   return Money.USD.make(

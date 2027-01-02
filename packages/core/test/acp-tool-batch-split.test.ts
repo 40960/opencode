@@ -26,6 +26,7 @@ import { Provider } from "@opencode/core/provider"
 import { AbsolutePath, RelativePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
 import { SessionEvent } from "@opencode/core/session/event"
+import { SessionStats } from "@opencode/core/session/stats"
 import { SessionMessage } from "@opencode/core/session/message"
 import { AcpBackend, type Peer } from "@opencode/core/session/acp/backend"
 import { unmappedTools } from "@opencode/core/session/acp/tool"
@@ -36,6 +37,7 @@ import { Shell } from "@opencode/core/shell"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Tool } from "@opencode/core/tool"
 import { CallID } from "@opencode/schema/tool"
+import { Money } from "@opencode/schema/money"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Global } from "@opencode/util/global"
 import { recordingEnvironmentLayer } from "./fixture/environment"
@@ -57,7 +59,21 @@ const registerAcpModel = (services: ReturnType<LocationServiceMap.Interface["get
     providers.transform((editor) =>
       editor.add({
         info: { id: PROVIDER_ID, name: "Test ACP Split", activation: "enabled", package: "" },
-        models: [Model.Info.default(PROVIDER_ID, MODEL_ID)],
+        models: [
+          {
+            ...Model.Info.default(PROVIDER_ID, MODEL_ID),
+            cost: [
+              {
+                input: Money.USDPerMillionTokens.make(1),
+                output: Money.USDPerMillionTokens.make(2),
+                cache: {
+                  read: Money.USDPerMillionTokens.make(0.5),
+                  write: Money.USDPerMillionTokens.zero,
+                },
+              },
+            ],
+          },
+        ],
       }),
     ),
   ).pipe(Effect.provide(services), Scope.provide(scope))
@@ -65,6 +81,7 @@ const registerAcpModel = (services: ReturnType<LocationServiceMap.Interface["get
 type WorldOptions = {
   readonly git?: boolean
   readonly flagOverrides?: string
+  readonly persistEvents?: boolean
   readonly wrapCapture?: (capture: Snapshot.Interface["capture"]) => Snapshot.Interface["capture"]
 }
 
@@ -108,6 +125,7 @@ const makeWorld = (options?: WorldOptions) =>
           [
             Global.node.replace(global),
             Database.node.replace(Layer.succeedContext(database)),
+            ...(options?.persistEvents ? [Bus.node.replace(Bus.configured({ persist: true }))] : []),
             LayerNodePlatform.aiClient.replace(Layer.succeedContext(Context.pick(AI.Service)(llm))),
             PersistentPty.node.replace(PersistentPty.configured(daemon.options)),
             Environment.node.replace(recordingEnvironmentLayer(spawns)),
@@ -142,7 +160,7 @@ const makeWorld = (options?: WorldOptions) =>
         ),
         scope,
       )
-    return { project, server, codeModeAgents: Deferred.await(codeModeAgents) }
+    return { project, server, database, codeModeAgents: Deferred.await(codeModeAgents) }
   })
 
 type PromptContext = {
@@ -173,7 +191,7 @@ const runScenario = (
   },
 ) =>
   Effect.gen(function* () {
-    const { project, server, codeModeAgents } = yield* makeWorld(options)
+    const { project, server, database, codeModeAgents } = yield* makeWorld(options)
     let connects = 0
     let callIndex = 0
     let steerIndex = 0
@@ -236,6 +254,7 @@ const runScenario = (
     return {
       project,
       built,
+      database,
       services,
       sessions,
       session,
@@ -531,13 +550,16 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
     }),
   )
 
-  it.live("splits cleanly when a failed tool is followed by explanatory text", () =>
+  it.live("reports zero billed cost for a failed tool turn after explanation text while keeping tokens", () =>
     Effect.gen(function* () {
       const { sessions, session } = yield* runScenario(async ({ emit }) => {
         emit(toolStart("t1", "Failing tool"))
         emit(toolEnd("t1", "failed", "permission denied"))
         emit(textChunk("The tool failed because of permissions."))
-        return { stopReason: "end_turn" }
+        return {
+          stopReason: "end_turn",
+          usage: { totalTokens: 160, inputTokens: 100, outputTokens: 20, thoughtTokens: 10, cachedReadTokens: 30 },
+        }
       })
 
       yield* sessions.prompt({ sessionID: session.id, text: "try" })
@@ -547,9 +569,80 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       expect(assistants).toHaveLength(2)
       expect(assistants[0]!.finish).toBe("tool-calls")
       expect(toolParts(assistants[0]!)).toHaveLength(1)
+      expect(toolParts(assistants[0]!)[0]!.state.status).toBe("error")
+      expect(assistants[0]!.cost).toBeUndefined()
       expect(assistants[1]!.finish).toBe("stop")
       expect(toolParts(assistants[1]!)).toHaveLength(0)
       expect(textParts(assistants[1]!)).toEqual(["The tool failed because of permissions."])
+      expect(assistants[1]!.cost).toBe(Money.USD.zero)
+      expect(assistants[1]!.tokens).toEqual({
+        input: 100,
+        output: 20,
+        reasoning: 10,
+        cache: { read: 30, write: 0 },
+      })
+      expect((yield* sessions.get(session.id)).cost).toBe(Money.USD.zero)
+    }),
+  )
+
+  it.live("records simple retry usage once through UsageRecorded and real stats with zero cost", () =>
+    Effect.gen(function* () {
+      const { database, services, sessions, session } = yield* runScenario(
+        async ({ emit, callIndex }) => {
+          if (callIndex === 1) {
+            emit(textChunk("⚠ quota reached"))
+            return {
+              stopReason: "end_turn",
+              usage: { totalTokens: 150, inputTokens: 100, outputTokens: 20, thoughtTokens: 10, cachedReadTokens: 30 },
+            }
+          }
+          emit(textChunk("Retry succeeded."))
+          return {
+            stopReason: "end_turn",
+            usage: { totalTokens: 80, inputTokens: 50, outputTokens: 10, thoughtTokens: 5, cachedReadTokens: 20 },
+          }
+        },
+        {
+          persistEvents: true,
+          noticePrefix: "⚠",
+          detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
+        },
+      )
+      const retries: string[] = []
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            retries.push(event.error.type)
+            event.decision = { retry: true, delay: 0 }
+          }),
+        )
+      }).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "simple retry usage" })
+      yield* sessions.wait(session.id)
+      expect(retries).toEqual(["provider.quota"])
+      const assistants = assistantsOf(yield* sessions.context(session.id))
+      expect(assistants).toHaveLength(1)
+      expect(assistants[0]!.cost).toBe(Money.USD.zero)
+      expect(assistants[0]!.tokens).toEqual({
+        input: 50,
+        output: 10,
+        reasoning: 5,
+        cache: { read: 20, write: 0 },
+      })
+      const info = yield* sessions.get(session.id)
+      expect(info.cost).toBe(Money.USD.zero)
+      const stats = yield* SessionStats.get({ from: 0, to: Date.now() + 60_000, tools: "none" }).pipe(
+        Effect.provide(database),
+      )
+      expect(stats.cost).toBe(Money.USD.zero)
+      expect(stats.tokens).toEqual({
+        input: 150,
+        output: 30,
+        reasoning: 15,
+        cache: { read: 50, write: 0 },
+      })
     }),
   )
 
@@ -971,6 +1064,75 @@ describe("ACP tool-batch boundary assistant message splitting", () => {
       expect(promptCalls).toBe(6)
       expect(retries).toEqual(["provider.quota:1", "provider.quota:2", "provider.quota:1"])
       expect(textParts(assistantsOf(yield* sessions.context(session.id)).at(-1)!)).toEqual(["Final success."])
+    }),
+  )
+
+  it.live("records raw usage from quota retries once per attempt without double counting and with zero cost", () =>
+    Effect.gen(function* () {
+      const { services, sessions, session } = yield* runScenario(
+        async ({ emit, callIndex }) => {
+          if (callIndex === 1) {
+            emit({
+              sessionUpdate: "plan",
+              entries: [{ content: "Step 1", status: "in_progress", priority: "medium" }],
+            } as SessionUpdate)
+            emit(textChunk("⚠ quota reached"))
+            return {
+              stopReason: "end_turn",
+              usage: {
+                totalTokens: 150,
+                inputTokens: 100,
+                outputTokens: 20,
+                thoughtTokens: 10,
+                cachedReadTokens: 30,
+              },
+            }
+          }
+          emit(textChunk("Retry succeeded."))
+          return {
+            stopReason: "end_turn",
+            usage: {
+              totalTokens: 80,
+              inputTokens: 50,
+              outputTokens: 10,
+              thoughtTokens: 5,
+              cachedReadTokens: 20,
+            },
+          }
+        },
+        {
+          noticePrefix: "⚠",
+          detectQuotaBanner: (text) => (/^⚠ quota/m.test(text.trim()) ? text.trim() : undefined),
+        },
+      )
+      yield* Effect.gen(function* () {
+        const hooks = yield* PluginHooks.Service
+        yield* hooks.register("session", "retry", (event) =>
+          Effect.sync(() => {
+            event.decision = { retry: true, delay: 0 }
+          }),
+        )
+      }).pipe(Effect.provide(services))
+
+      yield* sessions.prompt({ sessionID: session.id, text: "quota retry usage" })
+      yield* sessions.wait(session.id)
+      const assistants = assistantsOf(yield* sessions.context(session.id))
+      expect(assistants).toHaveLength(2)
+      expect(assistants[0]!.cost).toBe(Money.USD.zero)
+      expect(assistants[1]!.cost).toBe(Money.USD.zero)
+      expect(assistants[0]!.tokens).toEqual({
+        input: 100,
+        output: 20,
+        reasoning: 10,
+        cache: { read: 30, write: 0 },
+      })
+      expect(assistants[1]!.tokens).toEqual({
+        input: 50,
+        output: 10,
+        reasoning: 5,
+        cache: { read: 20, write: 0 },
+      })
+      expect((yield* sessions.get(session.id)).cost).toBe(Money.USD.zero)
     }),
   )
 
